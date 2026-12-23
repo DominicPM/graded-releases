@@ -11,7 +11,7 @@ let bound_of goal theorems =
    the operation whose compatibility a failure leaves unshown. *)
 let prove ~operation goal theorems tactic =
   try Tactics.prove ~bound:(bound_of goal theorems) goal tactic
-  with Failure message | Kernel.Refused message | Refusal.Refused message -> Refusal.refuse (Printf.sprintf "container compatibility: %s: %s" operation message)
+  with Refusal.Refused message -> Refusal.refuse (Printf.sprintf "container compatibility: %s: %s" operation message)
 
 (* Rewrite with the induction hypotheses and [rules], then once more after
    beta reduction, which applying a field's operation in public form
@@ -84,7 +84,7 @@ let nested_hypotheses (datatype : Datatype.t) predicate (goal : Tactics.goal) =
     let ty = Datatype.argument_type datatype.ty (Datatype.Nested nesting) in
     List.filter_map (fun u -> match normal (Logic.specialise_matching_list [predicate;u] nesting.every_member) with
       | law -> Option.map (fun fact -> nesting,u,equality_modus_ponens law fact) (assemble (left_side (conclusion law)))
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+      | exception Refusal.Refused _ -> None)
       (List.filter (fun u -> type_equal (type_of u) ty) candidates)) (nestings datatype)
 
 let mapping (datatype : Datatype.t) ~(derived : Container_map.t) ~rules ~constant ~equations =
@@ -197,7 +197,7 @@ let relation (datatype : Datatype.t) (c : Container.presentation) ~constant ~equ
         conv_tac beta_normalise_conversion >> compute rules >> eq_tac >> Iprover.iprover ~depth:8 (symmetry datatype)) in
   Logic.generalise_list [relation;left;right] (Logic.specialise_list [left;relation;right] proof)
 
-let relator_monotone (datatype : Datatype.t) ~derived ~rules ~constant ~compatible =
+let relator_monotone ?(fields = []) (datatype : Datatype.t) ~derived ~rules ~constant ~compatible =
   let relation_type,rest = destruct_function_type (type_of derived) in
   let _,rest = destruct_function_type rest in
   let other_type,_ = destruct_function_type rest in
@@ -236,7 +236,7 @@ let relator_monotone (datatype : Datatype.t) ~derived ~rules ~constant ~compatib
   let derived_mono = prove ~operation:"relator monotonicity" goal (datatype.induct :: rules @ laws) Tactics.(
     Datatype.induction_tactic datatype >> repeat conj_tac >> rewrite_tac rules >>
     conv_tac beta_normalise_conversion >> repeat (gen_tac <|> disch_then strip_assume_tac) >>
-    (fun goal -> assum_list (fun assumptions -> Iprover.iprover ~depth:8 (nested goal @ assumptions)) goal)) in
+    (fun goal -> assum_list (fun assumptions -> Iprover.iprover ~depth:8 (fields @ nested goal @ assumptions)) goal)) in
   let derived_mono = Logic.modus_ponens (Logic.specialise left derived_mono) (assumption stronger) in
   let proof = Rewrite.pure_rewrite_rule [compatible] derived_mono in
   if not (alpha_equal (conclusion proof) (mono constant)) then
@@ -281,9 +281,16 @@ let member datatype (c : Container.presentation) ~rules ~fields ~constant ~equat
       | _ -> derived))
     (nested_hypotheses datatype predicate goal) in
   let laws = List.map (fun (nesting : Datatype_registry.nesting) -> nesting.member_law) (nestings datatype) in
-  let proof = if fields = [] then
+  let proof = if fields = [] || laws <> [] then
+      (* A field's members are what its container stores, read both ways
+         by the search. *)
+      let stored = List.concat_map (fun law ->
+          let variables,law = Logic.specialise_all_variables [] (normal law) in
+          let forward,backward = Logic.equality_implication_rule law in
+          List.map (fun direction -> Container_proof.curried (Logic.generalise_list variables direction)) [forward;backward])
+          fields in
       by_structural_cases ~nested ~laws datatype ~operation:"membership" goal ~rules:(equations @ rules)
-        ~facts:[Logic.generalise position (reflexive position)]
+        ~facts:(Logic.generalise position (reflexive position) :: stored)
     else
       (* A constructor stores what its fields' layers store at their own
          positions: once the simplifier has distributed the positions over
@@ -299,7 +306,7 @@ let member datatype (c : Container.presentation) ~rules ~fields ~constant ~equat
         Simp.simp_tac_ss Simp.basic_ss) in
   Logic.generalise_list [y;value] (Logic.specialise value proof)
 
-let every datatype (c : Container.presentation) ~every ~member ~every_equations ~member_equations =
+let every ?(fields = []) datatype (c : Container.presentation) ~every ~member ~every_equations ~member_equations =
   let predicate_type = make_function_type (c.parameter,prop_type) in
   if not (type_equal (type_of every) (make_function_type (predicate_type,make_function_type (c.value_type,prop_type)))) then
     invalid_arg "container compatibility: an existing universal predicate must test a predicate against a datatype value";
@@ -331,6 +338,24 @@ let every datatype (c : Container.presentation) ~every ~member ~every_equations 
     (nested_hypotheses datatype induction goal) in
   let laws = List.concat_map (fun (nesting : Datatype_registry.nesting) -> [nesting.every_member;nesting.member_law])
       (nestings datatype) in
+  (* A field's universal predicate holds when its predicate holds of the
+     field's members: rewritten so, a constructor's universal predicate and
+     membership meet as a conjunction and a disjunction of the fields'
+     members. A field whose universal predicate does not stay applied to
+     it, as a fixed field's [⊤] or a direct field's [P x], is computed by
+     the equations themselves. *)
+  let fields = List.filter_map (fun law ->
+      let law = conversion_rule beta_normalise_conversion law in
+      match strip_forall (conclusion law) with
+      | variables, body when variables <> [] && is_equation body ->
+          let value = List.nth variables (List.length variables - 1) in
+          let head, _ = strip_applications (left_side body) in
+          if is_constant head && is_free_in value (left_side body) then Some law else None
+      | _ -> None) fields in
+  (* The fields' laws also rewrite a nested argument's universal
+     predicate where its container is a field's, as the goal has it. *)
+  let nested = if fields = [] then nested else fun goal -> List.map (fun fact ->
+      try Rewrite.pure_rewrite_rule fields fact with Refusal.Refused _ -> fact) (nested goal) in
   let proof = by_structural_cases ~nested ~laws datatype ~operation:"universal predicate" goal
-      ~rules:(every_equations @ member_equations) ~facts:transport in
+      ~rules:(every_equations @ member_equations @ fields) ~facts:transport in
   Logic.generalise_list [predicate;value] (Logic.specialise value proof)

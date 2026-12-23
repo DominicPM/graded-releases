@@ -71,14 +71,14 @@ let () =
           package ~requests:[request [32; 32]] "word_32_natural_representation");
       refused_reporting "a request lists a container" "between 1 and 64 containers" (fun () ->
           package ~requests:[request []] "word_32_natural_representation");
-      fails_reporting "wrong width cannot become metadata" "cannot prove" (fun () -> package ~width:31 "word_32_natural_representation");
+      refused_reporting "wrong width cannot become metadata" "cannot prove" (fun () -> package ~width:31 "word_32_natural_representation");
       refused_reporting "a width above every container is refused at the declaration" "exceeds every container" (fun () ->
           package ~requests:[request [8; 16]] "word_32_natural_representation");
       refused_reporting "duplicate backend storage requests" "distinct" (fun () ->
           package ~requests:[request [32]; request [32]] "word_32_natural_representation");
       refused_reporting "zero width is outside the model" "between 1 and 4096" (fun () ->
           package ~width:0 "word_32_natural_representation");
-      fails_reporting "unresolved type/dictionary parameter" "ground" (fun () ->
+      refused_reporting "unresolved type/dictionary parameter" "ground" (fun () ->
           Native_mapping_check.unsigned theory ~name:wide.name ~source_type:wide.source_type ~width:32
             ~encode:wide.encode ~decode:wide.decode
             ~model:(Ident.of_string "Language.Extraction.BitVector.natural_arithmetic_model") ~certificate:(fact "word_representation").name

@@ -22,7 +22,7 @@ let exercise () =
       (Ident.of_string "Logic.SMT.BitVector.Compilation.Counterexamples.words") with
     | Some entry -> entry
     | None -> failwith "the actual canonical Counterexamples.words profile is missing" in
-  let () = Printf.eprintf "profile equations: %d\n%!" (List.length entry.Reflection_registry.equations) in
+  let () = measure "profile equations: %d" (List.length entry.Reflection_registry.equations) in
   let target text =
     let w = parse text in
     Tactics.{ctx = free_variables w; asl = []; ambient = []; w; bound = World.intuitionistic} in
@@ -160,7 +160,7 @@ let exercise () =
     let tiny = {Reflective_bitvectors.default_limits with work = 1} in
     let limited action = match action () with
       | _ -> false
-      | exception Search_control.Resource_limit message -> contains message "invocation work allowance" in
+      | exception Search_control.Resource_limit {message; _} -> contains message "invocation work allowance" in
     check "a private quotation allowance is a resource failure, not an unsupported fragment"
       (limited (fun () -> Reflective_bitvectors.quote ~limits:tiny environment descriptor goal));
     check "the proof entry cannot hide private exhaustion as an ordinary refusal"
@@ -218,7 +218,7 @@ let exercise () =
     check "the invocation allowance, not a stale local simplifier cap, stops reconstruction"
       (match Reflective_bitvectors.prove ~limits (environment control) profile goal with
        | _ -> false
-       | exception Search_control.Resource_limit message ->
+       | exception Search_control.Resource_limit {message; _} ->
            (* The refusal may go on to name what the computation could not
               unfold. *)
            String.starts_with ~prefix:"bitvector reflection: checked reconstruction exceeds the invocation work allowance"
@@ -366,7 +366,7 @@ let exercise () =
         Option.get (Graded_rational.natural_index problem.variable_count)) in
     let direct_clauses, direct_atoms = size "((x : word 2) - y) = 0"
     and lowered_clauses, lowered_atoms = size "((x : word 2) + (NOT y + 1)) = 0" in
-    Printf.eprintf "subtraction clauses: %d direct, %d lowered; atoms: %d direct, %d lowered\n%!"
+    measure "subtraction clauses: %d direct, %d lowered; atoms: %d direct, %d lowered"
       direct_clauses lowered_clauses direct_atoms lowered_atoms;
     check "one true-carry adder removes clauses and auxiliary atoms"
       (direct_clauses < lowered_clauses && direct_atoms < lowered_atoms));
@@ -410,11 +410,11 @@ let exercise () =
           Work_budget.with_limit ~steps:1_000_000 ~poll:(fun () -> incr work; Proof_trace.work 1) (fun () ->
             let descriptor = descriptor control goal in
             Reflective_bitvectors.prove environment descriptor goal)) in
-    Printf.eprintf "complete invocation work: %d\n%!" !work;
+    measure "complete invocation work: %d" !work;
     let rec total_work span = span.Proof_trace.work + List.fold_left (fun total child -> total + total_work child) 0 span.children in
     let rec phase_work span =
       if String.starts_with ~prefix:"bitvector " span.Proof_trace.label then
-        Printf.eprintf "%s work: %d\n%!" span.label (total_work span);
+        measure "%s work: %d" span.label (total_work span);
       List.iter phase_work span.children in
     phase_work report.root;
     let rec entered label span = span.Proof_trace.label = label || List.exists (entered label) span.children in
@@ -425,7 +425,7 @@ let exercise () =
           if !remaining > 0 && depth < 12 then begin
             decr remaining;
             let detail = try span.Proof_trace.detail () with _ -> "<unavailable>" in
-            Printf.eprintf "%s%s [%d]: %s\n%!" (String.make depth ' ') span.label (total_work span)
+            measure "%s%s [%d]: %s" (String.make depth ' ') span.label (total_work span)
               (String.sub detail 0 (min 240 (String.length detail)));
             List.iter (diagnostic (depth + 1))
               (List.sort (fun left right -> Int.compare (total_work right) (total_work left)) span.children)
@@ -456,7 +456,7 @@ let exercise () =
         Proof_trace.Engine name (fun () ->
           Work_budget.with_limit ~steps:1_000_000 ~poll:(fun () -> incr work) (fun () ->
             Reflective_bitvectors.prove (environment control) (descriptor control goal) goal)) in
-    Printf.eprintf "%s work: %d\n%!" name !work;
+    measure "%s work: %d" name !work;
     let rec entered label span = span.Proof_trace.label = label || List.exists (entered label) span.children in
     let proof = match result with
       | Ok (Ok proof) -> proof
@@ -467,7 +467,7 @@ let exercise () =
           let rec diagnostic span =
             if !remaining > 0 then begin
               decr remaining;
-              Printf.eprintf "%s work: %d\n%!" span.Proof_trace.label (work span);
+              measure "%s work: %d" span.Proof_trace.label (work span);
               List.iter diagnostic (List.sort (fun left right -> Int.compare (work right) (work left)) span.children)
             end in
           diagnostic report.root;
@@ -530,7 +530,7 @@ let exercise () =
       check "an explicit reconstruction rewrite limit reaches source transport"
         (match Reflective_bitvectors.reconstruct ~limit:1 environment prepared ~certificate original with
          | _ -> false
-         | exception Search_control.Resource_limit message ->
+         | exception Search_control.Resource_limit {message; _} ->
              contains message "more than 1 certified rewrites");
       prepared, certificate) in
     let fault = Failure "compute: a caller diagnostic fault is not a semantic refusal" in

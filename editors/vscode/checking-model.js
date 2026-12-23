@@ -16,6 +16,7 @@
  * the files it imports, are unchanged, and is outdated after.
  */
 const { states, verdicts: verdictStates } = require('./media/protocol');
+const { isCount: count } = require('./server-protocol');
 
 /**
  * The states that are no verdict, of documents, theories and commands: being
@@ -95,7 +96,6 @@ function regions(entry, version, lineCount) {
  * [current], earliest begun first, and how many [more] it does not name.
  */
 function importTally(imports) {
-  const count = value => Number.isSafeInteger(value) && value >= 0;
   if (!(count(imports?.checked) && count(imports?.total) && imports.checked <= imports.total)) return undefined;
   const current = Array.isArray(imports.current) ? imports.current.filter(name => typeof name === 'string' && name) : [];
   return { checked: imports.checked, total: imports.total, current, more: count(imports.more) ? imports.more : 0 };
@@ -107,7 +107,6 @@ function importTally(imports) {
  * [read] of the [found] theories named so far, and the one read [latest].
  */
 function discoveryTally(discovery) {
-  const count = value => Number.isSafeInteger(value) && value >= 0;
   if (!(count(discovery?.read) && count(discovery?.found) && discovery.read <= discovery.found)) return undefined;
   const latest = typeof discovery.latest === 'string' && discovery.latest ? discovery.latest : undefined;
   return { read: discovery.read, found: discovery.found, latest };

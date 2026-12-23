@@ -102,7 +102,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
        >> rewrite_tac equations >> Reasoner.auto ~ss rules) goal in
     try prove ~bound:context.bound statement
           ((Datatype.induction_tactic datatype >> repeat conj_tac) >>> List.map case datatype.constructors)
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the discriminator of " ^ Ident.basename constructor.name ^ " was not characterised: " ^ message) in
+    with Refusal.Refused message -> refuse ("the discriminator of " ^ Ident.basename constructor.name ^ " was not characterised: " ^ message) in
   let declare (constructor : Datatype.constructor) base =
     let discriminator_name = Generated_name.member base context.name in
     let clause (other : Datatype.constructor) =

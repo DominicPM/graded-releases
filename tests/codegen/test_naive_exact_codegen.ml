@@ -24,17 +24,19 @@ def multiply_with : (ℕ → ℕ) → ℕ → ℕ where
   multiply_with compute value = apply_twice (multiply (compute value)) value
 def scale_list : ℕ → list ℕ → list ℕ where
   scale_list factor values = map (multiply factor) values
+def add_products : ℕ → ℕ → ℕ → ℕ → ℕ where
+  add_products a b c d = multiply a b + multiply c d
 |}
 let root = "MachineLearning.NaiveBayes.Enumerated.list_predict : Data.List.Basic.list Data.Boolean.Basic.bool → (Data.Boolean.Basic.bool → ℕ) → (Data.Boolean.Basic.bool → Data.Boolean.Basic.bool → Data.Boolean.Basic.bool → ℕ) → (Data.Boolean.Basic.bool → Data.Boolean.Basic.bool) → Data.Boolean.Basic.bool"
 let roots = [root; "ExactBayes.multiply_twice"; "ExactBayes.multiply_partial";
-             "ExactBayes.multiply_with"; "ExactBayes.scale_list"]
+             "ExactBayes.multiply_with"; "ExactBayes.scale_list"; "ExactBayes.add_products"]
 
 let candidate ?(missing_multiply = false) backend =
   let profile, module_name, type_name = if backend = "rust" then Compatibility.rust.id, "graded_rational", "Natural"
     else Compatibility.ocaml.id, "Graded_rational", "natural" in
   let text = Printf.sprintf {|version = 1
 theories = ["ExactBayes"]
-roots = ["%s", "ExactBayes.multiply_twice", "ExactBayes.multiply_partial", "ExactBayes.multiply_with", "ExactBayes.scale_list"]
+roots = ["%s", "ExactBayes.multiply_twice", "ExactBayes.multiply_partial", "ExactBayes.multiply_with", "ExactBayes.scale_list", "ExactBayes.add_products"]
 mappings = ["Language.Extraction.Mappings.Boolean.boolean", "Language.Extraction.Mappings.Product.tuple", "Language.Extraction.Mappings.Natural.natural", "Language.Extraction.Mappings.List.list"]
 [targets.test]
 profile = %S
@@ -85,6 +87,8 @@ let () =
         (contains source.contents "Fold.List.fold Graded_rational.multiply_natural");
       check "the last computed comparison operand stays at the call"
         (contains source.contents "Graded_rational.less_equal_natural operand (weights true)");
+      check "a computed operand is named for the operation that computes it"
+        (contains source.contents "let multiply_natural = Graded_rational.multiply_natural");
       Native_client.exact_ocaml ~client:{|open Graded
 open ExactBayes
 open MachineLearning.NaiveBayes.Enumerated

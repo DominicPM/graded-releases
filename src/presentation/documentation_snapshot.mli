@@ -45,7 +45,7 @@ module Bodies : sig
 
   val read : string -> body -> string
   (** The bytes of [body] in the store at a path. Several domains may read at
-      once. Raise [Failure] when they are missing or differ from their digest. *)
+      once. Raise {!Publication_error.Failed} when they are missing or differ from their digest. *)
 end
 (** The bulk of a publication, kept on disk from the moment it is produced:
     a whole site does not fit in memory beside the checked library. *)
@@ -62,7 +62,7 @@ module Inserts : sig
 
   val fill : string -> string -> string
   (** [fill encoded body] replaces each marker of [body] by its insert in
-      [encoded], and a marker with none by nothing. Raise [Failure] for a
+      [encoded], and a marker with none by nothing. Raise {!Publication_error.Failed} for a
       malformed encoding or marker. *)
 end
 (** What a page shows that is decided only once every theory is frozen,
@@ -97,12 +97,12 @@ val search_of : Bodies.writer -> theory:string -> search_entry list -> (string *
 
 val search_rows : string -> search -> search_entry list
 (** The rows of [search], in order, from the store at a path. Raise
-    [Failure] as {!Bodies.read} does, and when the rows are malformed or not
+    {!Publication_error.Failed} as {!Bodies.read} does, and when the rows are malformed or not
     [count] of them. *)
 
 val search_texts : string -> search -> (string * string) list
 (** The statement and prose of each row of [search], in order, from the
-    store at a path. Raise [Failure] as {!Bodies.read} does, and when the
+    store at a path. Raise {!Publication_error.Failed} as {!Bodies.read} does, and when the
     texts are malformed or not one for each row. *)
 
 type page = {
@@ -125,7 +125,7 @@ type page = {
 
 val page_body : string -> page -> string
 (** The body of a page in the store at a path, with its inserts filled
-    in. Raise [Failure] as {!Bodies.read} and {!Inserts.fill} do. *)
+    in. Raise {!Publication_error.Failed} as {!Bodies.read} and {!Inserts.fill} do. *)
 
 type asset = { path : string; body : Bodies.body }
 (** Immutable external diagram or other publication input, captured before

@@ -332,7 +332,7 @@ let declaration ?cancelled ?(fixed = []) ~found context ~scope input =
            let capture = if List.exists (fun t -> Syntax.type_member t fixed_types) (Kernel.type_variables ty)
              then Mixfix.scoped_capture value else Mixfix.constant_scheme value in
            refer term.range (Constant name); Mixfix.Captured capture
-         with Failure message | Kernel.Refused message | Refusal.Refused message -> fail_at term.range message)
+         with Refusal.Refused message -> fail_at term.range message)
     | Application ({node = Application ({node = Application ({node = Name name; _}, cons); _}, nil); _},
                    {node = Name slot; _}) when Ident.components name = ["fold"] ->
         Mixfix.Fold (expansion cons, expansion nil, Ident.to_string slot)
@@ -487,8 +487,11 @@ let declaration ?cancelled ?(fixed = []) ~found context ~scope input =
     let spelled i = if i < count then Some (Lexer.spelling tokens.(i)) else None in
     let bar i = spelled i = Some "|" in
     let complete = Alternatives.memo (fun i e -> e > i &&
-        Result.is_ok (Math_syntax.parse_term ?cancelled (Notation.in_scope scope context.Syntax_context.notation)
-                        (Source.range source tokens.(i).range.start tokens.(e - 1).range.stop))) in
+        match Math_syntax.parse_term ?cancelled (Notation.in_scope scope context.Syntax_context.notation)
+                (Source.range source tokens.(i).range.start tokens.(e - 1).range.stop) with
+        | Ok _ -> true
+        | Error diagnostic when diagnostic.exhausted -> raise (Diagnostic.Rejected diagnostic)
+        | Error _ -> false) in
     let ends = Alternatives.ends ?cancelled ~spelling:spelled ~stops:[] in
     let body_start i = let e = Alternatives.stop ?cancelled ~spelling:spelled ~stops:["="; "|"] i in
       if spelled e = Some "=" then Some (e + 1) else None in
@@ -639,6 +642,7 @@ let declaration ?cancelled ?(fixed = []) ~found context ~scope input =
   let read what tree_category range =
     match Math_syntax.parse ?cancelled (Notation.in_scope scope context.notation) tree_category range with
     | Ok trees -> trees
+    | Error diagnostic when diagnostic.exhausted -> raise (Diagnostic.Rejected diagnostic)
     | Error diagnostic -> reject ~causes:[diagnostic] range (what ^ " does not read") in
   if translated then
     made (fun () -> Mixfix.make ~mode ~breaks:!breaks ~glued:!glued ~preferred ~name ~pattern ~precedence ~expansion:(Equations (equations read)) ())

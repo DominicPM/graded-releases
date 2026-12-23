@@ -198,6 +198,8 @@ let package_proof (command : Theory_syntax.command) = match command.node with
   | Declaration _ | Scope _ | Import _ | Lemma _ | Notepad _ | Lemmas _ | Locale _ | Context _ | Bundle _
   | ML _ | Method _ | Macro _ | Heading _ -> None
 
+type timing = { seconds : float; calls : Proof_method.timed_calls }
+
 type result = {
   theory : Theory.t;
   source_checked : bool;
@@ -209,6 +211,7 @@ type result = {
   allowed : (Documentation.entity * Pragma.t) list;
   locales : Documentation.entity list;
   warnings : Diagnostic.t list;
+  timing : timing option;
 }
 
 type proved_obligation = {
@@ -218,11 +221,17 @@ type proved_obligation = {
   goal : Tactics.goal;
   source_proof : Proof_text.t;
   certificate : Kernel.thm;
+  proof_occurrences : Parser.occurrence list;
   source_checked : bool;
 }
 
+type stored_proof = {
+  stored_theorem : Kernel.thm;
+  stored_occurrences : Parser.occurrence list;
+}
+
 type image = {
-  image_theorem : Theory_syntax.command -> int -> Kernel.signature -> Kernel.thm option;
+  image_theorem : Theory_syntax.command -> int -> Kernel.signature -> stored_proof option;
   image_outcome : Theory_syntax.command -> int -> bool -> unit;
 }
 
@@ -362,14 +371,14 @@ let instance_definitions ~control ~on_occurrences ~on_members theory (instance :
           (Theory.syntax local) ~scope member.range |> read in
       (* An instance body admits three forms of declaration and no other. *)
       let[@warning "-4"] spec, declaration = match declaration with
-        | Command.Definition {oracle = true; _} -> failwith "an instance's operation cannot be an oracle"
+        | Command.Definition {oracle = true; _} -> Refusal.refuse "an instance's operation cannot be an oracle"
         | Command.Definition {spec; oracle} -> spec, Command.Definition {spec = {spec with context = constraints}; oracle}
         | Command.Function {spec; simp} -> spec, Command.Function {spec = {spec with context = constraints}; simp}
         | Command.Match_function {spec = rich; simp} ->
             Match_spec.metadata rich, Command.Match_function {spec = {rich with context = constraints}; simp}
-        | _ -> failwith "an instance body may contain only def and fun declarations" in
+        | _ -> Refusal.refuse "an instance body may contain only def and fun declarations" in
       if List.rev (List.tl (List.rev (Ident.components spec.name))) <> Ident.components header.instance_name then
-        failwith "instance definitions must have unqualified names";
+        Refusal.refuse "instance definitions must have unqualified names";
       let local, _ = Theory.apply ~origin:member.range local declaration in
       let entity = Documentation.{kind = Constant; name = spec.name} in
       if Option.is_some member.documentation || member.pragmas <> [] then
@@ -396,7 +405,7 @@ let instance_definitions ~control ~on_occurrences ~on_members theory (instance :
                    ("Cannot construct required superclass " ^ required ^ " for instance "
                     ^ Ident.to_string header.instance_class ^ ". " ^ message
                     ^ (if hidden then "." else ". Declare the superclass instance before this one.")))))
-        | None -> failwith ("nothing is defined for " ^ Ident.basename operation.operation) in
+        | None -> Refusal.refuse ("nothing is defined for " ^ Ident.basename operation.operation) in
       Some Instance_spec.{name = operation.operation; value}) in
   let spec = Instance_spec.{name = header.instance_name; type_class = header.instance_class;
       head = header.instance_head; context = header.instance_context;
@@ -412,9 +421,8 @@ let unused_premises range ranges assumptions used =
   List.concat (List.mapi (fun index (name, _) ->
       if used.(index) then [] else
       let where = Option.value ~default:range (List.nth_opt ranges index) in
-      [{(Diagnostic.warning ~code:Diagnostic.Statement_unused_premise ~phase:Diagnostic.Declaration where
-           (Printf.sprintf "the proof does not use assumption %s" name))
-        with severity = Diagnostic.Information}]) assumptions)
+      [Diagnostic.information ~code:Diagnostic.Statement_unused_premise ~phase:Diagnostic.Declaration where
+         (Printf.sprintf "the proof does not use assumption %s" name)]) assumptions)
 
 (* An alternative [a | b] whose [b] never ran, in any run of its script,
    is dead text: [a] succeeded wherever the script ran. It is reported on
@@ -444,11 +452,10 @@ let unreached_alternatives alternatives =
           let bare = String.for_all (fun c -> c <> ' ' && c <> '\n' && c <> '(') kept in
           let site = if bare && opening > 0 && text.[opening - 1] = '(' && closing < String.length text && text.[closing] = ')'
             then Source.range script.range.source (opening - 1) (closing + 1) else script.range in
-          Some {(Diagnostic.warning ~code:Diagnostic.Proof_unreached_method ~phase:Diagnostic.Proof right.range
+          Some {(Diagnostic.information ~code:Diagnostic.Proof_unreached_method ~phase:Diagnostic.Proof right.range
                    (Printf.sprintf "the alternative %s is never tried: %s succeeds wherever the script runs"
                       (Syntax_error.quoted (Source.slice right.range)) (Syntax_error.quoted kept)))
-                with severity = Diagnostic.Information;
-                     suggestions = [{title = "Remove the alternative"; edits = [{range = site; replacement = kept}]}]}
+                with suggestions = [{title = "Remove the alternative"; edits = [{range = site; replacement = kept}]}]}
       | Call _ | Then _ | Or_else _ | Try _ | Repeat _ -> None) alternatives
   |> List.sort (fun (a : Diagnostic.t) (b : Diagnostic.t) -> compare a.primary.start b.primary.start)
 
@@ -689,8 +696,22 @@ type run = {
 (* A command's result leaving [theory]. Occurrences and documentation are
    those of the whole command, added once it has finished. *)
 let finished ?theorem ?(proof = no_observations) ?(warnings = []) (run : run) theory =
+  let theory = Theory.unrestrict_local_facts theory in
   {theory; source_checked = !(run.checked_natively); theorem; proof; occurrences = []; declared = [];
-   documented = []; allowed = []; locales = []; warnings}
+   documented = []; allowed = []; locales = []; warnings; timing = None}
+
+(* The run of a command that localises only the facts of the open locale its
+   text can cite ({!Theory.restrict_local_facts}): a locale's ancestry gives
+   it thousands, and a proof cites a few. *)
+let restrict_always (run : run) =
+  {run with theory = Theory.restrict_local_facts run.theory ~citing:(Source.slice run.command.range)}
+
+(* The run of a command that proves in the open locale. A proof whose
+   observations are taken as it runs is not restricted, as they list the
+   facts in its context; one whose observations are replayed on request, or
+   whose obligation is saved to be observed, is, and the replay is not. *)
+let restricted (run : run) =
+  if Option.is_none run.replay && not run.defer_proofs then run else restrict_always run
 
 let ordinary (run : run) action =
   try Diagnostic.protect ~code:Diagnostic.Declaration_failed ~phase:Diagnostic.Declaration run.command.range action
@@ -720,6 +741,16 @@ let capture_proof ?prelude (run : run) language goal body action =
       Option.iter (fun observations -> Option.iter (fun report -> report observations) run.on_failed_observations) deferred;
       Error diagnostic
 
+(* A method resolves its arguments once for each goal and alternative it
+   tries, so the same occurrence may be reported many times: each is kept
+   once, where it was first reported. *)
+let distinct_occurrences occurrences =
+  let seen = Hashtbl.create 64 in
+  List.filter (fun (o : Parser.occurrence) ->
+      let place = (o.range.start, o.range.stop) in
+      let kinds = Option.value ~default:[] (Hashtbl.find_opt seen place) in
+      not (List.exists (same_kind o.kind) kinds) && (Hashtbl.replace seen place (o.kind :: kinds); true)) occurrences
+
 (* A stored theorem stands for a proof only once it certifies the goal
    this source has just elaborated; otherwise the proof runs. *)
 let proof_image (run : run) =
@@ -729,35 +760,42 @@ let proof_image (run : run) =
 
 let imaged (run : run) local goal current = match proof_image run with
   | Some image ->
-      Option.bind (image.image_theorem run.command current (Theory.signature local)) (fun theorem ->
-          let accepted = match Proof_state.try_certify (Theory.signature local) goal ~operation:"theory image" theorem with
-            | Ok theorem -> Some {Proof_check.theorem; snapshots = []; source_checked = false}
+      Option.bind (image.image_theorem run.command current (Theory.signature local)) (fun stored ->
+          let accepted = match Proof_state.try_certify (Theory.signature local) goal ~operation:"theory image" stored.stored_theorem with
+            | Ok theorem -> Some ({Proof_check.theorem; snapshots = []; source_checked = false}, stored.stored_occurrences)
             | Error _ -> None in
           image.image_outcome run.command current (Option.is_some accepted);
           accepted)
   | None -> None
 
+(* The proof obligation's result, with the occurrences it reported.  A
+   proof that is not run reports those its image recorded when it did, in
+   the places it would have: the document reads the same names either way.
+   The proof's own reports reach [run] through [report]. *)
 let proved (run : run) local goal proof action =
   let current = !(run.next_ordinal) in
   incr run.next_ordinal;
+  let reported = ref [] in
+  let report batch = reported := List.rev_append batch !reported; run.on_occurrences batch in
   let result = match imaged run local goal current with
-    | Some proof -> Ok proof
-    | None -> action () in
+    | Some (proof, occurrences) -> if occurrences <> [] then report occurrences; Ok proof
+    | None -> action report in
   Result.iter (fun (result : Proof_check.result) ->
       run.checked_natively := !(run.checked_natively) && result.source_checked;
       Option.iter (fun observe ->
           observe {command = run.command; ordinal = current; language = local; goal; source_proof = proof;
-                   certificate = result.theorem; source_checked = result.source_checked}) run.on_proved) result;
+                   certificate = result.theorem; proof_occurrences = distinct_occurrences (List.rev !reported);
+                   source_checked = result.source_checked}) run.on_proved) result;
   result
 
 let prove_goal ?prelude ?(own = []) (run : run) goal proof =
   capture_proof ?prelude run run.theory goal proof (fun observe ->
-      proved run run.theory goal proof (fun () ->
+      proved run run.theory goal proof (fun on_occurrences ->
           let prelude = Option.map (fun prepare -> prepare ()) prelude in
           match run.prover with
           | None -> Proof_check.prove ~observe:(observe && Option.is_none run.replay)
                       ?extensions:(match run.extensions with [] -> None | _ -> Some run.extensions)
-                      ~control:run.control ?prelude ~own ?on_failure:run.on_proof_failure ~on_occurrences:run.on_occurrences
+                      ~control:run.control ?prelude ~own ?on_failure:run.on_proof_failure ~on_occurrences
                       ~on_alternatives:(fun alternative -> run.alternatives := alternative :: !(run.alternatives))
                       run.theory goal proof
           | Some check -> check run.theory None prelude own goal proof))
@@ -802,7 +840,7 @@ let introductions ?(bundle = true) ?(aliases = []) ?used (presentation : Lemma_p
             Option.iter (fun used -> List.iteri (fun index (_, assumption) ->
                 used.(index) <- List.exists (Kernel.term_equal (Kernel.conclusion assumption)) (Kernel.hypotheses theorem)) assumptions) used;
             theorem
-        | _ -> failwith "an assumption observer is given exactly one theorem") in
+        | _ -> Refusal.refuse "an assumption observer is given exactly one theorem") in
     Tactics.then_ (List.fold_right (fun (name, th) tactic -> Tactics.then_ tactic (Tactics.label_tac name th)) labelled Tactics.all_tac)
       observe in
   (* The coherence premises of the statement's sorts follow the written
@@ -835,7 +873,7 @@ let locale_facts (run : run) assumptions =
    facts. *)
 let usable_local_facts bound facts =
   let usable th = try Tactics.admit "local fact" (Tactics.mk_goal ~bound Syntax.truth_term) th; true
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false in
+    with Refusal.Refused _ -> false in
   List.map (fun (name, ths) -> name, List.filter usable ths) facts
 
 (* A fact of the open locale yields its name to a label of the lemma's own,
@@ -969,7 +1007,7 @@ let lemmas_command ({theory; command; control; inherited; fixed; assumptions; on
     let term ?expected range = Parser.parse_term_range ~fixed ?expected ~on_occurrences ~cancelled (Theory.syntax theory)
         ~scope:(Theory.scope theory) range |> read in
     let expressions = Fact_expression.parse ~cancelled binding.facts |> read in
-    let values = try Proof_facts.evaluate_values ~elaboration_failure:(function Rejected _ | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> true | _ -> false) ~unknown:(Theory.unknown_fact theory) ~syntax:(Theory.syntax theory) ~scope:(Theory.scope theory) ~control ~resolve ~term ~fixed
+    let values = try Proof_facts.evaluate_values ~elaboration_failure:(function Rejected _ | Refusal.Refused _ -> true | _ -> false) ~unknown:(Theory.unknown_fact theory) ~syntax:(Theory.syntax theory) ~scope:(Theory.scope theory) ~control ~resolve ~term ~fixed
         ~mismatch:(Proof_report.premise_mismatch theory ~fixed)
         ~calculation:(Theory.environment theory).calculation
         ~simplifier:(Theory.fact_simplifier theory) expressions
@@ -1034,7 +1072,7 @@ let locale_command ({theory; on_occurrences; cancelled; _} as run : run) (declar
 
 let interpretation_command ({theory; command; inherited; fixed; assumptions; on_occurrences; cancelled; _} as run : run) (declaration : Theory_syntax.interpretation) =
   let prepare () =
-    if declaration.sublocale && Option.is_none inherited then failwith "sublocale requires an open locale context";
+    if declaration.sublocale && Option.is_none inherited then Refusal.refuse "sublocale requires an open locale context";
     let bound = allowance declaration.bound in
     let name, specification = Theory.locale theory declaration.locale in
     (* The dictionaries of [for α : {c}] are in scope for the arguments,
@@ -1055,7 +1093,7 @@ let interpretation_command ({theory; command; inherited; fixed; assumptions; on_
     (match List.find_opt (fun d -> not (Syntax.term_member d (Kernel.free_variables_of_list arguments))) dictionaries with
      | Some unused ->
          let _, ty = Syntax.destruct_variable unused in
-         failwith ("the interpretation's arguments never use the class constraint "
+         Refusal.refuse ("the interpretation's arguments never use the class constraint "
                    ^ Printer.string_of_type_in (Printer.options (Theory.syntax theory)) (Theory.scope theory) ty)
      | None -> ());
     let instance = Locale.instantiate ~name:(Ident.to_string name) specification arguments in
@@ -1105,7 +1143,7 @@ let single_recursion ({theory; command; control; fixed; on_occurrences; cancelle
        let arguments = (List.hd spec.clauses).arguments |> List.map Definition_spec.pattern_term in
        let parameters = List.filteri (fun index _ -> index < count) arguments in
        let explicit = List.filteri (fun index _ -> index >= count) arguments in
-       if explicit = [] then failwith "recursion: expected an explicit argument";
+       if explicit = [] then Refusal.refuse "recursion: expected an explicit argument";
        let expected =
          let module T = (val Theory.tuple theory) in
          let input = T.tuple_type (List.map Kernel.type_of explicit) in
@@ -1149,7 +1187,7 @@ let single_recursion ({theory; command; control; fixed; on_occurrences; cancelle
 let mutual_recursion ({theory; command; control; fixed; on_occurrences; cancelled; _} as run : run) (function_ : Theory_syntax.recursive_function) ~with_defaults ~specs ~simp =
   (match ordinary run (fun () ->
        if fixed <> [] then
-         failwith "fun: functions defined together are defined in a theory context; close the locale context first";
+         Refusal.refuse "fun: functions defined together are defined in a theory context; close the locale context first";
        let explicit = (List.hd (List.hd specs).Definition_spec.clauses).arguments |> List.map Definition_spec.pattern_term in
        let module T = (val Theory.tuple theory) in
        let input = T.tuple_type (List.map Kernel.type_of explicit) in
@@ -1213,7 +1251,7 @@ let[@warning "-4"] recursive_function ({theory; control; fixed; on_occurrences; 
           Well_founded_definition.analyse_match environment ~control ?resolve:(Theory.containers theory environment ~name:rich.name)
             ~tuple:(Theory.tuple theory) ~parameters:fixed rich)
   | Ok (Command.Mutual_function {specs; simp}) -> mutual_recursion run function_ ~with_defaults ~specs ~simp
-  | Ok _ -> ordinary run (fun () -> failwith "termination belongs to a function declaration")
+  | Ok _ -> ordinary run (fun () -> Refusal.refuse "termination belongs to a function declaration")
 
 (* This command expects one form of parsed declaration; any other is refused. *)
 let[@warning "-4"] corecursive_function ({theory; command; on_occurrences; cancelled; _} as run : run) (function_ : Theory_syntax.specification) =
@@ -1240,7 +1278,7 @@ let[@warning "-4"] corecursive_function ({theory; command; on_occurrences; cance
                        (Corec_view.restate (Theory.syntax theory) view (Logic.conjuncts theorem))
                  | None -> theory in
                finished run ~theorem ~proof:observations ~warnings:(grade_warnings function_.bound proof.theorem) theory))
-  | Ok _ -> ordinary run (fun () -> failwith "productivity belongs to a cofun declaration")
+  | Ok _ -> ordinary run (fun () -> Refusal.refuse "productivity belongs to a cofun declaration")
 
 let specification_command ({theory; command; on_occurrences; cancelled; _} as run : run) (specification : Theory_syntax.specification) =
   let declared_defaults = ref None in
@@ -1272,7 +1310,7 @@ let instance_command ({theory; command; control; extensions; prover; prepared_in
           let checked = (fun bound ->
               let goal = Tactics.mk_goal ~bound goal in
               capture_proof run local goal instance.proof (fun observe ->
-                proved run local goal instance.proof (fun () -> match prover with
+                proved run local goal instance.proof (fun on_occurrences -> match prover with
                   | Some check -> check local (Some (local, spec, !members)) None [] goal instance.proof
                   | None -> Proof_check.prove ~observe ~extensions ~control ?on_failure:on_proof_failure ~on_occurrences local goal instance.proof))) (allowance instance.bound) in
           match checked with
@@ -1314,7 +1352,7 @@ let[@warning "-4"] deriving_command ({theory; command; on_occurrences; cancelled
                let theory, _ = Theory.apply ~origin:command.range theory
                    (Command.Deriving {request; invariance = Some proof.theorem}) in
                finished run ~theorem:proof.theorem ~proof:observations ~warnings:(grade_warnings deriving.bound proof.theorem) theory))
-  | Ok _ -> ordinary run (fun () -> failwith "a proof after deriving is of a comprehension's invariance")
+  | Ok _ -> ordinary run (fun () -> Refusal.refuse "a proof after deriving is of a comprehension's invariance")
 
 let macro_command ({theory; command; extensions; on_occurrences; _} as run : run) (macro : Theory_syntax.macro) =
   (* The script is read where it is declared, and the macro is a method
@@ -1353,8 +1391,8 @@ let dispatch ({theory; command; control; on_occurrences; inherited; fixed; assum
                                  && not (List.mem kind [Attributes; Notation; Include; Definition; Function; Registration]) ->
       requires_theory_context text
   | Declaration (_, text) -> declaration_command run text
-  | Lemma lemma -> lemma_command run lemma
-  | Lemmas binding -> lemmas_command run binding
+  | Lemma lemma -> lemma_command (restricted run) lemma
+  | Lemmas binding -> lemmas_command (restrict_always run) binding
   | Notepad body ->
       let facts = locale_facts run assumptions @ labelled_local_facts run Theory.allowance in
       (match Proof_check.notepad ~extensions ~control ?on_failure:run.on_proof_failure ~on_occurrences
@@ -1369,7 +1407,7 @@ let dispatch ({theory; command; control; on_occurrences; inherited; fixed; assum
       Error (Diagnostic.error ~code:Diagnostic.Locale_unknown ~phase:Diagnostic.Declaration command.range
                ("unknown locale " ^ Ident.to_string name))
   | Context name -> ordinary run (fun () -> finished run (Theory.enter_locale theory name))
-  | Interpretation declaration -> interpretation_command run declaration
+  | Interpretation declaration -> interpretation_command (restricted run) declaration
   | Recursive_function function_ -> recursive_function run function_
   | (Specification _ | Instance _ | Quotient _ | Proved_deriving _ | Corecursive_function _) when Option.is_some inherited ->
       requires_theory_context command.range
@@ -1468,6 +1506,9 @@ let explained theory (command : Theory_syntax.command) (diagnostic : Diagnostic.
       | note -> {diagnostic with message = diagnostic.message ^ note}
   else diagnostic
 
+let advisory hints =
+  try hints () with exn when not (Control_exception.is_control exn) -> []
+
 let execute_with ?prover ?prepared_instance ?replay ?phase_profile ?(defer_proofs = false) ?on_failed_observations ?on_proved ?image ?(extensions = []) ?host ?control ?on_proof_failure ?on_occurrences ?on_warning
     ?(observed = ignore) theory (command : Theory_syntax.command) =
   let report_occurrences = on_occurrences in
@@ -1500,19 +1541,13 @@ let execute_with ?prover ?prepared_instance ?replay ?phase_profile ?(defer_proof
      escapes the checker. A budget a declaration exhausted is reported the
      same way; cancellation still propagates. *)
   let result = try dispatch run with
-    | Failure message | Kernel.Refused message | Refusal.Refused message ->
+    | Refusal.Refused message ->
         Error (Diagnostic.error ~code:Diagnostic.Declaration_failed ~phase:Diagnostic.Declaration command.range message)
-    | Search_control.Resource_limit message ->
+    | Search_control.Resource_limit {message; _} ->
         Error (Diagnostic.exhaustion ~code:Diagnostic.Declaration_resource ~phase:Diagnostic.Declaration command.range message) in
   let result = Result.map_error (explained theory command) result in
   let result = Result.bind result (attach ~members:!members theory command) in
-  (* A method resolves its arguments once for each goal and alternative it
-     tries, so the same occurrence may be reported many times. *)
-  let seen = Hashtbl.create 64 in
-  let occurrences = List.rev !occurrences |> List.filter (fun (o : Parser.occurrence) ->
-      let place = (o.range.start, o.range.stop) in
-      let kinds = Option.value ~default:[] (Hashtbl.find_opt seen place) in
-      not (List.exists (same_kind o.kind) kinds) && (Hashtbl.replace seen place (o.kind :: kinds); true)) |> Kinds.share in
+  let occurrences = distinct_occurrences (List.rev !occurrences) |> Kinds.share in
   Option.iter (fun report -> report occurrences) report_occurrences;
   let hidden = hidden_warnings ~defining ~hints theory occurrences in
   (* A command that fails, its proof perhaps defeated by a statement more
@@ -1525,8 +1560,8 @@ let execute_with ?prover ?prepared_instance ?replay ?phase_profile ?(defer_proof
       {diagnostic with related = diagnostic.related @ related}) result in
   Result.map (fun result -> {result with occurrences;
                                         warnings = result.warnings @ resembling occurrences @ hidden
-                                                   @ Notation_availability.hints (List.rev !written)
-                                                   @ Redundant_parentheses.hints (List.rev !parenthesised)}) result
+                                                   @ advisory (fun () -> Notation_availability.hints (List.rev !written))
+                                                   @ advisory (fun () -> Redundant_parentheses.hints (List.rev !parenthesised))}) result
 
 (* What a trace calls a command: a lemma by its name, anything else by the
    start of its source. *)
@@ -1548,9 +1583,8 @@ let trace_information theory =
           Ident.to_string fact.name, fact.theorems) (Theory.facts theory)) in
       List.filter_map (fun (report : Proof_trace.report) ->
           Option.map (fun range ->
-              {(Diagnostic.warning ~code:Diagnostic.Proof_trace ~phase:Diagnostic.Proof range
-                  (Proof_profile.text ~names ~tree:true ~max_lines:80 report))
-               with severity = Diagnostic.Information}) (Option.bind report.location Trace_location.range)) reports
+              Diagnostic.information ~code:Diagnostic.Proof_trace ~phase:Diagnostic.Proof range
+                (Proof_profile.text ~names ~tree:true ~max_lines:80 report)) (Option.bind report.location Trace_location.range)) reports
 
 (* A warning checking a proof gave the author ({!Proof_trace.warn}), with
    the code of its concern, where it was given, or at [at] where it names
@@ -1691,6 +1725,9 @@ end
 
 let without_results checked = {checked with results = []}
 
+let document_only ~placeholder checked =
+  {checked with initial = placeholder; theory = placeholder; results = []; warnings = []}
+
 let has_embedded_ocaml checked =
   List.exists (fun (command : Theory_syntax.command) -> Theory_syntax.runs_embedded_ocaml command.node) checked.document.commands
 
@@ -1795,6 +1832,10 @@ let relocate_prefix control (previous : checked) document prefix =
                    allowed = List.map (fun (entity, (pragma : Pragma.t)) -> entity, {pragma with range = relocate pragma.range})
                        result.allowed;
                    warnings = List.map (Diagnostic.map_ranges relocate) result.warnings;
+                   timing = Option.map (fun (timing : timing) ->
+                       {timing with calls = {timing.calls with
+                                             slowest = List.map (fun (call : Proof_method.timed_call) -> {call with range = relocate call.range})
+                                                 timing.calls.slowest}}) result.timing;
                    theory; proof}) prefix
 
 type progress = { document : Theory_syntax.t; checked : int; next : Source.range option }
@@ -1887,7 +1928,10 @@ let check ?(options = default_check_options) theory (document : Theory_syntax.t)
           execute_command ~observe ?phase_profile ~on_failed_observations:(fun observations -> failed_observations := Some observations)
             ~extensions ?host ~control ?on_proved ?image ~on_proof_failure:(fun trace -> failed_proof := trace)
             ~on_occurrences:(fun occurrences -> failed_occurrences := occurrences) ?on_warning theory command in
-        let result = match command_profile with
+        (* Every command is timed, with the calls its proofs make, so that
+           a surface can say which declarations were slow and where. *)
+        let started_at = Unix.gettimeofday () in
+        let timed () = Proof_method.recording_calls (fun () -> match command_profile with
           | None -> execute ()
           | Some {now; on_command} ->
               let phases = ref [] and counts = ref [] in
@@ -1909,7 +1953,10 @@ let check ?(options = default_check_options) theory (document : Theory_syntax.t)
                    let backtrace = Printexc.get_raw_backtrace () in
                    let seconds = now () -. started in
                    on_command command.range seconds Command_interrupted (List.rev !phases) (List.rev !counts);
-                   Printexc.raise_with_backtrace error backtrace) in
+                   Printexc.raise_with_backtrace error backtrace)) in
+        let result, calls = timed () in
+        let result = Result.map (fun (result : result) ->
+            {result with timing = Some {seconds = Float.max 0. (Unix.gettimeofday () -. started_at); calls}}) result in
         match result with
         | Error diagnostic ->
             let input = theory in
@@ -2103,6 +2150,13 @@ let read_occurrence reader : Parser.occurrence =
     | _ -> C.malformed "occurrence" in
   {range; kind}
 
+let recorded (occurrence : Parser.occurrence) =
+  not (Notation_availability.written occurrence || Redundant_parentheses.written occurrence)
+
+let write_proof_occurrences writer occurrences = C.list write_occurrence writer (List.filter recorded occurrences)
+
+let read_proof_occurrences reader = Kinds.share (C.read_list read_occurrence reader)
+
 let write_pragma writer (pragma : Pragma.t) =
   C.list (fun writer Pragma.Missing_documentation -> C.int writer 0) writer pragma.allowed; C.range writer pragma.range
 
@@ -2196,7 +2250,7 @@ let read_presentation reader (document : Theory_syntax.t) theory =
       let warnings = C.read_list read_diagnostic reader in
       Some scope,
       {theory = Theory.with_scope theory scope; source_checked = false; theorem; proof = no_observations; occurrences;
-       declared; documented; allowed; locales; warnings} :: results) (None, []) document.commands))
+       declared; documented; allowed; locales; warnings; timing = None} :: results) (None, []) document.commands))
 
 (* A theory installed from its image elaborated no command.  With its
    presentation, each command has the result a page reads; its

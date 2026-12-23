@@ -1,6 +1,5 @@
 """Independent stdio clients share a real headless research authority."""
 import concurrent.futures
-import hashlib
 import json
 import os
 import pathlib
@@ -11,12 +10,11 @@ import tempfile
 import time
 import unittest
 
-from dogfood import Client, MCP, PATIENCE
+from dogfood import Client, MCP, PATIENCE, socket_path
 
 
 def endpoint(root, headless=True):
-    suffix = ".research.sock" if headless else ".sock"
-    return pathlib.Path(f"/tmp/graded-{os.getuid()}") / (hashlib.md5(str(root.resolve()).encode()).hexdigest() + suffix)
+    return socket_path(root, ".research.sock" if headless else ".sock")
 
 
 class Daemon:
@@ -101,7 +99,6 @@ class HeadlessTests(unittest.TestCase):
 
     def test_a_refusing_authority_cannot_trigger_standalone_fallback(self):
         path = endpoint(self.root)
-        path.parent.mkdir(mode=0o700, exist_ok=True)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             server.bind(str(path))
@@ -291,7 +288,9 @@ class HeadlessTests(unittest.TestCase):
         job = client.call("graded_manage", action="submit", tool="graded_experiment",
                           arguments={"branch": goal, "method": "intro; assumption"})["job"]
         cancelled = client.call("graded_manage", action="cancel", handle=job)
-        self.assertTrue(cancelled["cancellationRequested"])
+        # A small proof may finish before the cancellation arrives; a job still
+        # running must report it requested.
+        self.assertTrue(cancelled["cancellationRequested"] or cancelled["status"] == "completed", cancelled)
         daemon.close(kill=True)
         reply = client.send_request("tools/call", {"name": "graded_status", "arguments": {}})
         failed = client.next(lambda message: message.get("id") == reply)

@@ -196,7 +196,7 @@ and derive s key =
          | assoc, comm ->
              let swapped = apply_to_theorem (apply_to_term op (specialise_list [ x; y ] comm)) z in
              Some (transitivity (transitivity (sym (specialise_list [ x; y; z ] assoc)) swapped) (specialise_list [ y; x; z ] assoc))
-         | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+         | exception Refusal.Refused _ -> None)
     | (None | Some _), _ -> proved in
   match proved with
   | Some th -> generalise_list vars th
@@ -292,7 +292,7 @@ let commutative = [ Add_assoc; Add_comm; Add_left_comm; Zero_add; Mul_assoc; Mul
    ({!Algebra_laws.missing_law}). *)
 let missing_law s key =
   let _, l, r, proof = statement s key in
-  let fixed = match proof with By rules -> (try rules () with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> []) | Registered | Evaluated -> [] in
+  let fixed = match proof with By rules -> (try rules () with Refusal.Refused _ -> []) | Registered | Evaluated -> [] in
   let sought = make_equation (l, r) in
   Algebra_laws.missing_law s.env ~bound:s.bound ~mentions:(sought :: List.map conclusion fixed) sought
     ~prove:(fun env -> available (build env s.scope s.bound s.ty) key)
@@ -329,7 +329,7 @@ let structure (env : environment) (goal : Tactics.goal) ty =
     else if List.for_all (available s) additive then additive_reading s
     else
       let reason = List.find_map (fun key -> match law s key with
-          | _ -> None | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Some reason) additive in
+          | _ -> None | exception Refusal.Refused reason -> Some reason) additive in
       fail "%s has no additive commutative monoid structure here%s" (env.show_type ty)
         (match reason with Some reason -> ": " ^ reason | None -> "") in
   if Option.is_some s.neg_f && Option.is_some s.sub_f && available s Sub && available s Add_neg then s
@@ -338,17 +338,17 @@ let structure (env : environment) (goal : Tactics.goal) ty =
 let lacking (env : environment) (goal : Tactics.goal) ty =
   match build env (Tactics.goal_scope goal) goal.bound ty with
   | s -> lacking_law s
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> ""
+  | exception Refusal.Refused _ -> ""
 
 let lacking_negation (env : environment) (goal : Tactics.goal) ty =
   match build env (Tactics.goal_scope goal) goal.bound ty with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
   | { neg_f = None; _ } | { sub_f = None; _ } -> None
   | s ->
       Option.map (fun key ->
           let reason = match law s key with
             | _ -> ""
-            | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> ": " ^ reason in
+            | exception Refusal.Refused reason -> ": " ^ reason in
           Printf.sprintf "%s reads no subtraction here%s%s" (env.show_type ty) reason (missing_law s key))
         (List.find_opt (fun key -> not (available s key)) [ Sub; Add_neg ])
 
@@ -1079,7 +1079,7 @@ let evaluate_nat s e =
   else match Simp.simp_conversion s.simp e with
     | th when is_suc (right_side (conclusion th)) || is_zero_nat (right_side (conclusion th)) -> Some th
     | _ -> None
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception Refusal.Refused _ -> None
 
 let rec norm n t =
   match Algebra_terms.Terms.find_opt n.normalised t with
@@ -1114,7 +1114,7 @@ and norm_shape n t =
   | Scaled (k, x) when alpha_equal x (one s) -> norm_count n t k
   | Scaled (k, x) -> (match inst s Scale_unit [ k; x ] with
       | th -> via n th
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> as_atom n t)
+      | exception Refusal.Refused _ -> as_atom n t)
   | Successor k -> via n (inst s Suc_one [ k ])
   | Nat_zero -> (law s Zero_nat, [])
   | Atom -> as_atom n t
@@ -1138,7 +1138,7 @@ and as_atom n t =
       | th, p when List.for_all (fun summand -> List.is_empty summand.m) p
                    && not (alpha_equal (right_side (conclusion th)) a) -> Some th
       | _ -> None
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+      | exception Refusal.Refused _ -> None in
   let evaluations = List.map evaluated arguments in
   let th = if List.for_all Option.is_none evaluations then reflexive t
     else List.fold_left2 (fun th a evaluation -> application_congruence th (Option.value evaluation ~default:(reflexive a)))
@@ -1156,7 +1156,7 @@ and normalised_abstraction n avoid a =
   match abstraction_normal_form n avoid a with
   | Some th when not (alpha_equal (right_side (conclusion th)) a) -> Some th
   | Some _ | None -> None
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
 
 (** The body of [λv. b] is opened at a canonical variable [x], free in no
     term to avoid nor in the abstraction, normalised, and closed again by
@@ -1236,7 +1236,7 @@ and halved n e =
           | Some (_, [ true ]) -> Some (law nat Num_one >> sym (successor_of_zero nat))
           | Some (k, bit :: _) -> Some (inst nat (if bit then Num_bit1 else Num_bit0) [ operand k ])
           | _ -> None
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+      with Refusal.Refused _ -> None
 
 (** [n • x] without multiplication: [n] copies of [x], unfolded while [n]
     is built by [Suc], [Zero] and natural addition, is a numeral, which is
@@ -1349,13 +1349,13 @@ let rec reduce n rewrites th p fuel =
         let th', p' = norm n (right_side (conclusion replaced)) in
         Some (th >> sym tq >> replaced >> th', p')
     | None -> None
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | exception Refusal.Refused _ -> None in
   let candidates = Seq.concat_map (fun rw ->
       Seq.filter_map (fun t ->
           match occurrence s rw p t with
           | Some found -> Some (rw, found)
           | None -> None
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) (List.to_seq p)) (List.to_seq rewrites) in
+          | exception Refusal.Refused _ -> None) (List.to_seq p)) (List.to_seq rewrites) in
   if fuel = 0 then (th, p)
   else match Seq.find_map attempt candidates with
     | None -> (th, p)
@@ -1382,7 +1382,7 @@ let make_normaliser ?modulus ?bodies ~exponents s =
     that does not import the natural numbers. *)
 let exponents_of env goal s =
   if s.natural then Lazy.from_val (Some s)
-  else lazy (match build env (Tactics.goal_scope goal) goal.bound nat_type with nat -> Some nat | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+  else lazy (match build env (Tactics.goal_scope goal) goal.bound nat_type with nat -> Some nat | exception Refusal.Refused _ -> None)
 
 (** [⊢ m = C(k)] at ℕ for a closed count that has the value [k ≥ 2], and that
     value.  The count is normalised by the same procedure, at ℕ: [2 ^ n] for
@@ -1392,7 +1392,7 @@ let count_value nat m =
   match norm n m with
   | th, [ { c; m = [] } ] when Z.compare c two >= 0 -> Some (Z.magnitude c, th)
   | _ -> None
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
 
 (** [⊢ n • 1 = C(k)] for the numeral [k] of ℕ whose binary digits, lowest
     first, are given: the multiple of one by a numeral is the numeral, by
@@ -1458,9 +1458,9 @@ then none
              | Some (value, th_count) ->
                  (match vanishing_numeral s (Lazy.force nat) th th_count value with
                   | vanishing -> Some (`Numeral ({ value; vanishing }, original, assumed))
-                  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+                  | exception Refusal.Refused _ -> None)
              | None -> Some (`Symbolic (th, assumed)))
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+      with Refusal.Refused _ -> None in
     let classified = List.filter_map classify candidates in
     let numeral = List.filter_map (function `Numeral found -> Some found | `Symbolic _ -> None) classified in
     let smallest = Modulus.smallest (fun (md, _, _) -> md.value) numeral in
@@ -1530,7 +1530,7 @@ let prove (env : environment) (goal : Tactics.goal) =
   let ty = match as_equation goal.w with
     | Some (l, _) when not (type_equal (type_of l) prop_type) -> type_of l
     | _ -> fail "the goal is not an equation between ring elements" in
-  let s = try structure env goal ty with Failure message | Kernel.Refused message | Refusal.Refused message -> Refusal.refuse (message ^ lacking env goal ty) in
+  let s = try structure env goal ty with Refusal.Refused message -> Refusal.refuse (message ^ lacking env goal ty) in
   (* Unfolding a class-generic operation at a concrete type leaves the
      instance's superclass projections. Reduce those by their certified
      instance equations too, so they match the elaborated operations the
@@ -1555,7 +1555,7 @@ let prove (env : environment) (goal : Tactics.goal) =
            coefficient past the limit, is no rewrite, and the others still are. *)
         let rewrites = List.filter_map (fun th ->
             match as_equation (conclusion th) with
-            | Some (a, _) when type_equal (type_of a) s.ty -> (try rewrite_of n (conversion_rule canonical th) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+            | Some (a, _) when type_equal (type_of a) s.ty -> (try rewrite_of n (conversion_rule canonical th) with Refusal.Refused _ -> None)
             | Some _ -> None
             | None -> None) (usable @ chr.symbolic) in
         let tl, pl = modulo (reduce n rewrites tl pl 64) and tr, pr = modulo (reduce n rewrites tr pr 64) in
@@ -1580,13 +1580,10 @@ let prove (env : environment) (goal : Tactics.goal) =
        | Error d -> refuse n d)
   | Error d -> refuse n d
 
-(* A kernel refusal here is a defect of the normaliser, not an answer about
-   the goal, and says so under the method's name. *)
 let ring_tactic env goal =
   Proof_trace.span Proof_trace.Engine "ring" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->
-  try prove env goal with
-  | Failure message | Kernel.Refused message | Refusal.Refused message when not (String.starts_with ~prefix:"ring: " message) ->
-      fail "internal inference failed: %s" message
+  Replay_fault.confine ~procedure:"ring" @@ fun () ->
+  prove env goal
 
 (** {1 The normaliser for other methods} *)
 
@@ -1610,10 +1607,8 @@ let additive_normaliser (env : environment) (goal : Tactics.goal) ty =
 let additive n = n.s.mode = Additive
 
 let normalise n t =
-  match norm n t with
-  | th, p -> (th, of_summands p)
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) when not (String.starts_with ~prefix:"ring: " message) ->
-      fail "internal inference failed: %s" message
+  let th, p = norm n t in
+  (th, of_summands p)
 
 let render n p = rpoly n (to_summands p)
 

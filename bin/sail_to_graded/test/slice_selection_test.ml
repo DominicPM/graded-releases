@@ -19,7 +19,7 @@ let () =
       "--graded-library"; "../library.tsv"; "--graded-names"; names;
       "--graded-words"; "../arm/words.tsv"; "--graded-docs"; "docs.tsv";
       "--graded-features"; "features.tsv"; "--graded-square-root"; square_root] @
-      (if complete then ["--graded-require-complete"] else []) @
+      (if complete then [] else ["--graded-allow-partial"]) @
       (if keep_registers then ["--graded-keep-registers"] else []) @
       (match implementation_integers with None -> [] | Some names -> ["--graded-implementation-integers"; names]) @
       (match roots with None -> [] | Some roots -> ["--graded-slice"; roots]) @

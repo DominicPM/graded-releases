@@ -776,4 +776,48 @@ by (simp only: ignore_point)
   shows ignore x (point : nat) = point
 by (simp only: ignore_point)
 |}));
+  run "a rule's instance beyond the bound through its dictionaries is passed over" (fun () ->
+      (* [below_less] holds at I in every [total] type, but the [total]
+         instance at [prop] is classical, so its instance there is at C.
+         Under an intuitionistic bound it is passed over when [below p p]
+         is simplified, and the intuitionistic [irreflexive] then proves
+         the goal it stands in, which the rewrite to [less p p] would have
+         hidden. *)
+      let checked body = check_document (Foundation.create (Bootstrap.create ())) ({|theory GradedInstances where
+class strict α where
+  below : α → α → prop
+class strict α ⇒ total α where
+  less : α → α → prop
+satisfying
+  below_iff_less: below x y ⇔ less x y,
+  decided: less x y ∨ ¬less x y
+instance strict prop where
+  def below : prop → prop → prop where
+    below p q = (¬p ∧ q)
+by truth
+instance (at grade C) total prop where
+  def less : prop → prop → prop where
+    less p q = (¬p ∧ q)
+by (simp add: strict_prop.unfoldings less.def; blast)
+lemma irreflexive [simp]:
+  fixes p : prop
+  shows ¬below p p
+by (simp add: strict_prop.unfoldings)
+lemma below_less [simp]:
+  fixes α : {total}
+    and x y : α
+  shows below x y ⇔ less x y
+by (rule total.below_iff_less)
+|} ^ body) in
+      check_ok "the intuitionistic rule proves the goal at I" (checked {|lemma irreflexive_again:
+  fixes p : prop
+  shows ¬below p p
+by simp
+|});
+      rejected "without it the failure names the grade" ~code:"proof.failed" ~message:"simp: grade C exceeds the goal's grade I"
+        (checked {|lemma irreflexive_again:
+  fixes p : prop
+  shows ¬below p p
+by (simp del: irreflexive)
+|}));
   finish ()

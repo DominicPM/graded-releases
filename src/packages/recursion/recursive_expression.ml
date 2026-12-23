@@ -25,6 +25,7 @@ and map = {
   nesting : Datatype_registry.nesting;
   membership : term;
   naturality : thm list;
+  readings : thm list;
 }
 
 and local = { combinator : term; definition : thm; variable : term; bound : term; within : t }
@@ -261,6 +262,29 @@ let congruence environment term =
 
 let membership congruence element = beta_normal (make_applications (congruence.member, [ element; congruence.value ]))
 
+(** [every (λx. body) v] for a bounded quantifier [∀x. member x v ⇒ body],
+    where [member] is the membership of a registered container interface,
+    whose universal predicate is [every], and [v] does not mention [x]:
+    the two are equal by the interface's [every_member] law, so the calls
+    of [body] are guarded by [member x v] as those of the predicate's
+    function are. [None] for any other term. *)
+let bounded environment term =
+  if not (is_forall term) then None else
+  let variable, body = destruct_forall term in
+  if not (is_implication body) then None else
+  let antecedent, consequent = destruct_implication body in
+  match[@warning "-4"] antecedent with
+  | Application (Application (member, element, _), value, _)
+    when term_equal element variable && not (is_free_in variable value) && not (is_free_in variable member) ->
+      List.find_map (fun (entry : Container_interface_registry.entry) ->
+          match type_match_opt (type_of entry.member) (type_of member) [] with
+          | Some substitution when alpha_equal (Kernel.instantiate substitution entry.member) member ->
+              let every = Kernel.instantiate substitution entry.every in
+              Some (beta_normal (make_applications (every, [ make_abstraction (variable, consequent); value ])))
+          | Some _ | None -> None)
+        (Container_interface_registry.entries (Environment.container_interfaces environment))
+  | _ -> None
+
 exception Unregistered_map of { message : string; operation : term }
 
 (* The constants that are the public maps and universal predicates of the
@@ -344,7 +368,7 @@ let combinators signature term =
           else
             let pointwise = Logic.specialise_list variables definition in
             let abstracted = List.fold_right abstraction_congruence variables pointwise in
-            let reduced = try Matching.eta_conversion (left_side (conclusion abstracted)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> reflexive head in
+            let reduced = try Matching.eta_conversion (left_side (conclusion abstracted)) with Refusal.Refused _ -> reflexive head in
             if not (alpha_equal (right_side (conclusion reduced)) head) then None
             else Some (transitivity (sym reduced) abstracted)) (constant_names term)
 
@@ -520,6 +544,11 @@ let group_sites environment ~package ~functions ~parameters ?(avoid = []) body =
                     (guards @ [make_equation (scrutinee, make_applications (constructor, fields)), None]) body)
                 (constructors environment (Internal_error.expected "the operator" operator) scrutinee)
           | _ ->
+              (* A bounded quantifier over a container's members is read
+                 as the container's universal predicate. *)
+              let term = match bounded environment term with
+                | Some predicate when Option.is_some (congruence environment predicate) -> predicate
+                | Some _ | None -> term in
               match congruence environment term with
               | Some congruence when mentioned congruence.function_ ->
                   (* A registered map or universal predicate applies its
@@ -675,13 +704,17 @@ let naturality (nesting : Datatype_registry.nesting) ~position name =
         Some relation.related_map_left
     | Ok _ | Error _ -> List.find_map (fun operation -> Option.bind operation recorded) [ nesting.equal_by; nesting.compare_by ]
 
-let rec naturality_laws = function
-  | Return _ | Call _ -> []
-  | Bind (_, first, body) -> naturality_laws first @ naturality_laws body
-  | Lambda (_, body) -> naturality_laws body
-  | Cases (_, _, _, branches) -> List.concat_map (fun (_, body) -> naturality_laws body) branches
-  | Map map -> map.naturality @ naturality_laws map.body
-  | Let local -> naturality_laws local.within
+let naturality_laws expression =
+  let rec laws part = function
+    | Return _ | Call _ -> []
+    | Bind (_, first, body) -> laws part first @ laws part body
+    | Lambda (_, body) -> laws part body
+    | Cases (_, _, _, branches) -> List.concat_map (fun (_, body) -> laws part body) branches
+    | Map map -> part map @ laws part map.body
+    | Let local -> laws part local.within in
+  (* Every naturality law comes before every reading, so that an image is
+     read through its map before the operation is read as written. *)
+  laws (fun map -> map.naturality) expression @ laws (fun map -> map.readings) expression
 
 (** {1 Translation} *)
 
@@ -709,7 +742,7 @@ let compile environment ?resolve ~control ~tuple:(module T : Tuple.S) ~function_
     match !pending with
     | [] -> ()
     | (term, depth) :: rest ->
-        if depth > 512 then raise (Search_control.Resource_limit "recursive expression depth exceeds 512");
+        if depth > 512 then Search_control.exceeded "recursive expression depth exceeds 512";
         pending := rest;
         (* Only an application has children to visit. *)
         (match[@warning "-4"] term with
@@ -736,7 +769,7 @@ let compile environment ?resolve ~control ~tuple:(module T : Tuple.S) ~function_
         | None ->
             (* A container that cannot be certified leaves the map's calls
                unguarded, as any abstraction's. *)
-            let nesting = try Some (resolve ~hole:parameter value_type) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+            let nesting = try Some (resolve ~hole:parameter value_type) with Refusal.Refused _ -> None in
             containers := (value_type, nesting) :: !containers;
             nesting in
   let container (congruence : congruence) =
@@ -848,7 +881,26 @@ let compile environment ?resolve ~control ~tuple:(module T : Tuple.S) ~function_
     if is_free_in function_ term then
       Local_definition.recognise (Environment.signature environment) term
     else None in
-  let rec translate term =
+  (* [op F v ⋯] read through the map of [F] over [v], which [factored]
+     found, as the operation at the identity on the image; [readings] read
+     the operation back as written. *)
+  let rec factor term ((congruence : congruence), (nesting : Datatype_registry.nesting), law) ~readings =
+    let domain = fst (destruct_function_type (type_of congruence.function_)) in
+    (* Only an abstraction has a name to reuse. *)
+    let element = fresh supply (match[@warning "-4"] congruence.function_ with
+        | Abstraction (v, _, _) -> v.var_name
+        | _ -> type_hint domain) domain in
+    let membership = beta_normal (make_applications
+        (Kernel.instantiate [ domain, to_type_variable nesting.hole ] nesting.member, [ element; congruence.value ])) in
+    let body = translate (beta_normal (make_application (congruence.function_, element))) in
+    let map = Map { element; value = congruence.value; body; nesting; membership; naturality = [ law ]; readings } in
+    let image = fresh supply "image" (result_type map) in
+    let identity = let value = fresh supply "value" (result_type body) in make_abstraction (value, value) in
+    Bind (image, map, bind_arguments congruence.rest (fun rest ->
+        Return (apply_constant (Environment.signature environment)
+                  (Internal_error.expected "the operation" (head_name term))
+                  ([ identity; image ] @ rest) (type_of term))))
+  and translate term =
     Search_control.step control;
     if not (is_free_in function_ term) then Return term
     else
@@ -893,25 +945,17 @@ let compile environment ?resolve ~control ~tuple:(module T : Tuple.S) ~function_
             match map_of term with
             | Some (congruence, nesting, element, membership) ->
                 let body = translate (beta_normal (make_application (congruence.function_, element))) in
-                Map { element; value = congruence.value; body; nesting; membership; naturality = [] }
+                Map { element; value = congruence.value; body; nesting; membership; naturality = []; readings = [] }
             | None ->
             match factored term with
-            | Some (congruence, nesting, law) ->
-                let domain = fst (destruct_function_type (type_of congruence.function_)) in
-                (* Only an abstraction has a name to reuse. *)
-                let element = fresh supply (match[@warning "-4"] congruence.function_ with
-                    | Abstraction (v, _, _) -> v.var_name
-                    | _ -> type_hint domain) domain in
-                let membership = beta_normal (make_applications
-                    (Kernel.instantiate [ domain, to_type_variable nesting.hole ] nesting.member, [ element; congruence.value ])) in
-                let body = translate (beta_normal (make_application (congruence.function_, element))) in
-                let map = Map { element; value = congruence.value; body; nesting; membership; naturality = [ law ] } in
-                let image = fresh supply "image" (result_type map) in
-                let identity = let value = fresh supply "value" (result_type body) in make_abstraction (value, value) in
-                Bind (image, map, bind_arguments congruence.rest (fun rest ->
-                    Return (apply_constant (Environment.signature environment)
-                              (Internal_error.expected "the operation" (head_name term))
-                              ([ identity; image ] @ rest) (type_of term))))
+            | Some found -> factor term found ~readings:[]
+            | None ->
+            match Option.bind (bounded environment term) (fun predicate ->
+                Option.map (fun found -> predicate, found) (factored predicate)) with
+            | Some (predicate, ((_, (nesting : Datatype_registry.nesting), _) as found)) ->
+                (* A bounded quantifier is its universal predicate, read
+                   back as written by [every_member]. *)
+                factor predicate found ~readings:[ nesting.every_member ]
             | None ->
             match registered term with
             | Some (reading, arguments, function_term, value, types, nesting) ->
@@ -924,7 +968,7 @@ let compile environment ?resolve ~control ~tuple:(module T : Tuple.S) ~function_
                     (Kernel.instantiate [ type_of element, to_type_variable nesting.hole ] nesting.member, [ element; value ])) in
                 (* The image's value at an element: [F] awaiting its other arguments. *)
                 let body = translate (beta_normal (make_abstractions (others, make_applications (function_term, binders)))) in
-                let map = Map { element; value; body; nesting; membership; naturality = reading.law :: reading.unfoldings } in
+                let map = Map { element; value; body; nesting; membership; naturality = reading.law :: reading.unfoldings; readings = [] } in
                 let image = fresh supply "image" (result_type map) in
                 let passed = List.map (fun variable -> fresh supply (fst (destruct_variable variable)) (type_of variable)) others in
                 let stored = fresh supply "stored" (result_type body) in

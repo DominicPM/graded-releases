@@ -358,6 +358,7 @@ let read_relation_result reader =
 let nesting writer (nesting : Datatype_registry.nesting) =
   container writer nesting.container; C.term writer nesting.mapping; C.type_ writer nesting.target;
   C.thm writer nesting.contents_map; C.thm writer nesting.injective; C.thm writer nesting.lift;
+  C.thm writer nesting.injective_on; C.thm writer nesting.lift_on;
   C.thm writer nesting.related_map; C.term writer nesting.map; C.thm writer nesting.map_law;
   C.term writer nesting.every; C.thm writer nesting.every_law; C.term writer nesting.member;
   C.thm writer nesting.member_law; C.thm writer nesting.composition; C.thm writer nesting.identity;
@@ -373,6 +374,8 @@ let read_nesting reader =
   let contents_map = C.read_thm reader in
   let injective = C.read_thm reader in
   let lift = C.read_thm reader in
+  let injective_on = C.read_thm reader in
+  let lift_on = C.read_thm reader in
   let related_map = C.read_thm reader in
   let map = C.read_term reader in
   let map_law = C.read_thm reader in
@@ -392,7 +395,7 @@ let read_nesting reader =
   let total = C.read_option read_container_operation reader in
   let relation = read_relation_result reader in
   Datatype_registry.nesting ~equal_by ~compare_by ~total ~relation ~container ~mapping ~target ~contents_map ~injective
-    ~lift ~related_map ~map ~map_law ~every ~every_law ~member ~member_law ~composition ~identity ~congruence
+    ~lift ~injective_on ~lift_on ~related_map ~map ~map_law ~every ~every_law ~member ~member_law ~composition ~identity ~congruence
     ~member_map ~every_member ~member_equations ~paths
 
 let codata_result writer : Codata_spec.result -> unit = function

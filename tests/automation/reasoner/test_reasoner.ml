@@ -154,6 +154,25 @@ let () =
           prove ~bound:World.intuitionistic (prop "∀p q. ((p ⇒ q) ⇒ p) ⇒ p") (Reasoner.force ~rs:with_lem []));
       check "a negated goal asks for nothing classical"
         (is_constructive (prove ~bound:World.intuitionistic (prop "∀p. ¬(p ∧ ¬p)") (Reasoner.force ~rs:with_lem []))));
+  run "an intuitionistic search that finds nothing does not end the request" (fun () ->
+      (* The universal concludes the goal at three facts, each assumed twice
+         over, so the intuitionistic search the simplifier and the ladder
+         try on it has no proof and a great deal to try: more steps than the
+         request has.  The classical search proves it at once, and is
+         reached once the intuitionistic one has spent what a search tried
+         beside others is allowed. *)
+      let facts = String.concat " ⇒ " (List.concat_map (fun x -> [ "P " ^ x; "P " ^ x ]) [ "a"; "b"; "c" ]) in
+      let goal =
+        prop ("∀(P:α → prop) (R:α → α → α → prop) (G:α → prop) (q:prop) a b c. (∀x y z. P x ⇒ P y ⇒ P z ⇒ R x y z ⇒ G x) ⇒ "
+              ^ facts ^ " ⇒ ((G a ⇒ q) ⇒ G a) ⇒ G a") in
+      let proves name tactic =
+        let control = Search_control.start { Search_control.default with max_steps = 30_000 } in
+        let proved =
+          try at World.classical (prove ~bound:classical goal (tactic control))
+          with Search_control.Resource_limit _ | Refusal.Refused _ -> false in
+        check (Printf.sprintf "%s: %d search steps" name (Search_control.used control)) proved in
+      proves "force" (fun control -> Reasoner.force ~control ~rs:with_lem []);
+      proves "auto" (fun control -> Reasoner.auto ~control ~rs:with_lem []));
   run "auto need not finish" (fun () ->
       let mixed = mk_goal ~bound:World.intuitionistic (prop "(p:prop) ∧ (q ⇒ q)") in
       check "it closes what it can and leaves the rest"

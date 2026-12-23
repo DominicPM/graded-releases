@@ -103,7 +103,15 @@ open Kernel
 val arithmetic_tactic : Algebra_laws.environment -> thm list -> Tactics.tactic
 (** [arithmetic_tactic env facts] proves the goal from the chained [facts] and
     the goal's own premises, or fails saying why: no contradiction was found, or
-    a carrier lacks the laws the method needs. Cheap elimination cases retain
+    a carrier lacks the laws the method needs. A refusal lists the first six
+    linear facts it searched, as the environment prints them, says that a
+    result about them is about their linear abstraction where a product of
+    unknowns is an unknown of its own, and names each limit of a generated
+    search that the problem reached, such as the generated simplex's
+    admission limits, outside any trace. A rejection of the method's own
+    certificate or replay, which no other method stands in for, is a
+    {!Replay_fault.Fault} inside the method and is refused as ["arith: internal:
+    ..."] where it leaves it ({!Replay_fault.confine}). Cheap elimination cases retain
     the Fourier–Motzkin path. Dense multi-variable systems whose estimated
     shadow growth exceeds its retained cap can try simplex first; if
     elimination reaches that cap, it can also try the same backend. A
@@ -704,7 +712,8 @@ val arithmetic_method_tactic : Algebra_laws.environment -> thm list -> Tactics.t
     pass the generated structural checker and kernel replay.
     Where the omega test
     finds that the facts have an integer solution, that is the reason given;
-    where it refuses for any other reason, the reason is {!arithmetic_tactic}'s.
+    where it refuses for any other reason, the refusal gives
+    {!arithmetic_tactic}'s reason and then the omega test's, where they differ.
     Cancellation and exhausted budgets escape unchanged from either method as
     {!Search_control.Cancelled} and {!Search_control.Resource_limit}; they are
     not ordinary proof failures and cannot select an alternative. *)

@@ -98,7 +98,7 @@ let () =
         !work in
       ignore (measure true);
       let ordinary = measure true and conservative = measure false in
-      Printf.eprintf "constructor matching work: known=%d unknown=%d\n%!" ordinary conservative;
+      Check.measure "constructor matching work: known=%d unknown=%d" ordinary conservative;
       check "known constructor patterns do not pay for intermediate observer searches"
         (ordinary < conservative));
   run "numeric consumers share only their invocation's admitted arithmetic state" (fun () ->
@@ -167,7 +167,7 @@ let () =
       let rec work span = span.Proof_trace.work + List.fold_left (fun total child -> total + work child) 0 span.children in
       let normal = Option.get (find "compute normal form" report.root)
       and tidy = Option.get (find "compute logical tidy" report.root) in
-      Printf.eprintf "data conversion work: total=%d normal=%d tidy=%d\n%!" traced (work normal) (work tidy);
+      Check.measure "data conversion work: total=%d normal=%d tidy=%d" traced (work normal) (work tidy);
       check "diagnostic spans do not alter caller charges or the checked equation"
         (untraced = traced && Kernel.alpha_equal (conclusion original) (conclusion traced_proof)
          && grade traced_proof = World.intuitionistic && hypotheses traced_proof = []

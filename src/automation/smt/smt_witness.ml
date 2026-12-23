@@ -44,12 +44,12 @@ let witness quotation value fresh k x =
       (match Smt_terms.denote quotation (Smt_terms.term quotation)
                {Table.operator = Operator.Numeral r; arguments = []; sort = node.Table.sort} with
        | term -> Ok term
-       | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Error reason)
+       | exception Refusal.Refused reason -> Error reason)
   | Some (Value.Word (width, value)) ->
       (match Smt_terms.denote quotation (Smt_terms.term quotation)
                {Table.operator = Operator.Bits (Bv.Constant (width, value)); arguments = []; sort = node.Table.sort} with
        | term -> Ok term
-       | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Error reason)
+       | exception Refusal.Refused reason -> Error reason)
   | Some (Value.Logical b) when type_equal (type_of x) prop_type ->
       Ok (if b then Syntax.truth_term else Syntax.falsity_term)
   | Some (Value.Element e) ->
@@ -83,7 +83,7 @@ let witnesses ~control ~signature ?arithmetic ?computation ?interfaces ~(search 
         | None -> fun _ -> None in
       match Smt_route.machine_words ~control ~goal:{goal with ctx = context} ?computation ?interfaces
               (body :: premises) with
-      | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Error reason
+      | exception Refusal.Refused reason -> Error reason
       | words ->
           let quotation = Smt_terms.create ~control ~signature ~carrier ~words () in
           let naturals = List.filter_map (nonnegative carrier) (fresh @ free_variables_of_list (premises @ [body])) in
@@ -110,7 +110,7 @@ let existential ~find attempt (goal : Tactics.goal) =
       let unwitnessed reason =
         match attempt goal with
         | state -> state
-        | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Refusal.refuse (message ^ "; " ^ reason) in
+        | exception Refusal.Refused message -> Refusal.refuse (message ^ "; " ^ reason) in
       match find goal with
       | Error reason -> unwitnessed ("no witness: " ^ reason)
       | Ok witnesses ->
@@ -118,4 +118,4 @@ let existential ~find attempt (goal : Tactics.goal) =
               witnesses attempt in
           match introduce goal with
           | state -> state
-          | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> unwitnessed ("the witnesses the model gives fail: " ^ message)
+          | exception Refusal.Refused message -> unwitnessed ("the witnesses the model gives fail: " ^ message)

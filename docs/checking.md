@@ -21,6 +21,7 @@ list a command's options.
 | `--root DIR` | Theory source root; defaults to the current directory |
 | `--jobs N` | Maximum number of theories checked at once. The default is the core count, capped by a positive `GRADED_CORES` setting |
 | `--require-documentation` | Fail on undocumented declarations not covered by a permitted generated-source exemption |
+| `--format text\|json` | Print the result as text (default) or as one JSON document; see below |
 | `--memory-limit MIB` | Limit live data in the major heap. Defaults to `GRADED_MEMORY_LIMIT_MB` if set. Zero disables the limit |
 | `--ml-sdk DIR` | SDK build directory for existing embedded-OCaml declarations |
 | `--ocamlc PROGRAM` | Worker compiler override; normally the SDK records it |
@@ -46,8 +47,22 @@ failures and blocked theories. Diagnostics refer to the source version that Grad
 |4|A resource was exhausted: a search budget, the stack or memory; the message names it|
 |130|The run was interrupted or cancelled|
 
-CLI source diagnostics include root-relative frames. `NO_COLOR` disables terminal
-colour and `CLICOLOR_FORCE=1` enables it for redirected output.
+CLI source diagnostics include root-relative frames. A `NO_COLOR` set to any
+non-empty value disables terminal colour, and `CLICOLOR_FORCE=1` enables it for
+redirected output. A `NO_COLOR` set to the empty string has no effect.
+
+For a program to read, run `graded_cli check --format json`. Standard output
+then holds one JSON document and nothing else; progress lines stay on standard
+error. The document has `format` (currently 1), the `theories` asked for, the
+command's `exitStatus` (the table above), the number of theories `checked`, a
+list of `diagnostics` and a list `notChecked`. Each diagnostic is the one the
+[language server publishes](editor-protocol.md), with the `file` it lies in
+added: `range` (zero-based lines and UTF-16 columns), `severity` (1 error, 2
+warning, 3 information, 4 hint), `code`, `message` and, where the diagnostic has
+them, `relatedInformation`. Each entry of `notChecked` names a `file` that was
+not checked and the `importFailed` that kept it from being checked. The option
+cannot be combined with the tracing and profiling options, which print reports of
+their own.
 
 ## Understand reuse and concurrency
 
@@ -134,7 +149,7 @@ derivation, and it is explicit:
 
 - `Kernel.Image.theorem` admits stored theorems and counts each one
   (`graded_status.artefacts.kernelAdmitted`). It needs a capability a process
-  can claim only once. The image store claims it as it initialises and lends
+  can claim only once. The image store claims it when the first store is created and lends
   it only to the reader of a sealed image. The capability limits which code
   admits theorems, not which theorems: any image sealed with your secret is
   admitted. `--artefacts off`, `verify` and `--cold`, and an
@@ -159,6 +174,9 @@ derivation, and it is explicit:
   therefore only discharge statements the current source makes. A theorem that
   does not certify is refused, the authored proof runs, and the image is
   written again.
+  A stored theorem that replaces a proof also replays the names the proof
+  read when it ran, so a documentation page links and lists the uses in a
+  proof body whether or not the proof ran.
 - A theory installed whole certifies nothing afresh. That its record is what
   the source means rests on the key, which binds the exact sources, and on the
   record naming the front end that wrote it, which must be this one.

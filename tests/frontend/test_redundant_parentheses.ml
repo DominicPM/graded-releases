@@ -21,6 +21,7 @@ notation addition : infixl "+" at 65 = plus
 notation multiplication : infixl "*" at 70 = times
 notation exponentiation : infixr "^" at 75 = power
 notation subtraction : infixl "-" at 65 = times
+notation remainder : infixl "mod" at 70 = plus
 notation equivalence : infix "≈" at 6 = power
 /// A pair of propositions, conjoined.
 def pair : prop → prop → prop where pair p q = p ∧ q
@@ -31,7 +32,14 @@ def magnitude : prop → prop where magnitude p = p
 notation magnitude : "|" p:0 "|" at 1001 = magnitude p
 notation dual : prefix "†" at 60 = magnitude
 notation flip : prefix "flip" at 60 = magnitude
+notation embedding : prefix "↑" at 999 = magnitude
 notation judgement : p:7 "⊩" q:7 "▪" at 6 = power p q
+/// A proposition updated at another to a third, conjoined.
+def update : prop → prop → prop → prop where update f x y = f ∧ x ∧ y
+notation update : f:1001 "(" x:0 ":=" y:0 ")" at 1001 = update f x y
+/// A proposition indexed by another, conjoined.
+def index : prop → prop → prop where index f x = f ∧ x
+notation subscript : f:1001 "[" x:0 "]" at 1001 = index f x
 notation evaluation : p:1000 "(" q:0 ")" "!" at 6 = power p q
 lemma same: shows x = x by (intro; refl)
 |}
@@ -85,7 +93,13 @@ let () =
       check "against right associativity" (hinted (definition "(p ^ q) ^ r") = []);
       check "a negated conjunction" (hinted (definition "¬(p ∧ q)") = []);
       check "the whole of a definition's right side" (hinted (definition "(p ∧ q)") = ["(p ∧ q)"]);
-      check "an argument atom" (hinted (definition "plus (p) q") = ["(p)"]));
+      check "an argument atom" (hinted (definition "plus (p) q") = ["(p)"]);
+      check "an updated atom" (hinted (definition "plus (p)(r := p) q") = ["(p)"]);
+      (match hints (definition "(q(r := p)) ∧ p") with
+       | [hint] ->
+           check_eq "an update as a connective's operand" ~show:Fun.id "(q(r := p))" (Source.slice hint.primary);
+           check_eq "its fix removes that pair" ~show:Fun.id "q(r := p) ∧ p" (fixed hint)
+       | found -> check (Printf.sprintf "one hint, got %d" (List.length found)) false));
   run "parentheses a reader needs are not hinted" (fun () ->
       check "an equation as an equation's operand" (hinted (definition "p = (q = r)") = []);
       check "an equation as a definition's right side" (hinted (definition "(p = q)") = []);
@@ -104,23 +118,41 @@ let () =
       check "a binder with an atomic body after a relation" (hinted (definition "p ≈ (∀x. x)") = []);
       check "a binder with an applied body after an operation" (hinted (definition "p + (∀x. plus x p)") = []);
       check "an application before a bracket its notation opens" (hinted (definition "(plus p q)(r) !") = []);
+      check "an application updated" (hinted (definition "(plus p q)(r := p)") = []);
+      check "an application subscripted" (hinted (definition "(plus p q)[r]") = []);
+      (* Without them the update or subscript would seem to apply to the
+         whole application, though the grammar reads it the same. *)
+      check "an updated application as an argument" (hinted (definition "plus ((plus p q)(r := p)) q") = []);
+      check "an update as an argument" (hinted (definition "plus (q(r := p)) q") = []);
+      check "a subscript as an argument" (hinted (definition "plus (q[r]) p") = []);
+      check "a doubled update as an argument" (hinted (definition "plus ((q(r := p))) p") = ["((q(r := p)))"]);
       check "a binder spanning an infix body after a prefix operator" (hinted (definition "†(∀x. x ⇒ p)") = []);
       check "a binder an ascription follows" (hinted (definition "(p ∧ (∀x. x ⇒ p) : prop)") = []);
       check "a binder a closing literal follows" (hinted (definition "|p ∧ (∀x. x ⇒ p)|") = []);
       check "a doubled binder an ascription follows" (hinted (definition "(p ∧ ((∀x. x ⇒ p)) : prop)") = ["((∀x. x ⇒ p))"]);
       check "a doubled equation as an equation's operand" (hinted (definition "p = ((q = r))") = ["((q = r))"]);
       check "an operation of another family" (hinted (lists "(p + q) # r") = []);
-      check "another operator of the family to the right" (hinted (lists "p # (q ++ r)") = []));
+      check "another operator of the family to the right" (hinted (lists "p # (q ++ r)") = []);
+      check "a remainder before a product at its precedence" (hinted (definition "(p mod q) * r") = []);
+      check "a product before a remainder at its precedence" (hinted (definition "(p * q) mod r") = []);
+      check "a difference before a sum at its precedence" (hinted (definition "(p - q) + r") = []);
+      check "an application as a coercion's operand" (hinted (definition "↑(plus p q)") = []);
+      check "an application as a prefix symbol's operand" (hinted (definition "†(plus p q)") = []);
+      check "an application as negation's operand" (hinted (definition "¬(plus p q)") = []);
+      check "an application as a prefix operand within an argument" (hinted (definition "plus (†(plus p q)) r") = []);
+      check "a nested application as a prefix operand" (hinted (definition "†(plus (plus p q) r)") = []));
   run "parentheses conventional precedence makes plain are hinted" (fun () ->
       check "a relation as a connective's operand" (hinted (definition "(p ≈ q) ∧ (q ≈ r)") = ["(p ≈ q)"; "(q ≈ r)"]);
       check "an operation as a relation's operand" (hinted (definition "(p + q) ≈ r") = ["(p + q)"]);
       check "a connective as another's operand" (hinted (definition "(p ∧ q) ∨ r") = ["(p ∧ q)"]);
       check "a tighter operation of the family" (hinted (definition "p * (q ^ r)") = ["(q ^ r)"]);
-      check "the family's operators read left to right" (hinted (definition "(p - q) + r") = ["(p - q)"]);
-      check "an application as a prefix operator's operand" (hinted (definition "¬(plus p q)") = ["(plus p q)"]);
+      check "a repeated operator read as it associates" (hinted (definition "(p mod q) mod r") = ["(p mod q)"]);
+      check "a tighter operation of the family on the left" (hinted (definition "(p mod q) + r") = ["(p mod q)"]);
+      check "a tighter operation of the family on the right" (hinted (definition "p - (q mod r)") = ["(q mod r)"]);
       check "a prefix expression as a connective's operand" (hinted (definition "(†p) ∧ q") = ["(†p)"]);
-      check "an application after a prefix symbol" (hinted (definition "†(plus p q)") = ["(plus p q)"]);
-      check "the same within an argument" (hinted (definition "plus (†(plus p q)) r") = ["(plus p q)"]);
+      check "an atom as a prefix operator's operand" (hinted (definition "†(p)") = ["(p)"]);
+      check "a coercion as a connective's operand" (hinted (definition "(↑p) ∧ q") = ["(↑p)"]);
+      check "a doubled application as a prefix operator's operand" (hinted (definition "†((plus p q))") = ["((plus p q))"]);
       check "a binder ending the fragment" (hinted (definition "p ∧ (∀x. x ⇒ p)") = ["(∀x. x ⇒ p)"]);
       check "a binder ending a group" (hinted (definition "plus (p ∧ (∀x. x ⇒ p)) q") = ["(∀x. x ⇒ p)"]);
       check "a binder filling a notation's slot" (hinted (definition "|(∀x. x ⇒ p)|") = ["(∀x. x ⇒ p)"]);

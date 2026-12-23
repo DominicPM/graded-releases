@@ -83,7 +83,7 @@ let obligation environment ~scope ~resolve (request : Derivation_spec.request) =
       | Some map -> Functor_derivation.comprehension_obligation ~resolve subtype ~map
       | None -> Refusal.refuse "deriving: a comprehension type's proof is of its map's invariance; adopt a map with where"
 
-let derive ?invariance environment ~scope ~type_class ~define_instance ~tuple ~register_container ~facts
+let derive ?invariance environment ~scope ~type_class ~define_instance ~tuple ~register_container ~containers ~facts
     (request : Derivation_spec.request) =
   let subtype = comprehension environment request.datatype in
   if Option.is_none subtype && Option.is_some invariance then
@@ -177,7 +177,8 @@ let derive ?invariance environment ~scope ~type_class ~define_instance ~tuple ~r
                         bound = Option.value ~default:World.intuitionistic request.bound; define_instance; tuple;
                         adopted = adopted registration; facts;
                         register_container = Option.map (fun register -> register environment) register_container;
-                        container_operations; container = container () } in
+                        container_operations; container = container ();
+                        containers = Option.map (fun resolve -> resolve environment) containers } in
         let product = try H.derive (H.decode registration) context with
           | Definition.Not_structural { calls; unfolding_limit; _ } ->
               Refusal.refuse (Printf.sprintf "deriving %s for %s: the operation it defines is not structurally recursive: %s"

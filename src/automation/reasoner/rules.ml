@@ -230,7 +230,7 @@ let add_rules strict trace make place rs ths =
               (show (conclusion th));
           if String.equal r.rule_key "" && Option.is_some trace then report trace "  it has no head symbol, so it is tried on every goal";
           place rs r
-      | exception (Failure why | Kernel.Refused why | Refusal.Refused why) ->
+      | exception Refusal.Refused why ->
           if strict then Refusal.refuse ("rule registration: " ^ why);
           if Option.is_some trace then report trace "ignoring %s: %s" (show (conclusion th)) why;
           rs)
@@ -318,12 +318,12 @@ let inhabitant rs g ty =
          term of the type: a constructor without arguments. *)
       let closed_case r =
         let _, body = strip_forall (conclusion r.rule_form) in
-        let cases = try strip_conjunctions (right_side body) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> [] in
+        let cases = try strip_conjunctions (right_side body) with Refusal.Refused _ -> [] in
         List.find_map (fun case ->
             if is_forall case || not (is_implication case) then None
             else match as_equation (fst (destruct_implication case)) with
               | Some (_, pattern) when List.is_empty (free_variables pattern) ->
-                  (try Some (instantiate (type_match (type_of pattern) ty []) pattern) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+                  (try Some (instantiate (type_match (type_of pattern) ty []) pattern) with Refusal.Refused _ -> None)
               | _ -> None) cases in
       List.find_map (fun r -> match r.rule_kind with Splitting _ -> closed_case r | Introduction | Elimination -> None)
         (bucket rs.rs_splits (type_key ty))
@@ -753,7 +753,7 @@ let elim_on ~what ~dictionaries ~instantiate ~step ~trace r g =
               in
               if Option.is_some trace then report trace "elim: %s on %s" (show (conclusion r.rule_thm)) (show (conclusion a));
               Some (List.map fst parts, fun ths -> List.fold_left modus_ponens head (List.map2 (fun (_, f) th -> f th) parts ths))
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+          | exception Refusal.Refused _ -> None)
   in
   on
 
@@ -766,8 +766,8 @@ let apply_elim ?(what = "erule") ?(dictionaries = no_dictionaries) ?(instantiate
 let elim_alternatives ?(what = "erule") ?(dictionaries = no_dictionaries) ?(instantiate = true) ?(step = ignore) ?trace r g =
   let states () =
     match elim_on ~what ~dictionaries ~instantiate ~step ~trace r g with
-    | on -> List.filter_map (fun a -> try on a with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) g.asl
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> [] in
+    | on -> List.filter_map (fun a -> try on a with Refusal.Refused _ -> None) g.asl
+    | exception Refusal.Refused _ -> [] in
   if Proof_trace.on () then (
     let stat = Proof_trace.attempt (Proof_trace.Theorem r.rule_thm) Proof_trace.Elim (fun () -> show (conclusion r.rule_thm)) ~fallback:Trace_printing.plain g.w in
     let states = states () in
@@ -808,7 +808,7 @@ let rule_tactic ?dictionaries ?step th =
     @ List.init premises (fun count -> apply_intro_as ?dictionaries ?step (Premises count) r) in
   let rec attempt readings g = match readings with
     | [] -> apply_intro ?dictionaries ?step r g
-    | reading :: rest -> (try reading g with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> attempt rest g) in
+    | reading :: rest -> (try reading g with Refusal.Refused _ -> attempt rest g) in
   (* A fact simplified by the theory's simpset writes an instance's
      operations as their reductions: [Zero] where the goal writes the
      natural [0]. Matching reads a recorded equation backwards only from
@@ -822,13 +822,13 @@ let rule_tactic ?dictionaries ?step th =
       | w, Some eq -> Some ({ g with w }, eq)
       | _, None -> None in
   then_ beta_tac (fun g ->
-      try attempt readings g with Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure ->
+      try attempt readings g with Refusal.Refused _ as failure ->
         match reduced g with
         | None -> raise failure
         | Some (g', eq) ->
             match attempt readings g' with
             | subgoals, justify -> subgoals, fun ths -> equality_modus_ponens (sym eq) (justify ths)
-            | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> raise failure)
+            | exception Refusal.Refused _ -> raise failure)
 
 let conclude ?(dictionaries = no_dictionaries) rule g =
   let rule = beta_rule rule in
@@ -961,6 +961,46 @@ let discharge_unifying ?count ~dictionaries ~fixed rule fact =
       generalise_list (List.filter (fun v -> not (replaces theta v)
                                   && left v && not (List.exists (alpha_equal v) kept)) named) result
 
+(* The rule's first premise, its outer universals opened apart from the
+   variables of [fixed] and of the fact. *)
+let first_premise ~fixed rule fact =
+  let _, sth = specialise_all_variables (fixed @ free_variables (conclusion rule) @ free_variables (conclusion fact)) rule in
+  Option.map fst (as_implication (conclusion sth))
+
+(* A fact's statement [body] read at a premise wherever the two have the
+   same shape. At each leaf, the fact's type is read against the
+   premise's there, settling the fact's own type variables, those nothing
+   of it or of [fixed] ties. A tied type meets the same type, or a type
+   variable of the premise, which the match after this reading settles: a
+   rule's type variable that no earlier premise fixed, as the [σ] of a
+   [tensor_price σ κ β] premise whose [κ] the fact's own [ι] is to take,
+   stands apart from the fact's [σ] until the fact is matched. A leaf
+   whose types meet in no such way settles nothing. [visit] collects from
+   each leaf outside every binder, with the premise's term there. The
+   instantiation is returned without the type variables it leaves as they
+   are. *)
+let read_at_premise ~fixed ?(visit = fun terms _ _ -> terms) fact body premise =
+  let types_of vs = List.concat_map (fun v -> type_variables (type_of v)) vs in
+  let tied = types_of fixed @ hypothesis_types fact @ types_of (context fact @ free_variables (conclusion fact)) in
+  let own ty = not (List.exists (type_equal ty) tied) in
+  let rec read theta law target = match law, target with
+    | Type_variable _, _ when own law -> type_match_opt law target theta
+    | Type_variable _, _ -> if type_equal law target || is_type_variable target then Some theta else None
+    | Type_application (c, laws, _), Type_application (c', targets, _)
+      when symbol_equal c c' && List.length laws = List.length targets ->
+        List.fold_left2 (fun theta law target -> Option.bind theta (fun theta -> read theta law target))
+          (Some theta) laws targets
+    | Type_application _, _ -> None in
+  let typed theta law target = Option.value ~default:theta (read theta (type_of law) (type_of target)) in
+  let rec walk ~bound (theta, terms) (law : term) (target : term) = match law, target with
+    | Application (f, x, _), Application (g, y, _) -> walk ~bound (walk ~bound (theta, terms) f g) x y
+    | Abstraction (v, b, _), Abstraction (w, c, _) ->
+        walk ~bound:true (walk ~bound (theta, terms) (var_term v) (var_term w)) b c
+    | (Variable _ | Constant _ | Application _ | Abstraction _), _ ->
+        (typed theta law target, if bound then terms else visit terms law target) in
+  let theta, terms = walk ~bound:false ([], []) body premise in
+  List.filter (fun (ty, v) -> not (type_equal ty (v : type_variable :> simple_type))) theta, terms
+
 (* A class law at the types and terms the premise gives it, with its
    dictionaries resolved there, as instantiating it at those terms would
    resolve them ([of z]): a law of fields meeting a premise at [complex α]
@@ -976,29 +1016,14 @@ let resolved_at_premise ~dictionaries ~fixed rule fact =
   let outer, body = strip_forall (conclusion fact) in
   if not (List.exists (is_dictionary dictionaries) outer) then None
   else
-    let _, sth = specialise_all_variables (fixed @ free_variables (conclusion rule) @ free_variables (conclusion fact)) rule in
-    match as_implication (conclusion sth) with
+    match first_premise ~fixed rule fact with
     | None -> None
-    | Some (premise, _) ->
-        let types_of vs = List.concat_map (fun v -> type_variables (type_of v)) vs in
-        let tied = types_of fixed @ hypothesis_types fact @ types_of (context fact @ free_variables (conclusion fact)) in
-        let own ty = not (List.exists (type_equal ty) tied) in
-        let settles theta = List.for_all (fun (ty, v) ->
-            let v = (v : type_variable :> simple_type) in type_equal ty v || own v) theta in
-        let typed theta law target = match type_match_opt (type_of law) (type_of target) theta with
-          | Some theta' when settles theta' -> theta'
-          | Some _ | None -> theta in
+    | Some premise ->
         let parameter v = List.exists (alpha_equal v) outer && not (is_dictionary dictionaries v) in
-        let rec walk ~bound (theta, terms) (law : term) (target : term) = match law, target with
-          | Variable _, _ when not bound && parameter law ->
-              (typed theta law target,
-               if List.exists (fun (v, _) -> alpha_equal v law) terms then terms else (law, target) :: terms)
-          | Application (f, x, _), Application (g, y, _) -> walk ~bound (walk ~bound (theta, terms) f g) x y
-          | Abstraction (v, b, _), Abstraction (w, c, _) ->
-              walk ~bound:true (walk ~bound (theta, terms) (var_term v) (var_term w)) b c
-          | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> (typed theta law target, terms) in
-        let theta, terms = walk ~bound:false ([], []) body premise in
-        let theta = List.filter (fun (ty, v) -> not (type_equal ty (v : type_variable :> simple_type))) theta in
+        let visit terms law target =
+          if not (parameter law) || List.exists (fun (v, _) -> alpha_equal v law) terms then terms
+          else (law, target) :: terms in
+        let theta, terms = read_at_premise ~fixed ~visit fact body premise in
         let fact = instantiate_type_variables theta fact in
         let scope = List.filter_map (function
             | Variable { var_name; var_ty; _ } -> Some (var_name, var_ty)
@@ -1047,17 +1072,30 @@ let discharge_premise ?(dictionaries = no_dictionaries) ~fixed rule fact =
     @ List.concat_map (fun v -> type_variables (type_of v)) (List.filter ties (context rule @ free_variables (conclusion rule))) in
   let rec discharge ?(resolving = true) fact =
     try discharge_unresolved fact with
-    | Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure when resolving ->
+    | Refusal.Refused _ as failure when resolving ->
         (* Taken as [of …] takes it, the law meets the premise as such an
-           instance does where it is supplied. *)
+           instance does where it is supplied. A dictionary resolved
+           through an instance with a context, as a complete ordered field
+           [c] is Archimedean by [i c], reaches its ancestors' operations
+           through that instance's superclass projections, where the
+           premise reaches them along [c]'s own routes: matching compares
+           two dictionaries by the root they are coerced from, and [i c] is
+           not [c]. The instance's superclass equations take the one route
+           to the other, so the law is grounded by them, as a rule settled
+           at such an instance is, when it meets the premise only so. *)
+        let meet resolved =
+          try match_mp ~dictionaries rule resolved with Refusal.Refused _ ->
+            discharge ~resolving:false resolved in
         match resolved_at_premise ~dictionaries ~fixed rule fact with
         | Some resolved ->
-            (try match_mp ~dictionaries rule resolved with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
-             try discharge ~resolving:false resolved with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise failure)
+            (try meet resolved with Refusal.Refused _ ->
+             let grounded = conversion_rule (ground_dictionaries_conversion dictionaries) resolved in
+             if alpha_equal (conclusion grounded) (conclusion resolved) then raise failure
+             else try meet grounded with Refusal.Refused _ -> raise failure)
         | None -> raise failure
   and discharge_unresolved fact =
     try discharge_closed ~dictionaries ~fixed rule fact with
-    | Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure ->
+    | Refusal.Refused _ as failure ->
         (* The fact's outer universals, the first [count] of them, as
            variables. *)
         let specialised count =
@@ -1069,8 +1107,8 @@ let discharge_premise ?(dictionaries = no_dictionaries) ~fixed rule fact =
           let left v = List.exists (alpha_equal v) (free_variables (conclusion result)) || is_dictionary dictionaries v in
           generalise_list (List.filter (fun v -> left v && not (List.exists (alpha_equal v) kept)) variables) result in
         let outer, _ = strip_forall (conclusion fact) in
-        try if outer = [] then raise failure else specialised (List.length outer) with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
-        try discharge_unifying ~dictionaries ~fixed rule fact with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+        try if outer = [] then raise failure else specialised (List.length outer) with Refusal.Refused _ ->
+        try discharge_unifying ~dictionaries ~fixed rule fact with Refusal.Refused _ ->
           (* A premise that is itself universal is met by the fact's inner
              universals, the outer ones being variables: a fact a proof
              exported with its [for] variables quantified outside, as
@@ -1083,20 +1121,38 @@ let discharge_premise ?(dictionaries = no_dictionaries) ~fixed rule fact =
           let rec fewer count =
             if count >= List.length outer then raise failure
             else
-              try specialised count with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
-              try discharge_unifying ~count ~dictionaries ~fixed rule fact with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> fewer (count + 1) in
+              try specialised count with Refusal.Refused _ ->
+              try discharge_unifying ~count ~dictionaries ~fixed rule fact with Refusal.Refused _ -> fewer (count + 1) in
           fewer 1 in
+  (* A fact at a type variable of its own, as one a proof noted from a
+     generic lemma is, meets a premise at another type only by
+     unification, and unifying does not read dictionaries: written along
+     another route to a dictionary's ancestor than the premise, two routes
+     the coherence laws equate, it is refused there although matching
+     would join the routes. It is taken at the types the premise gives its
+     own type variables, as an explicit [where] would take it, and matched
+     through the dictionaries then. [None] when the premise settles none
+     of them. *)
+  let at_premise_types fact =
+    match first_premise ~fixed rule fact with
+    | None -> None
+    | Some premise ->
+        match fst (read_at_premise ~fixed fact (snd (strip_forall (conclusion fact))) premise) with
+        | [] -> None
+        | theta -> Some (instantiate_type_variables theta fact) in
   let kept = types_apart_from ~shared (conclusion rule :: hypotheses rule @ fixed) fact in
   try discharge kept with
-  | Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure ->
+  | Refusal.Refused _ as failure ->
       (* A polymorphic law at its own α, such as [s ⊆ s], is kept at α when
          the rule ties a type variable of that name, and meets the rule
          only where the rule is about α itself. Where the rule has α inside
          a larger type, as [set (α × β)] is, the law is tried again with its
          α renamed apart, for the unifier to fill. *)
       let apart = types_apart_from (conclusion rule :: hypotheses rule @ fixed) fact in
-      if apart == kept then raise failure
-      else try discharge apart with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise failure
+      try if apart == kept then raise failure else discharge apart with Refusal.Refused _ ->
+      match at_premise_types kept with
+      | Some typed -> (try discharge typed with Refusal.Refused _ -> raise failure)
+      | None -> raise failure
 
 let elimination_tactic ?dictionaries ?step ?trace th = apply_elim ?dictionaries ?step ?trace (mk_elim false th)
 let destruct_tactic ?dictionaries ?step ?trace th = apply_elim ~what:"drule" ?dictionaries ?step ?trace (mk_elim false (dest_to_elim th))

@@ -85,8 +85,8 @@ let apply context body =
       when List.mem local.id ids && Option.is_some (selection name) && not local.boxed
            && List.exists (fun (parameter : local) -> parameter.id = local.id) parameters
            && Option.is_some (record_layout local) ->
-        let _, _, types = Option.get (record_layout local) in
-        let field = List.nth types (Option.get (selection name)) in
+        let _, _, types = Internal_error.expected "record_layout" (record_layout local) in
+        let field = Internal_error.nth types (Internal_error.expected "selection" (selection name)) in
         copy field || (!field_copies && not (carries_array [] field))
     | Local local | Callback local | Owned_callback local -> not (List.mem local.id ids)
     (* A parameter given to a callback parameter is lent to it, unless the
@@ -224,7 +224,7 @@ let apply context body =
   let update_of name = Option.bind (Hashtbl.find_opt callees name) (fun constant -> Terms.find_opt constant !updaters) in
   let updated name arguments = match update_of name with
     | Some (_, _, record, _) when List.length arguments = 2 ->
-        (match List.nth arguments record with Local local -> Some local | _ -> None)
+        (match Internal_error.nth arguments record with Local local -> Some local | _ -> None)
     | _ -> None in
   let rec selected found value =
     let found = match value with
@@ -240,7 +240,7 @@ let apply context body =
     | Call (name, [Local local]) when local.id = id && Option.is_some (selection name) -> true
     | Project (Local local, _, _) when local.id = id -> true
     | Call (name, arguments) when (match updated name arguments with Some local -> local.id = id | None -> false) ->
-        let _, _, record, _ = Option.get (update_of name) in
+        let _, _, record, _ = Internal_error.expected "update_of" (update_of name) in
         List.for_all (only_selected id) (List.filteri (fun index _ -> index <> record) arguments)
     | Local local | Callback local | Owned_callback local -> local.id <> id
     | Invoke (local, arguments) -> local.id <> id && List.for_all (only_selected id) arguments
@@ -253,25 +253,25 @@ let apply context body =
         let fields = List.map2 named_local names types in
         let rec read value = match value with
           | Call (name, [Local local]) when local.id = record.id && Option.is_some (selection name) ->
-              Local (List.nth fields (Option.get (selection name)))
+              Local (Internal_error.nth fields (Internal_error.expected "selection" (selection name)))
           | Project (Local local, name, _) when local.id = record.id ->
-              Local (List.nth fields (Option.get (List.find_index (String.equal name) names)))
+              Local (Internal_error.nth fields (Internal_error.expected "List.find_index" (List.find_index (String.equal name) names)))
           (* An update of the record builds it from its fields, one
              replaced; an update of a record just built replaces that
              field of the construction. *)
           | Call (name, arguments) when (match updated name arguments with
                                          | Some local -> local.id = record.id | None -> false) ->
-              let _, index, _, update = Option.get (update_of name) in
+              let _, index, _, update = Internal_error.expected "update_of" (update_of name) in
               Construct (constructor, List.mapi (fun position (field : local) ->
-                  if position = index then read (List.nth arguments update) else Local field) fields)
+                  if position = index then read (Internal_error.nth arguments update) else Local field) fields)
           | value -> (match map_children read value with
               | Call (name, arguments) as value ->
                   (match update_of name with
                    | Some (built, index, record, update) when List.length arguments = 2 ->
-                       (match List.nth arguments record with
+                       (match Internal_error.nth arguments record with
                         | Construct (rebuilt, fields) when absolute_path current_modules rebuilt.path = built.path ->
                             Construct (rebuilt, List.mapi (fun position field ->
-                                if position = index then List.nth arguments update else field) fields)
+                                if position = index then Internal_error.nth arguments update else field) fields)
                         | _ -> value)
                    | _ -> value)
               | value -> value) in
@@ -332,7 +332,7 @@ let apply context body =
           if not (is_function local.ty) then
             List.iter (fun name -> clone_variables := Names.add name !clone_variables) (variables local.ty);
           Clone value)
-    | Clone _ -> assert false
+    | Clone _ -> Internal_error.violated "a clone is never re-cloned"
     | Callback local -> if repeated local && not (shared_callback local) then Borrow (Callback local) else Callback local
     | Owned_callback local ->
         if Option.value ~default:0 (Locals.find_opt local.id future) > 0 then begin
@@ -420,9 +420,9 @@ let apply context body =
       when Option.is_some (selection name) && not local.boxed
            && (List.mem local.id lent_ids || Option.value ~default:0 (Locals.find_opt local.id future) > 0)
            && Option.is_some (record_layout local) ->
-        let _, names, types = Option.get (record_layout local) in
-        let index = Option.get (selection name) in
-        let field = List.nth names index and field_type = List.nth types index in
+        let _, names, types = Internal_error.expected "record_layout" (record_layout local) in
+        let index = Internal_error.expected "selection" (selection name) in
+        let field = Internal_error.nth names index and field_type = Internal_error.nth types index in
         let read = Project (Local local, field, {id = 0; name = local.name ^ "." ^ field; ty = field_type; boxed = false}) in
         if copy field_type then read else begin
           List.iter (fun name -> clone_variables := Names.add name !clone_variables) (variables field_type);
@@ -459,8 +459,8 @@ let apply context body =
               else moving (index + 1) (earlier @ [argument]) rest in
         (match moving 0 [] shown with
          | Some index ->
-            let taken = named_local "moved" (List.nth (fst (function_type local.ty)) index) in
-            ownership future (Let (taken, List.nth arguments index, Invoke (local, List.mapi (fun position argument ->
+            let taken = named_local "moved" (Internal_error.nth (fst (function_type local.ty)) index) in
+            ownership future (Let (taken, Internal_error.nth arguments index, Invoke (local, List.mapi (fun position argument ->
                 if position = index then Local taken else argument) arguments)))
          | None ->
             let arguments = sequence (add future (Locals.singleton local.id 1)) shown in
@@ -486,7 +486,7 @@ let apply context body =
     | Vector (Vector_fold false as operation, arguments) -> Vector (operation, sequence ~held:true future arguments)
     | Vector (operation, arguments) -> Vector (operation, sequence future arguments)
     | List_cons (head, tail, element, collection) ->
-        (match sequence future [head; tail] with [head; tail] -> List_cons (head, tail, element, collection) | _ -> assert false)
+        (match sequence future [head; tail] with [head; tail] -> List_cons (head, tail, element, collection) | _ -> Internal_error.violated "sequencing keeps the number of operands")
     | List_match (value, collection, nil, head, tail, cons) ->
         let after = maximum future (maximum (uses nil) (Locals.remove head.id (Locals.remove tail.id (uses cons)))) in
         List_match (ownership after value, collection, branch future nil, head, tail, branch future cons)

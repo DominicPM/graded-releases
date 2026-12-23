@@ -181,6 +181,21 @@ in a table on its right-hand side. If the input still admits many different
 groupings, expansion may exceed its limit. Add parentheses or a type
 annotation to narrow the search.
 
+A literal spelled as a name is reserved while its notation is in scope, with
+one exception. A word that opens a term notation directly before another of
+its literals and appears nowhere else in notation is still a name. The
+[finite maximum](../../src/mathematics/Algebra/BigOperators/Maximum.grd)
+`max(a; i ∈ S. f i)` is an example. The word is read as the notation only
+where the notation's whole shape follows it. Beside the finite maximum,
+`max a b`, `max (a) b` and `pointwise max f g` therefore all use the binary
+maximum. If input parses both ways, the notation is used. For example, with a
+notation `box(a)` and a constant `box`, `box (a)` means the notation. Write
+`(box) (a)` or the qualified name to apply the constant. The printer keeps a
+constant with such a name qualified, so its output reads back whatever
+argument follows. A word that opens a notation before an operand, such as the
+prefix `Re z`, stays reserved. So does a word that comes later in a notation,
+such as `then`.
+
 A `glued` literal must touch the preceding operand, name or closing construct.
 The [set image interface](../../src/mathematics/Sets/Set/Basic.grd) uses this to
 distinguish `f[A]` from applying `f` to a list in `f [x]`.
@@ -211,6 +226,30 @@ For instance, queries store items and joins as lists of pairs but display
 them as `e AS n` and `t AS x CROSS JOIN u AS y`. Outside a query a pair
 still prints as a tuple. Lists retain their usual spelling alongside `#`
 when both come from the same namespace.
+
+### Limits on parsing
+
+Parsing keeps every reading of a term until types choose among them. A term
+that reads in few ways costs a bounded amount for each token, but one whose
+notation is ambiguous at every operator can cost far more. An operator that
+associates both ways, as `"x:50 ⊗ y:50" at 50` would, is an example. Graded
+counts the items it builds while it parses. It refuses a term with
+`parse.resource` when the count passes 1,100,000, or 256 for each token of a
+term of more than about 4,300 tokens. The count does not depend on the time
+taken or the memory available, so a term is refused at the same place on
+every run.
+
+First look for the ambiguity. Give the operator an associativity, or put
+parentheses around the operands that read in several ways. A long term can
+also be divided with local definitions. If the term needs the work, set
+`GRADED_PARSE_ITEMS` to a larger number of items before starting Graded:
+
+```sh
+GRADED_PARSE_ITEMS=5000000 graded_cli check --root my-theories Example
+```
+
+A larger setting never changes how a term reads, only whether Graded finishes
+reading it.
 
 ### Unused notation and suggested spellings
 
@@ -266,24 +305,28 @@ own parentheses.
 
 For types, reparsing suffices. For terms, the hint also takes readability
 into account. It assumes familiar conventions within a theory or bundle,
-such as the precedence of `a + b ⋅ c` and `n mod b ^ k`, left grouping in
-`a - b + c`, tight binding of application, and the usual scope of relations
-and binders in `x ∈ A ∧ y ∈ B` and `p ∧ ∀x. P x`. It keeps parentheses in
+such as the precedence of `a + b ⋅ c` and `n mod b ^ k`, the grouping of a
+repeated operator in `a + b + c`, application binding more tightly than any
+infix operator, and the usual scope of relations and binders in
+`x ∈ A ∧ y ∈ B` and `p ∧ ∀x. P x`. It keeps parentheses in
 the following cases even when the parser could do without them.
 
 - A relation inside another relation or on the right of a definition,
   as in `x = (y = z)`, `(a == b) = (c == d)` and `f x = (y = z)`.
-- An infix expression after a prefix operator, as in `¬(p - 1 ∣ k)` and
-  `-(a ^ b)`, or an application after a prefix word, as in `notb (f x)`.
+- An infix expression or an application after a prefix operator, as in
+  `¬(p - 1 ∣ k)`, `-(a ^ b)`, `↑(Suc n)` and `notb (f x)`. Without them,
+  `↑Suc n` reads as the operator applied to `Suc` alone.
 - A binder followed by more text, as in `(↑(Σa < p. f a) : ℚ)` and
   `[m ..< m + (Σn ← ns. n)]`, unless only the surrounding group or notation
   closes there, as in `{x | (∀y. P y)}`.
 - A binder with an infix body as the right operand of a relation or
   operation, as in `d ∣ (Σa < p. f a - g a)`.
-- Operators of equal precedence from different families, as in
-  `(m + k) # xs`, or different operators of one family grouped to the
-  right, as in `x # (ys ++ zs)`. Repeating the same right-associative
-  operator, as in `xs ++ (ys ++ zs)`, allows removal.
+- Different operators of equal precedence, as in `(x mod p) ⋅ y`,
+  `(a ⋅ b) mod p`, `(a - b) + c`, `(m + k) # xs` and `x # (ys ++ zs)`, and
+  operators of one rank from different families. Only the precedence table
+  says how such operators group. Repeating the same operator, as in
+  `(a + b) + c` and `xs ++ (ys ++ zs)`, allows removal, as do operators of
+  one family at different precedences, as in `(a ⋅ b) + c`.
 
 When reviewing notation, check the expansion and inferred types alongside
 the printed form. Print an abstract and a concrete instance, reparse the exact

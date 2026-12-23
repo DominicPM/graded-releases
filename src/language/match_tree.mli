@@ -61,6 +61,24 @@ val internal : string -> bool
 (** Whether a binder name is internal, such as a wildcard's: it names nothing
     the source wrote. *)
 
+val presented_names :
+  Syntax_context.t -> avoid:term list -> fixed:term list -> path:(term * var) list -> bindings:(term * var) list ->
+  term list -> (term * var) list
+(** [presented_names syntax ~avoid ~fixed ~path ~bindings variables]: the
+    readable names of a leaf's [variables], as {!leaf.presented} gives them,
+    for every variable but the [fixed] ones, named apart from [avoid] and
+    from each other. [bindings] pairs each value the leaf's clause binds, a
+    column or field before the leaf's [path] is applied, with the pattern
+    variable bound to it. A variable the clause names keeps that name, and
+    one standing for a wildcard is named after its field, primed apart. A
+    variable that completion introduced, a field of a variable the clause
+    names or of a wildcard, which the clause does not see, is named after
+    the field its datatype declares, or else after the field's name at the
+    split. That name is kept unless another variable of the leaf has it,
+    and is otherwise numbered with the first free subscript after its stem,
+    as [t₃] beside [t₁] and [t₂]: the names the clause gives the leaf's
+    variables are reserved for them, so none of them is primed. *)
+
 val case_operator : Syntax_context.t -> string -> (string * string list) option
 (** The case analysis in scope over the constructors of the datatype that
     has the constructor of the given canonical name: the canonical name of

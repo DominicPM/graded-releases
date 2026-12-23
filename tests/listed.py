@@ -9,7 +9,15 @@ library theories: a non-empty Fixture.Make, a library fixture, or a path into
 src/mathematics. Its stanza must then depend on those sources, directly or
 through the test_inputs alias, or an edited theory would leave the test's
 cached result standing.
+
+A test whose only use of the library is a Fixture.Make with its theories
+written out reads those theories and what they import, some hundred of many
+thousands. Its stanza may depend on the fixture_library alias instead, a file
+that this script writes when run with --fixture-library: the digest of every
+theory such tests reach. An edit to any other theory leaves the file, and so
+the tests' results, as they were.
 """
+import hashlib
 import pathlib
 import re
 import sys
@@ -77,6 +85,34 @@ while changed:
             reads.add(path)
             changed = True
 
+# The theories each test names that reads the library through written-out
+# fixtures alone.
+literal = re.compile(r"Fixture\.Make\s*\(\s*struct\s+let\s+theories\s*=\s*\[([^\]]*)\]\s*end\s*\)")
+fixture_only = {}
+for name, path in files.items():
+    text = sources[path]
+    lists = literal.findall(text)
+    if (path in reads and not direct.search(text) and len(lists) == len(re.findall(r"\bFixture\.(?:Make|Over)\b", text))
+            and all(re.fullmatch(r'(?:\s*"[\w.]+"\s*;?)*\s*', names) for names in lists)
+            and not any(support[used] in reads for used in re.findall(r"\b([A-Z]\w*)\.", text) if used in support)):
+        fixture_only[name] = {theory for names in lists for theory in re.findall(r'"([\w.]+)"', names)}
+
+if sys.argv[1:] == ["--fixture-library"]:
+    # Every fixture loads the prelude besides. An import is any theory name
+    # after the word, comments included: at worst a theory too many.
+    library = here / ".." / "src" / "mathematics"
+    reached, pending = {}, sorted({"Prelude.Prelude"}.union(*fixture_only.values()))
+    while pending:
+        theory = pending.pop()
+        if theory not in reached:
+            path = library.joinpath(*theory.split(".")).with_suffix(".grd")
+            text = path.read_bytes() if path.exists() else b""
+            reached[theory] = hashlib.sha256(text).hexdigest() if path.exists() else "missing"
+            pending += re.findall(r"\bimport\s+([A-Z][\w.]*\w)", text.decode())
+    for theory in sorted(reached):
+        print(theory, reached[theory])
+    sys.exit(0)
+
 # The aliases of this file that bring in the library's sources, directly or
 # through another such alias.
 sources_tree = re.compile(r"\(source_tree\s+\.\./src(?:/mathematics)?\)")
@@ -104,8 +140,17 @@ def depends_on_library(stanza):
 for name, path in sorted(files.items()):
     stanza = named.get(name)
     # An opt-in executable is run by a rule that declares its own inputs.
-    if path in reads and stanza is not None and not stanza.startswith("(executable") and not depends_on_library(stanza):
+    if (path in reads and stanza is not None and not stanza.startswith("(executable") and not depends_on_library(stanza)
+            and not (name in fixture_only and "(alias fixture_library)" in stanza)):
         problems.append(f"tests/dune: {name} reads the library's sources, but its stanza does not depend on them")
+
+# make test-seeds repeats the randomised tests through one alias.
+swept = set(re.findall(r"\(alias\s+runtest-(\w+)\)", aliases["randomised"]))
+drawing = {path.stem for path, text in sources.items() if path.stem.startswith("test_") and "random_state" in text}
+for name in sorted(drawing - swept):
+    problems.append(f"tests/dune: {name} draws random cases, but the randomised alias does not run it")
+for name in sorted(swept - drawing):
+    problems.append(f"tests/dune: the randomised alias runs {name}, which draws no random cases")
 
 for problem in problems:
     print(problem)

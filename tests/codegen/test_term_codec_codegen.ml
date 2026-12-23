@@ -132,7 +132,7 @@ modules = []
 
 let parse text = Profile.parse (Source.make ~uri:"memory:///term-codec.toml" ~version:0 text)
 
-let generate () =
+let generate ?(profile = profile) () =
   let config = chosen (parse profile) in
   let mappings, target = chosen (Mapping_configuration.assemble ~backend:"ocaml" theory (List.hd config.targets)) in
   let plan = Plan.build ~inputs ~mappings ~registry:Backend.defaults ~profile:Compatibility.ocaml.id ~contexts theory
@@ -273,4 +273,23 @@ contract = "A summary"
       check "a decimal without its inverse is refused" (match parsed with
         | Error problems -> List.exists (fun problem -> contains (Problem.text problem) "decimal and of_decimal") problems
         | Ok _ -> false));
+  run "an export without term codecs can record the equations it was generated for beside it" (fun () ->
+      let option text = String.concat text (
+          let part = "term_codec = true\n" in
+          let rec find at = if String.sub profile at (String.length part) = part then at else find (at + 1) in
+          let at = find 0 in
+          [String.sub profile 0 at; String.sub profile (at + String.length part) (String.length profile - at - String.length part)]) in
+      let candidate = generate ~profile:(option "equation_table = true\n") () in
+      (match List.find_opt (fun (artifact : Native.artifact) -> artifact.path = "graded.equations") candidate.artifacts with
+       | None -> check "the table is published under the unit's name" false
+       | Some table ->
+           let root = Kernel.make_constant (Theory.signature theory) ("TermCodec.lookup", []) in
+           List.iter (fun (name, digest) ->
+               check ("the table records " ^ name) (contains table.contents (digest ^ " " ^ name ^ "\n")))
+             (Native_search.equation_digests (Theory.constant_equations theory) root));
+      check "beside term codecs, which hold the same table, it is refused"
+        (let config = chosen (parse (option "term_codec = true\nequation_table = true\n")) in
+         match Ocaml_backend.settings (List.hd config.targets).options with
+         | Error problems -> List.exists (fun problem -> contains (Problem.text problem) "exclude each other") problems
+         | Ok _ -> false));
   finish ()

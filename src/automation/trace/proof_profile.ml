@@ -18,7 +18,7 @@ let names facts =
         List.iter (fun theorem ->
             (try List.iter (fun rule -> if not (Term_table.mem names rule) then Term_table.replace names rule name)
                    (Kernel.conclusion theorem :: Simp.made_rules theorem)
-             with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _ -> ())) theorems) facts;
+             with Refusal.Refused _ | Invalid_argument _ -> ())) theorems) facts;
     names in
   fun theorem ->
     let names = match !table with
@@ -107,7 +107,7 @@ let rule_label names (rule : rule) =
    one that fails costs its line its detail, not the report. *)
 let detail_of detail = match detail () with
   | text -> text
-  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> "(no detail: " ^ reason ^ ")"
+  | exception Refusal.Refused reason -> "(no detail: " ^ reason ^ ")"
 
 let span_line ?(indent = 0) ~total (span : span) =
   let notes = List.filter (fun note -> not (String.equal note "")) [

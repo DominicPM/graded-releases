@@ -120,6 +120,14 @@ type spool = {
 
 let spool_bytes = 16 * 1024 * 1024
 
+let index_path = "assets/search-index.js"
+
+let entries_path = "assets/search/entries.js"
+
+(* The most bytes of the index's words, theories and shard keys, which grow
+   with the vocabulary of the library and not with its entries. *)
+let index_bytes = 16 * 1024 * 1024
+
 let flush_spool spool =
   Hashtbl.iter (fun shard buffer ->
       Out_channel.with_open_gen [Open_binary; Open_wronly; Open_creat; Open_append] 0o600
@@ -257,7 +265,6 @@ let files ~bodies searches emit =
   let directory = Filename.temp_dir ~temp_dir:(Filename.dirname bodies) ".graded-search-spool-" "" in
   let spool = {root = directory; pending = Hashtbl.create 1024; bytes = 0} in
   let shards = Hashtbl.create 1024 in
-  let limit = 64 * 1024 * 1024 in
   (* A shard of terms or of text runs its items in as many parts as they
      take, each part adding to what the others add. *)
   let emit_parts ~path ~before ~continued ~after items =
@@ -316,11 +323,15 @@ let files ~bodies searches emit =
                    members);
              path) keys in
          term_paths, text_paths, keys) in
+  (* The rows of the entries, one for each declaration and theory, are the
+     index's bulk, and are written in as many parts as they take, as the
+     shards are. *)
+  emit_parts ~path:entries_path
+    ~before:"window.gradedSearchEntries=(" ~continued:"window.gradedSearchEntries=window.gradedSearchEntries.concat("
+    ~after:");\n" (List.map (fun row -> encode ~max_bytes:Site_content.part_bytes row) names);
   let index = Object ["words", Array (List.rev !spelled);
                       "theories", Array (Array.to_list (Array.map (fun theory -> String theory) theories));
-                      "entries", Array names;
                       "terms", Array (List.map (fun shard -> String shard) keys);
                       "text", integer entries_per_text] in
-  let index_path = "assets/search-index.js" in
-  emit index_path ("window.gradedSearch=" ^ encode ~max_bytes:limit index ^ ";\n" ^ Grades.search_table ());
-  index_path :: term_paths @ text_paths
+  emit index_path ("window.gradedSearch=" ^ encode ~max_bytes:index_bytes index ^ ";\n" ^ Grades.search_table ());
+  index_path :: entries_path :: term_paths @ text_paths

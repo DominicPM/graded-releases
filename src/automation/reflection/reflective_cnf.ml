@@ -327,7 +327,7 @@ let prepare_blocks ~control ~signature ~bound ~numerals ~dimension descriptor ~e
     "block evaluation must be closed without hypotheses";
   require (World.leq (grade equation) bound) "block evaluation exceeds the requested grade";
   let original, concrete = try left_side (conclusion equation), right_side (conclusion equation)
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "block evaluation is not an equation" in
+    with Refusal.Refused _ -> refuse "block evaluation is not an equation" in
   let blocks_type = type_of blocks.nil in
   require (type_equal (type_of original) blocks_type && type_equal (type_of concrete) blocks_type)
     "block evaluation has another list type";

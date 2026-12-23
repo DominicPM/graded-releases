@@ -117,7 +117,7 @@ let generate ~control ~world ~memo ~jobs ~configuration ~on_event ~on_functional
               (* Every source file opens with its provenance and the warning
                  that it is generated and uncertified. *)
               match Option.map (fun _ -> Source_semantics.digest ?configuration theory plan) plan.inputs with
-              | exception (Kernel.Refused message | Refusal.Refused message) ->
+              | exception Refusal.Refused message ->
                   finish input.values None [Problem.make Problem.ProvenanceContext
                       ("the definitions and laws the export implements cannot be digested: " ^ message)]
               | digest ->

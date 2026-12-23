@@ -172,7 +172,7 @@ and inside t term =
 let normalised t theorem =
   match normal t (conclusion theorem) with
   | conversion -> equality_modus_ponens conversion theorem
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> theorem
+  | exception Refusal.Refused _ -> theorem
 
 (* [⊢ p] for a closed proposition that computes to truth. *)
 let decided t proposition =
@@ -197,7 +197,7 @@ let search t statement literals facts =
   let given = List.map (normalised t)
       (List.map (fun literal -> Conversion.assumption (Clause.hypothesis literal)) literals @ facts) in
   let sought = if alpha_equal statement Syntax.falsity_term then reflexivity statement
-    else try normal t statement with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> reflexivity statement in
+    else try normal t statement with Refusal.Refused _ -> reflexivity statement in
   let computed = Syntax.right_side (conclusion sought) in
   let statements = computed :: List.concat_map (fun theorem -> conclusion theorem :: hypotheses theorem) given in
   let ctx = List.sort_uniq alpha_compare (t.context @ free_variables_of_list statements) in
@@ -205,7 +205,7 @@ let search t statement literals facts =
   match Iprover.iprover ~control:t.control [] goal with
   | [], justify -> Ok (equality_modus_ponens (Conversion.sym sought) (justify []))
   | _ :: _, _ -> Error ""
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error (": " ^ message)
+  | exception Refusal.Refused message -> Error (": " ^ message)
 
 (* Falsity from the hypotheses of a clause's literals and the facts given,
    by [search]; given a [target], the atom of a positive literal, the

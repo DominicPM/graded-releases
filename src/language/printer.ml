@@ -556,7 +556,7 @@ let rec pp_type_prec options scope level fmt ty =
     merely not used, so every way the reader and the comparison reject
     input counts as failure; work-budget exhaustion still propagates. *)
 let reads_back check =
-  try check () with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _ | Diagnostic.Rejected _ | Lexer.Error _ -> false
+  try check () with Refusal.Refused _ | Invalid_argument _ | Diagnostic.Rejected _ | Lexer.Error _ -> false
 
 (** What reading types back needs, for one context and scope: whether any
     type notation is in scope, and the reading of each displayed text with
@@ -662,8 +662,14 @@ let names_constant options scope name =
     ambiguity is its carrier, as [0 ∣ 0 ⋅ 0] at the integers, reads back once
     one of its closed parts is annotated, so the first one is tried before
     every one. Independent propositions can infer unrelated carriers: the
-    per-proposition policy supplies each with its own first closed anchor. *)
+    per-proposition policy supplies each with its own first closed anchor.
+    A polymorphic constant that is a value, such as [Leaf] in [size Leaf] at
+    [tree colour], can leave a type variable that nothing around it
+    determines: [Undetermined] counts those occurrences in printing order
+    and ascribes the ones [keep] selects, so that only the occurrences the
+    reader needs are written with their types. *)
 type carriers = Unascribed | First of bool ref | First_per_proposition of bool ref | Every
+  | Undetermined of { keep : int -> bool; next : int ref }
 
 (** How a subterm the round trip could not read is written instead: in
     explicit syntax, with its notation and its type ascribed, or as a plain
@@ -1008,7 +1014,7 @@ let instance_of types value frees tm =
 let matched_capture rigid value tm =
   match Dictionary_matching.term_match_opt rigid value tm with
   | found -> found
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
 
 (* Whether a term is a notation's capture at an instance of its types, its
    free variables as they were captured; a dictionary hole of a generic
@@ -1613,6 +1619,18 @@ let closed options tm =
   && not (type_equal (type_of tm) prop_type)
   && List.for_all (fun v -> Dictionary.class_of options.context (type_of v) <> None) (free_variables tm)
 
+(** A constant that is not a function, at an instance of a declared type
+    with type variables, as [Leaf : tree colour] of [Leaf : tree α]: its
+    type, which an application's argument does not always fix, is all an
+    ascription can add to it. *)
+let polymorphic_value options tm = match tm with
+  | Kernel.Constant ({name; _}, ty) ->
+      Option.is_none (Syntax.as_function_type ty)
+      && (match constant_type_opt options.context.signature name with
+          | Some declared -> type_variables declared <> []
+          | None -> false)
+  | Kernel.Variable _ | Application _ | Abstraction _ -> false
+
 (** Explicit syntax distinguishes constants, typed variables and binders.
     Quoted names preserve arbitrary bytes, independently of notation tables. *)
 
@@ -1787,12 +1805,14 @@ and pp_node options scope env edges prec fmt tm =
   let env = match env.carriers with
     | First_per_proposition _ when type_equal (type_of tm) prop_type ->
         {env with carriers = First_per_proposition (ref true)}
-    | Unascribed | First _ | First_per_proposition _ | Every -> env in
+    | Unascribed | First _ | First_per_proposition _ | Every | Undetermined _ -> env in
   let ascribed = match env.carriers with
     | Unascribed -> false
     | First pending | First_per_proposition pending ->
         !pending && closed options tm && (pending := false; true)
-    | Every -> closed options tm in
+    | Every -> closed options tm
+    | Undetermined {keep; next} ->
+        polymorphic_value options tm && (let index = !next in incr next; keep index) in
   (* An ascribed result need not determine its operands' carriers, as a
      Boolean equality test illustrates. Print this node without re-entering
      its annotation, retaining the carrier policy for its children. *)
@@ -1931,7 +1951,7 @@ and pp_body options scope env edges prec fmt tm =
                       variables (type_of scrutinee) in
                   Some (Syntax.make_applications (Kernel.make_constant_at_type options.context.signature (constructor, instance),
                                              List.map fst variables))
-                with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+                with Refusal.Refused _ -> None in
               let pattern_env = List.fold_left (fun env (v, _) ->
                   if is_free_in v body then env else bind env v "_") env variables in
               (* Case patterns infer their field types from the scrutinee.
@@ -2056,7 +2076,9 @@ and pp_typed_constant options scope env fmt c ty visible_ty =
     is used: readable first, then with every operand that is itself a
     notation parenthesised, then with its binders typed, then with its first
     closed part ascribed its type, then with typed binders and a closed anchor
-    per proposition, then every closed part ascribed, then with every
+    per proposition, then with the fewest polymorphic values ascribed that
+    let it read back, as [size (Leaf : tree colour)], then every closed part
+    ascribed, then with every
     variable typed, then with the whole term annotated. As the last resort
     only the subterms the reader cannot recover are written without their
     notation: starting from the whole term in explicit syntax, which reads
@@ -2110,6 +2132,23 @@ let rec display_term ?beside ?(diagnostic = false) ~annotate options scope tm =
     let env = environment ?beside options scope tm in
     let print options env = format options (pp_prec options scope env 0) tm in
     let typed = {options with print_types = true} in
+    (* The fewest polymorphic values ascribed: all of them first, then
+       each left bare in turn while the display still reads back. Each
+       try reads the whole display back, so a display with many such
+       values goes on to the next attempt instead. *)
+    let undetermined () =
+      let ascribing keep =
+        let next = ref 0 in
+        let text = print options {env with carriers = Undetermined {keep; next}} in
+        text, !next in
+      let all, count = ascribing (fun _ -> true) in
+      if count = 0 || count > 16 || not (faithful all) then all
+      else
+        let indices = List.init count Fun.id in
+        let kept = List.fold_left (fun kept index ->
+            let fewer = List.filter (( <> ) index) kept in
+            if faithful (fst (ascribing (fun k -> List.mem k fewer))) then fewer else kept) indices indices in
+        fst (ascribing (fun k -> List.mem k kept)) in
     let attempts = [
       (fun () -> print options env);
       (fun () -> print options {env with parenthesise = true});
@@ -2120,6 +2159,7 @@ let rec display_term ?beside ?(diagnostic = false) ~annotate options scope tm =
       (fun () -> print options {env with annotated = true; parenthesise = true});
       (fun () -> print options {env with carriers = First (ref true)});
       (fun () -> print options {env with annotated = true; carriers = First_per_proposition (ref true)});
+      undetermined;
       (fun () -> print options {env with carriers = Every});
       (fun () -> print typed env);
       (fun () -> format options (fun fmt () ->

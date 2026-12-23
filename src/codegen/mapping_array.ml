@@ -20,7 +20,7 @@ let validate (context : Mapping_entry.context) {entry; target} =
     if List.exists (fun (declared : P.target) -> declared.backend = target.backend) entry.targets then Ok ()
     else Error [Problem.make ?primary Problem.MappingPresentation
         ("the array presentation is not declared for backend " ^ target.backend)]
-  with Kernel.Refused message | Refusal.Refused message -> Error [Problem.make ?primary Problem.MappingPresentation message]
+  with Refusal.Refused message -> Error [Problem.make ?primary Problem.MappingPresentation message]
 let provider = Mapping_entry.provider ~name:"checked-array-presentation"
     ~subject:(fun {entry; _} -> Mapping_entry.Presentation entry.source_type)
     ~validate ~evidence ~protection:(fun _ -> {Mapping_entry.types = []; terms = []})

@@ -10,7 +10,8 @@ open Check
 
 module Fixture = Fixture.Make (struct
   let theories =
-    ["Algebra.BigOperators.FiniteSet"; "Algebra.BigOperators.Interval"; "Algebra.BigOperators.List"; "Algebra.Divisibility";
+    ["Algebra.BigOperators.FiniteSet"; "Algebra.BigOperators.Interval"; "Algebra.BigOperators.List";
+     "Algebra.BigOperators.Maximum"; "Algebra.Divisibility";
      "Algebra.Group.Basic"; "Algebra.Monoid"; "Algebra.Repetition"; "Algebra.Ring.Basic"; "Algebra.Semiring";
      "Arithmetic.Integer.Basic"; "Arithmetic.Natural.Addition"; "Arithmetic.Natural.Basic"; "Arithmetic.Natural.Division";
      "Data.Boolean.Basic";
@@ -124,6 +125,20 @@ let () =
              let rec contains index = index + String.length code <= String.length message
                && (String.sub message index (String.length code) = code || contains (index + 1)) in
              contains 0));
+  run "the binary maximum reads beside the finite maximum" (fun () ->
+      (* [max] opens the finite maximum [max(a; i ∈ S. f i)], and remains the
+         binary maximum wherever that shape does not follow it. *)
+      let scope = opening ["Order.Linear"; "Algebra.BigOperators.Maximum"; "Sets.Finite.Set"] in
+      let reads written meant =
+        check ("max: " ^ written) (Kernel.alpha_equal (parse_in scope written) (parse_in scope meant)) in
+      reads "λ(a : (α : {linear_order})) b. max a b = max b a" "λ(a : (α : {linear_order})) b. Order.Linear.max a b = Order.Linear.max b a";
+      reads "λ(a : (α : {linear_order})) b. max (a) b" "λ(a : (α : {linear_order})) b. Order.Linear.max a b";
+      reads "λ(f : ι → (α : {linear_order})) g. (λx. max (f x) (g x))" "λ(f : ι → (α : {linear_order})) g. (λx. Order.Linear.max (f x) (g x))";
+      reads "λ(a : (α : {linear_order})) S f. max(a; i ∈ S. f i)" "λ(a : (α : {linear_order})) S f. Algebra.BigOperators.Maximum.maximum_with a S (λi. f i)";
+      reads "λ(a : (α : {linear_order})) S f. max a max(a; i ∈ S. f i)"
+        "λ(a : (α : {linear_order})) S f. Order.Linear.max a (Algebra.BigOperators.Maximum.maximum_with a S (λi. f i))";
+      let term = parse_in scope "λ(a : (α : {linear_order})) b S f. max (max a b) max(a; i ∈ S. f i)" in
+      check ("max round-trips: " ^ print_in scope term) (Kernel.alpha_equal term (parse_in scope (print_in scope term))));
   run "bar notations juxtaposed under a binary operator" (fun () ->
       (* A magnitude written between bars, which needs a class, beside a
          list's size compared with a number, as the absolute value beside a

@@ -65,7 +65,7 @@ fi
 
 . "$here/riscv/profile.sh"
 
-export SAIL_ROOTS= SAIL_REQUIRE_COMPLETE=true SAIL_REGISTER_INITIALIZERS=true
+export SAIL_ROOTS= SAIL_REGISTER_INITIALIZERS=true
 export SAIL_HEX_INPUT=ocaml SAIL_ENUM_DISPATCH=currentlyEnabled,hartSupports
 export SAIL_FINITE_WIDTHS="${memory_widths},${float_widths}" SAIL_LEM_DIAGNOSTICS=true SAIL_EXPERIMENTAL_EXTENSIONS=false
 export SAIL_EXTERNAL_EVENTS=plat_term_write,load_reservation,cancel_reservation,sail_end_cycle

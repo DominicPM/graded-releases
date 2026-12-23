@@ -33,6 +33,12 @@ val observed_snapshots : Proof_check.snapshot list -> observations
 
 val no_observations : observations
 
+type timing = {
+  seconds : float;  (** Wall-clock seconds the command took to check, from its start to its result. *)
+  calls : Proof_method.timed_calls;  (** The method calls its proofs made, with the slowest three. *)
+}
+(** What checking a command cost, measured as it ran. *)
+
 type result = {
   theory : Theory.t;
   source_checked : bool;
@@ -99,6 +105,11 @@ type result = {
       [syntax.redundant_parentheses] hint for each pair of grouping
       parentheses its mathematics reads the same without, with their
       removal as the suggested fix ({!Redundant_parentheses.hints}). *)
+  timing : timing option;
+  (** What the command cost when it was checked here, whose ranges are
+      those of the current text; [None] for a command installed from a
+      theory image or a stored presentation, which no check ran. A command
+      of a reused prefix keeps the timing of the check that ran it. *)
 }
 
 type proved_obligation = {
@@ -110,6 +121,10 @@ type proved_obligation = {
   goal : Tactics.goal;
   source_proof : Proof_text.t;
   certificate : Kernel.thm;
+  proof_occurrences : Parser.occurrence list;
+  (** What the proof reported of the names it reads, once each in the order
+      it reported them: those a page links, but no written fragment that
+      only a hint reads.  An image's proof reports those it recorded. *)
   source_checked : bool;
   (** False when the theorem came from a theory image rather than the
       authored proof. *)
@@ -119,11 +134,20 @@ type proved_obligation = {
     Observing it never substitutes a theorem for source proof execution or
     permits publishing a theorem. *)
 
+type stored_proof = {
+  stored_theorem : Kernel.thm;
+  stored_occurrences : Parser.occurrence list;
+  (** The occurrences the stored proof reported when it ran, as
+      {!proved_obligation.proof_occurrences}. *)
+}
+(** A theorem stored for a proof obligation, with what its proof reported. *)
+
 type image = {
-  image_theorem : Theory_syntax.command -> int -> Kernel.signature -> Kernel.thm option;
-  (** [image_theorem command ordinal signature]: a theorem stored for the
-      command's proof obligation of that ordinal, from zero, admitted into the
-      signature of the lexical theory proving it, or [None]. *)
+  image_theorem : Theory_syntax.command -> int -> Kernel.signature -> stored_proof option;
+  (** [image_theorem command ordinal signature]: the proof stored for the
+      command's proof obligation of that ordinal, from zero, its theorem
+      admitted into the signature of the lexical theory proving it, and
+      its occurrences read in that signature; or [None]. *)
   image_outcome : Theory_syntax.command -> int -> bool -> unit;
   (** Whether the theorem [image_theorem] gave certified the freshly
       elaborated obligation. *)
@@ -135,7 +159,9 @@ type image = {
     only once {!Proof_state.try_certify} accepts it for the goal the current
     source has just elaborated, in the current signature, with its own context,
     hypotheses and grade; otherwise the authored proof executes as usual. A
-    replaced proof's command has [source_checked = false]. Every other stage of
+    replaced proof's command has [source_checked = false], and reports the
+    occurrences the stored proof recorded, so that a page links what the
+    proof names as if the proof had run. Every other stage of
     the command, elaboration, packages, registration, documentation and
     finalisation, executes from source. *)
 
@@ -218,6 +244,15 @@ val finalise : ?control:Search_control.t -> prepared -> Kernel.thm ->
 (** Re-elaborate and reconstruct against the original command's obligation,
     then extend only its private input theory. No matching by printed names,
     cached goal strings, or nominal hashes substitutes for kernel checking. *)
+
+val advisory : (unit -> Diagnostic.t list) -> Diagnostic.t list
+(** [advisory hints] is [hints ()], or no hint if computing them fails. A
+    hint, such as {!Notation_availability.hints} or
+    {!Redundant_parentheses.hints}, only advises: the command that is hinted
+    keeps the result it had without it, whatever the generator raises
+    ([Lexer.Error] on a display too large to lex among it). The exceptions
+    {!Control_exception.is_control} recognises propagate, so that cancellation
+    and exhausted budgets still reach the boundary that owns them. *)
 
 val execute : ?observe:bool -> ?extensions:Proof_method.extension list -> ?host:host -> ?control:Search_control.t -> ?on_proved:(proved_obligation -> unit) -> ?image:image -> ?on_proof_failure:(Proof_check.snapshot list -> unit) -> ?on_occurrences:(Parser.occurrence list -> unit) -> ?on_warning:(Diagnostic.t -> unit) -> Theory.t -> Theory_syntax.command ->
   (result, Diagnostic.t) Stdlib.result
@@ -323,6 +358,13 @@ val without_results : checked -> checked
     results either. It cannot answer proof queries or present the theory's
     commands. *)
 
+val document_only : placeholder:Theory.t -> checked -> checked
+(** The checked theory's document and flags, with [placeholder] for both its
+    theories and neither results nor warnings. A host plans the modules of an
+    ancestor that declares no OCaml from its document alone, so once its
+    importers are done this is all that need be kept of one. It stands for
+    nothing else: it can be neither imported nor presented. *)
+
 val has_embedded_ocaml : checked -> bool
 (** Whether a command of the theory runs OCaml embedded in it
     ({!Theory_syntax.runs_embedded_ocaml}), so that a host of an importer
@@ -334,7 +376,8 @@ type backend = private {
     (host option, Diagnostic.t) Stdlib.result;
 }
 (** Create a private session for one theory on its checking domain. Ancestors
-    are checked snapshots in canonical dependency order, without duplicates.
+    are checked snapshots in canonical dependency order, without duplicates;
+    one that declares no OCaml may be {!document_only}.
     Initialise their modules against their original declaration contexts;
     ancestor proofs are not replayed. [None] permits ordinary checkpoint reuse.
     The caller closes the host on its owning domain on every exit. *)
@@ -483,6 +526,14 @@ val read_presentation : Image_codec.reader -> Theory_syntax.t -> Theory.t -> res
     over the theory installed from the image: each has that theory in the
     command's scope, its proof cannot be observed again, and none ran its
     authored proof. *)
+
+val write_proof_occurrences : Image_codec.writer -> Parser.occurrence list -> unit
+(** Record the occurrences of a proof obligation in the encoding of
+    {!write_presentation}, leaving out the written fragments that only a
+    hint reads, which a result never keeps. *)
+
+val read_proof_occurrences : Image_codec.reader -> Parser.occurrence list
+(** The occurrences {!write_proof_occurrences} recorded. *)
 
 val installed : ?results:result list -> Theory_syntax.t -> initial:Theory.t -> Theory.t -> checked
 (** The document of a theory installed whole from its image over [initial],

@@ -150,7 +150,7 @@ let rec navigate value steps = match steps, value.fields with
   | [], _ -> [], value
   | Field (constructor, index) :: rest, Some (built, fields)
     when term_equal constructor built && index < List.length fields ->
-      let tag, part = navigate (List.nth fields index) rest in
+      let tag, part = navigate (Internal_error.nth fields index) rest in
       index :: tag, part
   | _ :: _, Some _ -> [], value
   | _ :: _, None ->
@@ -539,7 +539,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
       List.fold_left (fun ty step -> match step with
           | Field (constructor, index) ->
               (match Terms.find_opt constructor constructors with
-               | Some fields when index < List.length fields -> List.nth fields index
+               | Some fields when index < List.length fields -> Internal_error.nth fields index
                | _ -> ty)
           | Entry -> Option.value ~default:ty (element (presented ty))) ty path.steps,
       match List.rev path.steps with
@@ -819,7 +819,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
             else if linear argument then {fresh with places = [place ()]} else fresh) arguments in
       let closure = {fresh with code = Some (Abstraction (Ids.map freeze env, abstraction, []))} in
       frame [consuming (invoke closure values result)];
-      probes := List.tl !probes;
+      probes := Internal_error.tail !probes;
       consumed := saved_consumed;
       copies := saved_copies;
       wanted := saved_wanted;
@@ -909,7 +909,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                (* The result holds the parts of the arguments it rearranges. *)
                frame (uses ~handed:(handed shape) values);
                let rec result = function
-                 | Part (index, steps) -> snd (navigate (List.nth values index) steps)
+                 | Part (index, steps) -> snd (navigate (Internal_error.nth values index) steps)
                  | Built (constructor, shapes) -> {fresh with fields = Some (constructor, List.map result shapes)}
                  | Field_closure (constructor, index) -> {fresh with code = Some (Stored (constructor, index))}
                  | Other -> fresh in
@@ -1022,11 +1022,11 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
       let fields position = match eliminated.constructors with
         | None -> if position = 0 then [] else [eliminated.scrutinee.ty, fresh]
         | Some constructors ->
-            let (constructor : Functional_ir.constructor) = List.nth constructors position in
+            let (constructor : Functional_ir.constructor) = Internal_error.nth constructors position in
             List.mapi (fun index field_ty -> field_ty, match scrutinee.fields with
                 | Some (built, values) ->
                     if term_equal built constructor.constant && index < List.length values
-                    then List.nth values index else fresh
+                    then Internal_error.nth values index else fresh
                 | None when not (linear field_ty) -> unseen constructor.constant index field_ty
                 | None -> {fresh with places = List.map (fun place ->
                     extend (Field (constructor.constant, index)) place) scrutinee.places}) constructor.fields in
@@ -1050,7 +1050,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                 | Some (constructor, fields) ->
                     (* A built value's own branch is known; no other runs. *)
                     if term_equal constructor branch.constructor && position < List.length fields
-                    then List.nth fields position else fresh
+                    then Internal_error.nth fields position else fresh
                 | None when not (linear field.ty) ->
                     if observed || entries then fresh else unseen branch.constructor position field.ty
                 | None when entries -> {fresh with places = List.map (fun place -> frozen (extend Entry place)) scrutinee.places}
@@ -1293,7 +1293,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
           let later, _ = layers ty (List.length fields - List.length actuals) in
           List.iteri (fun position argument ->
               let index = List.length actuals + position in
-              joining argument (positioned (Field_of (constant, index)) (List.nth fields index))) later;
+              joining argument (positioned (Field_of (constant, index)) (Internal_error.nth fields index))) later;
           if is_array ty then begin
             (* The array wrapping a list is built here. *)
             entry_of ty;
@@ -1351,7 +1351,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
           let fields = match eliminated.constructors with
             | None -> if position = 0 then [] else [None]
             | Some constructors ->
-                let (constructor : Functional_ir.constructor) = List.nth constructors position in
+                let (constructor : Functional_ir.constructor) = Internal_error.nth constructors position in
                 List.mapi (fun index field -> positioned (Field_of (constructor.constant, index)) field) constructor.fields in
           (* A handler's leading abstractions take its fields; any it does
              not open is applied to the rest. *)

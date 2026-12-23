@@ -135,9 +135,9 @@ let replay ~clock ~control ~clauses prepared certificate =
                   seconds = elapsed ()}
       else Refused {reason = "the replayed theorem is not falsity from the input assumptions"; seconds = elapsed ()}
   | exception Search_control.Cancelled -> Unfinished {seconds = elapsed ()}
-  | exception Failure reason -> Refused {reason; seconds = elapsed ()}
-  | exception Control_exception.Resource_limit reason ->
-      Refused {reason = "resource limit: " ^ reason; seconds = elapsed ()}
+  | exception Refusal.Refused reason -> Refused {reason; seconds = elapsed ()}
+  | exception Control_exception.Resource_limit {message; _} ->
+      Refused {reason = "resource limit: " ^ message; seconds = elapsed ()}
 
 let tactic ~clock ~fuel ~deadline (problem : problem) =
   let atoms = Array.init problem.variables (fun index ->

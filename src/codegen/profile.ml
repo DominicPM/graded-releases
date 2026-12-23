@@ -130,7 +130,7 @@ let parse source =
       | "targets" :: target :: (("operations" | "oracles" | "symbols") as category) :: selector :: _ ->
           let key = ["targets"; target; category; selector] in
           if not (Hashtbl.mem selector_index key) then (
-            let origin = List.nth origins 3 in
+            let origin = Internal_error.nth origins 3 in
             Hashtbl.add selector_index key origin)
       | _ -> () in
     let finish_line () = if not (accept Newline) && (token ()).kind <> End then expected "expected end of line" in
@@ -164,7 +164,7 @@ let parse source =
            (match name with
             | ["mappings"] -> default_mappings := selected
             | ["targets"; target; "mappings"] -> mapping_values := (target, selected) :: !mapping_values
-            | _ -> assert false)
+            | _ -> Internal_error.violated "a mapping list is named at the top level or under a target")
          | _ -> ());
         if Hashtbl.mem binding_index name then fail start (token ()).first "duplicate profile key";
         let binding = name, contents, Source.range source start (token ()).first in
@@ -201,7 +201,7 @@ let parse source =
     List.iter (fun (key, _, (range : Source.range)) -> match key with
       | ["version" | "theories" | "roots" | "world" | "max_symbols" | "max_steps" | "mappings" | "partial"]
       | ["targets"; _; ("profile" | "file" | "implementations" | "mappings")] | ["targets"; _; "options"; _]
-      | ["targets"; _; "natural"; ("type" | "literal" | "small_literal" | "successor" | "add" | "subtract" | "multiply" | "equal" | "compare" | "divrem" | "predecessor" | "low_bits" | "index" | "of_index" | "slot" | "decimal" | "representation" | "contract")]
+      | ["targets"; _; "natural"; ("type" | "literal" | "small_literal" | "successor" | "add" | "subtract" | "multiply" | "equal" | "compare" | "divrem" | "predecessor" | "low_bits" | "index" | "of_index" | "slot" | "decimal" | "is_small" | "to_small" | "representation" | "contract")]
       | ["targets"; _; "symbols"; _; ("name" | "file" | "modules" | "visibility" | "parameters")]
       | ["targets"; _; "operations"; _; ("path" | "kind" | "contract")]
       | ["targets"; _; "oracles"; _; ("path" | "contract")]
@@ -222,7 +222,7 @@ let parse source =
     let implementations = List.map (fun name ->
         let constant = decode ["implementations"; name; "constant"] J.as_string (missing ["implementations"; name; "constant"]) in
         let equations = decode ["implementations"; name; "equations"] strings (missing ["implementations"; name; "equations"]) in
-        let source = match lookup ["implementations"; name; "equations"] with Some (_, _, source) -> source | None -> assert false in
+        let source = match lookup ["implementations"; name; "equations"] with Some (_, _, source) -> source | None -> Internal_error.violated "an implementation's equations have a source position" in
         if List.is_empty equations then fail source.start source.stop "a named implementation needs code-equation facts";
         {name; constant; equations; source}) implementation_names in
     let targets = List.map (fun name ->
@@ -234,7 +234,7 @@ let parse source =
         let implementations = decode ["targets"; name; "implementations"] strings (fun () -> []) in
         List.iter (fun implementation ->
             if not (List.mem implementation implementation_names) then
-              let _, _, range = Option.get (lookup ["targets"; name; "implementations"]) in
+              let _, _, range = Internal_error.expected "lookup" (lookup ["targets"; name; "implementations"]) in
               fail range.start range.stop ("unknown named implementation " ^ implementation)) implementations;
         let symbol_names = (List.filter_map (function ["targets"; target; "symbols"; constant] when target = name -> Some constant | _ -> None) !tables
           @ List.filter_map (fun (key, _, _) -> match key with ["targets"; target; "symbols"; constant; _] when target = name -> Some constant | _ -> None) bindings)
@@ -259,7 +259,7 @@ let parse source =
         let required category source attr convert = let key = field category source attr in decode key convert (missing key) in
         let contract category source =
           let statement = required category source "contract" J.as_string in
-          let _, _, range = Option.get (lookup (field category source "contract")) in
+          let _, _, range = Internal_error.expected "lookup" (lookup (field category source "contract")) in
           if String.trim statement = "" then fail range.start range.stop "native mappings need an explicit nonempty external contract";
           statement, range in
         let operations = List.map (fun source_name ->
@@ -300,19 +300,20 @@ let parse source =
         let quotients = List.map (fun source_name ->
             let quotient_type = required "quotients" source_name "type" J.as_string in
             let law = decode (field "quotients" source_name "law") (fun value -> Some (J.as_string value)) (fun () -> None) in
-            let _, _, source = Option.get (lookup (field "quotients" source_name (if Option.is_some law then "law" else "type"))) in
+            let _, _, source = Internal_error.expected "lookup" (lookup (field "quotients" source_name (if Option.is_some law then "law" else "type"))) in
             {source_name; quotient_type; law; source}) (mapping_names "quotients") in
         let natural = if not (List.mem ["targets"; name; "natural"] !tables ||
             List.exists (fun (key, _, _) -> match key with
               | ["targets"; target; "natural"; _] -> target = name | _ -> false) bindings) then None else
           let key field = ["targets"; name; "natural"; field] in
           let contract = decode (key "contract") J.as_string (missing (key "contract")) in
-          let _, _, source = Option.get (lookup (key "contract")) in
+          let _, _, source = Internal_error.expected "lookup" (lookup (key "contract")) in
           let target_type = decode (key "type") strings (missing (key "type")) in
           let fields = ["literal", Natural_model.Literal; "small_literal", Small_literal; "successor", Successor; "add", Add;
             "subtract", Subtract; "multiply", Multiply; "equal", Equal; "compare", Compare;
             "divrem", Divide_remainder; "predecessor", Predecessor; "low_bits", Low_bits;
-            "index", Index; "of_index", Of_index; "slot", Slot; "decimal", Decimal] in
+            "index", Index; "of_index", Of_index; "slot", Slot; "decimal", Decimal;
+            "is_small", Is_small; "to_small", To_small] in
           let operations = List.filter_map (fun (name, role) ->
               Option.map (fun (_, value, _) -> role, strings value) (lookup (key name))) fields in
           let representation = match lookup (key "representation") with

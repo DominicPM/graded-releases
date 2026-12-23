@@ -29,7 +29,7 @@ let read_line client =
 
 let emit client message =
   let fd = Unix.descr_of_in_channel client.input in
-  Mcp_server.write_all fd (J.encode message ^ "\n");
+  Mcp_transport.write_all fd (J.encode message ^ "\n");
   Unix.clear_nonblock fd
 
 let request client method_ params =
@@ -49,7 +49,7 @@ let tool client name arguments =
 
 let connect ~root ~build =
   let fd = match Research_socket.attach ~root ~build with
-    | Attached fd -> fd | _ -> failwith "the lifecycle listener did not accept its client" in
+    | Attached {descriptor = fd; _} -> fd | _ -> failwith "the lifecycle listener did not accept its client" in
   Unix.clear_nonblock fd;
   let client = {input = Unix.in_channel_of_descr fd; serial = 0; chunk = Bytes.create 4096; offset = 0; count = 0} in
   ignore (request client "initialize" (J.Object ["protocolVersion", J.String "2025-06-18";
@@ -70,8 +70,12 @@ let disconnect client =
   drain ();
   close_in_noerr client.input
 
+(* The tests inject [Out_of_memory] into the end of some sessions, which the
+   listener reports on standard error. *)
 let () =
+  private_sockets ();
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  reporting ["an agent connection failed: Out of memory"] (fun () ->
   run "checked contexts and cancelled jobs release source generations across socket churn" (fun () ->
       Runtime_memory.configure ~mebibytes:0;
       let root = temporary_directory "graded-lifecycle-soak-" and build = "lifecycle" in
@@ -175,7 +179,7 @@ let () =
           let baseline = List.hd samples in
           check "post-warmup live data stays within a bounded lifecycle allowance"
             (List.for_all (fun bytes -> bytes <= baseline + 2 * 1024 * 1024) samples);
-          Printf.printf "lifecycle: %d rounds, active jobs cancelled, post-GC live bytes %s\n%!"
+          measure "lifecycle: %d rounds, active jobs cancelled, post-GC live bytes %s"
             rounds (String.concat "," (List.map string_of_int samples));
           disconnect monitor;
           pinned := None;
@@ -318,7 +322,7 @@ let () =
           let baseline = List.hd samples in
           check "six-namespace post-warmup reachable memory has a bounded plateau"
             (List.for_all (fun bytes -> bytes <= baseline + 4 * 1024 * 1024) samples);
-          Printf.printf "six namespaces: %d rounds, %d cancellations/faults, post-GC live bytes %s\n%!"
+          measure "six namespaces: %d rounds, %d cancellations/faults, post-GC live bytes %s"
             rounds (rounds * count) (String.concat "," (List.map string_of_int samples)));
-      check "all six namespaces retire despite finish faults" (Atomic.get created = count && Atomic.get finished = count));
+      check "all six namespaces retire despite finish faults" (Atomic.get created = count && Atomic.get finished = count)));
   finish ()

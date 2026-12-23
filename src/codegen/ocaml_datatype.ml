@@ -41,11 +41,11 @@ let declarations lowering =
            | (Some Variant | None), _ -> Variant);
        constructors = List.mapi (fun index ((constructor : Functional_ir.constructor), name, doc) ->
            let instances = List.map (fun constructors -> (Array.get constructors index).Functional_ir.constant) actual in
-           let first = List.hd instances in
+           let first = Internal_error.head instances in
            begin_item context first;
            let result = name, List.map lowering.ty constructor.fields, doc in
            complete context first;
-           List.iter (fun constant -> begin_item context constant; complete context constant) (List.tl instances);
+           List.iter (fun constant -> begin_item context constant; complete context constant) (Internal_error.tail instances);
            result) group.constructors;
        destination = group.binding.destination; documentation = group.binding.documentation}) datatype_groups in
   (* A codata type abbreviates its layer under [Lazy.t]; the layer is a

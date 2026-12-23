@@ -6,10 +6,9 @@
     hybrid model and run natively on every pair of boundary values: zero,
     small values, the multiplication bound and its neighbours, the extreme
     [int]s and the first naturals beyond them, and naturals far beyond. Each
-    result is compared with Zarith's. The export is compiled under an [Obj]
-    whose tag test accepts only a value of the natural type, so that it
-    fails to compile if the support module tests the tag of an [int], which
-    a compiler knowing every [int] to be unboxed could fold to [true]. The
+    result is compared with Zarith's. The export asks the model's
+    [is_small], [to_small] and [small_literal] roles whether a natural is
+    unboxed and for the [int] it is, and contains no [Obj]. The
     profile refuses an unknown representation, and the Rust backend refuses
     the hybrid one. *)
 open Graded
@@ -49,7 +48,7 @@ def probe : ℕ → ℕ → ℕ × ℕ × ℕ × ℕ × ℕ × bool × bool × �
   List.map (fun (_, (entry : Theory_loader.entry)) -> entry.theory) (Theory_loader.entries loader),
   Source_inventory.of_loader loader
 
-let profile ?(target = "test") ?(backend_profile = "ocaml-5.5-v1") ?(representation = "hybrid") () =
+let profile ?(target = "test") ?(backend_profile = "ocaml-5.5-v1") ?(representation = "hybrid") ?(is_small = true) () =
   Printf.sprintf {|version = 1
 theories = ["HybridNatural"]
 roots = ["HybridNatural.probe"]
@@ -68,12 +67,14 @@ multiply = ["Graded_rational", "multiply_natural"]
 equal = ["Graded_rational", "equal_natural"]
 compare = ["Graded_rational", "less_equal_natural"]
 divrem = ["Graded_rational", "divide_remainder_natural"]
+%sto_small = ["Graded_rational", "natural_to_small"]
 representation = %S
 contract = "Exact unbounded naturals, each that fits an int held unboxed as that int"
 [targets.%s.symbols."HybridNatural.probe"]
 name = "probe"
 modules = []
-|} target backend_profile target representation target
+|} target backend_profile target
+    (if is_small then "is_small = [\"Graded_rational\", \"natural_is_small\"]\n" else "") representation target
 
 let parse text = Profile.parse (Source.make ~uri:"memory:///hybrid-natural.toml" ~version:0 text)
 
@@ -85,24 +86,6 @@ let generate ~backend text =
   if not (Plan.successful plan) then failwith (Plan.text plan);
   Generation.build ~registry:Backend.defaults ~target theory plan
 
-(* [Obj] with each value's static type kept, whose tag test takes only a
-   value of the natural type. *)
-let typed_obj = {|module Obj : sig
-  type 'a t
-
-  val repr : 'a -> 'a t
-  val obj : _ t -> 'b
-  val is_int : Graded_rational.natural t -> bool
-end = struct
-  type 'a t = Stdlib.Obj.t
-
-  let repr = Stdlib.Obj.repr
-  let obj = Stdlib.Obj.obj
-  let is_int = Stdlib.Obj.is_int
-end
-
-|}
-
 let contains text part =
   let rec find index = index + String.length part <= String.length text
     && (String.sub text index (String.length part) = part || find (index + 1)) in
@@ -111,6 +94,12 @@ let contains text part =
 let () =
   run "a profile refuses an unknown natural representation" (fun () ->
       check "the representation is refused" (Result.is_error (parse (profile ~representation:"boxed" ()))));
+  run "a hybrid model must say how to tell and read an unboxed natural" (fun () ->
+      let config = chosen (parse (profile ~is_small:false ())) in
+      match Mapping_configuration.assemble ~backend:"ocaml" theory (List.hd config.targets) with
+      | Ok _ -> check "the missing is_small role is refused" false
+      | Error problems -> check "the refusal names the roles" (List.exists (fun problem ->
+          contains (Problem.text problem) "is_small, to_small and small_literal") problems));
   run "the Rust backend refuses the hybrid representation" (fun () ->
       let generated = generate ~backend:"rust" (profile ~backend_profile:"rust-2024-v1" ()) in
       check "no Rust candidate is generated" (not (Generation.successful generated));
@@ -125,9 +114,7 @@ let () =
       check "the export declares the inline support module" (contains source.contents "module Hybrid_natural");
       check "the manifest records the representation assumption"
         (List.mem Ocaml_natural.assumption candidate.assumptions);
-      let typed = {candidate with artifacts = List.map (fun (artifact : Native.artifact) ->
-          if artifact.role = Source then {artifact with contents = typed_obj ^ artifact.contents} else artifact)
-          candidate.artifacts} in
+      check "the export never reinterprets a value of the natural type" (not (contains source.contents "Obj."));
       Native_client.exact_ocaml ~client:{|
 let values = List.map Z.of_string ["0"; "1"; "2"; "3"; "7"; "2147483646"; "2147483647"; "2147483648";
     "2147483649"; "4294967296"; "3037000499"; "4611686018427387902"; "4611686018427387903";
@@ -152,6 +139,6 @@ let () =
       agree "predecessor" previous (if Z.equal a Z.zero then Z.of_int 7 else Z.pred a);
       if same <> Z.equal a b || at_most <> Z.leq a b then failwith "comparison") values) values;
   print_string "agreed"
-|} ~observe:(fun output -> check "the client ran" (output = "agreed")) typed)
+|} ~observe:(fun output -> check "the client ran" (output = "agreed")) candidate)
 
 let () = finish ()

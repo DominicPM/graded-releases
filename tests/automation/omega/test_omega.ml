@@ -44,6 +44,17 @@ let refuses name ~message body =
         ((Diagnostic.code_name diagnostic.code) = "proof.failed" && contains diagnostic.message message)
   | Ok _, _ -> check (name ^ " (accepted)") false
 
+(* A refusal of one linear fact lists it as the environment's printer shows
+   it, and ends as [suffix] says. *)
+let listing_of ?(method_ = "arith") ~suffix message =
+  String.starts_with ~prefix:(method_ ^ ": found no contradiction among 1 linear fact (") message
+  && String.ends_with ~suffix:(")" ^ suffix) message
+
+let refused_listing name ?method_ ~suffix f =
+  check name (match f () with
+      | _ -> false
+      | exception Refusal.Refused actual -> listing_of ?method_ ~suffix actual)
+
 let within name ~steps body =
   let result, used = check_lemmas body in
   check_ok name result;
@@ -100,6 +111,15 @@ by arith|} in
       let exhausted, _ = check_lemmas ~steps:1 bounded in
       check "forced propagation remains under the shared work control"
         (match exhausted with Error diagnostic -> diagnostic.exhausted | Ok _ -> false));
+  run "a satisfiable abstraction of a product is said to be one" (fun () ->
+      refuses "a product is an unknown of its own" ~message:"their linear abstraction, in which each product of unknowns is an unknown of its own, has an integer solution" {|lemma product:
+  fixes x y z : ℕ
+  shows x * y ≤ z
+by omega|};
+      refuses "a linear problem needs no abstraction" ~message:"): they have an integer solution" {|lemma linear:
+  fixes x y : ℕ
+  shows x ≤ y
+by omega|});
   run "the hypotheses are the chained facts and the goal's premises" (fun () ->
       refuses "an assumption not cited" ~message:"found no contradiction" {|lemma uncited:
     fixes x y : ℕ
@@ -118,7 +138,7 @@ declare unsigned_less_modulus [algebra]
   shows unsigned x < 255
 by omega|}));
   run "goals that do not follow are refused with a reason" (fun () ->
-      refuses "unrelated" ~message:"found no contradiction among 1 linear fact: they have an integer solution" {|lemma wrong:
+      refuses "unrelated" ~message:"found no contradiction among 1 linear fact (1 + b ≤ a): they have an integer solution" {|lemma wrong:
   fixes a b : ℕ
   shows a ≤ b
 by omega|};
@@ -214,7 +234,7 @@ by omega|} in
         match check_lemmas ~steps body with
         | Ok _, used -> "proved after " ^ string_of_int used
         | Error (diagnostic : Diagnostic.t), _ -> (Diagnostic.code_name diagnostic.code) ^ ": " ^ diagnostic.message
-        | exception Search_control.Resource_limit message -> "exhausted: " ^ message in
+        | exception Search_control.Resource_limit {message; _} -> "exhausted: " ^ message in
       check ("a tiny budget is exhausted, not refused: " ^ outcome 20)
         (String.starts_with ~prefix:"proof.resource: " (outcome 20));
       check ("the proof fits the default budget: " ^ outcome 1_000_000)
@@ -305,8 +325,7 @@ by omega
         { (environment ?steps ()) with established = Algebra_laws.cache () } in
       let refused = goal "x ≤ y" in
       let fourier = fresh_environment () in
-      refused_with "Fourier refuses the satisfiable input ordinarily"
-        "arith: found no contradiction among 1 linear fact"
+      refused_listing "Fourier refuses the satisfiable input ordinarily" ~suffix:""
         (fun () -> Linear_arithmetic.arithmetic_tactic fourier [] refused);
       let steps = Search_control.used fourier.control in
       check "the Fourier refusal consumes search steps" (steps > 0);
@@ -315,7 +334,7 @@ by omega
         (match Linear_arithmetic.arithmetic_tactic exact [] refused with
          | _ -> false
          | exception Refusal.Refused message ->
-             message = "arith: found no contradiction among 1 linear fact" && Search_control.used exact.control = steps);
+             listing_of ~suffix:"" message && Search_control.used exact.control = steps);
       let fallback = ref false in
       let limited = fresh_environment ~steps () in
       let tactic = Tactics.orelse (Linear_arithmetic.arithmetic_method_tactic limited [])
@@ -323,32 +342,43 @@ by omega
       check "arith preserves exhaustion in its omega fallback"
         (match tactic refused with
          | _ -> false
-         | exception Search_control.Resource_limit message ->
+         | exception Search_control.Resource_limit {message; _} ->
              message = "search step budget exhausted"
              && Search_control.used limited.control = steps);
       check "omega exhaustion does not select an alternative" (not !fallback);
-      let measured tactic expected =
+      let measured ?(method_ = "arith") tactic suffix =
         let original = fresh_environment () and resolutions = ref 0 in
         let environment = {original with resolve = (fun ~scope ty ->
             incr resolutions; original.resolve ~scope ty)} in
-        refused_with "the measured satisfiable goal is refused ordinarily" expected (fun () -> tactic environment [] refused);
+        refused_listing "the measured satisfiable goal is refused ordinarily" ~method_ ~suffix
+          (fun () -> tactic environment [] refused);
         !resolutions in
-      let separate = measured Linear_arithmetic.arithmetic_tactic "arith: found no contradiction among 1 linear fact"
-                     + measured Linear_arithmetic.omega_tactic
-                         "omega: found no contradiction among 1 linear fact: they have an integer solution" in
+      let separate = measured Linear_arithmetic.arithmetic_tactic ""
+                     + measured ~method_:"omega" Linear_arithmetic.omega_tactic ": they have an integer solution" in
       let shared = measured Linear_arithmetic.arithmetic_method_tactic
-          "arith: found no contradiction among 1 linear fact: they have an integer solution, by the omega test" in
+          ": they have an integer solution, by the omega test" in
       check (Printf.sprintf "fallback shares dictionary and carrier preparation (%d resolutions, separate attempts %d)" shared separate)
         (shared < separate));
   run "arith offers the goals it refuses to omega" (fun () ->
-      refuses "omega's integer solution is the reason" ~message:"arith: found no contradiction among 1 linear fact: they have an integer solution, by the omega test" {|lemma wrong:
+      refuses "omega's integer solution is the reason" ~message:"): they have an integer solution, by the omega test" {|lemma wrong:
   fixes a b : ℕ
   shows a ≤ b
 by arith|};
       refuses "arith's reason stands where omega does not decide" ~message:"arith: found no contradiction" {|lemma dense:
   fixes x y : ℚ
   shows x < y ⇒ y < x + 1 ⇒ ⊥
-by arith|});
+by arith|};
+      (* The refusal says what each method found, not arith's alone. *)
+      let result, _ = check_lemmas {|lemma dense:
+  fixes x y : ℚ
+  shows x < y ⇒ y < x + 1 ⇒ ⊥
+by arith|} in
+      match result with
+      | Error (diagnostic : Diagnostic.t) ->
+          check ("both methods' reasons are given: " ^ diagnostic.message)
+            (contains diagnostic.message "arith: found no contradiction"
+             && contains diagnostic.message "; the omega test, tried next, refused: ")
+      | Ok _ -> check "the dense order has a point strictly between" false);
   run "shared preparation keeps dense and discrete carriers separate" (fun () ->
       refuses "a rational carrier does not become discrete in the fallback" ~message:"arith: found no contradiction" {|lemma rational:
   fixes r : ℚ
@@ -360,4 +390,19 @@ by arith|};
   assumes 2 ⋅ r = 1
   shows 27 ≤ 11 ⋅ x + 13 ⋅ y ⇒ 11 ⋅ x + 13 ⋅ y ≤ 45 ⇒ -10 ≤ 7 ⋅ x - 9 ⋅ y ⇒ 7 ⋅ x - 9 ⋅ y ≤ 4 ⇒ ⊥
 using assms by arith|});
+  run "a stale generated search is refused with its command, not replaced by a slower one" (fun () ->
+      let holds = {|lemma holds:
+  fixes x y : ℤ
+  shows 27 ≤ 11 ⋅ x + 13 ⋅ y ⇒ 11 ⋅ x + 13 ⋅ y ≤ 45 ⇒ -10 ≤ 7 ⋅ x - 9 ⋅ y ⇒ 7 ⋅ x - 9 ⋅ y ≤ 4 ⇒ ⊥
+by omega|} in
+      proves "the current export proves it" holds;
+      let recorded = Option.value ~default:[] (List.assoc_opt "integers" Graded_solvers.Export_equations.tables) in
+      let table = Native_search.equation_digests (Theory.constant_equations theory)
+          (Theory.parse_term theory "λn:ℕ. n + 1") in
+      check "the term reaches constants with equations" (table <> []);
+      Fun.protect ~finally:(fun () -> Native_search.record ~export:"integers" recorded) (fun () ->
+          Native_search.record ~export:"integers" (List.map (fun (name, _) -> name, String.make 64 '0') table);
+          refuses "omega names the command" ~message:"make regenerate-exports EXPORT=integers" holds;
+          refuses "so does arith, whose fallback it is" ~message:"make regenerate-exports EXPORT=integers"
+            (String.concat "arith" [String.sub holds 0 (String.length holds - 5); ""])));
   finish ()

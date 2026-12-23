@@ -609,15 +609,16 @@ let search_term output key term which =
    position and their name within the theory. *)
 let search_rows output =
   let open Graded_wire.Json in
-  let source = In_channel.with_open_bin (Filename.concat output "assets/search-index.js") In_channel.input_all in
-  let prefix = "window.gradedSearch=" in
-  let line = List.find (String.starts_with ~prefix) (String.split_on_char '\n' source) in
+  let read path = In_channel.with_open_bin (Filename.concat output path) In_channel.input_all in
+  let value ~prefix ~suffix source =
+    let line = List.find (String.starts_with ~prefix) (String.split_on_char '\n' source) in
+    parse (String.sub line (String.length prefix) (String.length line - String.length prefix - String.length suffix)) in
   let strings = function Array items -> List.map (function String text -> text | _ -> assert false) items | _ -> assert false in
-  match parse (String.sub line (String.length prefix) (String.length line - String.length prefix - 1)) with
+  match value ~prefix:"window.gradedSearch=" ~suffix:";" (read "assets/search-index.js") with
   | Object fields ->
       let words = Array.of_list (strings (List.assoc "words" fields))
       and theories = Array.of_list (strings (List.assoc "theories" fields)) in
-      (match List.assoc "entries" fields with
+      (match value ~prefix:"window.gradedSearchEntries=(" ~suffix:");" (read "assets/search/entries.js") with
        | Array entries -> List.map (function
            | Array (kind :: keyword :: theory :: local :: optional) ->
                let kind = words.(as_integer kind) and keyword = words.(as_integer keyword) in
@@ -722,7 +723,7 @@ let () =
       let open Graded_presentation in
       let theories = checked () in
       let index = Entity_index.build ~summarise:(fun _ _ _ -> Html.empty) theories in
-      let site = Entity_card.site index ~base ~tags:(Tag_index.build [] theories) ~store:(card_store ()) in
+      let site = Entity_card.site index ~base ~tags:(Tag_index.build [] theories) ~store:(card_store ()) ~scopes:(Entity_scope.create ()) in
       let name = Theory_name.of_string "Fixture" in
       let fixture = (List.assoc name theories : Theory_document.Presentation.t) in
       let cards = Entity_card.create site name fixture ~source:(fun _ -> None) in
@@ -759,7 +760,7 @@ let () =
       let body declared =
         let index = Entity_index.create () in
         List.iter (fun name -> Entity_index.declare index ~summarise:(fun _ _ _ -> Html.empty) name (List.assoc name theories)) declared;
-        let site = Entity_card.site index ~base ~tags:(Tag_index.create []) ~store:(card_store ()) in
+        let site = Entity_card.site index ~base ~tags:(Tag_index.create []) ~store:(card_store ()) ~scopes:(Entity_scope.create ()) in
         let presentation = List.assoc citing theories in
         let cards = Entity_card.create site citing presentation ~source:(fun _ -> None) in
         (Theory_page.content cards ~headers:(fun _ -> None) citing presentation (Theory_page.source index presentation)).body_html |> Html.to_string in
@@ -1105,14 +1106,15 @@ let () =
       let unindexed = List.filter (fun (name, _) -> Theory_name.to_string name = "Later") (checked ~root:"Later" ()) in
       let open Graded_presentation in
       let index = Entity_index.build ~summarise:(fun _ _ _ -> Html.empty) unindexed in
-      let site = Entity_card.site index ~base ~tags:(Tag_index.build [] unindexed) ~store:(card_store ()) in
-      let cite kind name =
-        Entity_card.cite site ~fallback:(Theory_name.of_string "Later") {Documentation.kind; name = Ident.of_string name} in
-      cite Fact "Provenance.Flags.swap_again"; cite Constant "Suc"; cite Theory "Provenance";
       let scopes = Entity_scope.create () in
+      let site = Entity_card.site index ~base ~tags:(Tag_index.build [] unindexed) ~store:(card_store ()) ~scopes in
+      let later = Theory.Presentation.of_theory (List.assoc (Theory_name.of_string "Later") unindexed : Theory_document.Presentation.t).theory in
+      let cite kind name =
+        Entity_card.cite site ~fallback:later {Documentation.kind; name = Ident.of_string name} in
+      cite Fact "Provenance.Flags.swap_again"; cite Constant "Suc"; cite Theory "Provenance";
       List.iter (fun (name, (checked : Theory_document.Presentation.t)) ->
-          Entity_scope.add scopes name checked.theory ~imports:[]) unindexed;
-      let assets, unattributed = Entity_card.cited site ~scopes in
+          Entity_scope.add scopes index name checked.theory ~imports:[]) unindexed;
+      let assets, unattributed = Entity_card.cited site in
       check_eq "only a declaration of a theory the index lacks has no origin to name" ~show:(String.concat ", ")
         ["fact:Provenance.Flags.swap_again"] (List.map Entity_index.key unattributed);
       check_eq "what no page holds has its card in the common asset" ~show:(String.concat ", ")
@@ -1125,7 +1127,7 @@ let () =
         let scopes = Entity_scope.create () in
         List.iter (fun (name, (checked : Theory_document.Presentation.t)) ->
             if List.mem (Theory_name.to_string name) names then
-              Entity_scope.add scopes name checked.theory
+              Entity_scope.add scopes index name checked.theory
                 ~imports:(List.map (fun (import : Theory_syntax.import) -> import.path) checked.document.imports))
           theories;
         Option.map (fun view -> Theory_name.to_string (Theory.Presentation.name view))
@@ -1133,6 +1135,36 @@ let () =
       let show = Option.fold ~none:"none" ~some:Fun.id in
       check_eq "the theory that declared the locale fact" ~show (Some "Later") (home ["Provenance"; "Later"]);
       check_eq "not an importer that sorts before it" ~show (Some "Later") (home ["Provenance"; "Later"; "Afterwards"]));
+  run "printing scopes are kept only for the theories a card can be displayed in" (fun () ->
+      let open Graded_presentation in
+      let theories = checked ~root:"Afterwards" () in
+      let index = Entity_index.build ~summarise:(fun _ _ _ -> Html.empty) theories in
+      let scopes = Entity_scope.create () in
+      (* Imports first, as the extraction adds them. *)
+      let rec add_all added = function
+        | [] -> ()
+        | waiting ->
+            let imports (checked : Theory_document.Presentation.t) =
+              List.map (fun (import : Theory_syntax.import) -> import.path) checked.document.imports in
+            let ready, later = List.partition (fun (_, checked) ->
+                List.for_all (fun import -> List.mem import added || not (List.mem_assoc import theories)) (imports checked)) waiting in
+            check "an import order exists" (ready <> []);
+            List.iter (fun (name, (checked : Theory_document.Presentation.t)) ->
+                Entity_scope.add scopes index name checked.theory ~imports:(imports checked)) ready;
+            if ready <> [] then add_all (added @ List.map fst ready) later in
+      add_all [] theories;
+      let kept = List.filter_map (fun (name, _) ->
+          Option.map (fun _ -> Theory_name.to_string name) (Entity_scope.theory scopes name)) theories in
+      let all = List.map (fun (name, _) -> Theory_name.to_string name) theories in
+      check "some theory of the fixture needs no scope" (List.length kept < List.length all);
+      check "the theory where a transported fact was copied is kept" (List.mem "Later" kept);
+      check "a theory that only imports and uses the copy is not" (not (List.mem "Afterwards" kept));
+      let first = Option.map (fun view -> Theory_name.to_string (Theory.Presentation.name view)) (Entity_scope.first scopes) in
+      check_eq "the first theory by name is kept for what no theory owns" ~show:(Option.fold ~none:"none" ~some:Fun.id)
+        (Some (List.hd (List.sort String.compare all))) first;
+      Entity_scope.release scopes;
+      check "released scopes keep nothing" (List.for_all (fun (name, _) -> Entity_scope.theory scopes name = None) theories
+                                            && Entity_scope.first scopes = None));
   run "the catalogue shows a transported fact's grades from where it is displayed" (fun () ->
       let catalogue = Graded_presentation.Catalogue.parse {|## Copies
 
@@ -1221,7 +1253,7 @@ let () =
         (contains page ">Used by 3</button>"
          && contains page "<div class=\"expander uses\" id=\"uses:" && contains page "<div class=\"label\">Used by 3 declarations</div>");
       check "the outline lists the declarations" (contains page "<li class=\"entry decl statement role-theorem\"><a href=\"#fact%3AFixture.twice\">twice</a></li>");
-      let search = In_channel.with_open_bin (Filename.concat output "assets/search-index.js") In_channel.input_all in
+      let search = In_channel.with_open_bin (Filename.concat output "assets/search/entries.js") In_channel.input_all in
       check "search reads names first and statements behind them"
         (List.exists (fun (_, name, href, _, _) -> name = "Fixture.twice" && href = "Fixture.html#fact%3AFixture.twice") (search_rows output)
          && not (contains search "Off = Off")
@@ -1488,8 +1520,11 @@ Subject: Nowhere
       let parent = temporary_directory "graded-site-link" in
       let output = Filename.concat parent "site" in
       Unix.symlink outside output;
-      fails_reporting "the output link is refused" "/site: publication requires a real directory, not a symlink"
-        (fun () -> Site_fixture.write ~base ~output ~roots:[Theory_name.of_string "Fixture"] (checked ()));
+      (match Site_fixture.write ~base ~output ~roots:[Theory_name.of_string "Fixture"] (checked ()) with
+       | _ -> check "the output link is refused (accepted)" false
+       | exception Graded_presentation.Publication_error.Failed message ->
+           check ("the output link is refused: " ^ message)
+             (contains message "/site: publication requires a real directory, not a symlink"));
       check "the previous site remains" (Sys.file_exists (Filename.concat outside ".graded-html")));
   run "the tag registry is read from the README and rejects unknown sets and misshapen keys" (fun () ->
       let readme = {|# Library
@@ -1639,7 +1674,7 @@ Subject: Nowhere
          && contains (read "index.html") "<h1>The Graded library</h1>");
       check "every other page names the site after itself"
         (contains page "<title>Fixture · Graded</title>\n");
-      let search = read "assets/search-index.js" in
+      let search = read "assets/search/entries.js" in
       check "search preserves the complete suffixed key" (contains search "\"1000theorems:Q1X\"");
       check "search rows end with their tags" (contains search ",[\"1000theorems:Q1\",\"100theorems:25\"]]"));
   run "parallel failures join every child before returning" (fun () ->

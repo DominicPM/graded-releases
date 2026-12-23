@@ -89,10 +89,14 @@ val extend : Research_environment.t -> ?argument:string -> context -> string -> 
     opens or aliases it. A source changed since the context was opened
     refuses an import with [context.stale]. *)
 
-val capture_live : Research_environment.t -> uri:string -> version:int -> line:int -> character:int -> context * branch option
-(** The context at a position of a live source at the version given, and
-    the resumable proof block there, if any. Raises {!Tool_failure.Failed}
-    with [source.version] when the document is at another version. A warm
+val capture_live : Research_environment.t -> ?version:int -> uri:string -> line:int -> character:int -> unit ->
+  int * context * branch option
+(** The version of a live source as the editor numbers it, the context at a
+    position of it, and the resumable proof block there, if any. A document
+    not open in an editor is at version 0. With [version], the document must
+    be at exactly that version, not merely no later: any other raises
+    {!Tool_failure.Failed} with [source.version], naming the current one.
+    Without it the capture is of the current version. A warm
     image without command contexts supplies its final context after the last
     command, preserving nominal identities; an interior position instead
     fails with [source.context_unavailable]. *)

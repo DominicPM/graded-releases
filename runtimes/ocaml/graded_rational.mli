@@ -21,14 +21,15 @@ val with_limits : max_bits:int -> max_intermediate_bits:int ->
     cancels common factors; no truncation, saturation or approximate value is
     returned. These are magnitude bounds, not a bound on total live GMP memory.
 
-    Nested scopes retain the outer work hook and tighten both bit caps, so a
-    callee cannot reset its caller's budget. Arithmetic within a work callback
-    remains magnitude-bounded but does not recursively invoke callbacks; the
-    polling guard is shared by nested scopes and cleared before rethrowing a
-    callback fault. Scopes are domain-local and not
-    inherited by spawned domains. Every exit restores the previous scope before
-    exception bookkeeping, including cancellation, callback faults and memory
-    exhaustion. Such exceptions propagate unchanged. *)
+    A nested scope polls its caller's work hook and then its own, and
+    tightens both bit caps, so a callee can neither reset its caller's budget
+    nor escape its own. Arithmetic within a work callback remains
+    magnitude-bounded but does not recursively invoke any scope's callback;
+    the polling guard is shared by nested scopes and cleared before a callback
+    fault is rethrown. Scopes are domain-local and not inherited by spawned domains.
+    Every exit restores the previous scope before exception bookkeeping,
+    including cancellation, callback faults and memory exhaustion. Such
+    exceptions propagate unchanged, with their backtraces. *)
 
 (** The target representation of a source integer. *)
 type integer = Z.t
@@ -65,6 +66,16 @@ val natural_literal : string -> natural
 (** [natural_of_small n] constructs a generated literal small enough for an
     [int] without parsing. Its input must be nonnegative. *)
 val natural_of_small : int -> natural
+
+(** [natural_is_small n] is whether [n] fits in an [int], which Zarith holds
+    as that [int] itself, unboxed. Generated code that computes on such
+    naturals inline asks the runtime, so that the one place that knows the
+    representation is this module. *)
+val natural_is_small : natural -> bool
+
+(** [natural_to_small n] is [n] as an [int] when [natural_is_small n], and
+    meaningless otherwise. *)
+val natural_to_small : natural -> int
 
 (** [natural_low_bits n] is [n] modulo two to the 64, as the bit pattern of
     an [int64]: the native reading of a natural into fixed-width storage. *)
@@ -140,6 +151,8 @@ module Unlimited : sig
   val divide_remainder_natural : natural -> natural -> natural * natural
   val natural_literal : string -> natural
   val natural_of_small : int -> natural
+  val natural_is_small : natural -> bool
+  val natural_to_small : natural -> int
   val natural_low_bits : natural -> int64
   val natural_index : natural -> int option
   val natural_slot : natural -> int

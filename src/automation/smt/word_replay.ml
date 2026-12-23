@@ -496,7 +496,7 @@ let lemma replay ~link_atom leaf clause =
                                     (Syntax.right_side (conclusion stated)) ->
               Some (transitivity computed (Conversion.sym stated))
           | _ -> None
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+          | exception Refusal.Refused _ -> None in
       (* The entry may compare the words of an equation in the other
          order. *)
       let reversed () = match Syntax.as_equation w with
@@ -649,7 +649,7 @@ let valued replay evaluator s value =
           | computed when alpha_equal (Syntax.right_side (conclusion computed)) value ->
               Some (Conversion.sym computed)
           | _ -> None
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+          | exception Refusal.Refused _ -> None)
   | Variable _ | Constant _ | Abstraction _ -> None
 
 (* [⊢ application xs = Just (embed s)] for the reading of [s] at its
@@ -902,12 +902,12 @@ let kept replay ~node f arguments result =
 let unequal replay ~node i j =
   let false_by proof = alpha_equal (Syntax.right_side (conclusion proof)) Syntax.falsity_term in
   match equation replay ~node i j with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
   | decided when not (false_by decided) -> None
   | decided ->
       let stated = Syntax.make_equation (replay.term i, replay.term j) in
       match rewriting replay [decided] stated with
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+      | exception Refusal.Refused _ -> None
       | proof when not (false_by proof) -> None
       | proof ->
           let swapped = Syntax.make_equation (replay.term j, replay.term i) in

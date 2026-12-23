@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** The process's domains, divided among what spawns them; see the
     interface. *)
 
@@ -8,14 +10,25 @@ let reserved = 8
    they serve. *)
 let share = (total - reserved) / 15
 
-let cores =
-  let processor = max 1 (Domain.recommended_domain_count ()) in
-  match Sys.getenv_opt "GRADED_CORES" with
-  | None -> processor
+let processor = max 1 (Domain.recommended_domain_count ())
+
+(* An unusable setting is not raised while the program loads, before any
+   entry point can tell its user how to use the program: [cores] ignores it
+   and {!check_environment} refuses it. *)
+let requested () = match Sys.getenv_opt "GRADED_CORES" with
+  | None -> Ok None
   | Some text ->
       (match int_of_string_opt (String.trim text) with
-       | Some n when n >= 1 -> min n processor
-       | _ -> invalid_arg "GRADED_CORES must be a positive integer")
+       | Some n when n >= 1 -> Ok (Some n)
+       | Some _ | None -> Error (Printf.sprintf "GRADED_CORES must be a positive integer, not %S" text))
+
+let cores = match requested () with
+  | Ok (Some n) -> min n processor
+  | Ok None | Error _ -> processor
+
+let check_environment () = match requested () with
+  | Ok _ -> ()
+  | Error reason -> Refusal.refuse reason
 
 let call_workers = 2 * share
 let calls_per_connection = call_workers / 2
@@ -56,10 +69,17 @@ exception Startup_aborted
 
 let spawn work =
   (* All handshake state exists before spawning. A child cannot run caller
-     work until the creator has observed successful bounded runtime setup. *)
+     work until the creator has observed successful bounded runtime setup.
+     Each side sleeps on [changed] until the other has reported, so that
+     neither burns a core while the other waits for the scheduler. *)
   let hook = Domain.DLS.get For_test.hook in
   let startup_callback = ref hook and heap = Atomic.get minor_heap in
-  let ready = Atomic.make 0 and decision = Atomic.make 0 and failure = ref Startup_aborted in
+  let lock = Mutex.create () and changed = Condition.create () in
+  let ready = ref 0 and decision = ref 0 and failure = ref Startup_aborted in
+  let announce cell value = Mutex.protect lock (fun () -> cell := value; Condition.broadcast changed) in
+  let await cell = Mutex.protect lock (fun () ->
+      while !cell = 0 do Condition.wait changed lock done;
+      !cell) in
   let setup () =
     (!startup_callback) For_test.Before_heap;
     (match heap with None -> () | Some words -> Gc.set {(Gc.get ()) with minor_heap_size = words});
@@ -71,27 +91,26 @@ let spawn work =
     | () ->
         (* A permanent worker must not retain an invocation's test hook. *)
         startup_callback := For_test.ignore_startup;
-        Atomic.set ready 1;
-        while Atomic.get decision = 0 do Domain.cpu_relax () done;
-        if Atomic.get decision = 2 then raise Startup_aborted;
+        announce ready 1;
+        if await decision = 2 then raise Startup_aborted;
         work ()
     | exception error ->
         startup_callback := For_test.ignore_startup;
-        failure := error;
-        Atomic.set ready 2;
+        Mutex.protect lock (fun () -> failure := error; ready := 2; Condition.broadcast changed);
         raise error in
   let domain = Domain.spawn run in
   match
-    while Atomic.get ready = 0 do Domain.cpu_relax () done;
-    if Atomic.get ready = 2 then raise !failure;
+    if await ready = 2 then raise (Mutex.protect lock (fun () -> !failure));
     hook For_test.Before_commit;
-    (* No allocation or callback between commit and returning the raw handle. *)
-    Atomic.set decision 1;
+    announce decision 1;
     domain
   with
   | domain -> domain
   | exception error ->
-      Atomic.set decision 2;
+      (* A creator interrupted before it committed aborts its child; one
+         interrupted after leaves the committed child to finish, as it must,
+         since only a returned handle can stop it. *)
+      Mutex.protect lock (fun () -> if !decision = 0 then (decision := 2; Condition.broadcast changed));
       (try ignore (Domain.join domain) with _ -> ());
       let backtrace = Printexc.get_raw_backtrace () in
       Printexc.raise_with_backtrace error backtrace

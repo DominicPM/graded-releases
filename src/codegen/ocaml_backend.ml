@@ -1,14 +1,16 @@
 [@@@warning "+4"]
 
 type settings = {step : string list option; step_inline : bool; forbid_clones : bool; term_codec : bool;
-                 persistent_arrays : bool; linear_roots : string list}
-let defaults = {step = None; step_inline = false; forbid_clones = false; term_codec = false; persistent_arrays = false; linear_roots = []}
+                 equation_table : bool; persistent_arrays : bool; linear_roots : string list}
+let defaults = {step = None; step_inline = false; forbid_clones = false; term_codec = false;
+                equation_table = false; persistent_arrays = false; linear_roots = []}
 let reserved = ["and"; "as"; "asr"; "assert"; "begin"; "class"; "constraint"; "do"; "done"; "downto";
   "else"; "end"; "exception"; "external"; "false"; "for"; "fun"; "function"; "functor";
   "if"; "in"; "include"; "inherit"; "initializer"; "land"; "lazy"; "let"; "lor"; "lsl"; "lsr"; "lxor"; "match"; "method";
   "mod"; "module"; "mutable"; "new"; "nonrec"; "object"; "of"; "open"; "or"; "private";
   "rec"; "sig"; "struct"; "then"; "to"; "true"; "try"; "type"; "val"; "virtual";
   "when"; "while"; "with"; "effect"; "perform"; "continue"; "Stdlib"]
+let stdlib_values = ["fst"; "snd"; "not"; "string_of_int"]
 let identifier text = text <> "" && text <> "_" &&
   (match text.[0] with 'a' .. 'z' | '_' -> true | _ -> false) &&
   String.for_all (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false) text
@@ -17,7 +19,7 @@ let module_identifier text = text <> "" &&
   String.for_all (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true | _ -> false) text
 let settings options =
   let step = ref None and step_inline = ref None and forbid_clones = ref None and term_codec = ref None
-  and arrays = ref None and linear_roots = ref None in
+  and equation_table = ref None and arrays = ref None and linear_roots = ref None in
   let problems = List.filter_map (fun (name, value) ->
       let refuse message = Some (Problem.make Problem.Option message) in
       (* Any other option is refused. *)
@@ -33,6 +35,8 @@ let settings options =
       | "linear_roots", _ -> refuse "linear_roots takes one list of source names"
       | "term_codec", Graded_wire.Json.Bool codec when !term_codec = None -> term_codec := Some codec; None
       | "term_codec", _ -> refuse "the OCaml option term_codec takes one Boolean"
+      | "equation_table", Graded_wire.Json.Bool table when !equation_table = None -> equation_table := Some table; None
+      | "equation_table", _ -> refuse "the OCaml option equation_table takes one Boolean"
       | "arrays", Graded_wire.Json.String "persistent" when !arrays = None -> arrays := Some (); None
       | "arrays", _ -> refuse "the OCaml option arrays takes one representation, \"persistent\""
       | "step", Graded_wire.Json.Array components when !step = None ->
@@ -55,10 +59,14 @@ let settings options =
     else []) @ (if Option.is_some !arrays && !forbid_clones = Some true then
       [Problem.make Problem.Option
          "the OCaml options arrays = \"persistent\" and forbid_clones exclude each other: no persistent array is copied to be updated"]
+    else []) @ (if !term_codec = Some true && !equation_table = Some true then
+      [Problem.make Problem.Option
+         "the OCaml options term_codec and equation_table exclude each other: the codecs already record the table"]
     else []) in
   if problems = [] then Ok {step = !step; step_inline = Option.is_some !step_inline;
                             forbid_clones = Option.value ~default:false !forbid_clones;
                             term_codec = Option.value ~default:false !term_codec;
+                            equation_table = Option.value ~default:false !equation_table;
                             persistent_arrays = Option.is_some !arrays;
                             linear_roots = Option.value ~default:[] !linear_roots}
   else Error problems

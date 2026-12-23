@@ -84,7 +84,7 @@ let extend ~parameters (substitution : substitution) pattern target =
   let open_parameters = unassigned parameters substitution in
   let fixed = List.filter (fun variable -> not (Syntax.term_member variable open_parameters)) (free_variables pattern) in
   match Matching.first_order fixed pattern target with
-  | exception (Matching.Match_miss _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception (Matching.Match_miss _ | Refusal.Refused _) -> None
   | terms, types ->
       let open_parameters = List.map (instantiate types) open_parameters in
       let terms = List.filter (fun (_, var) -> Syntax.term_member (var_term var) open_parameters) terms in

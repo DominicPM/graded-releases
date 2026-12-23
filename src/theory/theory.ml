@@ -289,6 +289,13 @@ type t = {
   locales : locale_entry Names.t;
   definitions : definition_view Names.t;
   interpretations : interpretation list;
+  ancestral : interpretation list;
+  (** The sublocale interpretations of the ancestry that no import makes
+      visible. A sublocale belongs to the locale it interprets into, as a
+      parent does, so declarations cross these edges as they cross the
+      theory's own: a definition or fact of a locale imported here reaches
+      every instance of it in a locale imported here, whichever theory
+      declared the edges between them. Only the joined imports set this. *)
   global_registrations : Registrations.t;
   crossed : Crossed.t;
   (** Every registration this theory, or what it imported, carried along an
@@ -336,6 +343,10 @@ type t = {
       name or a qualification of it, each with its theory and, for a constant,
       its type as a text writes it ({!constant_interface}). Inherited from
       the base by {!import}. *)
+  local_demand : (string -> bool) option;
+  (** Which facts of the open locale the command being checked can cite, by
+      the label each has there; [None] when it may cite any. A fact no
+      command cites is not localised: see {!restrict_local_facts}. *)
 }
 
 (** A theory of the ancestry as an importer keeps it: what it declares
@@ -349,11 +360,6 @@ and ancestor = {
   ancestor_interpretations : interpretation list;
   (** The theory's interpretations, its ancestry's included. *)
   ancestor_parents : ancestor list;
-  ancestor_reached : t Names.t;
-  (** The theory and every theory of its ancestry, by name, each by what it
-      declares itself: joined from its parents' once, so that what an
-      importer reaches is a union of maps that share their structure, not a
-      walk of the whole ancestry. *)
 }
 
 (** A proof method that is a script of others. The script is read in the
@@ -421,7 +427,7 @@ let check_definition_name signature name value =
   if declared then match fst (Syntax.strip_applications value) with
     | Kernel.Constant (symbol, _) when Kernel.symbol_equal symbol (Kernel.constant_symbol signature name) -> ()
     | Kernel.Constant _ | Variable _ | Application _ | Abstraction _ ->
-        failwith ("definition view " ^ name ^ " conflicts with a declared constant")
+        Refusal.refuse ("definition view " ^ name ^ " conflicts with a declared constant")
 
 let install_bundle ?(activate = true) environment items =
   let signature = Environment.signature environment in
@@ -431,13 +437,13 @@ let install_bundle ?(activate = true) environment items =
     let notations = List.filter_map (function
       | Registration {attributes; theorems; origin} ->
           if not (List.for_all (Kernel.Signature.admits signature) theorems) then
-            failwith "a declaration bundle requires a different signature";
+            Refusal.refuse "a declaration bundle requires a different signature";
           Environment.register ~unusable:(unusable_rules origin) environment attributes theorems;
           None
       | Syntax notation ->
           if not (List.for_all (Kernel.Signature.admits_term signature) (Mixfix.captures notation)) then
-            failwith ("notation " ^ Ident.to_string notation.name ^ " requires a different signature");
-          let refuse condition = failwith ("notation " ^ Ident.to_string notation.name ^ ": " ^ condition) in
+            Refusal.refuse ("notation " ^ Ident.to_string notation.name ^ " requires a different signature");
+          let refuse condition = Refusal.refuse ("notation " ^ Ident.to_string notation.name ^ ": " ^ condition) in
           List.iter (fun name ->
               match Kernel.constant_type_opt signature name with
               | Some _ -> ()
@@ -447,7 +453,7 @@ let install_bundle ?(activate = true) environment items =
               | declared when declared = arity -> ()
               | declared -> refuse (Printf.sprintf "type constructor %s takes %d argument%s, not %d"
                                       name declared (if declared = 1 then "" else "s") arity)
-              | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> refuse ("type constructor " ^ name ^ " is not declared"))
+              | exception Refusal.Refused _ -> refuse ("type constructor " ^ name ^ " is not declared"))
             (Mixfix.type_constructors notation);
           Some notation) items in
     match notations with
@@ -534,8 +540,8 @@ let scope theory = theory.scope
 
 let with_scope theory scope = { theory with scope }
 
-let run_environment theory f =
-  let environment = Environment.create theory.state in
+let run_environment ?supporting theory f =
+  let environment = Environment.create ?supporting theory.state in
   let result = f environment in
   Names.iter (fun name view -> check_definition_name (Environment.signature environment) name view.value) theory.definitions;
   ({ theory with state = Environment.snapshot environment }, result)
@@ -674,15 +680,13 @@ let map_origins relocate =
     | None ->
         let declared = map ancestor.ancestor_declared and parents = map_list_shared map_ancestor ancestor.ancestor_parents in
         let interpretations = map_list_shared interpretation ancestor.ancestor_interpretations in
-        let reached = Lazy.force reached ancestor.ancestor_reached in
         let current =
           if declared == ancestor.ancestor_declared && parents == ancestor.ancestor_parents
-             && interpretations == ancestor.ancestor_interpretations && reached == ancestor.ancestor_reached then ancestor
+             && interpretations == ancestor.ancestor_interpretations then ancestor
           else {ancestor with ancestor_declared = declared; ancestor_parents = parents;
-                              ancestor_interpretations = interpretations; ancestor_reached = reached} in
+                              ancestor_interpretations = interpretations} in
         Ancestors.add relocated_ancestors ancestor current;
         current
-  and reached = lazy (Names.map_shared map)
   and interpretation interpretation =
     let origin = optional relocate interpretation.origin in
     if origin == interpretation.origin then interpretation else {interpretation with origin}
@@ -698,6 +702,7 @@ let map_origins relocate =
         let macros = (Lazy.force macros) theory.macros and state = snapshot theory.state in
         let lexical = items theory.lexical and documentation = documentation theory.documentation in
         let interpretations = map_list_shared interpretation theory.interpretations in
+        let ancestral = map_list_shared interpretation theory.ancestral in
         let joined = optional map theory.joined in
         let ancestors = map_list_shared map_ancestor theory.ancestors in
         let imported = map_list_shared (fun ((name, contributions) as original) ->
@@ -707,9 +712,9 @@ let map_origins relocate =
           if facts == theory.facts && bundles == theory.bundles && macros == theory.macros && state == theory.state
              && instance_reductions == theory.instance_reductions
              && parents == theory.parents && lexical == theory.lexical && documentation == theory.documentation
-             && interpretations == theory.interpretations && joined == theory.joined
+             && interpretations == theory.interpretations && ancestral == theory.ancestral && joined == theory.joined
              && ancestors == theory.ancestors && imported == theory.imported then theory
-          else {theory with facts; bundles; macros; parents; state; lexical; interpretations; documentation; instance_reductions;
+          else {theory with facts; bundles; macros; parents; state; lexical; interpretations; ancestral; documentation; instance_reductions;
                             joined; ancestors; imported; exported = Atomic.make None} in
         Theories.add relocated theory current;
         current
@@ -730,21 +735,21 @@ let member name suffix = Ident.make (Ident.components name @ [suffix])
 (* A fact's canonical name is free: no fact, and no rule set, which a
    citation reads as a fact, has it. *)
 let fresh_fact theory canonical =
-  if Names.mem canonical theory.facts then failwith ("fact " ^ canonical ^ " is already declared");
+  if Names.mem canonical theory.facts then Refusal.refuse ("fact " ^ canonical ^ " is already declared");
   if Option.is_some (Environment.rule_set theory.state (Ident.of_string canonical)) then
-    failwith ("rule set " ^ canonical ^ " is already declared, and a fact cannot take its name")
+    Refusal.refuse ("rule set " ^ canonical ^ " is already declared, and a fact cannot take its name")
 
 let publish_raw ?origin ?written theory name ~cells values =
   let theorems = Fact_value.theorems values in
   let canonical = Ident.to_string name in
   fresh_fact theory canonical;
-  if theorems = [] then failwith ("fact " ^ canonical ^ " has no theorems");
+  if theorems = [] then Refusal.refuse ("fact " ^ canonical ^ " has no theorems");
   List.iter (fun theorem ->
       if not (Kernel.Signature.admits (signature theory) theorem) then
-        failwith ("fact " ^ canonical ^ " requires a different signature");
+        Refusal.refuse ("fact " ^ canonical ^ " requires a different signature");
       let context, hypotheses, conclusion, _ = Kernel.destruct_theorem theorem in
       if context <> [] || hypotheses <> [] || Kernel.free_variables conclusion <> [] then
-        failwith ("fact " ^ canonical ^ " is not closed")) theorems;
+        Refusal.refuse ("fact " ^ canonical ^ " is not closed")) theorems;
   { theory with facts = Names.add canonical {stored_name = name; stored_origins = Option.to_list origin; stored_written = written;
                                               content = Deferred.ready {content_theorems = theorems; content_values = values}; cells;
                                               derivation = None}
@@ -767,15 +772,15 @@ let deferred_content ?origin signature name values =
       try
         let values = List.map Deferred.force values in
         let theorems = Fact_value.theorems values in
-        if theorems = [] then failwith ("fact " ^ canonical ^ " has no theorems");
+        if theorems = [] then Refusal.refuse ("fact " ^ canonical ^ " has no theorems");
         List.iter (fun theorem ->
             if not (Kernel.Signature.admits signature theorem) then
-              failwith ("fact " ^ canonical ^ " requires a different signature");
+              Refusal.refuse ("fact " ^ canonical ^ " requires a different signature");
             let context, hypotheses, conclusion, _ = Kernel.destruct_theorem theorem in
             if context <> [] || hypotheses <> [] || Kernel.free_variables conclusion <> [] then
-              failwith ("fact " ^ canonical ^ " is not closed")) theorems;
+              Refusal.refuse ("fact " ^ canonical ^ " is not closed")) theorems;
         {content_theorems = theorems; content_values = values}
-      with Failure message | Kernel.Refused message | Refusal.Refused message -> Refusal.refuse (located message))
+      with Refusal.Refused message -> Refusal.refuse (located message))
 
 let publish_deferred ?origin ?written ?derivation theory name values =
   let canonical = Ident.to_string name in
@@ -794,7 +799,7 @@ let resolve_locale theory name =
 let locale theory name =
   match resolve_locale theory name with
   | Some found -> found
-  | None -> failwith ("unknown locale " ^ Ident.to_string name)
+  | None -> Refusal.refuse ("unknown locale " ^ Ident.to_string name)
 
 let target theory = Option.map (fun name -> Ident.of_string name, (Names.find name theory.locales).specification) theory.target
 
@@ -820,8 +825,12 @@ let install_registration state (attribute, theorem) =
     longer path means a cycle escaped its check. A propagation adds no
     interpretation, so it counts them once. *)
 let depth_check theory =
-  let limit = List.length theory.interpretations in
+  let limit = List.length theory.interpretations + List.length theory.ancestral in
   fun depth -> if depth > limit then invalid_arg "locale propagation followed a cycle of sublocale interpretations"
+
+(** The edges declarations cross: the theory's interpretations, then the
+    sublocale interpretations of its ancestry that no import makes visible. *)
+let propagation_edges theory = theory.interpretations @ theory.ancestral
 
 (** The interpretations of each source locale, in the theory's order, each
     list found when first asked for. A propagation adds no interpretation, so
@@ -832,7 +841,7 @@ let interpretations_of theory =
     | Some interpretations -> interpretations
     | None ->
         let interpretations = List.filter (fun (interpretation : interpretation) -> interpretation.source = owner)
-            theory.interpretations in
+            (propagation_edges theory) in
         Hashtbl.add found owner interpretations;
         interpretations
 
@@ -870,7 +879,7 @@ let propagate_registrations ?(through = everywhere) theory pending =
           if not (Kernel.Signature.admits (signature theory) theorem)
              || Kernel.context theorem <> [] || Kernel.hypotheses theorem <> []
              || Kernel.free_variables (Kernel.conclusion theorem) <> [] then
-            failwith "a locale automation declaration must be a closed theorem in this signature";
+            Refusal.refuse "a locale automation declaration must be a closed theorem in this signature";
           match owner with
           | None ->
               let theory = if Registrations.mem registration theory.global_registrations then theory else
@@ -904,7 +913,7 @@ let relative owner name =
   let rec remove prefix path = match prefix, path with
     | [], rest when rest <> [] -> Ident.make rest
     | x :: xs, y :: ys when x = y -> remove xs ys
-    | _ -> failwith "a locale fact must be declared inside its locale namespace" in
+    | _ -> Refusal.refuse "a locale fact must be declared inside its locale namespace" in
   remove (Ident.components (Ident.of_string owner)) (Ident.components name)
 
 (* The copies, in declaration order, of the unlabelled ancestors of what an
@@ -920,11 +929,11 @@ let nested_copies theory (interpretation : interpretation) =
     | Some entry ->
         (try Some (List.map (fun parameter -> lift (Locale.transport_term edge.morphism parameter))
                      (Locale.parameters entry.specification))
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) in
+         with Refusal.Refused _ -> None) in
   let rec walk ~prefix ~source ~lift =
     List.concat_map (fun (edge : interpretation) ->
         match relative source edge.prefix with
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> []
+        | exception Refusal.Refused _ -> []
         | within ->
             let child = Ident.make (Ident.components prefix @ Ident.components within) in
             let lift_child term = lift (Locale.transport_term edge.morphism term) in
@@ -1011,7 +1020,7 @@ let propagate_definitions ?(through = everywhere) theory pending =
          | Some old when old == view -> ()
          | _ ->
              if not (Kernel.Signature.admits_term (signature theory) view.value) then
-               failwith ("definition view " ^ key ^ " belongs to a different signature"));
+               Refusal.refuse ("definition view " ^ key ^ " belongs to a different signature"));
         check_definition_name (signature theory) key view.value;
         (match present with
          | Some old when old == view -> ()
@@ -1019,9 +1028,9 @@ let propagate_definitions ?(through = everywhere) theory pending =
              let parameters = match view.owner with None -> []
                | Some owner -> Locale.parameters (Names.find owner theory.locales).specification in
              if unbound theory parameters view.value then
-               failwith ("definition view " ^ key ^ " has an unbound parameter"));
+               Refusal.refuse ("definition view " ^ key ^ " has an unbound parameter"));
         let theory = match present with
-          | Some old when not (same_view old view) -> failwith ("conflicting definition view " ^ key)
+          | Some old when not (same_view old view) -> Refusal.refuse ("conflicting definition view " ^ key)
           | Some _ -> theory
           | None -> {theory with definitions = Names.add key view theory.definitions} in
         if Hashtbl.mem seen key then loop theory rest else (
@@ -1059,7 +1068,7 @@ let union_origins left right =
 let merge_bundle name left right =
   if left == right then left else
   if left.context <> right.context || not (same_items left.items right.items) then
-    failwith ("conflicting declaration bundle " ^ name)
+    Refusal.refuse ("conflicting declaration bundle " ^ name)
   else
     let origins = union_origins left.origins right.origins in
     if origins == left.origins then left else {left with origins}
@@ -1076,7 +1085,7 @@ let transport_bundle theory (interpretation : interpretation) owner name entry =
           let generic = generic_dictionaries theory interpretation in
           let transported = Mixfix.map_captures (fun capture ->
               Kernel.substitute generic (Locale.transport_term interpretation.morphism capture)) notation in
-          let short = try relative owner notation.name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> notation.name in
+          let short = try relative owner notation.name with Refusal.Refused _ -> notation.name in
           (* The copy is written where the source notation is: it keeps
              that declaration's origin, as an interpreted fact keeps the
              source's documentation. *)
@@ -1084,7 +1093,7 @@ let transport_bundle theory (interpretation : interpretation) owner name entry =
               Mixfix.make ~mode:transported.mode
                 ~breaks:transported.breaks ~glued:transported.glued ~preferred:transported.preferred ~name:(Ident.qualify interpretation.prefix short)
                 ~pattern:transported.pattern ~precedence:transported.precedence ~expansion:transported.expansion ()
-            with Mixfix.Invalid {message; _} -> failwith message in
+            with Mixfix.Invalid {message; _} -> Refusal.refuse message in
           Syntax (Option.fold ~none:copy ~some:(fun origin -> Mixfix.locate origin copy) notation.origin)) entry.items in
   let context = match interpretation.target with None -> Global | Some owner -> Locale owner in
   Ident.qualify interpretation.prefix (relative owner name), {entry with context; items}
@@ -1097,7 +1106,7 @@ let propagate_bundles ?(through = everywhere) theory pending =
     | (depth, name, entry) :: rest ->
         check_depth depth;
         let key = Ident.to_string name in
-        if entry.context = Proof then failwith "a proof-local bundle cannot be exported or imported";
+        if entry.context = Proof then Refusal.refuse "a proof-local bundle cannot be exported or imported";
         (* A bundle the theory holds already was admitted where it was
            declared, by a signature this one extends. *)
         let present = Names.find_opt key theory.bundles in
@@ -1109,16 +1118,16 @@ let propagate_bundles ?(through = everywhere) theory pending =
                   | Global | Proof -> [] in
                 List.iter (fun value ->
                     if not (Kernel.Signature.admits_term (signature theory) value) then
-                      failwith ("notation " ^ Ident.to_string notation.name ^ " requires a different signature");
+                      Refusal.refuse ("notation " ^ Ident.to_string notation.name ^ " requires a different signature");
                     if unbound theory parameters value then
-                      failwith ("notation " ^ Ident.to_string notation.name
+                      Refusal.refuse ("notation " ^ Ident.to_string notation.name
                         ^ " has an unbound parameter; interpret its captured parameters with closed terms or inside a locale that fixes them"))
                   (Mixfix.captures notation)
             | Registration {theorems; _} -> List.iter (fun theorem ->
                 if not (Kernel.Signature.admits (signature theory) theorem)
                    || Kernel.context theorem <> [] || Kernel.hypotheses theorem <> []
                    || Kernel.free_variables (Kernel.conclusion theorem) <> [] then
-                  failwith ("bundle " ^ key ^ " has an unexported proof dependency");
+                  Refusal.refuse ("bundle " ^ key ^ " has an unexported proof dependency");
                 match entry.context with
                 | Locale owner -> ignore (Locale.localise (Names.find owner theory.locales).specification theorem)
                 | Global | Proof -> ()) theorems) entry.items;
@@ -1301,7 +1310,7 @@ let transport_values locales (interpretation : interpretation) short sources =
               try
                 let prefix = prepared () in
                 Some (Local_value_profile.measure "local-bridge" (fun () -> Locale.transport_prepared stage prefix))
-              with Kernel.Refused _ | Refusal.Refused _ -> None in
+              with Refusal.Refused _ -> None in
           match theorem with
           | Some theorem when plain_bridge ->
               (* This checked bridge used the opened theorem. The closed
@@ -1368,7 +1377,7 @@ let propagate ?control ?(through = everywhere) ?interpretations theory pending =
               if job.depth = 0 then record_entity theory {kind = Fact; name = job.fact} else theory
           | Some stored when same_cells stored.cells job.values
                              || same_values (stored_values stored) (List.map Deferred.force job.values) -> theory
-          | Some _ -> failwith ("conflicting interpreted fact " ^ canonical) in
+          | Some _ -> Refusal.refuse ("conflicting interpreted fact " ^ canonical) in
         if Hashtbl.mem seen (job.receiver, canonical) then loop theory rest else (
         Hashtbl.add seen (job.receiver, canonical) ();
         match job.receiver with
@@ -1397,7 +1406,7 @@ let propagate ?control ?(through = everywhere) ?interpretations theory pending =
                               && List.for_all2 (fun (template : template) term -> template.pristine == term)
                                    existing job.pristine in
                    theory, if held then existing else templates ()
-               | Some _ -> failwith ("conflicting locale fact " ^ canonical)
+               | Some _ -> Refusal.refuse ("conflicting locale fact " ^ canonical)
                | None ->
                    let templates = templates () in
                    {theory with locales = Names.add owner {entry with templates = Names.add key templates entry.templates} theory.locales},
@@ -1424,7 +1433,7 @@ let publish_values ?origin ?written theory name values =
   let canonical = Ident.to_string name in
   fresh_fact theory canonical;
   Option.iter (fun (interpretation : interpretation) ->
-      failwith ("fact " ^ canonical ^ " lies in the namespace of interpretation " ^ Ident.to_string interpretation.prefix
+      Refusal.refuse ("fact " ^ canonical ^ " lies in the namespace of interpretation " ^ Ident.to_string interpretation.prefix
                 ^ ", which is reserved for the facts it transports")) (reserving theory name);
   let opened = Option.map (fun owner ->
       let specification = (Names.find owner theory.locales).specification in
@@ -1473,7 +1482,7 @@ let publish_distinctness ?origin theory name ~count datatype =
   if Option.is_some theory.target then publish ?origin theory name (derive ())
   else begin
     Option.iter (fun (interpretation : interpretation) ->
-        failwith ("fact " ^ Ident.to_string name ^ " lies in the namespace of interpretation "
+        Refusal.refuse ("fact " ^ Ident.to_string name ^ " lies in the namespace of interpretation "
                   ^ Ident.to_string interpretation.prefix ^ ", which is reserved for the facts it transports"))
       (reserving theory name);
     let cells = derived_cells name ~count derive in
@@ -1487,7 +1496,7 @@ let check_namespace kind name =
                                                && Char.lowercase_ascii component.[0] <> component.[0]))
           (Ident.components name) with
   | Some component ->
-      failwith (kind ^ " " ^ Ident.to_string name ^ " must be a namespace path, but its component " ^ component
+      Refusal.refuse (kind ^ " " ^ Ident.to_string name ^ " must be a namespace path, but its component " ^ component
                 ^ " does not start with an uppercase letter")
   | None -> ignore (Ident.namespace name)
 
@@ -1497,7 +1506,7 @@ let define_locale theory name specification =
   let short = match Ident.components name with [name] -> Some name | _ -> None in
   let name = Namespace.qualify theory.scope name in
   let key = Ident.to_string name in
-  if Names.mem key theory.locales then failwith ("locale " ^ key ^ " is already declared");
+  if Names.mem key theory.locales then Refusal.refuse ("locale " ^ key ^ " is already declared");
   let scope = Option.fold ~none:theory.scope ~some:(fun short -> Namespace.alias short name theory.scope) short in
   record_entity {theory with scope; locales = Names.add key {specification; templates = Names.empty; registrations = Registrations.empty} theory.locales}
     {kind = Locale; name}
@@ -1505,7 +1514,7 @@ let define_locale theory name specification =
 let define_macro ?origin theory name script =
   let name = Namespace.qualify theory.scope name in
   let key = Ident.to_string name in
-  if Names.mem key theory.macros then failwith ("proof method " ^ key ^ " is already declared");
+  if Names.mem key theory.macros then Refusal.refuse ("proof method " ^ key ^ " is already declared");
   record_entity
     {theory with macros = Names.add key {macro_name = name; macro_script = script; macro_definition = theory; macro_origin = origin} theory.macros}
     {kind = Method; name}
@@ -1518,7 +1527,7 @@ let frame theory saved = {frame_scope = theory.scope; frame_target = theory.targ
 
 let enter_locale theory name =
   let name, specification = locale theory name in
-  if Option.is_some theory.target then failwith "close the current locale context before opening another";
+  if Option.is_some theory.target then Refusal.refuse "close the current locale context before opening another";
   let owner = Ident.to_string name in
   (* The body sees the lexical scope around the opening (its opens, aliases,
      notation and the prelude) from inside the locale's namespace, whose
@@ -1528,7 +1537,7 @@ let enter_locale theory name =
      namespace aliases stay inside that scope. *)
   let scope = List.fold_left (fun scope (interpretation : interpretation) ->
       if interpretation.target <> Some owner then scope else
-      let relative = try Some (relative owner interpretation.prefix) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+      let relative = try Some (relative owner interpretation.prefix) with Refusal.Refused _ -> None in
       match Option.map Ident.components relative with
       | Some [short] ->
           let scope = Namespace.alias short interpretation.prefix scope in
@@ -1620,7 +1629,8 @@ let resolve_named theory ~exists name =
    that the imports make visible by that name, as an imported [mul_comm]
    about the naturals beside a carrier ring's [mul_comm]. Also the names
    several parents provide different facts by, for the diagnostic of citing
-   one. *)
+   one. Also the short names an imported fact keeps, which a theory-level
+   citation of the locale reads as that fact too ({!resolve_fact}). *)
 let compute_inherited_aliases theory owner entry =
   let edges = parent_edges theory in
   let parents = Hashtbl.create 8 in
@@ -1630,7 +1640,7 @@ let compute_inherited_aliases theory owner entry =
         let found = List.filter_map (fun ((interpretation : interpretation), lent) ->
             if interpretation.target <> Some locale then None
             else Option.map (fun prefix -> Ident.to_string prefix, interpretation.source, interpretation.inherited, lent)
-                (try Some (relative locale interpretation.prefix) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None))
+                (try Some (relative locale interpretation.prefix) with Refusal.Refused _ -> None))
             edges in
         Hashtbl.replace parents locale found;
         found in
@@ -1674,7 +1684,8 @@ let compute_inherited_aliases theory owner entry =
             | None -> Hashtbl.replace providers short [label, dropped]; short :: shorts
           end)
         shorts (List.sort_uniq compare (spellings owner label))) [] labels |> List.rev
-    |> List.filter (fun short -> Hashtbl.mem visible short || not (imported short)) in
+    |> List.partition (fun short -> Hashtbl.mem visible short || not (imported short)) in
+  let shorts, yielded = shorts in
   let table bindings =
     let table = Hashtbl.create (List.length bindings) in
     List.iter (fun (label, value) -> if not (Hashtbl.mem table label) then Hashtbl.add table label value) bindings;
@@ -1690,7 +1701,7 @@ let compute_inherited_aliases theory owner entry =
     match Dictionary_matching.canonical_dictionaries (Lazy.force dictionaries) term with
     | Some equation -> Syntax.right_side (Kernel.conclusion equation)
     | None -> term
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> term in
+    | exception Refusal.Refused _ -> term in
   let canonically_equal a b = Kernel.alpha_equal a b || Kernel.alpha_equal (canonical a) (canonical b) in
   let canonical_theorems (left : Fact_value.t) (right : Fact_value.t) =
     left.cases = right.cases
@@ -1727,7 +1738,7 @@ let compute_inherited_aliases theory owner entry =
           let chosen = match List.find_opt at_canonical (label :: others) with Some found -> found | None -> label in
           (short, chosen) :: aliases, ambiguous
       | labels -> aliases, (short, labels) :: ambiguous) ([], []) shorts
-  |> fun (aliases, ambiguous) -> (List.rev aliases, List.rev ambiguous)
+  |> fun (aliases, ambiguous) -> (List.rev aliases, List.rev ambiguous, yielded)
 
 (* The aliases of the open locale, computed once for each state of its
    entry and of the interpretations: every proof step in a locale asks for
@@ -1735,7 +1746,7 @@ let compute_inherited_aliases theory owner entry =
 let inherited_alias_cache = Domain.DLS.new_key (fun () -> None)
 
 let inherited_names theory = match theory.target with
-  | None -> ([], [])
+  | None -> ([], [], [])
   | Some owner ->
       let entry = Names.find owner theory.locales in
       match Option.bind (Domain.DLS.get inherited_alias_cache) (fun cached ->
@@ -1748,7 +1759,7 @@ let inherited_names theory = match theory.target with
 
 (* The short names several parents provide different facts by, with the
    labels of those facts. *)
-let ambiguous_aliases theory = snd (inherited_names theory)
+let ambiguous_aliases theory = let _, ambiguous, _ = inherited_names theory in ambiguous
 
 (* The names the open locale's own namespaces shorten its labels to: a
    label [Q.rest] is [rest] as well where the scope opens the locale's
@@ -1791,7 +1802,7 @@ let opened_aliases theory owner entry taken =
 let label_aliases theory = match theory.target with
   | None -> []
   | Some owner ->
-      let inherited = fst (inherited_names theory) in
+      let inherited, _, _ = inherited_names theory in
       inherited @ opened_aliases theory owner (Names.find owner theory.locales) (List.map fst inherited)
 
 let locale_labels theory = match theory.target with
@@ -1807,13 +1818,46 @@ let local_values_with_aliases theory read_aliases = match theory.target with
   | None -> []
   | Some name ->
       let entry = Names.find name theory.locales in
+      let demanded = match theory.local_demand with
+        | None -> fun _ -> true
+        | Some wanted -> wanted in
       let values = with_local_sharer (fun () ->
-          Names.bindings entry.templates |> List.map (fun (short, templates) ->
-              short, List.map (fun (template : template) -> Deferred.force template.local) templates)) in
+          Names.bindings entry.templates |> List.filter_map (fun (short, templates) ->
+              if not (demanded short) then None else
+              Some (short, List.map (fun (template : template) -> Deferred.force template.local) templates))) in
       let labelled = Hashtbl.create (List.length values) in
       List.iter (fun (label, found) -> Hashtbl.replace labelled label found) values;
       values @ List.filter_map (fun (alias, label) ->
           Option.map (fun found -> alias, found) (Hashtbl.find_opt labelled label)) (read_aliases ())
+
+(* Whether [word] occurs in [text]. *)
+let mentions text word =
+  let length = String.length word in
+  let rec from start = match String.index_from_opt text start word.[0] with
+    | None -> false
+    | Some index -> index + length <= String.length text
+                    && (String.equal (String.sub text index length) word || from (index + 1)) in
+  length = 0 || from 0
+
+let restrict_local_facts theory ~citing =
+  if Option.is_none theory.target then theory else
+  (* A fact is cited by its label, however the locale's namespaces and
+     parents qualify it, which ends in the name it has in its locale; or by
+     its statement between quotation marks, which names no fact. *)
+  let cited label =
+    let base = match String.rindex_opt label '.' with
+      | Some dot -> String.sub label (dot + 1) (String.length label - dot - 1)
+      | None -> label in
+    mentions citing base in
+  {theory with local_demand = if mentions citing "\u{2039}" then None else Some cited}
+
+let local_fact_count theory = match theory.target with
+  | None -> 0
+  | Some owner ->
+      Names.fold (fun _ templates count -> count + List.length templates) (Names.find owner theory.locales).templates 0
+
+let unrestrict_local_facts theory =
+  if Option.is_none theory.local_demand then theory else {theory with local_demand = None}
 
 let local_values theory = local_values_with_aliases theory (fun () -> label_aliases theory)
 
@@ -1876,8 +1920,8 @@ let interpret_parent ?origin ~inherited theory ~prefix ~source ~arguments ~goal 
   let source = Ident.to_string source in
   let short = match Ident.components prefix with [name] -> Some name | _ -> None in
   let prefix = interpretation_prefix theory prefix in
-  if List.exists (fun (old : interpretation) -> old.prefix = prefix) theory.interpretations then
-    failwith ("interpretation " ^ Ident.to_string prefix ^ " is already declared");
+  if List.exists (fun (old : interpretation) -> old.prefix = prefix) (propagation_edges theory) then
+    Refusal.refuse ("interpretation " ^ Ident.to_string prefix ^ " is already declared");
   (* Edges point from a source locale to the target receiving its facts. Reject
      cycles before registering an interpretation, including reflexive edges. *)
   let rec reachable visited pending = match pending with
@@ -1885,10 +1929,11 @@ let interpret_parent ?origin ~inherited theory ~prefix ~source ~arguments ~goal 
     | name :: _ when name = source -> true
     | name :: rest when List.mem name visited -> reachable visited rest
     | name :: rest ->
-        let next = List.filter_map (fun (edge : interpretation) -> if edge.source = name then edge.target else None) theory.interpretations in
+        let next = List.filter_map (fun (edge : interpretation) -> if edge.source = name then edge.target else None)
+            (propagation_edges theory) in
         reachable (name :: visited) (List.rev_append next rest) in
   if Option.fold ~none:false ~some:(fun target -> reachable [] [target]) theory.target then
-    failwith "sublocale interpretation would create a propagation cycle";
+    Refusal.refuse "sublocale interpretation would create a propagation cycle";
   let instance = Locale.instantiate ~name:source specification arguments in
   let fixed, assumptions = match target theory with
     | None -> [], []
@@ -1970,7 +2015,7 @@ let own theory =
                    facts = absent joined.facts theory.facts;
                    macros = absent joined.macros theory.macros;
                    instance_reductions = absent joined.instance_reductions theory.instance_reductions;
-                   locales; definitions; bundles; interpretations;
+                   locales; definitions; bundles; interpretations; ancestral = [];
                    global_registrations = Registrations.difference theory.global_registrations joined.global_registrations;
                    crossed = Crossed.diff theory.crossed joined.crossed;
                    documentation = entities joined.documentation theory.documentation;
@@ -1998,7 +2043,7 @@ let join_fact name (left : stored) right =
     let stored_written = match left.stored_written with Some _ -> left.stored_written | None -> right.stored_written in
     if stored_origins == left.stored_origins && stored_written == left.stored_written then Some left
     else Some {left with stored_origins; stored_written}
-  else failwith ("conflicting imported fact " ^ name)
+  else Refusal.refuse ("conflicting imported fact " ^ name)
 
 let join_instance_reduction name (left : instance_reduction) right =
   if left == right then Some left
@@ -2009,14 +2054,14 @@ let join_instance_reduction name (left : instance_reduction) right =
     (match left.declaration_origin, right.declaration_origin with
      | None, (Some _ as declaration_origin) -> Some {left with declaration_origin}
      | (Some _ | None), _ -> Some left)
-  else failwith ("conflicting imported instance reductions " ^ name)
+  else Refusal.refuse ("conflicting imported instance reductions " ^ name)
 
 let join_locale name left right =
   if left == right then Some left else
-  if not (Locale.equivalent left.specification right.specification) then failwith ("conflicting imported locale " ^ name) else
+  if not (Locale.equivalent left.specification right.specification) then Refusal.refuse ("conflicting imported locale " ^ name) else
   let templates = Names.union (fun fact a b ->
       if a == b || same_templates a (List.map (fun (t : template) -> t.value) b) then Some a
-      else failwith ("conflicting locale fact " ^ fact)) left.templates right.templates in
+      else Refusal.refuse ("conflicting locale fact " ^ fact)) left.templates right.templates in
   let registrations = Registrations.union left.registrations right.registrations in
   if templates == left.templates && registrations == left.registrations then Some left
   else Some {left with templates; registrations}
@@ -2026,15 +2071,15 @@ let join_macro name left right =
      || (Source.slice left.macro_script.range = Source.slice right.macro_script.range
          && Theory_name.to_string left.macro_definition.name = Theory_name.to_string right.macro_definition.name)
   then Some left
-  else failwith ("conflicting imported proof method " ^ name)
+  else Refusal.refuse ("conflicting imported proof method " ^ name)
 
 let join_definition name left right =
   if left == right || same_view left right then Some left
-  else failwith ("conflicting imported definition view " ^ name)
+  else Refusal.refuse ("conflicting imported definition view " ^ name)
 
 let join_documentation (entity : Documentation.entity) left right =
   if left == right || Documentation.equal left right then Some left
-  else failwith ("conflicting imported documentation for the " ^ Documentation.kind_name entity.kind ^ " "
+  else Refusal.refuse ("conflicting imported documentation for the " ^ Documentation.kind_name entity.kind ^ " "
                  ^ Ident.to_string entity.name)
 
 let gathered_of theory =
@@ -2071,13 +2116,20 @@ let by_name (theories : t list) =
    signature: [checked] refuses any other. The theories the ancestors
    reach, themselves included, by name. *)
 let reached_by ?(checked = false) ancestors =
-  let one_check key (known : t) (declared : t) =
-    if checked && known != declared && signature known != signature declared
-       && not (Kernel.Signature.same_declarations (signature known) (signature declared)) then
-      failwith ("theory " ^ key ^ " is reached through two separate checks of it, whose declarations are \
-                 distinct: join only theories loaded together, from the current sources");
-    Some known in
-  List.fold_left (fun reached ancestor -> Names.union one_check reached ancestor.ancestor_reached) Names.empty ancestors
+  let reached = Hashtbl.create 256 in
+  let rec visit ancestor =
+    let key = ancestor.ancestor_key and declared = ancestor.ancestor_declared in
+    match Hashtbl.find_opt reached key with
+    | Some known when known == declared -> ()
+    | Some known ->
+        if checked && signature known != signature declared
+           && not (Kernel.Signature.same_declarations (signature known) (signature declared)) then
+          Refusal.refuse ("theory " ^ key ^ " is reached through two separate checks of it, whose declarations are \
+                     distinct: join only theories loaded together, from the current sources");
+        List.iter visit ancestor.ancestor_parents
+    | None -> Hashtbl.add reached key declared; List.iter visit ancestor.ancestor_parents in
+  List.iter visit ancestors;
+  reached
 
 let exports_gathered theory =
   match cached_exports theory (Atomic.get theory.exported) with
@@ -2102,8 +2154,7 @@ let exports_gathered theory =
          importer must join the same values, so the first to publish wins. *)
       let ancestor_key = Theory_name.to_string theory.name and declared = List.hd exports in
       let ancestor = {ancestor_key; ancestor_declared = declared; ancestor_interpretations = theory.interpretations;
-                      ancestor_parents = theory.ancestors;
-                      ancestor_reached = Names.add ancestor_key declared (reached_by theory.ancestors)} in
+                      ancestor_parents = theory.ancestors} in
       let computed = exports, gathered, ancestor in
       let prepared = Some (Ephemeron.K1.make theory computed) in
       let rec publish () =
@@ -2116,6 +2167,13 @@ let exports_gathered theory =
 let exports theory = let exports, _, _ = exports_gathered theory in exports
 
 let ancestor theory = let _, _, ancestor = exports_gathered theory in ancestor
+
+(* The names this theory holds beyond what its imports export: what it
+   declares and what it transports, in the order of the theory's maps. *)
+let newly_held theory =
+  let own = (ancestor theory).ancestor_declared in
+  let names kind map = Names.fold (fun key _ found -> {Documentation.kind; name = Ident.of_string key} :: found) map [] in
+  names Documentation.Fact own.facts @ names Documentation.Constant own.definitions @ names Documentation.Bundle own.bundles
 
 (** The theories of the loaded ancestry whose own declarations no import
     makes visible here, nearest first, each with those declarations. *)
@@ -2286,13 +2344,20 @@ let hidden_constants_note theory terms =
           Printf.sprintf "%s is declared in %s" (Ident.basename (Ident.of_string name)) (Theory_name.to_string owner)) found)
       ^ ", which is not imported here: import it, or a theory that re-exports it publicly"
 
+(* The container interfaces the hidden theories see, with which a visible
+   registered interface is reconstructed as its own theory certified it
+   ({!Environment.with_supporting_interfaces}). *)
+let supporting_interfaces theory =
+  List.concat_map (fun (_, (declared : t)) ->
+      Container_interface_registry.entries declared.state.container_interfaces) (hidden theory)
+
 (* A definition run here refusing a recursive call passed to a nested
    datatype's map or universal predicate that no visible container interface
    registers ({!Recursive_expression.Unregistered_map}) names the hidden
    theories that register one, as the import it needs. Every definition is
    run so, from here on. *)
 let run theory f =
-  run_environment theory (fun builder ->
+  run_environment ~supporting:(lazy (supporting_interfaces theory)) theory (fun builder ->
       try f builder with Recursive_expression.Unregistered_map {message; operation} ->
         let name = fst (Syntax.destruct_constant operation) in
         let registers (declared : t) =
@@ -2302,7 +2367,7 @@ let run theory f =
                   Syntax.is_constant head && fst (Syntax.destruct_constant head) = name) [ entry.mapping; entry.every ])
             (Container_interface_registry.entries (environment declared).container_interfaces) in
         let owners = List.filter_map (fun (owner, declared) -> if registers declared then Some owner else None) (hidden theory) in
-        failwith (message ^ match List.filteri (fun index _ -> index < 3) owners with
+        Refusal.refuse (message ^ match List.filteri (fun index _ -> index < 3) owners with
           | [] -> "; import the theory that registers its container interface"
           | shown ->
               "; " ^ String.concat ", " (List.map Theory_name.to_string shown)
@@ -2378,7 +2443,7 @@ let qualified_definition_hint ?ty ?(flexible = []) theory written =
       | [] | [_] -> []
       | _ :: rest as path -> Ident.make path :: suffixes rest in
     let reaches candidate =
-      (try Namespace.resolve theory.scope ~exists candidate with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+      (try Namespace.resolve theory.scope ~exists candidate with Refusal.Refused _ -> None)
       = Some (Ident.of_string key) in
     List.rev (suffixes components) |> List.find_opt reaches in
   let compatible (view : definition_view) = match ty with
@@ -2430,7 +2495,7 @@ let imported_entities theory written =
   List.rev (Hashtbl.find_all table written)
 
 let unopened_entities ~kind ~exists theory written =
-  let resolves name = try Namespace.resolve theory.scope ~exists name with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _ -> None in
+  let resolves name = try Namespace.resolve theory.scope ~exists name with Refusal.Refused _ | Invalid_argument _ -> None in
   List.filter_map (fun ((entity : Documentation.entity), (declared : t)) ->
       let owner = Theory_name.components declared.name in
       let components = Ident.components entity.name in
@@ -2475,7 +2540,7 @@ let reached theory =
         Domain.DLS.set reached_ancestry (Some (Ephemeron.K1.make theory.ancestors loaded));
         loaded in
   let name = Theory_name.to_string theory.name in
-  fun owner -> let owner = Theory_name.to_string owner in owner = name || Names.mem owner loaded
+  fun owner -> let owner = Theory_name.to_string owner in owner = name || Hashtbl.mem loaded owner
 
 (* The constants a theory of the workspace that this theory's ancestry does
    not contain declares under the written name, with their theories: the
@@ -2700,14 +2765,14 @@ let locale_name_hint theory written =
               (Syntax_error.quoted written) (Ident.to_string name)
               (Syntax_error.quoted ("locale Both = Source: " ^ written ^ " … + Target: " ^ written ^ " … + fixes …")))
   | None -> None
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _) -> None
+  | exception (Refusal.Refused _ | Invalid_argument _) -> None
 
 let hidden_constant_note ?(locales = true) theory text =
   let signature = signature theory and aliases = (syntax theory).aliases in
   let exists key = Term_alias.mem key aliases
     || Option.is_some (Kernel.constant_type_opt signature key) in
   let resolves word = try Option.is_some (Namespace.resolve theory.scope ~exists (Ident.of_string word))
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _ -> true in
+    with Refusal.Refused _ | Invalid_argument _ -> true in
   let letter c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
   let part c = letter c || (c >= '0' && c <= '9') || c = '\'' || c = '.' in
   let limit = String.length text in
@@ -2752,7 +2817,7 @@ let equation_lookup find =
     | Some theorems -> theorems
     | None ->
         let theorems = match Ident.of_string name with
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _) -> []
+          | exception (Refusal.Refused _ | Invalid_argument _) -> []
           | id -> match find (Ident.to_string id) with
             | Some stored -> (fact_of_stored stored).theorems
             | None -> [] in
@@ -2809,7 +2874,7 @@ let dictionaries theory =
 let fact_simplifier theory =
   let simplifier = (environment theory).simplifier in
   Simp.with_dictionaries simplifier
-    (Dictionary_matching.with_unfoldings (Simp.dictionaries simplifier) (superclass_equations theory))
+    (with_instances theory (Simp.dictionaries simplifier) ~resolve:(resolve_dictionary theory))
 
 let ancestry_environment = support_environment
 
@@ -2956,7 +3021,7 @@ let resolve_attributes theory attributes =
       | Set written ->
           (match resolve_rule_set theory written with
            | Some name -> Attribute.Set name
-           | None -> failwith ("unknown theorem attribute or rule set " ^ Ident.to_string written))
+           | None -> Refusal.refuse ("unknown theorem attribute or rule set " ^ Ident.to_string written))
       | attribute -> attribute) attributes
 
 (* A rule set read as a fact: its members, in the order of first
@@ -2966,7 +3031,26 @@ let rule_set_fact theory name =
       List.find_opt (fun (fact : fact) -> Ident.equal fact.name canonical) (rule_sets theory))
 
 let resolve_fact theory name =
-  match resolve_named theory ~exists:(fun name -> Names.mem name theory.facts) name with
+  let resolved = resolve_named theory ~exists:(fun name -> Names.mem name theory.facts) name in
+  (* A spelling under which an imported fact is declared, and which an open
+     locale is not lent, reads that fact, not the instance of another fact
+     that the locale has along edges no import makes visible. The instance
+     keeps its own, qualified names. *)
+  let declared owner resolved =
+    let own_name = String.starts_with ~prefix:(owner ^ ".") in
+    let written = Ident.to_string name in
+    if not (own_name (Ident.to_string resolved)) then resolved
+    else
+      let _, _, yielded = inherited_names theory in
+      if not (List.mem written yielded) then resolved
+      else
+        match resolve_named theory ~exists:(fun key -> Names.mem key theory.facts && not (own_name key)) name with
+        | Some outside -> outside
+        | None | (exception Refusal.Refused _) -> resolved in
+  let resolved = match theory.target, resolved with
+    | Some owner, Some resolved -> Some (declared owner resolved)
+    | _ -> resolved in
+  match resolved with
   | Some name -> Some (fact_of_stored (Names.find (Ident.to_string name) theory.facts))
   | None -> rule_set_fact theory name
 
@@ -2984,14 +3068,14 @@ let cite theory ~bound name =
    none of the words a citation reads beside a fact's name. *)
 let declare_rule_set theory name =
   if Option.is_some theory.target then
-    failwith "a rule set is declared outside a locale; a fact a locale proves joins it as the locale's other registrations do";
+    Refusal.refuse "a rule set is declared outside a locale; a fact a locale proves joins it as the locale's other registrations do";
   let written = Ident.to_string name in
   if List.mem written Proof_script.unnameable then
-    failwith (written ^ " is a word a citation reads beside a fact's name, as an attribute, a rule section or a fact \
+    Refusal.refuse (written ^ " is a word a citation reads beside a fact's name, as an attribute, a rule section or a fact \
                          transformation, and cannot name a rule set");
   let name = Namespace.qualify theory.scope name in
   let key = Ident.to_string name in
-  if Names.mem key theory.facts then failwith ("fact " ^ key ^ " is already declared, and a rule set cannot take its name");
+  if Names.mem key theory.facts then Refusal.refuse ("fact " ^ key ^ " is already declared, and a rule set cannot take its name");
   let theory, () = run theory (fun environment -> Environment.declare_rule_set environment name) in
   record_entity theory {kind = Rule_set; name}
 
@@ -3019,7 +3103,7 @@ let unknown_fact theory name =
 let fact theory name =
   match resolve_fact theory name with
   | Some fact -> fact
-  | None -> failwith (unknown_fact theory name)
+  | None -> Refusal.refuse (unknown_fact theory name)
 
 let declaration_origins theory name =
   List.find_map (fun suffix -> resolve_fact theory (member name suffix))
@@ -3035,7 +3119,7 @@ let registration theory name =
   let fact theory name =
     let fact = fact theory name in
     if is_rule_set theory fact then
-      failwith (Ident.to_string fact.name ^ " is a rule set, whose members are registered one by one; \
+      Refusal.refuse (Ident.to_string fact.name ^ " is a rule set, whose members are registered one by one; \
                                               cite it where its members are wanted");
     fact in
   match target theory with
@@ -3065,7 +3149,7 @@ let registration_theorems theory name =
 let registered_fact theory name =
   match registration theory name with
   | `Fact fact -> Some fact.name
-  | `Local _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | `Local _ | exception Refusal.Refused _ -> None
 
 type registration_refusal = Registration_limit | Registration_context_changed | Registration_ancestry_changed
 
@@ -3087,14 +3171,15 @@ let registration_environment_unchanged ~origin (current : t) =
   (* Explicitly cover each persistent context root. Adding a theory field
      requires reviewing this projection, rather than silently treating a new
      registration/package subsystem as absent. Publication metadata and the
-     recomputable export cache are intentionally outside this projection. *)
-  let {name; state; scope; parents; lexical; target; locales; definitions; interpretations;
+     recomputable export cache, and the restriction of one command's local
+     facts, are intentionally outside this projection. *)
+  let {name; state; scope; parents; lexical; target; locales; definitions; interpretations; ancestral;
        global_registrations; crossed; facts = _; bundles; macros; classes; quotients; instance_reductions;
        datatype; codata; nesting; type_class; tuple; journal = _; documentation = _; keywords = _;
-       joined; imported; exported = _; ancestors; workspace} = current in
+       joined; imported; exported = _; ancestors; workspace; local_demand = _} = current in
   name == origin.name && state == origin.state && scope == origin.scope && parents == origin.parents
   && lexical == origin.lexical && target == origin.target && locales == origin.locales
-  && definitions == origin.definitions && interpretations == origin.interpretations
+  && definitions == origin.definitions && interpretations == origin.interpretations && ancestral == origin.ancestral
   && global_registrations == origin.global_registrations && crossed == origin.crossed
   && bundles == origin.bundles && macros == origin.macros && classes == origin.classes
   && quotients == origin.quotients && instance_reductions == origin.instance_reductions
@@ -3120,7 +3205,7 @@ let bundle ~local theory name =
       (match entry.context with
        | Global -> entry.items
        | Proof when local -> entry.items
-       | Proof -> failwith ("bundle " ^ Ident.to_string name ^ " is proof-local and cannot be included into a theory context")
+       | Proof -> Refusal.refuse ("bundle " ^ Ident.to_string name ^ " is proof-local and cannot be included into a theory context")
        | Locale owner when theory.target = Some owner ->
            map_bundle_theorems (Locale.localise (Names.find owner theory.locales).specification) entry.items
        | Locale owner ->
@@ -3135,7 +3220,7 @@ let bundle ~local theory name =
                  | Some next when edge.source = locale ->
                      (match relative locale name with
                       | short -> copies (locale :: visited) next (Ident.qualify edge.prefix short)
-                      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> [])
+                      | exception Refusal.Refused _ -> [])
                  | _ -> []) theory.interpretations in
            let distinct = List.fold_left (fun kept (copy : bundle_entry) ->
                if List.exists (fun (other : bundle_entry) -> same_items other.items copy.items) kept then kept
@@ -3144,11 +3229,11 @@ let bundle ~local theory name =
             | [copy], Some target when copy.context = Locale target ->
                 map_bundle_theorems (Locale.localise (Names.find target theory.locales).specification) copy.items
             | _ :: _ :: _, Some target ->
-                failwith ("bundle " ^ Ident.to_string name ^ " reaches locale " ^ target
+                Refusal.refuse ("bundle " ^ Ident.to_string name ^ " reaches locale " ^ target
                   ^ " along several interpretations; include the copy of one of them by its prefix")
-            | _ -> failwith ("bundle " ^ Ident.to_string name ^ " requires locale " ^ owner
+            | _ -> Refusal.refuse ("bundle " ^ Ident.to_string name ^ " requires locale " ^ owner
                 ^ "; open that context or include a bundle from a checked interpretation")))
-  | None -> failwith ("unknown declaration bundle " ^ Ident.to_string name)
+  | None -> Refusal.refuse ("unknown declaration bundle " ^ Ident.to_string name)
 
 let include_bundles ?(local = false) theory names =
   let items = List.concat_map (bundle ~local theory) names in
@@ -3167,7 +3252,7 @@ let include_bundles ?(local = false) theory names =
 let define_bundle ?origin ?(local = false) ?(resolve = fun _ -> None) theory name declarations =
   let name = Namespace.qualify theory.scope name in
   let key = Ident.to_string name in
-  if Names.mem key theory.bundles then failwith ("declaration bundle " ^ key ^ " already exists");
+  if Names.mem key theory.bundles then Refusal.refuse ("declaration bundle " ^ key ^ " already exists");
   (* A bundle admits these three commands and refuses every other. *)
   let[@warning "-4"] item = function
       | Command.Attributes {name; attributes} -> [Registration {attributes = resolve_attributes theory attributes; origin = Written;
@@ -3177,9 +3262,9 @@ let define_bundle ?origin ?(local = false) ?(resolve = fun _ -> None) theory nam
                | None, Some origin -> Mixfix.locate origin notation
                | _ -> notation)]
       | Command.Include names -> List.concat_map (bundle ~local theory) names
-      | _ -> failwith "a bundle may only contain fact registrations, notation and included bundles" in
+      | _ -> Refusal.refuse "a bundle may only contain fact registrations, notation and included bundles" in
   let items = List.concat_map item declarations in
-  if items = [] then failwith "a declaration bundle cannot be empty";
+  if items = [] then Refusal.refuse "a declaration bundle cannot be empty";
   ignore (run theory (fun environment -> install_bundle environment items));
   let origins = Option.to_list origin in
   if local then {theory with bundles = Names.add key {context = Proof; items; origins} theory.bundles} else
@@ -3198,7 +3283,7 @@ let find_type_class theory name = Names.find_opt (Ident.to_string name) theory.c
 let type_class theory name =
   match find_type_class theory name with
   | Some class_ -> class_
-  | None -> failwith ("unknown class " ^ Ident.to_string name)
+  | None -> Refusal.refuse ("unknown class " ^ Ident.to_string name)
 
 let quotients theory = List.map snd (Names.bindings theory.quotients)
 
@@ -3211,12 +3296,13 @@ let create ?codata ?nesting ~datatype ~type_class ~tuple state ~name =
   let nesting = Option.map (fun fresh -> {fresh; resolution = fresh ()}) nesting in
   let theory = {
     name; state; lexical = [];
-    scope = Namespace.enter (Theory_name.to_ident name) Namespace.empty; parents = []; target = None; locales = Names.empty; definitions = Names.empty; interpretations = [];
+    scope = Namespace.enter (Theory_name.to_ident name) Namespace.empty; parents = []; target = None; locales = Names.empty; definitions = Names.empty; interpretations = []; ancestral = [];
     facts = Names.empty; bundles = Names.empty; macros = Names.empty; classes = Names.empty; quotients = Names.empty;
     instance_reductions = Names.empty; global_registrations = Registrations.empty; crossed = Crossed.empty; datatype; codata; nesting; type_class; tuple;
     journal = (0, []); documentation = Entities.empty; keywords = Entities.empty;
     joined = None; imported = []; exported = Atomic.make None; ancestors = [];
     workspace = no_workspace;
+    local_demand = None;
   } in
   let theory = List.fold_left (fun theory (name, theorem) ->
       publish theory (Ident.make ["Foundation"; name]) [theorem]) theory
@@ -3253,7 +3339,7 @@ let define_with ?origin theory (spec : Definition_spec.t) ~simp ~suffix construc
         let prefix = List.filteri (fun index _ -> dictionaries <= index && index < count) clause.arguments
                      |> List.map Definition_spec.pattern_term in
         if not (List.equal Kernel.term_equal prefix parameters) then
-          failwith "a locale definition must abstract its parameters in declaration order") spec.clauses;
+          Refusal.refuse "a locale definition must abstract its parameters in declaration order") spec.clauses;
   let next, (theorem, extra) = run theory (fun environment ->
       let theorem, extra = construct environment in
       (* A constrained definition takes its dictionaries exactly as a
@@ -3373,7 +3459,7 @@ let check_placement theory (request : Derivation_spec.request) =
               | Some registered_at -> registered_at > declared_at
               | None -> false) -> ()
           | Some _ ->
-              failwith (Printf.sprintf "deriving: %s is declared in this theory after %s is registered; write deriving %s at the end of its declaration"
+              Refusal.refuse (Printf.sprintf "deriving: %s is declared in this theory after %s is registered; write deriving %s at the end of its declaration"
                           (Ident.basename request.datatype) (Ident.to_string written) (Ident.to_string written))
           | None -> ()) request.derivations
 
@@ -3392,7 +3478,7 @@ let explaining theory resolution =
     environment, which the obligation's statement alone survives. *)
 let deriving_obligation theory (request : Derivation_spec.request) =
   match theory.nesting with
-  | None -> failwith "deriving: this theory resolves no containers, so a comprehension's obligation cannot be stated"
+  | None -> Refusal.refuse "deriving: this theory resolves no containers, so a comprehension's obligation cannot be stated"
   | Some {resolution; _} ->
       let module N = (val explaining theory resolution : Datatype.Nesting) in
       let scratch = Environment.create (environment theory) in
@@ -3405,15 +3491,19 @@ let deriving_obligation theory (request : Derivation_spec.request) =
     instance as a written one is published. *)
 let derive ?origin ?invariance theory (request : Derivation_spec.request) =
   if Option.is_some theory.target then
-    failwith "deriving: derivations are made in a theory context; close the locale context first";
+    Refusal.refuse "deriving: derivations are made in a theory context; close the locale context first";
   if not request.clause then check_placement theory request;
   let facts = List.concat_map (fun (name, _) -> (fact theory name).theorems) request.facts in
   let register_container = Option.map (fun package -> let module Co = (val package : Codata.Package) in Co.register_container)
       theory.codata in
+  let containers = Option.map (fun {resolution; _} ->
+      let module N = (val explaining theory resolution : Datatype.Nesting) in
+      fun environment ~name ~hole body -> N.resolve environment ~name ~hole ~sort:0 body) theory.nesting in
   let module C = (val theory.type_class) in
   let next, products = run theory (fun environment ->
       Deriving.derive ?invariance environment ~scope:theory.scope ~type_class:(type_class theory)
-        ~define_instance:(C.define_instance environment) ~tuple:theory.tuple ~register_container ~facts request) in
+        ~define_instance:(C.define_instance environment) ~tuple:theory.tuple ~register_container ~containers ~facts
+        request) in
   List.fold_left (fun next (_, (product : Derivation_handler.product)) ->
       let next = List.fold_left (fun next (name, theorems, attributes) ->
           let next = publish ?origin next name theorems in
@@ -3432,7 +3522,7 @@ let publish_rules ?origin theory next (spec : Definition_spec.t) ~induction ~cas
 
 let recursion_fact theory name = match (fact theory (Ident.of_string name)).theorems with
   | [theorem] -> theorem
-  | _ -> failwith ("recursion: expected one theorem in " ^ name)
+  | _ -> Refusal.refuse ("recursion: expected one theorem in " ^ name)
 
 (** Publish a well-founded definition that [finish] makes: its checked
     equations, computation rules, induction and case rules, and uniqueness
@@ -3487,7 +3577,7 @@ let by_subterms ?origin ?literals theory spec ~simp ~calls ~unfolding_limit anal
       let analysis = analyse environment ~tuple:theory.tuple ~parameters:(locale_parameters theory) in
       match Subterm_recursion.define environment ~simp ~tuple:theory.tuple ~fact:(recursion_fact theory) analysis with
       | result -> result
-      | exception Subterm_recursion.No_order matrix -> failwith (Definition.not_structural_message environment ~matrix ~calls ~unfolding_limit)) in
+      | exception Subterm_recursion.No_order matrix -> Refusal.refuse (Definition.not_structural_message environment ~matrix ~calls ~unfolding_limit)) in
   theory, Definition equations
 
 (** Publish functions defined together: each one's completed equations,
@@ -3496,7 +3586,7 @@ let by_subterms ?origin ?literals theory spec ~simp ~calls ~unfolding_limit anal
     rule as [mutual_induct]. *)
 let publish_mutual ?origin theory (specs : Definition_spec.t list) ~simp define =
   if Option.is_some (target theory) then
-    failwith "fun: functions defined together are defined in a theory context; close the locale context first";
+    Refusal.refuse "fun: functions defined together are defined in a theory context; close the locale context first";
   let next, (group : Definition.group) = run theory (fun environment ->
       let (group : Definition.group) = define environment in
       if simp then Environment.add_simps environment (List.map (fun (result : Definition.function_) -> result.equations) group.functions);
@@ -3594,7 +3684,7 @@ let applied_definition definition =
     patterns are stated by their literals, as a [fun]'s are. *)
 let define_partial ?origin theory (rich : Match_spec.t) =
   let spec = Match_spec.metadata rich in
-  if Option.is_some theory.target then failwith "partial fun: a partial function requires a theory context";
+  if Option.is_some theory.target then Refusal.refuse "partial fun: a partial function requires a theory context";
   (* The computation in the delay monad needs the prelude's delay monad,
      which the prelude's own theories do not see. *)
   let delayed = Option.is_some (resolve_fact theory (Ident.of_string "Prelude.Delay.delay.fixpoint_unfold")) in
@@ -3744,7 +3834,7 @@ let declare_datatype ?origin theory ~spec ~fields ~deriving =
 let corec theory environment spec =
   match theory.codata with
   | Some package -> let module C = (val package) in C.corec environment spec
-  | None -> failwith "cofun: this theory context has no codata package"
+  | None -> Refusal.refuse "cofun: this theory context has no codata package"
 
 let rec declare ?origin ?(bundled = false) theory command =
   match command with
@@ -3752,9 +3842,9 @@ let rec declare ?origin ?(bundled = false) theory command =
       let next, declaration = declare ?origin ~bundled theory command in
       (register_type_defaults next constant defaults, declaration)
   | Command.Native_mapping _ ->
-      failwith "native mapping: use checked source declaration processing to reconstruct its width evidence"
+      Refusal.refuse "native mapping: use checked source declaration processing to reconstruct its width evidence"
   | Command.Reflection _ ->
-      failwith "reflection: use checked source declaration processing to resolve and validate its evidence"
+      Refusal.refuse "reflection: use checked source declaration processing to resolve and validate its evidence"
   | Command.Attributes {name; attributes} ->
       (register theory (resolve_attributes theory attributes) (registration_theorems theory name), Scope)
   | Command.Rule_set name -> declare_rule_set theory name, Scope
@@ -3768,7 +3858,7 @@ let rec declare ?origin ?(bundled = false) theory command =
       (* Juxtaposition already means application, so a notation of slots
          alone gives it another meaning only where a bundle is included. *)
       if Mixfix.juxtaposition notation && not bundled then
-        failwith ("notation " ^ Ident.to_string notation.name
+        Refusal.refuse ("notation " ^ Ident.to_string notation.name
                   ^ ": a juxtaposition of slots is declared in a bundle, and read only where the bundle is included");
       let notation = Option.fold ~none:notation ~some:(fun origin -> Mixfix.locate origin notation) origin in
       let next, () = run theory (fun environment -> install_bundle ~activate:false environment [Syntax notation]) in
@@ -3786,30 +3876,30 @@ let rec declare ?origin ?(bundled = false) theory command =
         || Names.exists (fun name _ -> within name) theory.facts
         || Names.exists (fun name _ -> within name) theory.locales
         || Names.exists (fun name _ -> within name) theory.bundles
-        || List.exists (fun (name, _) -> within name) (Kernel.constants signature)
-        || List.exists (fun (name, _) -> within name) (Kernel.types signature)
+        || Kernel.exists_constant (fun name _ -> within name) signature
+        || Kernel.exists_type (fun name _ -> within name) signature
         || List.exists (fun (name,_) -> within name) (Type_alias.bindings (syntax theory).type_aliases)
         || List.exists (fun (name,_) -> within name) (Pattern_alias.bindings (syntax theory).patterns)
         || List.exists (fun (notation : Mixfix.t) -> within (Ident.to_string notation.name))
              (Notation.mixfixes (syntax theory).notation) in
-      if not declared then failwith ("open: nothing is declared in a namespace " ^ prefix);
+      if not declared then Refusal.refuse ("open: nothing is declared in a namespace " ^ prefix);
       ({ theory with scope = Namespace.open_namespace path theory.scope }, Scope)
   | Command.Hide_pattern name ->
       (match Namespace.resolve theory.scope ~exists:(fun name -> Pattern_alias.mem name (syntax theory).patterns) name with
        | Some canonical -> {theory with scope=Namespace.hide canonical theory.scope},Scope
-       | None -> failwith("hide pattern: no pattern " ^ Ident.to_string name ^ " is in scope"))
+       | None -> Refusal.refuse("hide pattern: no pattern " ^ Ident.to_string name ^ " is in scope"))
   | Command.Hide name ->
       let visible = Notation.mixfixes (Notation.in_scope theory.scope (syntax theory).notation) in
       let names = List.map (fun notation -> Ident.to_string notation.Mixfix.name) visible in
       (match Namespace.resolve theory.scope ~exists:(fun name -> List.mem name names) name with
        | Some canonical -> ({ theory with scope = Namespace.hide canonical theory.scope }, Scope)
-       | None -> failwith ("hide notation: no notation " ^ Ident.to_string name ^ " is in scope"))
+       | None -> Refusal.refuse ("hide notation: no notation " ^ Ident.to_string name ^ " is in scope"))
   | Command.Namespace path ->
       let last = Ident.basename path in
       if not (last.[0] >= 'A' && last.[0] <= 'Z') then (
         let qualified = Ident.to_string (Namespace.qualify theory.scope path) in
-        if not (List.exists (fun (name, _) -> name = qualified) (Kernel.types (signature theory))) then
-          failwith ("namespace " ^ Ident.to_string path ^ ": a lowercase namespace is a type's, and no type "
+        if Option.is_none (Kernel.type_arity_opt (signature theory) qualified) then
+          Refusal.refuse ("namespace " ^ Ident.to_string path ^ ": a lowercase namespace is a type's, and no type "
                     ^ qualified ^ " is declared"));
       ({ theory with scope = Namespace.enter path theory.scope; parents = frame theory None :: theory.parents }, Scope)
   | Command.End ->
@@ -3817,14 +3907,14 @@ let rec declare ?origin ?(bundled = false) theory command =
        | frame :: parents ->
            ({ theory with scope = Namespace.keep_nested ~from:theory.scope frame.frame_scope; target = frame.frame_target; parents; lexical = frame.frame_lexical;
                           state = Option.value ~default:theory.state frame.saved }, Scope)
-       | [] -> failwith "end: no namespace is open")
+       | [] -> Refusal.refuse "end: no namespace is open")
   (* Both commands introduce a constant from equations and differ only in what
      the equations are for. A function's compute, so they rewrite and are named
      for the simpset they join; a definition's fix a meaning, so they wait to be
      named. A theory that wants one to rewrite anyway says so with [declare]. *)
   | Command.Definition {spec; oracle} ->
       if oracle && Option.is_some theory.target then
-        failwith "def: an oracle is declared in a theory context, outside a locale";
+        Refusal.refuse "def: an oracle is declared in a theory context, outside a locale";
       let next, theorem = define ?origin ~oracle theory spec ~simp:false ~suffix:"def" in
       (next, Definition theorem)
   | Command.Function {spec; simp} -> define_function ?origin theory spec ~simp
@@ -3832,7 +3922,7 @@ let rec declare ?origin ?(bundled = false) theory command =
   | Command.Mutual_function {specs; simp} -> define_mutual_functions ?origin theory specs ~simp
   | Command.Partial_function spec -> define_partial ?origin theory spec
   | Command.Corec _ when Option.is_some theory.target ->
-      failwith "cofun: corecursive definitions currently require a theory context"
+      Refusal.refuse "cofun: corecursive definitions currently require a theory context"
   (* Equations in constructor form are defined by the observations they are
      carried to, which are the function's [simps]; the equations as written
      follow, and are its [equations]. *)
@@ -3849,7 +3939,7 @@ let rec declare ?origin ?(bundled = false) theory command =
       let next = Option.fold ~none:next ~some:(publish ?origin next (member spec.name "equations")) stated in
       (next, Definition (Logic.list_conj equations))
   | Command.Type_alias _ when Option.is_some theory.target ->
-      failwith "type aliases require a theory context; close the locale context first"
+      Refusal.refuse "type aliases require a theory context; close the locale context first"
   | Command.Type_alias entry ->
       let next, () = run theory (fun environment -> Environment.register_type_alias environment entry) in
       record_entity next {kind=Type;name=entry.name}, Scope
@@ -3882,7 +3972,7 @@ let rec declare ?origin ?(bundled = false) theory command =
       let next, instance = run theory (fun environment -> C.define_instance environment class_ spec proof) in
       (publish_instance ?origin next class_ instance, Instance instance)
   | Command.Derivation _ when Option.is_some theory.target ->
-      failwith "derivation: a derivation is registered in a theory context; close the locale context first"
+      Refusal.refuse "derivation: a derivation is registered in a theory context; close the locale context first"
   | Command.Derivation spec ->
       let facts = List.concat_map (fun (name, _) -> (fact theory name).theorems) spec.facts in
       let class_ = Option.map (type_class theory) spec.type_class in
@@ -3949,7 +4039,7 @@ let rec declare ?origin ?(bundled = false) theory command =
 
 and declare_codata ?origin theory (spec : Codata_spec.t) =
   let package = match theory.codata with Some package -> package
-    | None -> failwith "codata: this theory context has no codata package" in
+    | None -> Refusal.refuse "codata: this theory context has no codata package" in
   let module C = (val package) in
   let next, codata = run theory (fun environment -> C.define environment spec) in
   let next = publish ?origin next (member spec.name "coinduct") [codata.coinduct] in
@@ -3976,7 +4066,7 @@ and declare_view ?origin theory (spec : Codata_spec.view) =
       ~fields:(List.map (fun (alternative : Codata_spec.alternative) -> List.map (fun _ -> None) alternative.fields)
           spec.alternatives) with
     | next, { Datatype.datatypes = [ layer ]; _ } -> next, layer
-    | _ -> failwith "codata: its layer did not declare one type" in
+    | _ -> Refusal.refuse "codata: its layer did not declare one type" in
   let observation_name = member spec.name "view" in
   let next, codata = declare_codata ?origin next { name = spec.name; parameters = spec.parameters;
     observations = [ { name = observation_name; result = Nested { parameter = continuation; body = layer.ty } } ] } in
@@ -3998,7 +4088,7 @@ and declare_view ?origin theory (spec : Codata_spec.view) =
           environment { name = alternative.constructor; signature; clauses = [ clause ] }) in
       let equation = match defined with
         | [ equation ] -> if Kernel.free_variables (Kernel.conclusion equation) = [] then equation else Logic.generalise_list xs equation
-        | _ -> failwith "codata: a constructor was not defined by one equation" in
+        | _ -> Refusal.refuse "codata: a constructor was not defined by one equation" in
       (next, equation :: equations)) (next, []) spec.alternatives at_codata.constructors in
   let view_constructors = List.rev view_constructors in
   let constructors = List.map (fun equation ->
@@ -4089,7 +4179,7 @@ let locale_arguments theory ~fixed ~name ~type_arguments specification terms =
   let explicit = List.filter (fun parameter -> not (dictionary parameter)) parameters in
   let expected = List.length explicit and given = List.length terms in
   if given <> expected then
-    failwith (Printf.sprintf "%s takes %d argument%s, but %d %s given" described
+    Refusal.refuse (Printf.sprintf "%s takes %d argument%s, but %d %s given" described
       expected (if expected = 1 then "" else "s") given (if given = 1 then "was" else "were"));
   let scope = Syntax.variable_set (fixed @ Kernel.free_variables_of_list terms) in
   let show_term = show_term ~fixed:scope theory and show_type = show_type theory in
@@ -4113,10 +4203,10 @@ let locale_arguments theory ~fixed ~name ~type_arguments specification terms =
       terms in
   let flexible = List.map fst (own @ List.concat opened) in
   let initial, _ = List.fold_left (fun (substitution, seen) (parameter, ty) ->
-      if List.mem parameter seen then failwith ("duplicate locale type argument " ^ parameter);
+      if List.mem parameter seen then Refusal.refuse ("duplicate locale type argument " ^ parameter);
       let variable = List.find_opt (fun (_, variable) -> String.equal (Syntax.destruct_type_variable (variable : Kernel.type_variable :> Kernel.simple_type)) parameter) own in
       match variable with
-      | None -> failwith ("unknown type parameter " ^ parameter ^ " of " ^ described)
+      | None -> Refusal.refuse ("unknown type parameter " ^ parameter ^ " of " ^ described)
       | Some (renamed, _) ->
           Syntax.type_unify flexible substitution [renamed, ty], parameter :: seen)
       ([], []) type_arguments in
@@ -4126,12 +4216,12 @@ let locale_arguments theory ~fixed ~name ~type_arguments specification terms =
       try Syntax.type_unify flexible substitution pair
       with Syntax.Type_clash _ ->
         match Syntax.type_unify flexible [] pair with
-        | _ -> failwith ("the argument " ^ show_term argument ^ " : " ^ show_type (Kernel.type_of argument)
+        | _ -> Refusal.refuse ("the argument " ^ show_term argument ^ " : " ^ show_type (Kernel.type_of argument)
                          ^ " for parameter " ^ parameter_name ^ " of " ^ described
                          ^ (if type_arguments = [] then " instantiates the parameter types inconsistently with the earlier arguments"
                             else " instantiates the parameter types inconsistently with the explicit type arguments or earlier arguments"))
         | exception Syntax.Type_clash _ ->
-            failwith ("the argument " ^ show_term argument ^ " has type " ^ show_type (Kernel.type_of argument)
+            Refusal.refuse ("the argument " ^ show_term argument ^ " has type " ^ show_type (Kernel.type_of argument)
                       ^ ", but parameter " ^ parameter_name ^ " of " ^ described ^ " has type " ^ show_type ty))
       initial (List.combine explicit terms) opened in
   let terms = List.map2 (fun term renaming -> Kernel.instantiate substitution (Kernel.instantiate renaming term)) terms opened in
@@ -4145,13 +4235,13 @@ let locale_arguments theory ~fixed ~name ~type_arguments specification terms =
     (match List.find_opt (fun variable -> not (List.exists (fun (_, v) -> Kernel.type_equal (v : Kernel.type_variable :> Kernel.simple_type) variable) types))
              (Kernel.type_variables ty) with
      | Some variable ->
-         failwith ("the arguments of " ^ described ^ " do not determine its type " ^ show_type variable
+         Refusal.refuse ("the arguments of " ^ described ^ " do not determine its type " ^ show_type variable
                    ^ ", whose " ^ show_type ty ^ " dictionary is implicit")
      | None -> ());
     let ty = Kernel.substitute_types types ty in
     match Dictionary.resolve syntax ~scope:(List.map Syntax.destruct_variable scope) ty with
     | Ok value -> value
-    | Error reason -> failwith ("the instantiation of " ^ described ^ " needs an implicit dictionary: " ^ reason) in
+    | Error reason -> Refusal.refuse ("the instantiation of " ^ described ^ " needs an implicit dictionary: " ^ reason) in
   let rec complete parameters terms = match parameters, terms with
     | parameter :: parameters, _ when dictionary parameter -> resolve parameter :: complete parameters terms
     | _ :: parameters, term :: terms -> term :: complete parameters terms
@@ -4164,7 +4254,7 @@ let check_locale_parent theory ~parameters (parent : locale_parent) =
   List.iter (fun argument ->
       match List.find_opt (fun v -> not (Syntax.term_member v parameters)) (Kernel.free_variables argument) with
       | Some variable ->
-          failwith ("the argument " ^ show_term ~fixed:parameters theory argument ^ " of parent locale " ^ Ident.to_string source
+          Refusal.refuse ("the argument " ^ show_term ~fixed:parameters theory argument ^ " of parent locale " ^ Ident.to_string source
                     ^ " uses the unfixed variable " ^ fst (Syntax.destruct_variable variable) ^ "; declare it with fixes")
       | None -> ()) parent.arguments;
   let arguments = locale_arguments theory ~fixed:parameters ~name:source ~type_arguments:parent.type_arguments specification parent.arguments in
@@ -4177,7 +4267,7 @@ let obligation_explanation theory ~fixed instance =
 
 let compose_locale ?(opening = false) theory name ~parameters ~assumptions parents =
   if parents <> [] && Option.is_some theory.target then
-    failwith "locale composition requires a theory context; close the current locale first";
+    Refusal.refuse "locale composition requires a theory context; close the current locale first";
   let instances = List.map (fun (parent : locale_parent) ->
       let source, instance = check_locale_parent theory ~parameters parent in
       parent, source, instance) parents in
@@ -4281,16 +4371,16 @@ let import ?control ?workspace ~name base theories =
      direct imports' contain all the others'. A conflict is refused as
      joining every contribution refuses it. *)
   let direct = List.map (fun (_, exports) -> List.hd exports) imported in
-  let joined_whole join = try join direct with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> join imports in
+  let joined_whole join = try join direct with Refusal.Refused _ -> join imports in
   let classes = joined_whole (List.fold_left (fun classes theory ->
       Names.union (fun name left right ->
           if same_class left right then Some left
-          else failwith ("conflicting imported class " ^ name)) classes theory.classes)
+          else Refusal.refuse ("conflicting imported class " ^ name)) classes theory.classes)
       base.classes) in
   let quotients = joined_whole (List.fold_left (fun quotients theory ->
       Names.union (fun name left right ->
           if same_quotient left right then Some left
-          else failwith ("conflicting imported quotient " ^ name)) quotients theory.quotients)
+          else Refusal.refuse ("conflicting imported quotient " ^ name)) quotients theory.quotients)
       base.quotients) in
   let instance_reductions = gathered.gathered_instance_reductions and locales = gathered.gathered_locales
   and bundles = gathered.gathered_bundles and macros = gathered.gathered_macros
@@ -4305,15 +4395,34 @@ let import ?control ?workspace ~name base theories =
           match Hashtbl.find_opt prefixes interpretation.prefix with
           | None -> Hashtbl.add prefixes interpretation.prefix interpretation; interpretation :: interpretations
           | Some old when same_interpretation old interpretation -> interpretations
-          | Some _ -> failwith ("conflicting imported interpretation " ^ Ident.to_string interpretation.prefix)) interpretations theory.interpretations)
+          | Some _ -> Refusal.refuse ("conflicting imported interpretation " ^ Ident.to_string interpretation.prefix)) interpretations theory.interpretations)
       base.interpretations imports in
+  (* The sublocale edges the imported theories follow that no contribution
+     declares: those of the ancestry, each prefix once. Each imported theory
+     already holds those of its own ancestry, so its imports need not be
+     walked. *)
+  let ancestral = List.fold_left (fun ancestral (theory : t) ->
+      List.fold_left (fun ancestral (edge : interpretation) ->
+          if Option.is_none edge.target || Hashtbl.mem prefixes edge.prefix then ancestral
+          else (Hashtbl.add prefixes edge.prefix edge; edge :: ancestral))
+        ancestral (theory.interpretations @ theory.ancestral)) [] (base :: theories) |> List.rev in
   (* Each theory checked its own sublocale graph; their union may still close
      a cycle, along which propagation would never end. *)
-  Option.iter (fun cycle -> failwith ("imported sublocale interpretations form a cycle: " ^ describe_cycle cycle))
-    (find_cycle interpretations);
+  Option.iter (fun cycle -> Refusal.refuse ("imported sublocale interpretations form a cycle: " ^ describe_cycle cycle))
+    (find_cycle (interpretations @ ancestral));
+  (* The locales those edges join, which the contributions need not name, as
+     an imported theory has them but without its facts and registrations:
+     what crosses them here is what meets them for the first time. *)
+  let locales = List.fold_left (fun locales (edge : interpretation) ->
+      List.fold_left (fun locales owner ->
+          if Names.mem owner locales then locales else
+          match List.find_map (fun (theory : t) -> Names.find_opt owner theory.locales) (base :: theories) with
+          | Some entry -> Names.add owner {entry with templates = Names.empty; registrations = Registrations.empty} locales
+          | None -> Internal_error.violated ("an imported sublocale edge joins the undeclared locale " ^ owner))
+        locales (edge.source :: Option.to_list edge.target)) locales ancestral in
   let registrations = gathered.gathered_registrations and documentation = gathered.gathered_documentation
   and crossed = gathered.gathered_crossed in
-  let theory = { name; state; facts; bundles; macros; classes; quotients; instance_reductions; locales; definitions; interpretations; global_registrations = registrations; crossed; target = None;
+  let theory = { name; state; facts; bundles; macros; classes; quotients; instance_reductions; locales; definitions; interpretations; ancestral; global_registrations = registrations; crossed; target = None;
     datatype = base.datatype; codata = base.codata; type_class = base.type_class; tuple = base.tuple; lexical = [];
     (* The theory starts with its own resolution of nested arguments. *)
     nesting = Option.map (fun {fresh; _} -> {fresh; resolution = fresh ()}) base.nesting;
@@ -4326,20 +4435,37 @@ let import ?control ?workspace ~name base theories =
         if List.memq ancestor ancestors then ancestors else ancestor :: ancestors) base.ancestors theories;
     imported = List.fold_left (fun imported (name, exports) -> (name, exports) :: List.remove_assoc name imported)
         base.imported imported;
-    workspace = Option.value workspace ~default:base.workspace } in
+    workspace = Option.value workspace ~default:base.workspace; local_demand = None } in
   (* A declaration crossed an interpretation already if some joined theory had
      both; that theory published the result, and joined it here. Only the
      pairs that meet for the first time are transported. *)
-  (* The joined theories that have each interpretation, by its prefix. *)
+  (* The contributions that have each interpretation, by its prefix. An edge
+     of the ancestry has none. An imported theory that follows one may have
+     made an instance along it that it does not export, as when its own
+     imports brought the declaration and its private imports the edge, so
+     only the instances joined here, by name, count as made. *)
   let holding = Hashtbl.create 64 in
-  List.iter (fun source ->
-      List.iter (fun (interpretation : interpretation) ->
-          match Hashtbl.find_opt holding interpretation.prefix with
-          | Some (known :: _) when known == source -> ()
-          | known -> Hashtbl.replace holding interpretation.prefix (source :: Option.value ~default:[] known))
-        source.interpretations) (base :: imports);
+  let hold source (interpretation : interpretation) =
+    match Hashtbl.find_opt holding interpretation.prefix with
+    | Some (known :: _) when known == source -> ()
+    | known -> Hashtbl.replace holding interpretation.prefix (source :: Option.value ~default:[] known) in
+  List.iter (fun source -> List.iter (hold source) source.interpretations) (base :: imports);
+  (* Nothing crosses an edge of the ancestry from which no path of them
+     leads to a locale joined here: its instances would all be of hidden
+     locales. The sublocale graph is acyclic, as checked above. *)
+  let leading = Hashtbl.create 64 in
+  let rec leads owner = match Hashtbl.find_opt leading owner with
+    | Some known -> known
+    | None ->
+        let known = Names.mem owner gathered.gathered_locales
+          || List.exists (fun (edge : interpretation) -> edge.source = owner && Option.exists leads edge.target) ancestral in
+        Hashtbl.add leading owner known; known in
+  let idle = Hashtbl.create 64 in
+  List.iter (fun (edge : interpretation) ->
+      if not (Option.exists leads edge.target) then Hashtbl.replace idle edge.prefix ()) ancestral;
   let joined member (interpretation : interpretation) =
-    List.exists member (Option.value ~default:[] (Hashtbl.find_opt holding interpretation.prefix)) in
+    Hashtbl.mem idle interpretation.prefix
+    || List.exists member (Option.value ~default:[] (Hashtbl.find_opt holding interpretation.prefix)) in
   let in_locale owner test source = match Names.find_opt owner source.locales with
     | Some entry -> test entry | None -> false in
   (* A fact in an interpretation's namespace was transported along it: one
@@ -4379,7 +4505,7 @@ let import ?control ?workspace ~name base theories =
   let transported owner key (interpretation : interpretation) present =
     match relative owner (Ident.of_string key) with
     | short -> Names.mem (Ident.to_string (Ident.qualify interpretation.prefix short)) present
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+    | exception Refusal.Refused _ -> false in
   let definitions_through owner key (interpretation : interpretation) =
     not (transported owner key interpretation definitions
          || joined (fun source -> Names.mem key source.definitions) interpretation) in
@@ -4402,7 +4528,7 @@ let import ?control ?workspace ~name base theories =
 
 let join ?control theory imports =
   if Option.is_some theory.target || List.exists (fun frame -> Option.is_some frame.saved) theory.parents then
-    failwith "imports cannot be joined inside an open locale context; close it first";
+    Refusal.refuse "imports cannot be joined inside an open locale context; close it first";
   let joined = import ?control ~name:theory.name theory imports in
   let exports scope = Namespace.inherit_exports (List.map (fun (theory : t) -> theory.scope) imports) scope
                       |> Namespace.pervade theory.name in
@@ -4472,7 +4598,7 @@ let read_interpretation reader : interpretation =
 let recorded_transport theory (stored : stored) = match stored.derivation with
   | Some (Transport {through; short; sources}) ->
       let current = List.find_opt (fun (interpretation : interpretation) ->
-          Ident.equal interpretation.prefix through.prefix) theory.interpretations in
+          Ident.equal interpretation.prefix through.prefix) (propagation_edges theory) in
       let templates = Option.bind (Names.find_opt through.source theory.locales) (fun entry ->
           Names.find_opt (Ident.to_string short) entry.templates) in
       (match current, templates with
@@ -4672,7 +4798,7 @@ let rec read_delta reader ~signature (joined : t) =
                let count = C.read_int reader in
                let derive = match distinctness_theorems environment datatype with
                  | derive -> derive
-                 | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> C.malformed "derived fact" in
+                 | exception Refusal.Refused _ -> C.malformed "derived fact" in
                let cells = derived_cells stored_name ~count derive in
                key, {stored_name; stored_origins; stored_written; cells; derivation = Some derivation;
                      content = deferred_content ?origin:(List.nth_opt stored_origins 0) signature stored_name cells}
@@ -4784,7 +4910,7 @@ let rec read_delta reader ~signature (joined : t) =
      found them; a template it is lies in the interpretation's target. *)
   let facts = Hashtbl.fold (fun key transported facts ->
       let through = match List.find_opt (fun (interpretation : interpretation) ->
-          Ident.equal interpretation.prefix transported.awaited_prefix) interpretations with
+          Ident.equal interpretation.prefix transported.awaited_prefix) (interpretations @ joined.ancestral) with
         | Some through -> through
         | None -> C.malformed "a transported fact's interpretation" in
       let short = transported.awaited_short in
@@ -4887,7 +5013,7 @@ let rec documentation_in documents interpretations (entity : Documentation.entit
             {entity with name = Ident.make (Ident.components (Ident.of_string interpretation.source) @ inner)})
   | None -> None
 
-let documentation theory = documentation_in theory.documentation theory.interpretations
+let documentation theory = documentation_in theory.documentation (propagation_edges theory)
 
 module Presentation = struct
   type theory = t
@@ -4908,8 +5034,12 @@ module Presentation = struct
   let of_theory (theory : theory) =
     {name = theory.name; signature = signature theory; syntax = syntax theory;
      scope = theory.scope; facts = theory.facts; documents = theory.documentation;
-     interpretations = theory.interpretations; keywords = theory.keywords;
+     interpretations = propagation_edges theory; keywords = theory.keywords;
      bundles = theory.bundles; rule_sets = theory.state.rule_sets}
+
+  let only_facts keep view =
+    let facts = Names.filter (fun name _ -> keep (Ident.of_string name)) view.facts in
+    if facts == view.facts then view else {view with facts}
 
   let name view = view.name
   let signature view = view.signature
@@ -4940,7 +5070,7 @@ let resolve_entities theory kind name =
       | Some table -> table
       | None ->
           let table = Hashtbl.create 1024 in
-          List.iter (fun (name, _) -> Hashtbl.replace table name ()) (Kernel.constants signature);
+          Kernel.fold_constants (fun name _ () -> Hashtbl.replace table name ()) signature ();
           Domain.DLS.set resolution_constants (Some (Ephemeron.K1.make signature table));
           table) in
   (* Each command's references are resolved in the scope it left. *)
@@ -4958,7 +5088,7 @@ let resolve_entities theory kind name =
   let documented kind key = Entities.mem {kind; name = Ident.of_string key} theory.documentation in
   let exists (kind : Documentation.kind) key = match kind with
     | Constant -> Hashtbl.mem (Lazy.force constants) key || Term_alias.mem key syntax.aliases
-    | Type -> Type_alias.mem key syntax.type_aliases || List.mem_assoc key (Kernel.types signature)
+    | Type -> Type_alias.mem key syntax.type_aliases || Option.is_some (Kernel.type_arity_opt signature key)
     | Class -> Names.mem key theory.classes
     | Fact -> Names.mem key theory.facts
     | Notation -> Hashtbl.mem (Lazy.force notations) key || Pattern_alias.mem key syntax.patterns
@@ -4978,13 +5108,13 @@ let resolve_entities theory kind name =
     | None -> [Theory; Constant; Type; Class; Fact; Notation; Bundle; Locale; Interpretation; Module; Method; Mapping; Derivation; Reflection;
                Rule_set] in
   let found_in theory = List.filter_map (fun (kind : Documentation.kind) ->
-      let exists key = try exists kind key with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false in
+      let exists key = try exists kind key with Refusal.Refused _ -> false in
       (* A fact is found as a proof finds it, through the declaration its
          first component names, as [eq.reflects] is. *)
       if kind = Documentation.Fact then
-        (try Some {Documentation.kind; name = (fact theory name).name} with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+        (try Some {Documentation.kind; name = (fact theory name).name} with Refusal.Refused _ -> None)
       else
-        match (try Namespace.resolve theory.scope ~exists name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) with
+        match (try Namespace.resolve theory.scope ~exists name with Refusal.Refused _ -> None) with
         | Some name -> Some {Documentation.kind; name}
         | None -> None) kinds in
   (* A name of any kind found without the prelude shadows the prelude's,

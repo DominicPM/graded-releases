@@ -61,7 +61,7 @@ let create ?control ?(world = World.intuitionistic) theory mappings =
   with
   | Refused (primary, message) -> Error [Problem.make ?primary Problem.ArrayLaw message]
   | Mapping_entry_problems problems -> Error problems
-  | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.ArrayLaw message]
+  | Refusal.Refused message -> Error [Problem.make Problem.ArrayLaw message]
 
 let validate ?control ?world theory mappings catalogue =
   let control = Search_control.resolve control in

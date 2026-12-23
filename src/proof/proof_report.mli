@@ -22,8 +22,9 @@ val premise_mismatch : Theory.t -> fixed:Kernel.term list -> premise:Kernel.term
 (** Why a supplied fact does not meet a rule's premise, where the two differ
     at a dictionary the premise fixes: the dictionaries spelled out, as
     {!distinction} does, and the theories declaring their constants that no
-    import makes visible. [None] where the first difference is elsewhere, or
-    at a dictionary matching may still instantiate. *)
+    import makes visible. [None] where no dictionary the premise fixes
+    differs, or where the two also differ in a part the display shows,
+    which no instantiation of the fact could close. *)
 
 val locale_fact : Theory.t -> Kernel.thm -> bool
 (** Whether a theorem is one of the open locale's facts, which every goal in

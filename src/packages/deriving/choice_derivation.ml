@@ -350,7 +350,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
     try prove ~bound:context.bound statement
           (pure_rewrite_tac [ definition ]
            >> (Datatype.induction_tactic datatype >> repeat conj_tac) >>> List.mapi case datatype.constructors)
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("every value could not be shown to be chosen: " ^ message) in
+    with Refusal.Refused message -> refuse ("every value could not be shown to be chosen: " ^ message) in
   let obligation = Type_class.obligation class_ spec in
   let proof =
     if Kernel.alpha_equal obligation statement then covered
@@ -359,7 +359,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
       try prove ~bound:context.bound obligation (rewrite_tac ~control [ covered ])
       with
       | Search_control.Resource_limit _ -> refuse "the law was not proved within the work budget"
-      | Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the law could not be proved: " ^ message) in
+      | Refusal.Refused message -> refuse ("the law could not be proved: " ^ message) in
   let instance = context.define_instance class_ spec proof in
   { instances = [ class_, instance ]; operations = []; laws = [];
     facts = [ member choice_name "def", [ definition ], [] ] }

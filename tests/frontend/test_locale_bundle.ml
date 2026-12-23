@@ -159,12 +159,12 @@ interpretation Trivial: Chain (⊤) (⊤) (⊤) by truth
       let local = Kernel.assume ~context:(Kernel.Context.of_terms [p; q]) (Syntax.make_equation (p, q)) in
       let declarations = [Command.Attributes {name = id "hypothesis"; attributes = [Attribute.Simp]}] in
       let resolve _ = Some [local] in
-      fails_with "persistent bundles reject uncaptured dependencies" "bundle Example.Bad has an unexported proof dependency"
+      refused_with "persistent bundles reject uncaptured dependencies" "bundle Example.Bad has an unexported proof dependency"
         (fun () -> Theory.define_bundle ~resolve initial (id "Bad") declarations);
       let proof = Theory.define_bundle ~local:true ~resolve initial (id "Local") declarations in
       ignore (Theory.include_bundles ~local:true proof [id "Local"]);
-      fails_with "proof bundles cannot be included persistently" "bundle Example.Local is proof-local and cannot be included into a theory context" (fun () -> Theory.include_bundles proof [id "Local"]);
-      fails_with "proof bundles cannot be imported" "a proof-local bundle cannot be exported or imported" (fun () -> Theory.import ~name:(theory_name "Client") base [proof]);
+      refused_with "proof bundles cannot be included persistently" "bundle Example.Local is proof-local and cannot be included into a theory context" (fun () -> Theory.include_bundles proof [id "Local"]);
+      refused_with "proof bundles cannot be imported" "a proof-local bundle cannot be exported or imported" (fun () -> Theory.import ~name:(theory_name "Client") base [proof]);
       check "the initial automation is unchanged"
         (same_rule_sets (rules initial) before));
   run "bundle origins relocate with reused proofs and merge independently of identity" (fun () ->
@@ -258,12 +258,12 @@ end
       let term = Kernel.make_variable ("unbound", Kernel.prop_type) in
       let notation = Mixfix.make ~name:(id "CaptureScope.unbound") ~precedence:1001
           ~pattern:[Literal ["unbound_word"]] ~expansion:(Mixfix.term_expansion (Captured (Mixfix.scoped_capture term))) () in
-      fails_with "global API rejects an open capture" "notation CaptureScope.unbound has an unbound parameter; interpret its captured parameters with closed terms or inside a locale that fixes them" (fun () ->
+      refused_with "global API rejects an open capture" "notation CaptureScope.unbound has an unbound parameter; interpret its captured parameters with closed terms or inside a locale that fixes them" (fun () ->
           Theory.define_bundle initial (id "Bad") [Command.Notation notation]);
       let sibling = build "ForeignCapture" [] "def foreign : nat where foreign = Zero" in
       let foreign = Mixfix.make ~name:(id "CaptureScope.foreign") ~precedence:1001
           ~pattern:[Literal ["foreign_word"]] ~expansion:(Mixfix.term_expansion (Captured (Mixfix.scoped_capture (Theory.parse_term sibling "foreign")))) () in
-      fails_with "notation API rejects a foreign signature" "notation CaptureScope.foreign requires a different signature" (fun () -> Theory.apply initial (Command.Notation foreign));
+      refused_with "notation API rejects a foreign signature" "notation CaptureScope.foreign requires a different signature" (fun () -> Theory.apply initial (Command.Notation foreign));
       check "failed interpretation preserves the input bundle" (Option.is_some (Theory.find_bundle initial (id "Point.Words"))));
   run "captured notation transports types and higher-order parameters" (fun () ->
       let checked = build "TypedNotation" [] {|

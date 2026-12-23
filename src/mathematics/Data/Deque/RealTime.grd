@@ -1,0 +1,487 @@
+/// Real-time deques: lazy double-ended queues that keep their two ends
+/// balanced, rebuilding them incrementally whenever one end grows too long.
+///
+/// A [`real_time_deque`] keeps the front of the deque, in order, in the lazy
+/// list [`forward`], and the back, last value first, in the lazy list
+/// [`backward`], together with their lengths [`front_length`] and
+/// [`back_length`] and a schedule for each end. Its [`contents`] are the
+/// forward list followed by the reversed backward list. The two ends stay
+/// within a factor of three of each other: when an operation makes one end
+/// longer than three times the other plus one, [`rebalance`] splits the
+/// values evenly. It keeps the first half of the long end with the lazy cut
+/// `Codata.LazyList.Segments.truncate`, and appends the reversed rest of the
+/// long end to the short end with the rotations [`rotate_drop`] and
+/// [`rotate_reverse`], which move one value of the short end and reverse
+/// three values of the long end at each layer (Okasaki, section 8.4.3). With
+/// the invariant ([`invariant`]) that both ends are finite lazy lists of
+/// their recorded lengths and are balanced, real-time deques implement the
+/// deque interface `Data.Interface.Deque.Deque` ([`interpretation@Deque`]).
+/// The operations at the back are the operations at the front of the deque
+/// with its ends exchanged ([`swap`]).
+///
+/// The logic sees values, not evaluation: a lazy list is its sequence of
+/// observations, and the theorems here say what the operations compute, not
+/// when. The generated code is call-by-need at the granularity of a `cofun`:
+/// each layer of a rotation or a cut is a memoised suspension. The schedules
+/// are logically invariant bookkeeping, constrained by no invariant and read
+/// by no result; in the generated code each operation forces one or two
+/// layers of each schedule, which is what spreads a rebalancing over the
+/// operations that follow it. Okasaki's worst-case constant bound per
+/// operation is not stated or proved here.
+theory Data.Deque.RealTime where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Codata.LazyList.Basic as LazyList
+open import Codata.LazyList.Finite
+open import Codata.LazyList.Segments
+open import Data.Boolean.Basic
+open import Data.Interface.Deque
+open import Data.List.Basic as List
+open import Data.List.Prefix
+open import Data.Maybe.Basic
+open import Function.Basic
+open import Order.Linear
+
+/// The representation and its operations.
+section Definitions
+
+/// The lazy concatenation `r ++ reverse f ++ a`, where `n` is the length of
+/// `f`. Each layer moves one value of `r` to the result and the reversal of
+/// the next three values of `f` onto the accumulator `a`. When `r` ends, the
+/// rest of `f`, whose length is the counter, is reversed in front of the
+/// accumulator.
+cofun rotate_reverse : lazy_list α → lazy_list α → ℕ → lazy_list α → lazy_list α where
+  rotate_reverse Done f n a = LazyList.append (of_list (reverse (LazyList.take n f))) a |
+  rotate_reverse (More x r) f n a =
+    More x (rotate_reverse r (LazyList.drop 3 f) (n - 3) (LazyList.append (of_list (reverse (LazyList.take 3 f))) a))
+
+/// The lazy concatenation of `r` and the reversal of `f` without its first
+/// `i` values, where `n` is the length of `f`. Each layer moves one value of
+/// `r` to the result and drops three values of `f`, until fewer than three
+/// remain to be dropped or `r` ends; [`rotate_reverse`] continues from
+/// there.
+cofun rotate_drop : lazy_list α → ℕ → lazy_list α → ℕ → lazy_list α where
+  rotate_drop (More x r) (Suc (Suc (Suc i))) f n = More x (rotate_drop r i (LazyList.drop 3 f) (n - 3)) |
+  rotate_drop r i f n = rotate_reverse r (LazyList.drop i f) (n - i) Done
+
+/// Deques held in two lazy lists with their lengths and schedules.
+structure real_time_deque α = RealTimeDeque
+  /// The length of the front.
+  front_length : ℕ,
+  /// The front of the deque, in order; the first value is its head.
+  forward : lazy_list α,
+  /// The suffix of the front still to be evaluated.
+  forward_schedule : lazy_list α,
+  /// The length of the back.
+  back_length : ℕ,
+  /// The back of the deque, in reverse order; the last value is its head.
+  backward : lazy_list α,
+  /// The suffix of the back still to be evaluated.
+  backward_schedule : lazy_list α
+
+/// The values in the deque, from front to back.
+def contents : real_time_deque α → list α where
+  contents d = LazyList.take (front_length d) (forward d) ++ reverse (LazyList.take (back_length d) (backward d))
+
+/// The representation invariant: both ends are finite lazy lists of their
+/// recorded lengths, and neither is longer than three times the other plus
+/// one.
+def invariant : real_time_deque α → prop where
+  invariant d =
+    (∃fs. forward d = of_list fs ∧ length fs = front_length d) ∧
+      (∃rs. backward d = of_list rs ∧ length rs = back_length d) ∧
+        front_length d ≤ 3 ⋅ back_length d + 1 ∧ back_length d ≤ 3 ⋅ front_length d + 1
+
+/// The deque with its front and back exchanged, holding the values in
+/// reverse order.
+fun swap : real_time_deque α → real_time_deque α where
+  swap (RealTimeDeque lf f sf lr r sr) = RealTimeDeque lr r sr lf f sf
+
+/// The deque with a front of length `lf` and a back of length `lr` split
+/// evenly: the front keeps its first half, and the rest of the front,
+/// reversed, goes after the back. Each new end is its own schedule.
+def rebalance : ℕ → lazy_list α → ℕ → lazy_list α → real_time_deque α where
+  rebalance lf f lr r =
+    let i = (lf + lr) div 2 in
+    let f' = truncate i f in
+    let r' = rotate_drop r i f lf in
+    RealTimeDeque i f' f' (lf + lr - i) r' r'
+
+/// The deque with the given parts, rebalancing it when one end is longer
+/// than three times the other plus one.
+def check : ℕ → lazy_list α → lazy_list α → ℕ → lazy_list α → lazy_list α → real_time_deque α where
+  check lf f sf lr r sr =
+    if 3 ⋅ lr + 1 <? lf then rebalance lf f lr r
+    else if 3 ⋅ lf + 1 <? lr then swap (rebalance lr r lf f)
+    else RealTimeDeque lf f sf lr r sr
+
+/// The deque holding no values.
+def empty : real_time_deque α where
+  empty = RealTimeDeque 0 Done Done 0 Done Done
+
+/// Push a value at the front, advancing both schedules by one layer.
+fun push_front : α → real_time_deque α → real_time_deque α where
+  push_front x (RealTimeDeque lf f sf lr r sr) = check (Suc lf) (More x f) (LazyList.tail sf) lr r (LazyList.tail sr)
+
+/// Push a value at the back.
+def push_back : α → real_time_deque α → real_time_deque α where
+  push_back x d = swap (push_front x (swap d))
+
+/// The value at the front, or `Nothing` for the empty deque. When the front
+/// is empty, the deque holds at most the one value of the back.
+fun front : real_time_deque α → maybe α where
+  front (RealTimeDeque lf Done sf lr r sr) = LazyList.head r |
+  front (RealTimeDeque lf (More x f) sf lr r sr) = Just x
+
+/// The value at the back, or `Nothing` for the empty deque.
+def back : real_time_deque α → maybe α where
+  back d = front (swap d)
+
+/// Remove the value at the front, advancing both schedules by two layers;
+/// the empty deque stays empty. When the front is empty, the deque holds at
+/// most one value, and removing it leaves the empty deque.
+fun pop_front : real_time_deque α → real_time_deque α where
+  pop_front (RealTimeDeque lf Done sf lr r sr) = empty |
+  pop_front (RealTimeDeque lf (More x f) sf lr r sr) = check (lf - 1) f (LazyList.drop 2 sf) lr r (LazyList.drop 2 sr)
+
+/// Remove the value at the back; the empty deque stays empty.
+def pop_back : real_time_deque α → real_time_deque α where
+  pop_back d = swap (pop_front (swap d))
+
+/// The operations act on the contents as on lists.
+section Contents
+
+/// Rotating finite lists gives the first, the reversed second and the
+/// accumulator in turn.
+lemma rotate_reverse_of_list:
+  shows rotate_reverse (of_list rs) (of_list fs) (length fs) (of_list acc) = of_list (rs ++ reverse fs ++ acc)
+proof (induct rs arbitrary: fs acc)
+  case (Nil front rest)
+  show ?case
+    using take_length[of front]
+    by (simp add: rotate_reverse.equations)
+next
+  case (Cons x xs front rest)
+  note step = Cons.IH
+  have reverse (List.take 3 front ++ List.drop 3 front) = reverse (List.drop 3 front) ++ reverse (List.take 3 front)
+    by (simp only: reverse_append)
+  then have reverse front ++ rest = reverse (List.drop 3 front) ++ reverse (List.take 3 front) ++ rest
+    by simp
+  then show ?case
+    using step[of (List.drop 3 front) (reverse (List.take 3 front) ++ rest)]
+    by (simp add: rotate_reverse.equations)
+qed
+
+/// Rotating finite lists while dropping gives the first followed by the
+/// reversal of the second without its first `i` values.
+lemma rotate_drop_of_list:
+  shows rotate_drop (of_list rs) i (of_list fs) (length fs) = of_list (rs ++ reverse (List.drop i fs))
+proof (induct rs arbitrary: i fs)
+  case (Nil k front)
+  show ?case
+    using rotate_reverse_of_list[of ([]) (List.drop k front) ([])]
+    by (cases k) (auto simp: rotate_drop.equations)
+next
+  case (Cons x xs k front)
+  note step = Cons.IH
+  show ?case
+  proof (cases k)
+    case (Suc k1)
+    show ?thesis
+    proof (cases k1)
+      case (Suc k2)
+      show ?thesis
+      proof (cases k2)
+        case (Suc j)
+        have List.drop j (List.drop 3 front) = List.drop k front
+          using drop_add[of 3 j front] ‹k = Suc k1› ‹k1 = Suc k2› ‹k2 = Suc j›
+          by simp
+        then show ?thesis
+          using step[of j (List.drop 3 front)] ‹k = Suc k1› ‹k1 = Suc k2› ‹k2 = Suc j›
+          by (simp add: rotate_drop.equations)
+      next
+        case Zero
+        then show ?thesis
+          using rotate_reverse_of_list[of (x # xs) (List.drop k front) ([])] ‹k = Suc k1› ‹k1 = Suc k2›
+          by (simp add: rotate_drop.equations)
+      qed
+    next
+      case Zero
+      then show ?thesis
+        using rotate_reverse_of_list[of (x # xs) (List.drop k front) ([])] ‹k = Suc k1›
+        by (simp add: rotate_drop.equations)
+    qed
+  next
+    case Zero
+    then show ?thesis
+      using rotate_reverse_of_list[of (x # xs) (List.drop k front) ([])]
+      by (simp add: rotate_drop.equations)
+  qed
+qed
+
+/// The contents of a deque whose ends are finite lists of their recorded
+/// lengths.
+lemma contents_real_time_deque:
+  assumes length fs = lf
+      and length rs = lr
+    shows contents (RealTimeDeque lf (of_list fs) sf lr (of_list rs) sr) = fs ++ reverse rs
+using assms take_length[of fs] take_length[of rs]
+by (simp add: contents.def)
+
+/// The invariant of a deque given by its parts.
+lemma invariant_real_time_deque:
+  shows invariant (RealTimeDeque lf f sf lr r sr) ⇔
+    (∃fs. f = of_list fs ∧ length fs = lf) ∧ (∃rs. r = of_list rs ∧ length rs = lr) ∧
+      lf ≤ 3 ⋅ lr + 1 ∧ lr ≤ 3 ⋅ lf + 1
+by (simp add: invariant.def)
+
+/// Exchanging the ends twice gives the original deque.
+lemma swap_swap [simp]:
+  shows swap (swap d) = d
+by (cases d) simp
+
+/// Exchanging the ends keeps the invariant.
+lemma invariant_swap [simp]:
+  shows invariant (swap d) ⇔ invariant d
+by (cases d) (auto simp: invariant_real_time_deque)
+
+/// Exchanging the ends reverses the contents.
+lemma contents_swap [simp]:
+  shows contents (swap d) = reverse (contents d)
+by (cases d) (simp add: contents.def)
+
+/// Rebalancing finite ends of the recorded lengths, the front no shorter
+/// than the back, gives a deque satisfying the invariant with the same
+/// values.
+lemma rebalance_correct:
+  assumes length fs = lf
+      and length rs = lr
+      and lr ≤ lf
+    shows invariant (rebalance lf (of_list fs) lr (of_list rs)) ∧
+      contents (rebalance lf (of_list fs) lr (of_list rs)) = fs ++ reverse rs
+proof -
+  let ?i = (lf + lr) div 2
+  have 2 ⋅ ?i + (lf + lr) mod 2 = lf + lr
+    by (rule reconstruction)
+  moreover have (lf + lr) mod 2 < 2
+    by (rule remainder_less) simp
+  ultimately have halves: ?i ≤ lf ∧ ?i ≤ lf + lr - ?i ∧ lf + lr - ?i ≤ Suc ?i
+    using ‹lr ≤ lf›
+    by arith
+  let ?f = List.take ?i fs
+  let ?r = rs ++ reverse (List.drop ?i fs)
+  have rotated: rotate_drop (of_list rs) ?i (of_list fs) lf = of_list ?r
+    using rotate_drop_of_list[of rs ?i fs] ‹length fs = lf›
+    by simp
+  have rebalance lf (of_list fs) lr (of_list rs) =
+      RealTimeDeque ?i (of_list ?f) (of_list ?f) (lf + lr - ?i) (of_list ?r) (of_list ?r)
+    using rotated
+    by (simp add: rebalance.def let_in.def)
+  moreover have length ?f = ?i
+    using length_take[of fs] halves ‹length fs = lf›
+    by simp
+  moreover have length ?r = lf + lr - ?i
+    using assms halves
+    by (simp; arith)
+  moreover have ?f ++ reverse ?r = fs ++ reverse rs
+    by (simp only: reverse_append reverse_reverse List.append_assoc[symmetric] take_drop)
+  ultimately show ?thesis
+    using halves contents_real_time_deque[of ?f ?i ?r (lf + lr - ?i) (of_list ?f) (of_list ?r)]
+    by (simp add: invariant_real_time_deque; arith)
+qed
+
+/// From finite ends of the recorded lengths, [`check`] builds a deque
+/// satisfying the invariant whose contents are the front followed by the
+/// reversed back.
+lemma check_correct:
+  assumes length fs = lf
+      and length rs = lr
+    shows invariant (check lf (of_list fs) sf lr (of_list rs) sr) ∧
+      contents (check lf (of_list fs) sf lr (of_list rs) sr) = fs ++ reverse rs
+proof (cases (3 ⋅ lr + 1 < lf))
+  case True
+  then have front_test: (3 ⋅ lr + 1 <? lf) = True
+    by simp
+  have check lf (of_list fs) sf lr (of_list rs) sr = rebalance lf (of_list fs) lr (of_list rs)
+    by (simp only: check.def front_test bool.case.simps)
+  moreover have lr ≤ lf
+    using True
+    by arith
+  ultimately show ?thesis
+    using assms rebalance_correct[of fs lf rs lr]
+    by simp
+next
+  case False
+  then have front_test: (3 ⋅ lr + 1 <? lf) = False
+    by (simp; arith)
+  show ?thesis
+  proof (cases (3 ⋅ lf + 1 < lr))
+    case True
+    then have back_test: (3 ⋅ lf + 1 <? lr) = True
+      by simp
+    have check lf (of_list fs) sf lr (of_list rs) sr = swap (rebalance lr (of_list rs) lf (of_list fs))
+      by (simp only: check.def front_test back_test bool.case.simps)
+    moreover have lf ≤ lr
+      using True
+      by arith
+    ultimately show ?thesis
+      using assms rebalance_correct[of rs lr fs lf]
+      by simp
+  next
+    case False
+    then have back_test: (3 ⋅ lf + 1 <? lr) = False
+      by (simp; arith)
+    have check lf (of_list fs) sf lr (of_list rs) sr = RealTimeDeque lf (of_list fs) sf lr (of_list rs) sr
+      by (simp only: check.def front_test back_test bool.case.simps)
+    then show ?thesis
+      using ‹¬3 ⋅ lr + 1 < lf› False assms contents_real_time_deque[of fs lf rs lr sf sr]
+      by (auto simp: invariant_real_time_deque)
+  qed
+qed
+
+/// The empty deque holds no values and satisfies the invariant.
+lemma empty_correct:
+  shows invariant (empty : real_time_deque α) ∧ contents (empty : real_time_deque α) = []
+proof -
+  have Done = of_list ([] : list α) ∧ length ([] : list α) = 0
+    by simp
+  then show ?thesis
+    by (auto simp: empty.def invariant_real_time_deque contents.def)
+qed
+
+/// Pushing at the front adds the value before the contents and keeps the
+/// invariant.
+lemma push_front_correct:
+  assumes invariant d
+    shows invariant (push_front x d) ∧ contents (push_front x d) = x # contents d
+proof (cases d)
+  case (RealTimeDeque lf f sf lr r sr)
+  obtain fs rs where f = of_list fs
+                 and length fs = lf
+                 and r = of_list rs
+                 and length rs = lr
+    using assms RealTimeDeque
+    by (auto simp: invariant_real_time_deque)
+  then show ?thesis
+    using RealTimeDeque check_correct[of (x # fs) (Suc lf) rs lr (LazyList.tail sf) (LazyList.tail sr)]
+      contents_real_time_deque[of fs lf rs lr sf sr]
+    by simp
+qed
+
+/// Pushing at the back adds the value after the contents and keeps the
+/// invariant.
+lemma push_back_correct:
+  assumes invariant d
+    shows invariant (push_back x d) ∧ contents (push_back x d) = contents d ++ [x]
+using assms push_front_correct[of (swap d) x]
+by (simp add: push_back.def)
+
+/// Under the invariant, the front of the deque is the head of its contents.
+lemma front_correct:
+  assumes invariant d
+    shows front d = List.head (contents d)
+proof (cases d)
+  case (RealTimeDeque lf f sf lr r sr)
+  obtain fs rs where f = of_list fs
+                 and length fs = lf
+                 and r = of_list rs
+                 and length rs = lr
+                 and lr ≤ 3 ⋅ lf + 1
+    using assms RealTimeDeque
+    by (auto simp: invariant_real_time_deque)
+  show ?thesis
+  proof (cases fs)
+    case Nil
+    then have length rs ≤ 1
+      using ‹length fs = lf› ‹length rs = lr› ‹lr ≤ 3 ⋅ lf + 1›
+      by simp
+    then show ?thesis
+      using Nil RealTimeDeque ‹f = of_list fs› ‹r = of_list rs› ‹length fs = lf› ‹length rs = lr›
+        contents_real_time_deque[of fs lf rs lr sf sr]
+      by (cases rs; cases (List.tail rs)) auto
+  next
+    case (Cons y ys)
+    then show ?thesis
+      using RealTimeDeque ‹f = of_list fs› ‹r = of_list rs› ‹length fs = lf› ‹length rs = lr›
+        contents_real_time_deque[of fs lf rs lr sf sr]
+      by simp
+  qed
+qed
+
+/// Under the invariant, the back of the deque is the last value of its
+/// contents.
+lemma back_correct:
+  assumes invariant d
+    shows back d = last (contents d)
+using assms front_correct[of (swap d)] last_reverse[of (reverse (contents d))]
+by (simp add: back.def)
+
+/// Under the invariant, popping at the front removes the head of the
+/// contents and keeps the invariant.
+lemma pop_front_correct:
+  assumes invariant d
+    shows invariant (pop_front d) ∧ contents (pop_front d) = List.tail (contents d)
+proof (cases d)
+  case (RealTimeDeque lf f sf lr r sr)
+  obtain fs rs where f = of_list fs
+                 and length fs = lf
+                 and r = of_list rs
+                 and length rs = lr
+                 and lr ≤ 3 ⋅ lf + 1
+    using assms RealTimeDeque
+    by (auto simp: invariant_real_time_deque)
+  show ?thesis
+  proof (cases fs)
+    case Nil
+    then have length rs ≤ 1
+      using ‹length fs = lf› ‹length rs = lr› ‹lr ≤ 3 ⋅ lf + 1›
+      by simp
+    then have List.tail (reverse rs) = []
+      by (cases rs; cases (List.tail rs)) auto
+    then show ?thesis
+      using Nil RealTimeDeque ‹f = of_list fs› ‹r = of_list rs› ‹length fs = lf› ‹length rs = lr›
+        contents_real_time_deque[of fs lf rs lr sf sr] empty_correct
+      by simp
+  next
+    case (Cons y ys)
+    have length ys = lf - 1
+      using Cons ‹length fs = lf›
+      by (simp; arith)
+    then show ?thesis
+      using Cons RealTimeDeque ‹f = of_list fs› ‹r = of_list rs› ‹length fs = lf› ‹length rs = lr›
+        contents_real_time_deque[of fs lf rs lr sf sr]
+        check_correct[of ys (lf - 1) rs lr (LazyList.drop 2 sf) (LazyList.drop 2 sr)]
+      by simp
+  qed
+qed
+
+/// Under the invariant, popping at the back removes the last value of the
+/// contents and keeps the invariant.
+lemma pop_back_correct:
+  assumes invariant d
+    shows invariant (pop_back d) ∧ contents (pop_back d) = butlast (contents d)
+proof -
+  have invariant (pop_front (swap d)) ∧ contents (pop_front (swap d)) = List.tail (reverse (contents d))
+    using assms pop_front_correct[of (swap d)]
+    by simp
+  moreover have reverse (List.tail (reverse (contents d))) = butlast (contents d)
+    using snoc_cases[of (contents d)]
+    by auto
+  ultimately show ?thesis
+    by (simp add: pop_back.def)
+qed
+
+/// Real-time deques as an implementation of the deque interface.
+section Deques
+
+/// Real-time deques, read through their contents, implement double-ended
+/// queues.
+interpretation Deque: Deque (empty : real_time_deque α) push_front push_back front back pop_front pop_back
+    contents invariant
+  using empty_correct push_front_correct push_back_correct front_correct back_correct pop_front_correct
+    pop_back_correct
+  by auto

@@ -1,0 +1,258 @@
+/// Deterministic steps of calls of primitives.
+///
+/// Applying a primitive declared by `external` calls it by name under a
+/// [`Declaring`] frame, which converts what the call returns into the
+/// declared result type. These steps are deterministic and touch neither
+/// memory nor the global state ([`call_only_step`]). Calling OCaml's raising
+/// primitive transfers its argument to the exception continuation
+/// ([`raise_only_step`]).
+theory Language.OCaml.Semantics.Calls.Basic where
+
+open import Arithmetic.Integer.Basic
+open import Arithmetic.Integer.Order
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+open import Data.Char.Basic
+open import Data.Char.Equality
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Equality
+open import Data.Maybe.Basic
+open import Data.String.Basic
+open import Data.Word.Ring
+open import Data.Word.Type
+open import Foundations.DecidableEquality
+open import Function.Basic
+open import Language.Memory.Basic
+open import Language.Memory.Sequential
+open import Language.OCaml.Semantics.Configuration
+open import Language.OCaml.Semantics.Language
+open import Language.OCaml.Semantics.Matching
+open import Language.OCaml.Semantics.Policy
+open import Language.OCaml.Semantics.Primitives
+open import Language.OCaml.Semantics.Representation
+open import Language.OCaml.Semantics.Step.Channels
+open import Language.OCaml.Semantics.Step.Compare
+open import Language.OCaml.Semantics.Step.Core
+open import Language.OCaml.Semantics.Step.Domains
+open import Language.OCaml.Semantics.Step.Effects
+open import Language.OCaml.Semantics.Step.Floats
+open import Language.OCaml.Semantics.Step.Hash
+open import Language.OCaml.Semantics.Step.Machine
+open import Language.OCaml.Semantics.Step.Modules
+open import Language.OCaml.Semantics.Step.Objects
+open import Language.OCaml.Semantics.Step.System
+open import Language.OCaml.Semantics.Values
+open import Language.OCaml.Syntax.Patterns
+open import Language.OCaml.Syntax.References
+open import Language.OCaml.Syntax.Terms
+import Language.Outcome.Basic as Outcome
+open import Logic.Separation.Language.Basic
+open import Order.Comparison
+open import Relation.Basic
+open import Sets.Finite.Dimension
+open import Sets.Set.Basic
+
+context includes MachineNotation where
+
+  /// A comparison step that starts no thread is a step of the OCaml language.
+  lemma compare_thread_move:
+      fixes α : {eq}
+        and p : policy α
+    assumes move: (t, s) ⟶[compare_step p M] (t', s') ⊳ []
+      shows thread_step (ocaml_language p M) (t, s) (t', s')
+    using move by (simp add: thread_step.simps ocaml_moves step.def)
+
+  /// Comparing two immediate integers returns the primitive's answer for their three-way order.
+  lemma compare_integers_run:
+      fixes α : {eq}
+        and p : policy α
+        and n m : ℤ
+    assumes primitive: lookup text comparison_primitives = Just k
+      shows (thread_step (ocaml_language p M))∗
+        (mk_thread (Calling text [Integer n; Integer m]) K V d st, s)
+        (mk_thread (Return (comparison_answer k (Decided (n ⋚ m)))) K V d st, s)
+  proof -
+    let ?pair = (Known (Integer n), Known (Integer m))
+    have begin: ⟨Calling text [Integer n; Integer m]; K⟩ ⟶[compare_head_step] ⟨Comparing k [?pair]; K⟩
+      by (rule compare_head_step.intros(1)[OF primitive])
+    have ordinary: k = TotalCompare ⇒ distinguished M (state_memory s) (Known (Integer n)) (Known (Integer m))
+      by (auto simp: distinguished.def physically_equal.simps)
+    have run: (thread_step (ocaml_language p M))∗
+        (mk_thread (Comparing k [?pair]) K V d st, s)
+        (mk_thread (Return (comparison_answer k (Decided (n ⋚ m)))) K V d st, s)
+    proof (cases n ⋚ m = Equal)
+      case True
+      have instant: ⟨Comparing k [?pair]; K⟩ ⟶[compare_inspecting_step M (state_memory s) (predefined_slots s)]
+          ⟨Comparing k []; K⟩
+        by (rule compare_inspecting_step.intros(4)[where r = Immediate n and r' = Immediate m]; (rule represented.intros(1) | rule ordinary | simp add: True))
+      have done: ⟨Comparing k []; K⟩ ⟶[compare_head_step] ⟨Return (comparison_answer k (Decided Equal)); K⟩
+        by (rule compare_head_step.intros(2))
+      show ?thesis
+        by (simp only: True; rule closure_step[OF compare_thread_move[OF compare_step.intros(2)[OF instant]]];
+          rule closure_single[OF compare_thread_move[OF compare_step.intros(1)[OF done]]])
+    next
+      case False
+      have instant: ⟨Comparing k [?pair]; K⟩ ⟶[compare_inspecting_step M (state_memory s) (predefined_slots s)]
+          ⟨Return (comparison_answer k (Decided (n ⋚ m))); K⟩
+        by (rule compare_inspecting_step.intros(5)[where r = Immediate n and r' = Immediate m]; (rule represented.intros(1) | rule ordinary | simp add: False))
+      show ?thesis
+        by (rule closure_single[OF compare_thread_move[OF compare_step.intros(2)[OF instant]]])
+    qed
+    show ?thesis
+      by (rule closure_step[OF compare_thread_move[OF compare_step.intros(1)[OF begin]] run])
+  qed
+
+  /// A primitive absent from the other layers' tables and distinct from
+  /// the hash primitive has exactly its core transitions.
+  lemma core_primitive_step:
+      fixes α : {eq}
+        and vs : list (value α)
+    assumes separate: text ∉ float_primitives ∧ text ∉ system_primitives ∧ text ∉ effect_primitives ∧
+          text ∉ domain_primitives ∧ text ∉ channel_primitives ∧ lookup text comparison_primitives = Nothing
+        and unhashed: text ≠ "caml_hash"
+      shows (mk_thread (Calling text vs) K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks ⇔
+        (mk_thread (Calling text vs) K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+  proof (rule step_core_iff)
+    show ¬noncore_claims ⟨Calling text vs; K⟩
+      using separate unhashed
+      by (simp add: noncore_claims.def module_claims.def object_claims.def effect_claims.def
+          domain_claims.def compare_claims.def hash_claims.def channel_claims.def float_claims.def system_claims.def)
+  qed
+
+  section Declared results
+
+  /// `call_transition x y`: the configuration `x` takes the one step that
+  /// calls a primitive or converts what it returned, which is `y`: applying
+  /// a primitive declared by `external` to as many arguments as it takes
+  /// calls it by its name under a [`Declaring`] frame, and that frame
+  /// returns a character declared as `int` as its code, an `int` declared as
+  /// `char` from `0` to `255` as the character with that code, and any other
+  /// value unchanged.
+  inductive call_transition : configuration α → configuration α → prop where
+    length vs = primitive_arity primitive ⇒
+      call_transition ⟨Applying (External primitive kind) vs; K⟩
+        ⟨Calling (primitive_name primitive) vs; Declaring kind # K⟩ |
+    call_transition ⟨Return (Char c); Declaring IntegerKind # K⟩ ⟨Return (Integer (of_nat c)); K⟩ |
+    (∀c. v ≠ Char c) ⇒ call_transition ⟨Return v; Declaring IntegerKind # K⟩ ⟨Return v; K⟩ |
+    c < 256 ⇒ call_transition ⟨Return (Integer (of_nat c)); Declaring CharacterKind # K⟩ ⟨Return (Char c); K⟩ |
+    (∀n. v ≠ Integer n) ⇒ call_transition ⟨Return v; Declaring CharacterKind # K⟩ ⟨Return v; K⟩ |
+    call_transition ⟨Return v; Declaring OtherKind # K⟩ ⟨Return v; K⟩
+
+  /// A call transition takes a head step.
+  lemma call_transition_head:
+      fixes α : {eq}
+    assumes call_transition x y
+      shows head_step p x y
+  using assms
+  by (induct rule: call_transition.induct) (auto intro: head_step.intros(59) head_step.intros(60) head_step.intros(61)
+    head_step.intros(62) head_step.intros(63) head_step.intros(64))
+
+  /// Each call transition determines its head successor.
+  lemma call_head_only:
+      fixes α : {eq}
+    assumes call: call_transition x y
+        and stepped: head_step p x z
+      shows z = y
+  using stepped call
+  by (induct rule: head_step.induct; safe; auto simp: call_transition.cases)
+
+  /// Call transitions never inspect the global state.
+  lemma call_no_inspection:
+      fixes α : {eq}
+    assumes call: call_transition x y
+        and stepped: inspecting_step M m slots units x z
+      shows ⊥
+  using stepped call
+  by (induct rule: inspecting_step.induct; safe; auto simp: call_transition.cases)
+
+  /// Call transitions never access memory.
+  lemma call_no_access:
+      fixes α : {eq}
+    assumes call: call_transition x y
+        and stepped: access_step p M slots units x m V z m' V'
+      shows ⊥
+  using stepped call
+  by (induct rule: access_step.induct; safe; auto simp: call_transition.cases)
+
+  /// A call transition determines the core step, including its state and
+  /// forks.
+  lemma call_core_only:
+      fixes α : {eq}
+    assumes call: call_transition ⟨c; K⟩ ⟨c'; K'⟩
+        and stepped: (mk_thread c K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      shows t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+  using stepped
+  by (auto simp: core_step.cases dest: call_head_only[OF call] call_no_inspection[OF call] call_no_access[OF call])
+
+  /// Each call transition performs exactly the prescribed step of the whole
+  /// machine, keeping the state and the view.
+  theorem call_only_step:
+      fixes α : {eq}
+    assumes transition: call_transition ⟨c; K⟩ ⟨c'; K'⟩
+      shows (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks ⇔
+        t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+  proof
+    assume moved: (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks
+    have exclusive: ¬noncore_claims ⟨c; K⟩
+      using transition
+      by (auto simp: noncore_claims.def call_transition.cases module_claims.def object_claims.def
+          effect_claims.def domain_claims.def compare_claims.def hash_claims.def channel_claims.def
+          float_claims.def system_claims.def)
+    have core: (mk_thread c K V domain storage, s) ⟶[core_step p M] (t', s') ⊳ forks
+      using moved by (simp only: step_core_iff[OF exclusive])
+    show t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+      by (rule call_core_only[OF transition core])
+  next
+    assume moved: t' = mk_thread c' K' V domain storage ∧ s' = s ∧ forks = []
+    have ⟨c; K⟩ ⟶[head_step p] ⟨c'; K'⟩
+      by (rule call_transition_head[OF transition])
+    then have (mk_thread c K V domain storage, s) ⟶[core_step p M] (mk_thread c' K' V domain storage, s) ⊳ []
+      by (rule core_step.intros(1))
+    then show (mk_thread c K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks
+      using moved
+      by (simp add: step.def)
+  qed
+end
+
+context includes MachineNotation where
+  /// Calling OCaml's raising primitive transfers its argument unchanged to
+  /// the exception continuation. No state or domain is created or modified.
+  theorem raise_only_step:
+    fixes α : {eq}
+      and v : value α
+    shows (mk_thread (Calling "%raise" [v]) K V domain storage, s) ⟶[step p M] (t', s') ⊳ forks ⇔
+      t' = mk_thread (Raise v) K V domain storage ∧ s' = s ∧ forks = []
+  proof -
+    have separate: "%raise" ∉ float_primitives ∧ "%raise" ∉ system_primitives ∧ "%raise" ∉ effect_primitives ∧
+        "%raise" ∉ domain_primitives ∧ "%raise" ∉ channel_primitives ∧ lookup "%raise" comparison_primitives = Nothing
+      by (compute add: float_primitives.def system_primitives.def effect_primitives.def domain_primitives.def
+          channel_primitives.def comparison_primitives.def; simp)
+    have unhashed: ("%raise" : string) ≠ "caml_hash"
+      by compute
+    have exception: text ≠ "%raise" if pure_call text vs r for text vs r
+      using that
+      by (induct rule: pure_call.induct) auto
+    have head: y = ⟨Raise v; configuration_frames a⟩
+        if head_step p a y
+       and configuration_control a = Calling "%raise" [v] for a y
+      using that
+      by (induct rule: head_step.induct; safe; auto dest: exception)
+    have no_inspect: ⊥ if inspecting_step M m slots units a y
+                      and configuration_control a = Calling "%raise" [v]
+        for m slots units a y
+      using that
+      by (induct rule: inspecting_step.induct; safe; auto dest: exception)
+    have no_access: ⊥ if access_step p M slots units a m W y m' W'
+                     and configuration_control a = Calling "%raise" [v]
+        for slots units a m W y m' W'
+      using that
+      by (induct rule: access_step.induct; safe; auto)
+    have moved: ⟨Calling "%raise" [v]; K⟩ ⟶[head_step p] ⟨Raise v; K⟩
+      by (rule head_step.intros(96); simp)
+    show ?thesis
+      by (simp only: core_primitive_step[OF separate unhashed]; auto simp: core_step.cases
+          dest: head no_inspect no_access intro: core_step.intros(1)[OF moved])
+  qed
+end

@@ -11,7 +11,7 @@ type chapter = { title : string; file : string; path : string; children : chapte
 type page = { chapter : chapter; block : Documentation.block; documentation : Documentation.t; parents : chapter list; absolute : string }
 
 let limit = 8 * 1024 * 1024
-let fail path message = failwith (path ^ ": " ^ message)
+let fail path message = Publication_error.fail (path ^ ": " ^ message)
 let read ~maximum path =
   let approved = Unix.lstat path in
   if approved.st_kind <> Unix.S_REG || Unix.realpath path <> path then fail path "expected an unchanged regular source file";
@@ -107,7 +107,8 @@ let write ?draw ?asset_root ?repository ?publication_output ?(cancelled = fun ()
   let poll () =
     if cancelled () then raise Control_exception.Cancelled;
     Option.iter (fun exhaustion ->
-        raise (Control_exception.Resource_limit ("book rendering reached the memory budget: " ^ Runtime_memory.describe_exhaustion exhaustion)))
+        Control_exception.exceeded ~cause:Control_exception.Memory
+          ("book rendering reached the memory budget: " ^ Runtime_memory.describe_exhaustion exhaustion))
       (Runtime_memory.exhaustion ()) in
   let root = Unix.realpath root in
   let repository = Option.map (fun repository ->

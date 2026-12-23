@@ -34,9 +34,17 @@ type goals = {
   background : bool;  (** Whether the reply leaves the active document as it is. *)
 }
 
+type references = { location : position; include_declaration : bool }
+
+type rename = { location : position; new_name : string }
+
 type (_, _) t =
   | Hover : (position, Query_result.hover option) t
   | Definition : (position, Source.range list) t
+  | References : (references, Source.range list) t
+  | DocumentHighlight : (position, References.site list) t
+  | PrepareRename : (position, Source.range * string) t
+  | Rename : (rename, Json.t) t
   | Completion : (position, Query_result.completion) t
   | ResolveCompletion : (Json.t, Json.t) t
   | DocumentSymbols : (string, Query_result.symbol list) t

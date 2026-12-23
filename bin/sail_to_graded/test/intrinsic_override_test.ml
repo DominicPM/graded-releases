@@ -35,7 +35,7 @@ let () =
       line <> "$include <reverse_endianness.sail>" && not (String.starts_with ~prefix:"val UInt =" line) && not (String.starts_with ~prefix:"val Zeros =" line)) lines));
     let run ?slice ?(options = []) ?(library = library) text =
       write source text;
-      let args = ["--no-memo-z3"; "--plugin"; plugin; "--graded"; "--graded-library"; library;
+      let args = ["--no-memo-z3"; "--plugin"; plugin; "--graded"; "--graded-allow-partial"; "--graded-library"; library;
                   "--graded-output-dir"; output; "--graded-theory-prefix"; "Test.Specification"; "--graded-features"; features] in
       let args = args @ options @ (match slice with None -> [] | Some root -> ["--graded-slice"; root]) @ [support; source] in
       let command = Filename.quote_command "sail" ~stdout:log ~stderr:log args in

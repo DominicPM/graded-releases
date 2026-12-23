@@ -204,20 +204,13 @@ let checked ?(edits = []) root =
       Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) entry.checked)
     (Theory_loader.entries loader)
 
-let rec walk path =
-  if Sys.is_directory path then
-    Sys.readdir path |> Array.to_list |> List.sort String.compare
-    |> List.concat_map (fun child -> walk (Filename.concat path child))
-  else [path, In_channel.with_open_bin path In_channel.input_all]
-
 (* Every file of the site written from the theories, by its path below the
    site, with its contents. *)
 let site ?cache ?catalogue ?(roots = []) theories =
   let output = Filename.concat (temporary_directory "graded-fragment-site-") "site" in
   let report = Site_fixture.write ?cache ?catalogue ~base ~output ~roots theories in
   check "the site is clean" (Site_fixture.clean report);
-  List.map (fun (path, contents) ->
-      String.sub path (String.length output) (String.length path - String.length output), contents) (walk output)
+  Site_fixture.files output
 
 let same_site name expected actual =
   check_eq (name ^ ": the same files") ~show:(String.concat ", ") (List.map fst expected) (List.map fst actual);

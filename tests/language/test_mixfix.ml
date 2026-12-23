@@ -496,7 +496,7 @@ qed|} in
         "a pattern needs a literal token, a numeral, a character or a string, or two slots, one of them a category's"
         (fun () -> execute t {|syntax only_operand : operand ::= e:1001|}
                    |> fun t -> execute t {|notation pair : f:1001 e:1001 at 999 where pair f e = Call f e|});
-      fails_with "juxtaposition already means application outside a bundle"
+      refused_with "juxtaposition already means application outside a bundle"
         "notation Juxtaposed.call: a juxtaposition of slots is declared in a bundle, and read only where the bundle is included"
         (fun () -> execute t call);
       let source = Source.make ~uri:"file:///Juxtaposed.grd" ~version:0
@@ -1050,7 +1050,7 @@ notation link : infixr "⊲" at 7 = Link
          equal importer "p ∧ q" "p ∧ q");
       let local = execute (execute (execute t "namespace Local where") "hide notation Foundation.conjunction") "end" in
       check "hiding ends with its namespace" (equal local "p ∧ q" "(∧) p q");
-      fails_with "an unknown notation cannot be hidden" "hide notation: no notation nothing_here is in scope" (fun () -> execute t "hide notation nothing_here"));
+      refused_with "an unknown notation cannot be hidden" "hide notation: no notation nothing_here is in scope" (fun () -> execute t "hide notation nothing_here"));
 
   run "ambiguity names the competing notations" (fun () ->
       let t = theory "Competing"
@@ -1227,7 +1227,7 @@ notation link : infixr "⊲" at 7 = Link
         |> fun t -> execute t {|notation conditional : "if" condition:0 "then" yes:0 "else" no:0 at 0 = pick condition yes no|}
         |> fun t -> execute t "def bind : prop → (prop → prop) → prop where bind p f = f p"
         |> fun t -> execute t {|notation binding : "let" binder x over body "←" p:1 "in" body:0 at 0 = bind p (λx. body)|} in
-      let refusal text = match Theory.parse_term t text with _ -> "none" | exception Failure message -> message in
+      let refusal text = match Theory.parse_term t text with _ -> "none" | exception Refusal.Refused message -> message in
       let chain count piece = String.concat "" (List.init count piece) ^ "z" in
       check_eq "two thousand conditionals read and elaborate" ~show:Fun.id "none"
         (refusal (chain 2000 (Printf.sprintf "if x = y%d then f z else ")));
@@ -1441,7 +1441,7 @@ lemma (at grade I) identity_law: shows identity f = f by (intro; simp add: ident
           {|notation type arity : "wrong" at 1001 = nat prop|});
       refused_at "type binder slots rejected" ~at:"1:15" "notation Types.binder: type notation cannot contain term binders or sequence slots [notation.invalid]" (fun () -> execute checked.theory
           {|notation type binder : "bound" binder x at 1001 = nat|});
-      fails_with "structured type constructor arity checked at registration" "notation wrong: type constructor fun takes 2 arguments, not 0" (fun () ->
+      refused_with "structured type constructor arity checked at registration" "notation wrong: type constructor fun takes 2 arguments, not 0" (fun () ->
           let notation = Mixfix.make ~name:(Ident.of_string "wrong") ~precedence:1001
               ~pattern:[Literal ["wrong"]] ~expansion:(Type (Type_constructor ("fun", []))) () in
           Theory.apply checked.theory (Command.Notation notation)));
@@ -1754,6 +1754,48 @@ lemma (at grade I) first: shows [p; q] ⇒ p by iprover
       let plain = Source.make ~uri:"file:///Plain.grd" ~version:0 {|(p) | (¬p)|} in
       check_eq "bar-free consider alternatives still separate" ~show:string_of_int 2 (List.length (read plain)));
 
+  run "a word that opens a notation stays a name where the notation cannot follow" (fun () ->
+      (* As the binary maximum [max] beside the finite maximum
+         [max(a; i ∈ S. f i)]: the word is the notation only where the
+         notation's whole shape follows it. *)
+      let t = theory "Words"
+        |> fun t -> execute t "def larger : α → α → α where larger a b = a"
+        |> fun t -> execute t "def larger_of : α → α → α where larger_of a b = b"
+        |> fun t -> execute t {|notation larger_family : "larger" "(" a:0 ";" b:0 ")" at 1001 = larger_of a b|}
+        |> fun t -> execute t "def boxed : α → α where boxed a = a"
+        |> fun t -> execute t "def box : α → α where box a = a"
+        |> fun t -> execute t {|notation boxed_form : "box" "(" a:0 ")" at 1001 = boxed a|}
+        |> fun t -> execute t {|notation guarded : "if" c:0 "then" a:0 "else" b:0 at 0 = larger c (larger a b)|}
+        |> fun t -> execute t "def negated : α → α where negated a = a"
+        |> fun t -> execute t {|notation negation : "neg" a:900 at 900 = negated a|} in
+      let equal left right = check (left ^ " reads as " ^ right) (equal t left right) in
+      equal "larger a b" "Words.larger a b";
+      equal "larger (a) b" "Words.larger a b";
+      equal "f larger" "f Words.larger";
+      equal "larger(a; b)" "larger_of a b";
+      equal "larger (a; b)" "larger_of a b";
+      equal "larger a (larger(a; b))" "Words.larger a (larger_of a b)";
+      (* Where both readings parse, the notation's is taken. *)
+      equal "box (a)" "boxed a";
+      equal "box(a)" "boxed a";
+      equal "(box) (a)" "Words.box a";
+      equal "box a" "Words.box a";
+      (* A word written later in a notation stays reserved, as does one
+         that opens a notation before an operand. *)
+      let rejected text = match Theory.parse_term t text with
+        | _ -> false
+        | exception (Diagnostic.Rejected _ | Refusal.Refused _) -> true in
+      check "a later word is not a name" (rejected "f then");
+      check "a prefix word is not a name" (rejected "f neg");
+      equal "if p then a else b" "Words.larger p (Words.larger a b)";
+      equal "neg a" "negated a";
+      let printed text =
+        Printer.string_of_term_in (Printer.options (Theory.syntax t)) (Theory.scope t) (Theory.parse_term t text) in
+      (* The printer keeps the qualified name, which reads back whatever
+         argument follows it, as [box (a)] would not. *)
+      List.iter (fun text -> equal (printed text) text) ["Words.larger a b"; "Words.box (f a)"; "larger_of a b"];
+      check_eq "the notation prints as itself" ~show:Fun.id "larger(a; b)" (printed "larger_of a b"));
+
   run "a bar binds a touching bracket only where it closes an operand" (fun () ->
       (* The bar both opens and closes [|x|], and the bracket both glues to
          an operand, as the image [f[s]], and opens an interval. *)
@@ -1858,44 +1900,44 @@ qed
   run "invalid structured notation cannot enter the grammar" (fun () ->
       let make pattern expansion =
         try Mixfix.make ~name:(Ident.of_string "bad") ~precedence:10 ~pattern ~expansion:(Mixfix.term_expansion expansion) ()
-        with Mixfix.Invalid {message; _} -> failwith message in
-      fails_with "empty literal" "notation bad: a literal cannot be empty or contain whitespace" (fun () -> make [Literal [""]] (Constant "T"));
-      fails_with "whitespace in literal" "notation bad: a literal cannot be empty or contain whitespace" (fun () -> make [Literal ["%% %%"]] (Constant "T"));
-      fails_with "a separator of a command is reserved" "notation bad: reserved keyword where" (fun () -> make [Literal ["where"]] (Constant "T"));
-      fails_with "so is a separator of a statement" "notation bad: reserved keyword shows" (fun () -> make [Literal ["shows"]] (Constant "T"));
-      fails_with "and one of a claim and its proof" "notation bad: reserved keyword by" (fun () -> make [Literal ["by"]] (Constant "T"));
-      fails_with "and a spelling among others" "notation bad: reserved keyword and" (fun () -> make [Literal ["∧∧"; "and"]] (Constant "T"));
+        with Mixfix.Invalid {message; _} -> Refusal.refuse message in
+      refused_with "empty literal" "notation bad: a literal cannot be empty or contain whitespace" (fun () -> make [Literal [""]] (Constant "T"));
+      refused_with "whitespace in literal" "notation bad: a literal cannot be empty or contain whitespace" (fun () -> make [Literal ["%% %%"]] (Constant "T"));
+      refused_with "a separator of a command is reserved" "notation bad: reserved keyword where" (fun () -> make [Literal ["where"]] (Constant "T"));
+      refused_with "so is a separator of a statement" "notation bad: reserved keyword shows" (fun () -> make [Literal ["shows"]] (Constant "T"));
+      refused_with "and one of a claim and its proof" "notation bad: reserved keyword by" (fun () -> make [Literal ["by"]] (Constant "T"));
+      refused_with "and a spelling among others" "notation bad: reserved keyword and" (fun () -> make [Literal ["∧∧"; "and"]] (Constant "T"));
       ignore (make [Literal ["fun"]] (Constant "T"));
       ignore (make [Literal ["with"]] (Constant "T"));
-      fails_with "a term keyword cannot spell an infix operator" "notation bad: term keyword in cannot continue a term"
+      refused_with "a term keyword cannot spell an infix operator" "notation bad: term keyword in cannot continue a term"
         (fun () -> make [Mixfix.Argument ("x", 7); Literal ["∈"; "in"]; Mixfix.Argument ("s", 7)] (Mixfix.Parameter "x"));
       ignore (make [Literal ["Σ"]; Binder "i"; Literal ["in"]; Mixfix.Argument ("s", 7); Literal ["."]; Mixfix.Argument ("b", 0)]
                 (Application (Parameter "s", Abstraction ("i", Parameter "b"))));
-      fails_with "literal required" "notation bad: a pattern needs a literal token, a numeral, a character or a string" (fun () -> make [Mixfix.Argument ("x", 0)] (Mixfix.Parameter "x"));
-      fails_with "slot kinds checked" "notation bad: wrong kind of slot x" (fun () -> make [Literal ["bind"]; Binder "x"] (Parameter "x"));
-      fails_with "unused argument rejected" "notation bad: unused slot x" (fun () -> make [Literal ["empty"]; Argument ("x", 0)] (Constant "T"));
-      fails_with "unused binder rejected" "notation bad: unused slot x" (fun () -> make [Literal ["bind"]; Binder "x"] (Constant "T"));
+      refused_with "literal required" "notation bad: a pattern needs a literal token, a numeral, a character or a string" (fun () -> make [Mixfix.Argument ("x", 0)] (Mixfix.Parameter "x"));
+      refused_with "slot kinds checked" "notation bad: wrong kind of slot x" (fun () -> make [Literal ["bind"]; Binder "x"] (Parameter "x"));
+      refused_with "unused argument rejected" "notation bad: unused slot x" (fun () -> make [Literal ["empty"]; Argument ("x", 0)] (Constant "T"));
+      refused_with "unused binder rejected" "notation bad: unused slot x" (fun () -> make [Literal ["bind"]; Binder "x"] (Constant "T"));
       ignore (make [Literal ["both"]; Binder "x"; Argument ("a", 0); Argument ("b", 0)]
                 (Application (Abstraction ("x", Parameter "a"), Abstraction ("x", Parameter "b"))));
-      fails_with "a binder labels no abstraction inside its own"
+      refused_with "a binder labels no abstraction inside its own"
         "notation bad: binder x labels an abstraction inside another it labels" (fun () ->
           make [Literal ["nest"]; Binder "x"; Argument ("a", 0)] (Abstraction ("x", Abstraction ("x", Parameter "a"))));
-      fails_with "a pattern's template abstracts over a slot once"
+      refused_with "a pattern's template abstracts over a slot once"
         "notation bad: binder a is used more than once in a pattern's template" (fun () ->
           try Mixfix.make ~name:(Ident.of_string "bad") ~precedence:Mixfix.atom_precedence
                 ~pattern:[Literal ["<"]; Binder "a"; Literal [">"]]
                 ~expansion:(Mixfix.Pattern {category = "binder"; body = "body"; template = Application (Abstraction ("a", Parameter "body"), Abstraction ("a", Parameter "body"))})
                 ()
-          with Mixfix.Invalid {message; _} -> failwith message);
-      fails_with "duplicate slots rejected" "notation bad: duplicate slot x" (fun () -> make [Literal ["duplicate"]; Argument ("x", 0); Argument ("x", 0)] (Parameter "x"));
-      fails_with "a literal is UTF-8 text" "notation bad: a literal must be UTF-8 text" (fun () -> make [Literal ["\xff"]] (Constant "T"));
+          with Mixfix.Invalid {message; _} -> Refusal.refuse message);
+      refused_with "duplicate slots rejected" "notation bad: duplicate slot x" (fun () -> make [Literal ["duplicate"]; Argument ("x", 0); Argument ("x", 0)] (Parameter "x"));
+      refused_with "a literal is UTF-8 text" "notation bad: a literal must be UTF-8 text" (fun () -> make [Literal ["\xff"]] (Constant "T"));
       check "the item at fault is identified"
         (match Mixfix.make ~name:(Ident.of_string "bad") ~precedence:10 ~pattern:[Literal ["unused"]; Argument ("x", 0)]
                  ~expansion:(Mixfix.term_expansion (Constant "T")) () with
          | _ -> false
          | exception Mixfix.Invalid {item = Some 1; message} -> message = "notation bad: unused slot x"
          | exception Mixfix.Invalid _ -> false);
-      fails_with "foreign constants rejected at registration" "notation bad: constant Missing.constant is not declared" (fun () ->
+      refused_with "foreign constants rejected at registration" "notation bad: constant Missing.constant is not declared" (fun () ->
           let notation = make [Literal ["foreign"]] (Constant "Missing.constant") in
           Theory.apply (theory "Use") (Command.Notation notation)));
   run "a notation's local binders are scoped to their own abstractions" (fun () ->
@@ -1987,7 +2029,7 @@ qed
                                            :: List.map (Printf.sprintf "(∀p. holds %s p ⇔ ⊥)") shapes) in
           (match Parser.parse_prop (Theory.syntax checked.theory) ~scope:(Theory.scope checked.theory) plain with
            | _ -> ()
-           | exception Failure message -> check ("the bundle reads without binder types: " ^ message) false);
+           | exception Refusal.Refused message -> check ("the bundle reads without binder types: " ^ message) false);
           check "the equation bundles are examined" (report.theorems >= 2);
           check_eq "every statement reads back" ~show:(String.concat "\n") [] report.failures);
 
@@ -2020,4 +2062,92 @@ qed
           refused_at "oversized coverage product" ~at:"1:10"
             "too many combinations of productions to check [notation.invalid]"
             (fun () -> execute t (declaration n))) [13; 32]);
+  run "a declaration is found by its canonical name in every table built from others" (fun () ->
+      let words = ref 0 in
+      let declare name = incr words; Mixfix.make ~name:(Ident.of_string name) ~precedence:1001
+          ~pattern:[Literal [Printf.sprintf "word%d" !words]] ~expansion:(Type (Type_constructor ("nat", []))) () in
+      let names = ["Left.one"; "Left.Inner.two"; "Right.three"; "four"; "a'"; "a.b"] in
+      let left = Notation.add_mixfixes Notation.empty (List.map declare ["Left.one"; "Left.Inner.two"; "four"]) in
+      let right = Notation.add_mixfixes Notation.empty (List.map declare ["Right.three"; "a'"; "a.b"]) in
+      let found table name = Option.map (fun (m : Mixfix.t) -> Ident.to_string m.name) (Notation.find table name) in
+      let all name = [name] in
+      check "an empty table finds nothing" (List.for_all (fun name -> found Notation.empty name = None) names);
+      check "declarations added in one pass are found"
+        (List.for_all (fun name -> found left name = Some name) (all "Left.one" @ all "Left.Inner.two" @ all "four"));
+      check "a declaration of another table is not" (found left "Right.three" = None);
+      let merged = Notation.merge [left; right] in
+      check "a merged table finds every declaration" (List.for_all (fun name -> found merged name = Some name) names);
+      let added = Notation.add_mixfix merged (declare "late.five") in
+      check "a declaration added later is found beside the earlier ones"
+        (found added "late.five" = Some "late.five" && List.for_all (fun name -> found added name = Some name) names);
+      check "and the table it was added to is unchanged" (found merged "late.five" = None);
+      check "a table with a declaration removed no longer finds it"
+        (found (Notation.difference merged right) "Right.three" = None
+         && found (Notation.difference merged right) "four" = Some "four");
+      check "a name is matched as spelled, not as a prefix" (found merged "Left" = None && found merged "Left.one." = None);
+      let moved = Notation.map_origins (fun range -> range) merged in
+      check "relocating origins keeps the names" (List.for_all (fun name -> found moved name = Some name) names));
+  run "tables that agree are one object, and tables that nearly agree share what they agree on" (fun () ->
+      let declare index = Mixfix.make ~name:(Ident.of_string (Printf.sprintf "Shared.operation%d" index)) ~precedence:1001
+          ~pattern:[Literal [Printf.sprintf "operation%d" index]] ~expansion:(Type (Type_constructor ("nat", []))) () in
+      let declarations = List.init 512 declare in
+      (* What each theory of a library contributes, joined afresh by every
+         theory that imports it, in whatever order. *)
+      let contributions = List.map (fun declaration -> Notation.add_mixfix Notation.empty declaration) declarations in
+      let ancestry = Notation.merge contributions in
+      check "joined in another order, the table is the same object" (Notation.merge (List.rev contributions) == ancestry);
+      check "so is one made by declaring" (Notation.add_mixfixes Notation.empty (List.rev declarations) == ancestry);
+      let theory index = Notation.merge (Notation.add_mixfix Notation.empty (declare index) :: contributions) in
+      let first = theory 1000 and second = theory 1001 in
+      check "tables of different declarations are not" (first != second);
+      check "a table less its own declarations is its ancestry's" (Notation.difference first (Notation.difference first ancestry) == ancestry);
+      let words value = Obj.reachable_words (Obj.repr value) in
+      let alone = words ancestry - words declarations in
+      let beside = words (ancestry, first, second) - words ancestry in
+      check (Printf.sprintf "two descendants take little beside the table they share (%d words beside %d)" beside alone)
+        (10 * beside < alone);
+      let kept = Notation.in_scope Namespace.empty ancestry in
+      check "one scope of equal tables is one table" (Notation.in_scope Namespace.empty (Notation.merge (List.rev contributions)) == kept));
+  run "theories that share an ancestor share its grammar" (fun () ->
+      let declare index =
+        let operator = Printf.sprintf "operator%d" index in
+        Mixfix.make ~name:(Ident.of_string ("Shared." ^ operator)) ~precedence:(10 * (index mod 20) + 10)
+          ~pattern:[Argument ("x", 10 * (index mod 20) + 11); Literal [operator]; Argument ("y", 10 * (index mod 20) + 10)]
+          ~expansion:(Mixfix.term_expansion (Application (Application (Constant "f", Parameter "x"), Parameter "y"))) () in
+      let ancestry = Notation.activate_mixfixes Notation.empty (List.init 400 declare) in
+      let theory index = Notation.activate_mixfix ancestry (declare index) in
+      let first = theory 1000 and second = theory 1001 in
+      let ancestor = Math_syntax.compiled ancestry in
+      let descendants = Math_syntax.compiled first, Math_syntax.compiled second in
+      let words value = Obj.reachable_words (Obj.repr value) in
+      let alone = words (ancestor, ancestry) - words ancestry in
+      let beside = words (ancestor, descendants, ancestry, first, second) - words (ancestor, ancestry, first, second) in
+      check (Printf.sprintf "two descendants' tables take little beside their ancestor's (%d words beside %d)" beside alone)
+        (4 * beside < alone));
+  run "a notation that associates both ways is refused for its ambiguity as a limit, not a verdict" (fun () ->
+      let either = Mixfix.make ~name:(Ident.of_string "either") ~precedence:50
+          ~pattern:[Argument ("x", 50); Literal ["⊗"]; Argument ("y", 50)]
+          ~expansion:(Mixfix.term_expansion (Application (Application (Constant "f", Parameter "x"), Parameter "y"))) () in
+      let notation = Notation.activate_mixfix Notation.empty either in
+      let read operands = Math_syntax.parse_term notation (Source.whole (Source.make ~uri:"file:///Either.grd" ~version:0
+          (String.concat " ⊗ " (List.init operands (Printf.sprintf "x%d"))))) in
+      check "three operands read in both ways" (Result.is_ok (read 3));
+      let refusal () = match read 400 with
+        | Ok _ -> None
+        | Error diagnostic -> Some (Diagnostic.code_name diagnostic.code, diagnostic.exhausted, diagnostic.primary.stop, diagnostic.message) in
+      let first = refusal () in
+      check "four hundred spend the allowance" (match first with
+          | Some ("parse.resource", true, _, message) -> Text.contains message Parse_allowance.variable
+          | Some _ | None -> false);
+      check "at the same place every time" (refusal () = first));
+  run "spacing is asked of any text, and text that is not UTF-8 is not read apart" (fun () ->
+      let t = theory "Spacing" in
+      let notation = Notation.in_scope (Theory.scope t) (Theory.syntax t).notation in
+      check "two names written together are one token" (not (Math_syntax.lexes_apart notation "a" "b"));
+      check "a name against a parenthesis is two" (Math_syntax.lexes_apart notation "a" "(");
+      check "a name begins a longer text" (Math_syntax.begins_apart notation "a" "(b");
+      List.iter (fun (left, right) ->
+          check "lexes apart is false, and raises nothing" (not (Math_syntax.lexes_apart notation left right));
+          check "begins apart is false, and raises nothing" (not (Math_syntax.begins_apart notation left right)))
+        ["a", "\xFF"; "\xC3", "("; "(", "\x80"]);
   finish ()

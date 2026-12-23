@@ -78,16 +78,18 @@ bin/sail_to_graded/toolchain.sh exec sail \
 
 The options are:
 
-- `--graded-require-complete`: fail if the translator cannot handle a
-  selected type, register, register initialiser, constant, function body,
-  requested root or environment outcome. A failed bounded instance is
-  recorded in `bounded.tsv` and requires a fallback for the caller. A
-  finite-width family must include every width instance checked by Sail.
-  On failure the translator writes coverage reports but leaves existing
-  theory files unchanged. Those files belong to an earlier run.
-  Completeness here concerns translation only. It establishes neither
-  proof checking nor semantic preservation. Partial output is the default.
-  Use `--graded-allow-partial` to restore it after requesting completeness.
+- `--graded-allow-partial`: write the theories of a partial translation,
+  leaving out each selected type, register, register initialiser, constant,
+  function body, requested root or environment outcome that the translator
+  cannot handle. Without it a translation must be complete: any such
+  omission, or a failed bounded instance without a fallback for its caller
+  (recorded in `bounded.tsv`), or a finite-width family missing a width
+  instance checked by Sail, fails the run. On failure the translator writes
+  coverage reports but leaves existing theory files unchanged. Those files
+  belong to an earlier run. Completeness here concerns translation only. It
+  establishes neither proof checking nor semantic preservation. A partial
+  translation is a survey of what the translator reaches, not the model, and
+  its theories should not be committed as one.
 - `--graded-output-dir DIR`: where the theories and the name table are
   written (default `graded`).
 - `--graded-theory-prefix PATH`: the theory path of the generated theories
@@ -447,9 +449,9 @@ contracts enabled for the model even when a requested slice does not use them.
 configuration files, includes, and tracked optional files that were absent.
 Paths are escaped and are relative to the Sail installation or the selected
 model source root when they lie under one of those roots. Other paths are
-absolute. The digests are MD5 fingerprints for reproduction.
+absolute. The digests are BLAKE2b-256 fingerprints for reproduction; an absent file records `absent`.
 
-`translation_inputs.tsv` records the translator front end fingerprint, MD5
+`translation_inputs.tsv` records the translator front end fingerprint, BLAKE2b-256
 fingerprints of supplied translation tables and the effective generation
 options. Tables appear in load order, with the selected subject table last.
 Replay and output filenames are omitted so a cold check and a replay using
@@ -657,7 +659,7 @@ grep "left out:" _build/sail-arm/translate.err | sed 's/^[^:]*: [^ ]* left out: 
 ```
 
 For a direct `survey.sh` run using the published profile, set `SAIL_ROOTS=all`,
-`SAIL_REQUIRE_COMPLETE=true`, `SAIL_REGISTER_INITIALIZERS=true`,
+`SAIL_REGISTER_INITIALIZERS=true`,
 `SAIL_STATE_SHARDS=true`, `SAIL_SQRT_PROFILE=ocaml-rational` and
 `SAIL_INTEGER_SLICES=lem-word`. Leave `SAIL_SHARDS` unset to use the
 published routing tables.
@@ -879,7 +881,7 @@ SAIL_CONFIG=_build/sail-riscv/config-build/config/rv32d_v128_e32.json \
 SAIL_THEORY_PREFIX=Language.RISCV.Configurations.RV32D128E32 \
 SAIL_OUT=_build/sail-riscv/rv32d-v128-e32/out \
 SAIL_ROOTS="${common_roots},${aes_roots},${encoding_roots},${vector_roots},${floating_roots},instruction_to_str,execute,run_hart_active,try_step,main" \
-SAIL_REQUIRE_COMPLETE=true SAIL_HEX_INPUT=ocaml \
+SAIL_HEX_INPUT=ocaml \
 SAIL_ENUM_DISPATCH=currentlyEnabled,hartSupports \
 SAIL_FINITE_WIDTHS="${memory_widths},${float_widths}" \
 SAIL_LEM_DIAGNOSTICS=true SAIL_EXPERIMENTAL_EXTENSIONS=false \
@@ -896,7 +898,7 @@ aes_roots=execute_AES64KS1I,execute_AES64KS2,execute_AES64IM,execute_AES64ESM,ex
 SAIL_CONFIG=_build/sail-riscv/config-build/config/rv64d_v256_e64.json \
 SAIL_OUT=_build/sail-riscv/rv64d-v256-e64/out \
 SAIL_ROOTS="${common_roots},${aes_roots},${encoding_roots},${vector_roots},${floating_roots},execute_F_UN_F_TYPE_D,instruction_to_str,execute,run_hart_active,try_step,main" \
-SAIL_REQUIRE_COMPLETE=true SAIL_HEX_INPUT=ocaml \
+SAIL_HEX_INPUT=ocaml \
 SAIL_ENUM_DISPATCH=currentlyEnabled,hartSupports \
 SAIL_FINITE_WIDTHS="${memory_widths},${float_widths}" \
 SAIL_LEM_DIAGNOSTICS=true SAIL_EXPERIMENTAL_EXTENSIONS=false \
@@ -919,8 +921,8 @@ reload. `SAIL_COLD=1` forces a fresh front end run. Concurrent surveys must use
 distinct scratch and output directories. This driver is a survey, not a
 publication or checking command. The driver uses the pinned checkout as
 the root for relative `__FILE__` values. `SAIL_ROOTS` optionally selects a
-comma-separated slice, and `SAIL_REQUIRE_COMPLETE=true` rejects an
-incomplete selection before writing theories.
+comma-separated slice, and `SAIL_ALLOW_PARTIAL=true` writes theories for an
+incomplete selection, which is otherwise rejected before any is written.
 
 The driver passes `riscv/names.tsv` through `--graded-names`. This input
 distinguishes semantic enumerations from their bit encodings, configuration

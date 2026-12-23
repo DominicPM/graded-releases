@@ -46,7 +46,8 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
   Printf.eprintf "graded_cli html: build %s, frontend %s, proof cache %s\n%!"
     Graded_build.Build_identity.digest Frontend_identity.digest proof_cache;
   match Library_validation.snapshot_sources options.root, Graded_presentation.Library_documentation.capture options.root with
-  | exception (Failure message | Kernel.Refused message | Graded.Refusal.Refused message) ->
+  | exception (Graded_presentation.Publication_error.Failed message
+              | Graded.Refusal.Refused message) ->
       Printf.eprintf "graded_cli html: %s; no site was written\n%!" message;
       1
   | exception Sys_error message ->
@@ -428,7 +429,7 @@ let render_snapshot (options : Runtime_options.t) ~snapshot_directory ~output ~p
   with
   | status -> status
   | exception Snapshot.Codec.Error {offset; message} ->
-      failwith (Printf.sprintf "documentation snapshot at byte %d: %s" offset message)
+      Graded_presentation.Publication_error.fail (Printf.sprintf "documentation snapshot at byte %d: %s" offset message)
 
 let run options ~output ?publication_output ~require_documentation ~validate_library ~render_jobs ~tikz_jobs names =
   if render_jobs < 1 then raise (Runtime_options.Usage "render jobs must be positive");
@@ -439,8 +440,9 @@ let run options ~output ?publication_output ~require_documentation ~validate_lib
   Site_process.dispatch ~beside:output
     ~check:(fun snapshot_directory ->
       try check_snapshot options ~snapshot_directory ~published ~require_documentation ~validate_library names
-      with Control_exception.Resource_limit message ->
-        raise (Control_exception.Resource_limit (message ^ "; --memory-limit MIB sets another budget, and 0 sets none")))
+      with Control_exception.Resource_limit limit ->
+        raise (Control_exception.Resource_limit
+                 (Control_exception.extend limit "; --memory-limit MIB sets another budget, and 0 sets none")))
     ~render:(fun snapshot_directory ->
       render_snapshot options ~snapshot_directory ~output ~published ~render_jobs ~tikz_jobs)
 

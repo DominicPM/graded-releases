@@ -250,6 +250,21 @@ test('the Library announces the count of facts found, never the facts', () => {
   assert.equal(p.messages.filter(message => message.type === 'insertName').length, 1);
 });
 
+test('a new state with the same facts leaves the rows, and the keyboard on one of them, where they are', () => {
+  const p = page({ ids: ['tooltip', 'search', 'query', 'pattern', 'compatible', 'context', 'found', 'results'], scripts: ['library.js'] });
+  const item = name => ({ name: `Example.${name}`, reference: name, grade: { label: 'I' }, statement: { text: name, spans: [] } });
+  const result = { total: 2, complete: true, items: [item('first'), item('second')] };
+  p.post({ type: 'state', at: 'Claim.grd:2:1', result });
+  const [row] = p.nodes.get('results').querySelectorAll('.fact-row');
+  row.focus();
+  // The cursor moving in the editor publishes the state again, with the facts as they were.
+  p.post({ type: 'state', at: 'Claim.grd:3:1', result: structuredClone(result) });
+  assert.equal(p.nodes.get('results').querySelectorAll('.fact-row')[0], row, 'the same row is still there');
+  assert.equal(p.document.activeElement, row);
+  p.post({ type: 'state', at: 'Claim.grd:3:1', result: { ...result, items: [item('third')], total: 1 } });
+  assert.equal(p.nodes.get('results').querySelectorAll('.fact-row').length, 1, 'other facts replace them');
+});
+
 test('the Goals view says when the state at the cursor could not be read, keeps what it showed and offers to ask again', () => {
   const view = new GoalsView({}, {}, () => {}, error => { throw error; });
   const p = goalsPage();
@@ -476,4 +491,32 @@ test('a tooltip\'s documentation is prose in the interface font, with its code s
     .map(([, , body]) => /font-family:\s*([^;]+);/.exec(body)?.[1]).filter(Boolean).at(-1);
   assert.equal(font('#tooltip .documentation'), 'var(--vscode-font-family)');
   assert.equal(font('#tooltip .documentation :not(pre) > code'), 'var(--term-font)');
+});
+
+test('spans are UTF-16 offsets, so a term with astral characters is cut where the server cut it', () => {
+  // 𝜎 and 𝐶 are one character but two UTF-16 code units each: the spans are of code units, not characters.
+  const text = '𝜎 ∘ 𝐶 = 𝜎';
+  const astral = { text, spans: [
+    { start: 0, end: 2, token: 'variable', type: 'Σ' },
+    { start: 5, end: 7, token: 'function', entity: { kind: 'constant', name: 'Example.C' } },
+    { start: 10, end: 12, token: 'variable', type: 'Σ' }] };
+  assert.equal(text.slice(5, 7), '𝐶');
+  const p = goalsPage();
+  p.show(snapshot([goal(astral)]), 1);
+  const shown = p.nodes.get('goals').querySelectorAll('.tok');
+  assert.deepEqual(shown.map(node => node.textContent), ['𝜎', '𝐶', '𝜎']);
+  assert.deepEqual(shown.map(node => [...node.textContent].length), [1, 1, 1]);
+  const named = p.nodes.get('goals').querySelectorAll('.entity');
+  assert.equal(named.length, 1);
+  assert.equal(named[0].textContent, '𝐶');
+  assert.equal(named[0].dataset.name, 'Example.C');
+});
+
+test('a span that does not fit its text, counted in UTF-16 code units, makes the whole reply unreadable', () => {
+  const { validTerm } = require('../proof-model');
+  const text = '𝜎 ∘ 𝐶';
+  assert.equal(text.length, 7);
+  assert.equal(validTerm({ text, spans: [{ start: 5, end: 7, token: 'variable' }] }), true);
+  // Counting characters, as a client that read the offsets as code points would, the same span would lie beyond the end.
+  assert.equal(validTerm({ text, spans: [{ start: 5, end: 8, token: 'variable' }] }), false);
 });

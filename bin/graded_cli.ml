@@ -6,7 +6,7 @@ open Graded
 let synopsis = function
   | "check" ->
       "graded_cli check [--root DIRECTORY] [--jobs N] [--ml-sdk DIRECTORY] [--ocamlc PROGRAM] [--ml-timeout SECONDS] \
-       [--require-documentation] [--trace[=spans|events]] [--profile] \
+       [--require-documentation] [--format text|json] [--trace[=spans|events]] [--profile] \
        [--lemma NAME | --lemma-basename NAME | --at THEORY.NAME:LINE] [--json FILE] [--trace-nodes N] \
        [--live SECONDS] [--timeout SECONDS] THEORY.NAME..."
   | "book" -> Book_command.synopsis
@@ -42,6 +42,11 @@ let tracing = {level = None; profile = false; lemma = None; basename = None; at 
 
 let recording () = Option.is_some tracing.level || tracing.profile
 
+(** What [check] prints: the report for people, or one JSON document for programs. *)
+type format = Text | Json
+
+let format = ref Text
+
 (* [--trace] takes its level after [=], which [Arg] cannot express beside
    the bare flag, so it is read off the command line first. *)
 let take_trace_flag argv =
@@ -74,7 +79,10 @@ let theory_name argument =
     raise (Runtime_options.Usage (Printf.sprintf "invalid theory name %S: a theory name is one or more dot-separated \
                                                    components, each beginning with an uppercase letter, such as Example or Example.Theory" argument))
 
-let check ~require_documentation (options : Runtime_options.t) names =
+let print_json json =
+  print_endline (Graded_wire.Json.encode ~max_bytes:(256 * 1024 * 1024) ~max_depth:256 json)
+
+let check ~format ~require_documentation (options : Runtime_options.t) names =
   let setup = Runtime_options.setup options in
   let {Runtime_options.workspace; base; read; display; backend; _} = setup in
   let name, read = Runtime_options.roots read names in
@@ -207,15 +215,30 @@ let check ~require_documentation (options : Runtime_options.t) names =
       Option.iter (fun path ->
           let json = Graded_wire.Json.Array (List.map (Proof_profile.json ~names) reports) in
           let text = Graded_wire.Json.encode ~max_bytes:(256 * 1024 * 1024) ~max_depth:256 json in
-          Out_channel.with_open_bin path (fun channel -> output_string channel text; output_char channel '\n');
+          Atomic_file.write path (text ^ "\n");
           Printf.printf "graded_cli: wrote %d trace reports to %s\n" (List.length reports) path) tracing.json;
       flush stdout
     end in
   match checked with
   | Error diagnostic ->
       print_reports None;
-      Format.eprintf "%a@." (Diagnostic.pp_pretty ~uri:display ~color) diagnostic;
-      if Check_output.crashed diagnostic then 3 else 1
+      let status = if Check_output.crashed diagnostic then 3 else 1 in
+      (match format with
+       | Text -> Format.eprintf "%a@." (Diagnostic.pp_pretty ~uri:display ~color) diagnostic
+       | Json -> print_json (Check_output.json_report ~display ~theories:names ~exit_status:status ~checked:0
+                               ~diagnostics:[diagnostic] ~blocked:[]));
+      status
+  | Ok (loader, closure) when format = Json ->
+      let checked = List.filter_map (fun (theory, (entry : Theory_loader.entry)) ->
+          if shown theory then entry.checked else None) (Theory_loader.entries loader) in
+      let collected = List.map (Check_output.collect ~require_documentation) checked in
+      let failed, blocked = Check_output.partition (List.filter (fun (theory, _) -> shown theory) closure) in
+      let missing = List.fold_left (fun total (_, warned) -> total + warned.Check_output.undocumented) 0 collected in
+      let status = if failed <> [] then (if List.exists (fun (_, diagnostic) -> Check_output.crashed diagnostic) failed then 3 else 1)
+        else if missing > 0 then 1 else 0 in
+      print_json (Check_output.json_report ~display ~theories:names ~exit_status:status ~checked:(List.length checked)
+                    ~diagnostics:(List.concat_map fst collected @ List.map snd failed) ~blocked);
+      status
   | Ok (loader, closure) ->
       let entries = Theory_loader.entries loader in
       let checked = List.filter_map (fun (theory, (entry : Theory_loader.entry)) ->
@@ -252,7 +275,7 @@ let check ~require_documentation (options : Runtime_options.t) names =
    takes. An option of another command is a usage error, not a setting
    silently ignored. *)
 let owners = [
-  "--require-documentation", ["check"; "html"]; "--trace", ["check"]; "--profile", ["check"]; "--lemma", ["check"];
+  "--require-documentation", ["check"; "html"]; "--format", ["check"]; "--trace", ["check"]; "--profile", ["check"]; "--lemma", ["check"];
   "--lemma-basename", ["check"]; "--at", ["check"]; "--json", ["check"]; "--trace-nodes", ["check"]; "--live", ["check"];
   "--timeout", ["check"]; "--output", ["html"]; "--publication-output", ["html"]; "--render-jobs", ["html"]; "--tikz-jobs", ["html"];
   "--validate-library", ["html"]; "--against", ["audit"]]
@@ -272,11 +295,7 @@ let fix_style path =
   match Style.fix text with
   | Error message -> Printf.eprintf "%s: cannot fix the style: %s\n" path message; false
   | Ok fixed ->
-      if fixed <> text then begin
-        let temporary = path ^ ".style-fix" in
-        Out_channel.with_open_bin temporary (fun out -> Out_channel.output_string out fixed);
-        Unix.rename temporary path
-      end;
+      if fixed <> text then Atomic_file.write path fixed;
       true
 
 let style_files ~fix (options : Runtime_options.t) files =
@@ -393,6 +412,12 @@ let () =
         " Fail unless every theory and declaration checked is documented";
         "--validate-library", Arg.Set validate_library,
         " Validate all sources beneath --root, documentation, warnings and statement round trips before publishing";
+        "--format", Arg.String (function
+          | "text" -> format := Text
+          | "json" -> format := Json
+          | other -> raise (Runtime_options.Usage (Printf.sprintf "--format takes text or json, not %S" other))),
+        "FORMAT Print the result as text (default) or as one JSON document on standard output: every diagnostic as the language server \
+         publishes it, with its file, and the theories not checked";
         "--trace[=LEVEL]", Arg.Unit ignore,
         " Trace the automation of the theories' declarations and print the span tree; LEVEL is spans or events (default)";
         "--profile", Arg.Unit (fun () -> tracing.profile <- true),
@@ -426,6 +451,8 @@ let () =
       if List.length selections > 1 then
         raise (Runtime_options.Usage "--lemma, --lemma-basename and --at each select what is traced; give only one");
       if (selections <> [] || Option.is_some tracing.json) && not (recording ()) then tracing.profile <- true;
+      if !format = Json && recording () then
+        raise (Runtime_options.Usage "--format json cannot be combined with --trace, --profile, --lemma, --lemma-basename, --at or --json, which print their own reports");
       let names theories = List.map theory_name theories in
       (* Which options a command takes is decided by its being first. *)
       (match arguments with
@@ -434,7 +461,7 @@ let () =
        | _ -> ());
       match arguments with
       | ["check"] -> raise (Runtime_options.Usage "check requires at least one theory name")
-      | "check" :: theories -> check ~require_documentation:!require_documentation options (names theories)
+      | "check" :: theories -> check ~format:!format ~require_documentation:!require_documentation options (names theories)
       | "html" :: theories ->
           (match !output, theories with
            | None, _ -> raise (Runtime_options.Usage "html requires --output DIRECTORY")

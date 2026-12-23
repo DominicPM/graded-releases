@@ -84,6 +84,7 @@ let check_with_progress state =
   state, progress_states during, progress_states messages
 
 let () =
+  private_sockets ();
   run "LSP diagnostic details are bounded without losing the actual failure" (fun () ->
       let source = Source.make ~uri ~version:1 "lemma broken: shows p by assumption" in
       let primary = Source.range source 0 5 in
@@ -1361,7 +1362,7 @@ qed
       let link = Filename.concat directory "Link" in
       let workspace = Workspace.create directory in
       let root = Unix.realpath directory in
-      let refusal path = try ignore (Workspace.create_parents workspace path); "created" with Failure message -> message in
+      let refusal path = try ignore (Workspace.create_parents workspace path); "created" with Refusal.Refused message -> message in
       let escape = root ^ "/New/../../Escape/X.grd" in
       check_eq "a .. component is outside the root" ~show:Fun.id
         (escape ^ ": the destination is outside the theory root") (refusal escape);
@@ -1661,7 +1662,7 @@ qed
         response state "textDocument/codeAction" (Object ["textDocument", Object ["uri", String uri];
             "range", Object ["start", Lsp_json.position {line = first_line; character = first};
                              "end", Lsp_json.position {line = last_line; character = last}];
-            "context", Object ["diagnostics", Array []]]) |> member "result" |> as_array in
+            "context", Object ["diagnostics", Array []; "only", Array [String "quickfix"]]]) |> member "result" |> as_array in
       let summary action =
         let change = List.hd (as_array (member "documentChanges" (member "edit" action))) in
         let edit = List.hd (as_array (member "edits" change)) in
@@ -1697,7 +1698,37 @@ qed
           ["Insert qed @ " ^ uri ^ " " ^ range 3 17 17 ^ " -> \"\\nqed\""]);
       ignore (expect "a hint of a checked document offers its fix"
           "theory Example where\ndef plus : prop → prop → prop where plus p q = (p ∨ q)\n" ~at:(1, 50)
-          ["Remove the parentheses @ " ^ uri ^ " " ^ range 1 47 48 ^ " -> \"\""]));
+          ["Remove the parentheses @ " ^ uri ^ " " ^ range 1 47 48 ^ " -> \"\""]);
+      (* 𝜎 and 𝐶 are one character but two UTF-16 code units each, so a column after them is two more than its character index. *)
+      let astral = "theory Example where\ndef plus : prop → prop → prop where /* 𝜎 𝐶 */ plus p q = (p ∨ q)\n" in
+      let state, hints = checked astral in
+      check_eq "a diagnostic after astral characters is placed in UTF-16 code units" ~show:string_of_int 59
+        (match hints with
+         | hint :: _ -> as_integer (member "character" (member "start" (member "range" hint)))
+         | [] -> -1);
+      check_eq "a quick fix after astral characters edits the same UTF-16 range" ~show:show
+        ["Remove the parentheses @ " ^ uri ^ " " ^ range 1 59 60 ^ " -> \"\""]
+        (List.map summary (actions state (1, 61) (1, 61))));
+
+  run "the fix-all source action applies every fix of the file's hints in one edit" (fun () ->
+      let text = "theory Example where\ndef plus : prop → prop → prop where plus p q = (p ∨ q)\ndef times : prop → prop → prop where times p q = (p ∧ q)\n" in
+      let state = initialize (initial ()) |> fun state -> open_document state text in
+      let state, job = start state in
+      let state, _ = Lsp_session.finish state (Lsp_session.run job ~read) in
+      let actions only = response state "textDocument/codeAction" (Object ["textDocument", Object ["uri", String uri];
+          "range", Object ["start", Lsp_json.position {line = 1; character = 47}; "end", Lsp_json.position {line = 1; character = 47}];
+          "context", Object (["diagnostics", Array []] @ (match only with None -> [] | Some kinds -> ["only", Array (List.map (fun kind -> String kind) kinds)]))])
+                          |> member "result" |> as_array in
+      let kinds found = List.map (fun action -> as_string (member "kind" action)) found in
+      check_eq "only the requested kinds are offered" ~show:(String.concat ",") ["source.fixAll"] (kinds (actions (Some ["source"])));
+      check_eq "a quick-fix request leaves out source actions" ~show:(String.concat ",") ["quickfix"] (kinds (actions (Some ["quickfix"])));
+      let found = actions (Some ["source.fixAll"]) in
+      check_eq "one action is offered" ~show:(String.concat ",") ["source.fixAll"] (kinds found);
+      let edits = List.concat_map (fun action -> List.concat_map (fun change -> as_array (member "edits" change))
+                                      (as_array (member "documentChanges" (member "edit" action)))) found in
+      check_eq "it removes the opening and closing parenthesis of both definitions" ~show:string_of_int 4 (List.length edits);
+      check "the unfiltered request offers it beside the quick fixes" (List.mem "source.fixAll" (kinds (actions None))
+                                                                      && List.mem "quickfix" (kinds (actions None))));
 
   run "a quick fix for an import failure edits the imported theory" (fun () ->
       let bottom_uri = "file:///theories/Bottom.grd" in
@@ -1733,6 +1764,129 @@ qed
             (Option.is_none (Lsp_session.deferred state (notification "textDocument/didChange" (Object [])))
              && Option.is_none (Lsp_session.deferred edited (request 10 "textDocument/documentSymbol"
                                                                (Object ["textDocument", Object ["uri", String uri]])))));
+
+  (* A library of a declaring theory and its importer, each open and
+     checked. Positions are found by the text of their line. *)
+  let library_uri = "file:///theories/Library.grd" and user_uri = "file:///theories/User.grd" in
+  let library ~label = "/// About [`keep`].\ntheory Library where\n\n\
+      /// A copy; see [`keep.def`]. We keep it.\ndef keep : prop → prop where\n  keep p = p\n\n\
+      notation kept : prefix \"◇\" at 999 = keep\n\n\
+      class keeper α where\n  kept_value : α\n\n\
+      lemma other: shows q ⇒ q proof fix q assume " ^ label ^ " : q show q by exact " ^ label ^ " qed\n" in
+  let library_text = library ~label:"held" and user_text = "theory User where open import Library\n\n\
+      lemma plain: shows keep p = p by (rule keep.def)\n\n\
+      /// Uses [`Library.keep`].\nlemma both: shows ◇ p = Library.keep p by iprover\n" in
+  let opened state (uri, version, text) = fst (Lsp_session.receive state (notification "textDocument/didOpen" (Object [
+      "textDocument", Object ["uri", String uri; "version", integer version; "languageId", String "graded"; "text", String text]]))) in
+  let settled ?dependants ?(read = read) documents =
+    let state = List.fold_left opened (initialize (Lsp_session.create ?dependants ~read ~name_of_uri base)) documents in
+    let rec settle state = match Lsp_session.next state with
+      | state, Some job, _ -> settle (fst (Lsp_session.finish state (Lsp_session.run job ~read)))
+      | state, None, _ -> state in
+    settle state in
+  let position_of text line needle =
+    let content = List.nth (String.split_on_char '\n' text) line in
+    let rec find index = if String.sub content index (String.length needle) = needle then index else find (index + 1) in
+    let source = Source.make ~uri ~version:1 content in
+    Lsp_json.position {(Source.position source (find 0)) with line} in
+  let asked uri text line needle = ["textDocument", Object ["uri", String uri]; "position", position_of text line needle] in
+  (* Each range as its file, one-based line and text. *)
+  let shown texts location =
+    let uri = as_string (member "uri" location) in
+    let source = Source.make ~uri ~version:1 (List.assoc uri texts) in
+    let at field = Source.offset source (Lsp_json.read_position (member field (member "range" location))) in
+    Printf.sprintf "%s:%d %s" (Filename.remove_extension (Filename.basename uri))
+      ((Source.position source (at "start")).line + 1) (Source.slice (Source.range source (at "start") (at "end"))) in
+  let texts = [library_uri, library_text; user_uri, user_text] in
+  let both = [library_uri, 1, library_text; user_uri, 4, user_text] in
+  let importers ~poll:_ name = if Theory_name.to_string name = "Library" then [Theory_name.of_string "User"] else [] in
+  let strings = String.concat " | " in
+
+  run "references come from resolved occurrences and documentation links in every open theory" (fun () ->
+      let state = settled [library_uri, 1, library ~label:"keep"; user_uri, 4, user_text] in
+      let references ?(declaration = true) uri text line needle =
+        response state "textDocument/references"
+          (Object (("context", Object ["includeDeclaration", Bool declaration]) :: asked uri text line needle))
+        |> member "result" |> as_array |> List.map (shown texts) in
+      let expected = ["Library:1 keep"; "Library:5 keep"; "Library:6 keep"; "Library:8 keep"; "User:3 keep"; "User:5 Library.keep"; "User:6 Library.keep"] in
+      check_eq "from a use, not the local fact or prose of its name" ~show:strings expected (references user_uri user_text 2 "keep p");
+      check_eq "from the declaration's own name" ~show:strings expected (references library_uri library_text 4 "keep");
+      check_eq "without the declaration" ~show:strings (List.filter (( <> ) "Library:5 keep") expected)
+        (references ~declaration:false user_uri user_text 2 "keep p");
+      check_eq "a derived fact is a declaration of its own" ~show:strings ["Library:5 keep"; "Library:4 keep.def"; "User:3 keep.def"]
+        (references user_uri user_text 2 "keep.def");
+      check_eq "a notation's literal" ~show:strings ["Library:8 kept"; "User:6 ◇"] (references user_uri user_text 5 "◇");
+      check_eq "a variable names no declaration" ~show:strings [] (references user_uri user_text 2 "p ="));
+
+  run "a document's highlights tell the declaration from its uses" (fun () ->
+      let highlights = response (settled both) "textDocument/documentHighlight" (Object (asked library_uri library_text 5 "keep"))
+        |> member "result" |> as_array
+        |> List.map (fun highlight -> member "line" (member "start" (member "range" highlight)), member "kind" highlight) in
+      check_eq "lines and kinds" ~show:(fun found -> encode (Array (List.map (fun (line, kind) -> Array [line; kind]) found)))
+        [integer 0, integer 2; integer 4, integer 3; integer 5, integer 2; integer 7, integer 2] highlights);
+
+  let renamed state uri text line needle name =
+    response state "textDocument/rename" (Object (("newName", String name) :: asked uri text line needle)) in
+  let refusal reply = match member_opt "error" reply with
+    | Some error -> check_eq "the code of a failed request" ~show:encode (integer (-32803)) (member "code" error); as_string (member "message" error)
+    | None -> "renamed" in
+  (* The texts once a workspace edit is applied, and the versions it names. *)
+  let applied reply = List.map (fun change ->
+      let uri = as_string (member "uri" (member "textDocument" change)) in
+      let edits = as_array (member "edits" change) |> List.map (fun edit ->
+          Source.Replace {start = Lsp_json.read_position (member "start" (member "range" edit));
+                          stop = Lsp_json.read_position (member "end" (member "range" edit)); text = as_string (member "newText" edit)}) in
+      let source = Source.make ~uri ~version:1 (List.assoc uri texts) in
+      uri, member "version" (member "textDocument" change), Source.text (Source.change source ~version:2 (List.rev edits)))
+      (as_array (member "documentChanges" (member "result" reply))) in
+
+  run "a rename rewrites every resolved name and link, and the result checks" (fun () ->
+      let state = settled ~dependants:importers both in
+      let prepared = response state "textDocument/prepareRename" (Object (asked user_uri user_text 5 "keep p")) |> member "result" in
+      check_eq "the last component is what a new name replaces" ~show:encode (String "keep") (member "placeholder" prepared);
+      let results = applied (renamed state user_uri user_text 5 "keep p" "hold") in
+      check_eq "each open version" ~show:encode (Array [integer 1; integer 4]) (Array (List.map (fun (_, version, _) -> version) results));
+      let text uri = List.find_map (fun (found, _, text) -> if found = uri then Some text else None) results |> Option.get in
+      check_eq "the importer" ~show:Fun.id
+        "theory User where open import Library\n\nlemma plain: shows hold p = p by (rule hold.def)\n\n\
+         /// Uses [`Library.hold`].\nlemma both: shows ◇ p = Library.hold p by iprover\n" (text user_uri);
+      check "prose keeps its words" (String.starts_with ~prefix:"/// About [`hold`].\ntheory Library where\n\n/// A copy; see [`hold.def`]. We keep it.\ndef hold :" (text library_uri));
+      let after = settled ~dependants:importers [library_uri, 1, text library_uri; user_uri, 1, text user_uri] in
+      let outline = response after "textDocument/documentSymbol" (Object ["textDocument", Object ["uri", String user_uri]]) in
+      check_eq "both theories check" ~show:string_of_int 2 (List.length (as_array (member "result" outline))));
+
+  run "a rename that could change a meaning is refused with its reason" (fun () ->
+      let refused ?dependants ?read ?(documents = both) name fragment =
+        let state = settled ?dependants ?read documents in
+        let message = refusal (renamed state library_uri library_text 4 "keep" name) in
+        check (Printf.sprintf "%s: %s" name message) (contains message fragment) in
+      refused "two words" "not a name";
+      refused "lemma" "reserved word";
+      refused "Hold" "begin with a capital";
+      refused "kept" "is written here";
+      refused ~documents:[library_uri, 1, library ~label:"keep"] "hold" "Library.grd:13:45: “keep” is written where checking records no occurrence";
+      let read_with text name = match Theory_name.to_string name with
+        | "Library" -> Ok (Source.make ~uri:library_uri ~version:0 library_text)
+        | "User" -> Ok (Source.make ~uri:user_uri ~version:0 text)
+        | _ -> Error "missing" in
+      let alone = [library_uri, 1, library_text] in
+      refused ~dependants:importers ~read:(read_with user_text) ~documents:alone "hold" "User may name";
+      check "a closed importer that writes neither name does not stand in the way"
+        (Option.is_some (member_opt "result" (renamed
+          (settled ~dependants:importers ~read:(read_with "theory User where import Library\n") alone) library_uri library_text 4 "keep" "hold")));
+      let state = settled both in
+      check "a derived fact is not renamed"
+        (contains (refusal (renamed state user_uri user_text 2 "def" "law")) "Library.keep.def is derived from");
+      check "a notation is not renamed"
+        (contains (refusal (renamed state user_uri user_text 5 "◇" "held")) "Only constants, types and facts");
+      let located = "theory Library where\n\nlocale Held =\n    fixes q : prop\n  assumes held: q\nwhere\n  \
+                     lemma again: shows q using held by assumption\nend\n\n\
+                     interpretation Truth: Held (⊤) by truth\n\nlemma final: shows ⊤ by (rule Truth.again)\n" in
+      let message = refusal (renamed (settled [library_uri, 1, located]) library_uri located 6 "again" "once") in
+      check ("a fact an interpretation copied is not renamed under its copy: " ^ message)
+        (contains message "Library.Truth.again may come from");
+      check "a class whose generated names are unused is renamed"
+        (Option.is_some (member_opt "result" (renamed state library_uri library_text 9 "keeper" "holder"))));
 
   (* A server on raw pipes, so that a test decides exactly which bytes
      arrive together. *)
@@ -1914,6 +2068,35 @@ lemma result: shows ⊤ by broken
           send (request 3 "shutdown" Null);
           ignore (reply (integer 3));
           send (notification "exit" Null)));
+  run "a live server finds on disk the closed theories a rename could reach" (fun () ->
+      let module Process = Graded_host.Worker_process in
+      let root = temporary_directory "graded-live-rename-" in
+      let write name text = Out_channel.with_open_bin (Filename.concat root (name ^ ".grd")) (fun channel -> output_string channel text) in
+      write "Library" library_text;
+      write "Middle" "theory Middle where import Library public\n";
+      write "User" "theory User where open import Middle\nlemma plain: shows keep p = p by (rule keep.def)\n";
+      write "Apart" "theory Apart where\ndef keep : prop → prop where keep p = p\n";
+      let process = Process.start ~program:lsp ~arguments:["--root"; root] in
+      Fun.protect ~finally:(fun () -> Process.close process) (fun () ->
+          let deadline = patient_deadline () in
+          let send = Process.send ~deadline process and receive () = Process.receive ~deadline process in
+          let rec until accepts = let message = receive () in if accepts message then message else until accepts in
+          let reply id = until (fun message -> member_opt "id" message = Some id && member_opt "method" message = None) in
+          send (request 1 "initialize" (Object ["capabilities", Object []]));
+          ignore (reply (integer 1));
+          let library = Workspace.uri_of_path (Filename.concat root "Library.grd") in
+          send (notification "textDocument/didOpen" (Object ["textDocument", Object [
+              "uri", String library; "version", integer 1; "languageId", String "graded"; "text", String library_text]]));
+          ignore (until (fun message -> member_opt "method" message = Some (String "graded/status")
+                                        && member "state" (member "params" message) = String "checked"));
+          send (request 2 "textDocument/rename" (Object (("newName", String "hold") :: asked library library_text 4 "keep")));
+          let message = refusal (reply (integer 2)) in
+          check ("the importer through a re-export, and not the theory apart: " ^ message)
+            (String.starts_with ~prefix:"User may name “keep” or “hold” and is not open" message);
+          send (request 3 "shutdown" Null);
+          ignore (reply (integer 3));
+          send (notification "exit" Null)));
+
   run "protocol theory summaries do not pin evicted proof graphs" (fun () ->
       let authority = Theory_loader.authority ~retention:64 base in
       let read name =

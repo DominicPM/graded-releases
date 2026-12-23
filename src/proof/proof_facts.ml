@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Fact expressions evaluated to checked theorems, shared by structured
     commands and method arguments. *)
 
@@ -58,10 +60,10 @@ let instantiate ~fixed ~describe ~names ?original theorem targets values =
            are seen to be. *)
         if rigid_variable (original left) then
           let rigid = Syntax.destruct_type_variable (original left) in
-          failwith (Printf.sprintf "%s would instantiate the rigid type %s of parameter %s; this proof's variables or the fact's assumptions depend on %s"
+          Refusal.refuse (Printf.sprintf "%s would instantiate the rigid type %s of parameter %s; this proof's variables or the fact's assumptions depend on %s"
                       (describe index name) rigid name rigid)
         else
-          failwith (Printf.sprintf "%s has a type that parameter %s cannot take" (describe index name) name))
+          Refusal.refuse (Printf.sprintf "%s has a type that parameter %s cannot take" (describe index name) name))
       [] (List.mapi (fun index pair -> index, pair) (List.combine (List.combine names targets) values)) in
   let apply term = Kernel.instantiate substitution (Kernel.instantiate renaming term) in
   apply, Kernel.instantiate_type_variables substitution theorem, List.map (Kernel.instantiate substitution) values
@@ -97,7 +99,7 @@ let specialise_written ?syntax ?(fixed = []) ~written terms theorem =
     | Some syntax -> Option.is_some (Dictionary.class_of syntax (Kernel.type_of variable)) in
   let explicit = List.filter (fun variable -> not (dictionary variable)) parameters in
   if List.length terms > List.length explicit then
-    failwith (Printf.sprintf "%d terms were supplied, but the fact has %d universal parameters"
+    Refusal.refuse (Printf.sprintf "%d terms were supplied, but the fact has %d universal parameters"
                 (List.length terms) (List.length explicit));
   (* The parameters named apart from the proof's variables, each paired with
      the parameter as the fact quantifies it. *)
@@ -203,7 +205,7 @@ let specialise_elaborating ?syntax ?(fixed = []) ~written ~elaboration_failure ~
 
 let premise_of theorem =
   let _, body = Syntax.strip_forall (Kernel.conclusion theorem) in
-  try Some (fst (Syntax.destruct_implication body)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  try Some (fst (Syntax.destruct_implication body)) with Refusal.Refused _ -> None
 
 (* [∀xs. a ∧ b ⇒ c] as [∀xs. a ⇒ b ⇒ c]: a conjunctive premise, such as the
    bundled cases of an induction rule, met one conjunct at a time. *)
@@ -249,7 +251,8 @@ let premise_types premise fact =
   let rec walk theta (premise : Kernel.term) (fact : Kernel.term) = match premise, fact with
     | Application (f, x, _), Application (g, y, _) -> walk (walk theta f g) x y
     | Abstraction (v, b, _), Abstraction (w, c, _) -> walk (walk theta (Kernel.var_term v) (Kernel.var_term w)) b c
-    | _ -> (match Syntax.type_match_opt (Kernel.type_of premise) (Kernel.type_of fact) theta with Some shape -> shape | None -> theta) in
+    | (Variable _ | Constant _ | Application _ | Abstraction _), (Variable _ | Constant _ | Application _ | Abstraction _) ->
+        (match Syntax.type_match_opt (Kernel.type_of premise) (Kernel.type_of fact) theta with Some shape -> shape | None -> theta) in
   walk [] premise fact
 
 (* Why the class instance [type_class] at the closed type [carrier] does not
@@ -291,7 +294,7 @@ let closed_dictionary syntax ty =
   match Dictionary.class_of syntax ty, ty with
   | Some type_class, Kernel.Type_application (_, [carrier], _) when Kernel.type_variables carrier = [] ->
       Some (type_class, carrier)
-  | _ -> None
+  | (Some _ | None), (Kernel.Type_variable _ | Kernel.Type_application _) -> None
 
 let missing_instance ?scope syntax theorem part target =
   let theta = premise_types part target in
@@ -311,7 +314,7 @@ let refuse_hidden_dictionaries ?scope syntax theorem =
   let quantified, _ = Syntax.strip_forall (Kernel.conclusion theorem) in
   List.iter (fun variable ->
       match Option.bind (closed_dictionary syntax (Kernel.type_of variable)) (absence ?scope syntax) with
-      | Some (Hidden message) -> failwith message
+      | Some (Hidden message) -> Refusal.refuse message
       | Some (Unresolved _) | None -> ()) quantified;
   theorem
 
@@ -334,10 +337,10 @@ let lifted ~avoid meet fact =
             let free = Kernel.free_variables (Kernel.conclusion result) in
             let open_again v = List.exists (Kernel.alpha_equal v) free && not (List.exists (Kernel.alpha_equal v) assumed) in
             Some (Logic.generalise_list (List.filter open_again variables) result)
-        | exception (Kernel.Refused _ | Refusal.Refused _) -> peel taken th in
+        | exception Refusal.Refused _ -> peel taken th in
   peel [] opened
 
-let evaluate_values ?syntax ?scope ?(elaboration_failure = function Failure _ | Kernel.Refused _ | Refusal.Refused _ -> true | _ -> false) ?(calculation = Calculation_rules.empty) ?(fixed = []) ?(coherence = []) ?(stated = fun _ -> None) ?(unknown = fun name -> "unknown fact " ^ Ident.to_string name) ?(mismatch = fun ~premise:_ _ -> None) ~control ~resolve ~(term : ?expected:Kernel.simple_type -> Source.range -> Kernel.term) ~simplifier expressions =
+let evaluate_values ?syntax ?scope ?(elaboration_failure = function Refusal.Refused _ -> true | _ -> false) ?(calculation = Calculation_rules.empty) ?(fixed = []) ?(coherence = []) ?(stated = fun _ -> None) ?(unknown = fun name -> "unknown fact " ^ Ident.to_string name) ?(mismatch = fun ~premise:_ _ -> None) ~control ~resolve ~(term : ?expected:Kernel.simple_type -> Source.range -> Kernel.term) ~simplifier expressions =
   (* The dictionaries with the context's coherence premises among their
      equations: a supplied fact meets a premise through them as a chained
      fact meets a rule's, two routes to one ancestor from the context's
@@ -383,14 +386,14 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Failure _ | 
       | None -> values
       | Some index -> (match List.nth_opt values (index - 1) with
           | Some th -> [th]
-          | None -> failwith (Printf.sprintf "fact %s has %d %s; member %d does not exist"
+          | None -> Refusal.refuse (Printf.sprintf "fact %s has %d %s; member %d does not exist"
               (Ident.to_string reference.name) (List.length values)
               (if List.length values = 1 then "member" else "members") index)) in
     let locations = if List.length reference.locations = List.length reference.transformations
       then reference.locations else List.map (fun _ -> reference.range) reference.transformations in
     List.fold_left (fun values (transformation, range) ->
         Search_control.step control;
-        let within name action = try action () with Failure message | Kernel.Refused message | Refusal.Refused message -> reject range (name ^ ": " ^ message) in
+        let within name action = try action () with Refusal.Refused message -> reject range (name ^ ": " ^ message) in
         match transformation with
         | Fact_expression.Case_names names -> within "case_names" (fun () -> List.map (Fact_value.name_cases names) values)
         | Symmetric -> within "symmetric" (fun () ->
@@ -401,7 +404,7 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Failure _ | 
             within "OF" (fun () -> List.map (fun value ->
                 snd (List.fold_left (fun (index, value) premise ->
                     (match premise_of value.Fact_value.theorem with
-                     | None -> failwith (Printf.sprintf "the fact has no premise left for the %s supplied fact" (ordinal index))
+                     | None -> Refusal.refuse (Printf.sprintf "the fact has no premise left for the %s supplied fact" (ordinal index))
                      | Some _ -> ());
                     let dictionaries = Lazy.force cohering in
                     (* A fact matching the premise as it stands is supplied
@@ -417,18 +420,18 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Failure _ | 
                     index + 1, Fact_value.transform ~fixed ~others:[premise] (fun {subject; others; _} ->
                     let premise = match others with premise :: _ -> premise | [] -> Internal_error.violated "a conjunctive premise has no other part" in
                     let rec supplied premise th =
-                      try Rewrite.match_mp ~control ~dictionaries ~scope:fixed th premise with Kernel.Refused _ | Refusal.Refused _ as failure ->
-                      try Rules.discharge_premise ~dictionaries ~fixed th premise with Kernel.Refused _ | Refusal.Refused _ ->
+                      try Rewrite.match_mp ~control ~dictionaries ~scope:fixed th premise with Refusal.Refused _ as failure ->
+                      try Rules.discharge_premise ~dictionaries ~fixed th premise with Refusal.Refused _ ->
                       match premise_of th with
                       | Some part when Syntax.is_conjunction part -> supplied premise (split_conjunctive_premise th)
                       | _ -> raise failure in
                     let supply premise th =
-                      try supplied premise th with Kernel.Refused _ | Refusal.Refused _ as failure ->
+                      try supplied premise th with Refusal.Refused _ as failure ->
                         let th' = cohered th and premise' = cohered premise in
                         if th' == th && premise' == premise then raise failure else supplied premise' th' in
                     let avoid = fixed @ Kernel.context subject @ Kernel.free_variables (Kernel.conclusion subject)
                       @ Kernel.free_variables_of_list (Kernel.hypotheses subject) in
-                    try supply premise subject with Kernel.Refused _ | Refusal.Refused _ ->
+                    try supply premise subject with Refusal.Refused _ ->
                       match lifted ~avoid (fun premise -> supply premise subject) premise with
                       | Some result -> result
                       | None ->
@@ -440,7 +443,7 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Failure _ | 
                                 | None -> "") with
                             | "" -> Option.value ~default:"" (mismatch ~premise:part (Kernel.conclusion premise))
                             | missing -> missing in
-                      failwith (Printf.sprintf "the %s supplied fact does not match the fact's next premise%s" (ordinal index)
+                      Refusal.refuse (Printf.sprintf "the %s supplied fact does not match the fact's next premise%s" (ordinal index)
                                   explanation)) value) (1, value) premises)) values)
         | Of ranges ->
             let elaborate = memoised term ranges in
@@ -456,16 +459,16 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Failure _ | 
             within "where" (fun () ->
             if List.length bindings <> List.length (List.sort_uniq (fun (a, _) (b, _) -> String.compare a b) bindings)
                || List.length types <> List.length (List.sort_uniq (fun (a, _) (b, _) -> String.compare a b) types) then
-              failwith "a universal parameter is instantiated twice";
+              Refusal.refuse "a universal parameter is instantiated twice";
             let typed th = if types = [] then th else
               let syntax = match syntax with
                 | Some syntax -> syntax
-                | None -> failwith "a type variable cannot be instantiated here" in
+                | None -> Refusal.refuse "a type variable cannot be instantiated here" in
               let present = Kernel.term_type_variables (Kernel.conclusion th) in
               let substitution = List.map (fun (name, range) ->
                   let variable = Kernel.make_type_variable name in
                   if not (List.exists (Kernel.type_equal variable) present) then
-                    failwith ("no type variable named " ^ name);
+                    Refusal.refuse ("no type variable named " ^ name);
                   let ty = match Parser.parse_type_range syntax ?scope range with
                     | Ok ty -> ty
                     | Error diagnostic -> raise (Rejected diagnostic) in
@@ -482,16 +485,16 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Failure _ | 
                 let original, _ = Syntax.strip_forall (Kernel.conclusion th) in
                 let named = List.map (fun (name, _) ->
                     match List.filter (fun v -> written v = name) original with
-                    | [] -> failwith ("no universal parameter named " ^ name)
+                    | [] -> Refusal.refuse ("no universal parameter named " ^ name)
                     | [variable] -> variable
-                    | _ -> failwith ("more than one universal parameter is named " ^ name)) bindings in
+                    | _ -> Refusal.refuse ("more than one universal parameter is named " ^ name)) bindings in
                 let values = elaborate_jointly ~fixed ~elaboration_failure ~elaborate th named in
                 let bindings = List.combine (List.map fst bindings) values in
                 let fresh, body = Logic.specialise_all_variables (Kernel.context th @ List.concat_map (fun (_, t) -> Kernel.free_variables t) bindings) th in
                 let selected = List.map2 (fun variable (name, value) ->
                     match List.find_opt (fun (v, _) -> Kernel.term_equal v variable) (List.combine original fresh) with
                     | Some (_, variable) -> variable, value
-                    | None -> failwith ("no single universal parameter named " ^ name)) named bindings in
+                    | None -> Refusal.refuse ("no single universal parameter named " ^ name)) named bindings in
                 let describe _ name = "the term for " ^ name in
                 let targets = List.map fst selected in
                 let apply, body, values = instantiate ~fixed ~describe ~names:(List.map fst bindings) ~original:th body targets (List.map snd selected) in

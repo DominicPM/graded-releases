@@ -108,11 +108,11 @@ val attach_editor : t -> unit
 
 val unsaved : t -> string list -> string list
 (** The URIs among these whose theory has a live buffer differing from its
-    file: the language server's answer to {!Research_socket.unsaved}. *)
+    file: the language server's answer to {!Research_buffers.unsaved}. *)
 
-val buffers : t -> unit -> Research_socket.buffer list
+val buffers : t -> unit -> Research_buffers.buffer list
 (** The live editor's buffers, saved or not: the language server's answer to
-    {!Research_socket.open_buffers}. *)
+    {!Research_buffers.open_buffers}. *)
 
 val idle : t -> bool
 (** Whether no operation, an application among them, runs or waits, and no
@@ -125,8 +125,8 @@ val issued : t -> string -> bool
 val handle_marker : t -> string
 (** Text every handle this service issues contains, and no other service's. *)
 
-val standalone : ?before_handoff:(Mcp_server.session -> unit) -> (unit -> t) -> Research_socket.service
-(** Package a freshly created private authority for {!Research_socket.serve_agent}.
+val standalone : ?before_handoff:(Mcp_server.session -> unit) -> (unit -> t) -> Research_bridge.service
+(** Package a freshly created private authority for {!Research_bridge.serve_agent}.
     The producer must transfer a new, unshared authority. Successful return
     transfers ownership to the router; every later constructor failure ends an
     acquired session and closes the authority before propagating. The producer

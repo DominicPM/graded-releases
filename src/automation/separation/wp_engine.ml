@@ -7,7 +7,7 @@ let discharge show dischargers goal =
       | [], _ as proved ->
           Proof_trace.event Proof_trace.Event "discharged" (fun () -> name ^ ": " ^ show goal goal.Tactics.w);
           Some proved
-      | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) dischargers
+      | _ | exception Refusal.Refused _ -> None) dischargers
 
 let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~dischargers ~normalise ~entailment =
   let open_premise goal =
@@ -32,7 +32,7 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
           if remaining = 0 || not (program child.Tactics.w) then None
           else match solve ~nested:true remaining seen child with
             | [], justify -> Some (justify [])
-            | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+            | _ | exception Refusal.Refused _ -> None in
         entailment ~wp ~defer_wp:(fun _ -> false) goal in
       match seen with
       | [] -> structural ()
@@ -45,7 +45,7 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
         | None ->
           match leaf () with
            | result -> result
-           | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+           | exception Refusal.Refused reason ->
                match Wp_rules.registered_assertion syntax rules goal.w with
                | None -> Refusal.refuse reason
                | Some rhs ->
@@ -60,7 +60,7 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
             let describe () = show goal (conclusion theorem) in
             let stat = Proof_trace.attempt (Proof_trace.Theorem theorem) Proof_trace.Weakest_precondition describe ~fallback:Trace_printing.plain goal.w in
             match introduce theorem goal with
-            | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+            | exception Refusal.Refused reason ->
                 Proof_trace.event Proof_trace.Event "wp rule rejected" (fun () -> describe () ^ ": " ^ reason);
                 attempt (lazy (describe () ^ ": " ^ reason) :: tried) fallback rest
             | applied ->
@@ -69,7 +69,7 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
                 let descend premise =
                   match solve ~nested:false (remaining - 1) (goal :: seen) premise with
                   | result -> result
-                  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+                  | exception Refusal.Refused reason ->
                       Proof_trace.event Proof_trace.Event "wp premise left"
                         (fun () -> show premise premise.Tactics.w ^ ": " ^ reason);
                       Tactics.all_tac premise in
@@ -108,13 +108,13 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
                 (match discharge show dischargers goal with
                  | Some proved -> proved
                  | None -> match structural goal with
-                   | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> Tactics.all_tac goal
+                   | exception Refusal.Refused _ -> Tactics.all_tac goal
                    | pending -> Tactics.then_ (fun _ -> pending) (descend remaining) goal)
             | theorem :: rest ->
                 Search_control.step control;
                 if not (World.leq (grade theorem) goal.Tactics.bound) then first rest
                 else match introduce theorem goal with
-                  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> first rest
+                  | exception Refusal.Refused _ -> first rest
                   | applied ->
                       decr left;
                       Proof_trace.event Proof_trace.Event "wp step" (fun () -> show goal (conclusion theorem));

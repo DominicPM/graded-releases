@@ -44,8 +44,7 @@ val evaluate : ?syntax:Syntax_context.t -> ?scope:Namespace.t -> ?elaboration_fa
     but no import makes visible is rejected there, naming the theory to
     import, rather than leaving the dictionary quantified.
     [elaboration_failure] identifies ordinary refusals the callback may retry
-    at another type; it defaults to the refusals {!Refusal} lists, [Failure],
-    {!Kernel.Refused} and {!Refusal.Refused}. Control exceptions and internal
+    at another type; it defaults to {!Refusal.Refused}. Control exceptions and internal
     invariant faults always propagate.
     A literal
     [‹p›] denotes the fact [stated] finds for the proposition [p]; [resolve]
@@ -55,7 +54,7 @@ val specialise : ?syntax:Syntax_context.t -> ?fixed:Kernel.term list -> Kernel.t
 (** Instantiate leading universal parameters, unifying their types with the
     terms' simultaneously. A later argument cannot retype an earlier one, and
     rigid types, as for {!evaluate}, are never instantiated. Failures are
-    ordinary [Failure]s naming the offending term. With [syntax], positional
+    ordinary refusals ({!Refusal.Refused}) naming the offending term. With [syntax], positional
     arguments skip class dictionaries. Once types are inferred, canonical
     instances and dictionaries from [fixed] discharge the available constraints;
     unresolved constraints remain universally quantified. *)

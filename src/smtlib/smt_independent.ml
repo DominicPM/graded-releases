@@ -3,7 +3,7 @@ module Generated = Graded_solvers.Smt_engine
 module Checker = Graded_solvers.Smt_checker
 module Elaboration = Generated.Logic.SMT.SMTLIB.Elaboration.Basic
 
-type verdict = Accepted | Refused | Failed of string
+type verdict = Accepted | Refused | Failed of string | Stale of string
 
 type judgement = {verdict : verdict; transfer_seconds : float; check_seconds : float}
 
@@ -45,7 +45,24 @@ let problem (script : Elaboration.problem) (query : Elaboration.check_query) :
   {terms = script.terms; assertions = List.filter first formulas; facts = query.query_facts;
    datatypes = script.datatypes}
 
-let check problem certificate =
+(* The two exports state the same problems and certificates only where they
+   were generated for the same equations, so their tables must agree on every
+   constant the checker's records. *)
+let disagreement = lazy (
+  let engine = Hashtbl.create 8192 in
+  List.iter (fun (name, digest) -> Hashtbl.replace engine name digest) Written.equations;
+  let other = List.filter (fun (name, digest) ->
+      match Hashtbl.find_opt engine name with
+      | Some recorded -> recorded <> digest
+      | None -> false) Read.equations in
+  match other with
+  | [] -> None
+  | (name, _) :: _ ->
+      Some (Printf.sprintf "the smt_engine and smt_checker exports were generated for different equations of %d constants, \
+                             %s among them; regenerate the older with `make regenerate-exports EXPORT=smt_checker` or \
+                             `make regenerate-exports EXPORT=smt_engine`, and rebuild" (List.length other) name))
+
+let judge problem certificate =
   let started = Sys.time () in
   let since time = Sys.time () -. time in
   match
@@ -63,7 +80,12 @@ let check problem certificate =
         | exception Term_view.Refused reason -> Failed reason in
       {verdict; transfer_seconds; check_seconds = since checked}
 
+let check problem certificate = match Lazy.force disagreement with
+  | Some reason -> {verdict = Stale reason; transfer_seconds = 0.; check_seconds = 0.}
+  | None -> judge problem certificate
+
 let verdict_text = function
+  | Stale _ -> "stale"
   | Accepted -> "accepted"
   | Refused -> "refused"
   | Failed _ -> "failed"

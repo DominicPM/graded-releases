@@ -94,7 +94,7 @@ let plan lowering =
     | Type_application (symbol, _, _) when lowering.opaque_quotient source || Option.is_some (Mapping.representation lowering.input.mappings source) ->
         (match Mapping.representation lowering.input.mappings source with
          | Some {numerals = Some {decimal; of_decimal}; target; _} ->
-             Codec_named (numeral source (External_type target) (Layout.snake_case (List.hd (List.rev (String.split_on_char '.' symbol.name)))) ~decimal ~of_decimal)
+             Codec_named (numeral source (External_type target) (Layout.snake_case (Internal_error.head (List.rev (String.split_on_char '.' symbol.name)))) ~decimal ~of_decimal)
          | _ -> unsupported "its mapping gives no decimal and of_decimal")
     | Type_application (_, arguments, _) ->
         match Datatype_layout.find lowering.datatype_layout source with
@@ -124,7 +124,7 @@ let plan lowering =
         let shape = Codec_cases [] in
         let exposed = group.binding.destination.visibility = Layout.Public in
         planned := !planned @ [{codec_name; native; source = group.ty; codec_parameters; shape; exposed}];
-        let first = List.hd group.instances in
+        let first = Internal_error.head group.instances in
         let shape = match group.binding.representation, group.constructors with
           | Some (Native_array _), [(constructor, _, _)] ->
               (match constructor.fields with

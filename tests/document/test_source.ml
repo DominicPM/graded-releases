@@ -39,10 +39,33 @@ let () =
         (Source.position source 12345 = {line = 12345; character = 0}));
 
   run "UTF-8 rejection keeps byte and line diagnostics without building a newline list" (fun () ->
-      invalid_with "invalid byte after an ASCII line" "invalid UTF-8 at byte 5 (line 2, byte column 3)" (fun () ->
+      refused_with "invalid byte after an ASCII line" "invalid UTF-8 at byte 5 (line 2, byte column 3)" (fun () ->
           Source.make ~uri:"invalid.grd" ~version:0 "ok\nab\255");
-      invalid_with "invalid byte after Unicode lines" "invalid UTF-8 at byte 8 (line 3, byte column 1)" (fun () ->
+      refused_with "invalid byte after Unicode lines" "invalid UTF-8 at byte 8 (line 3, byte column 1)" (fun () ->
           Source.make ~uri:"invalid.grd" ~version:0 "α\n😀\n\255"));
+
+  run "ranges are ordered by URI, version, extent and, last, the text of distinct snapshots" (fun () ->
+      let source ?(uri = "a.grd") ?(version = 0) text = Source.make ~uri ~version text in
+      let range snapshot start stop = Source.range snapshot start stop in
+      let one = source "abcdef" in
+      check "a range equals itself and another range of the same snapshot and extent"
+        (Source.compare_range (range one 1 3) (range one 1 3) = 0);
+      let order = [range (source ~uri:"a.grd" ~version:1 "zzzzzz") 0 1; range (source ~uri:"b.grd" ~version:0 "aaaaaa") 0 1;
+                   range (source ~uri:"a.grd" ~version:1 "zzzzzz") 0 2; range (source ~uri:"a.grd" ~version:1 "zzzzzz") 1 2;
+                   range (source ~uri:"a.grd" ~version:1 "zzzzzzz") 1 2] in
+      check "the URI decides before the version, the version before the start, the start before the stop"
+        (Source.compare_range (List.nth order 0) (List.nth order 1) < 0
+         && Source.compare_range (List.nth order 0) (List.nth order 2) < 0
+         && Source.compare_range (List.nth order 2) (List.nth order 3) < 0);
+      check "distinct snapshots that agree on all else are ordered by their text"
+        (Source.compare_range (List.nth order 3) (List.nth order 4) < 0
+         && Source.compare_range (List.nth order 4) (List.nth order 3) > 0);
+      let long = String.make 1_000_000 'x' in
+      let first = source long and second = source (long ^ "y") in
+      let before = Gc.allocated_bytes () in
+      check "a range of one snapshot is compared with itself without reading its text"
+        (Source.compare_range (range first 0 1) (range first 0 1) = 0 && Source.compare_range (range second 0 1) (range second 1 2) < 0);
+      check "comparing allocates nothing proportional to the text" (Gc.allocated_bytes () -. before < 10_000.));
 
   run "UTF-8 and UTF-16 coordinates" (fun () ->
       let source = Source.make ~uri:"test.grd" ~version:7 "α😀x\r\nnext\n" in
@@ -61,7 +84,7 @@ let () =
       check_eq "clamping stops before a line ending" ~show:string_of_int 13
         (Source.offset source {line=1; character=99});
       invalid_with "nonexistent line" "Source: nonexistent line" (fun () -> Source.offset source {line=3; character=0});
-      invalid_with "invalid UTF-8" "invalid UTF-8 at byte 0 (line 1, byte column 1)" (fun () -> Source.make ~uri:"x" ~version:0 "\255"));
+      refused_with "invalid UTF-8 is a refusal of the reader's input, not a defect" "invalid UTF-8 at byte 0 (line 1, byte column 1)" (fun () -> Source.make ~uri:"x" ~version:0 "\255"));
   run "repeated positions on a long Unicode line stay exact" (fun () ->
       let text = String.make 100000 'a' ^ "😀" ^ String.make 100000 'b' in
       let source = Source.make ~uri:"long.grd" ~version:1 text in
@@ -138,7 +161,7 @@ let () =
         [0,0,0; 1,0,1; 2,1,0; 3,1,1; 5,2,0; 6,2,1; 7,3,0];
       check "lines exclude their endings"
         (List.map (Source.line source) [0; 1; 2; 3] = ["a"; "b"; "c"; ""]);
-      invalid_with "invalid UTF-8 is located by the same lines" "invalid UTF-8 at byte 4 (line 3, byte column 1)" (fun () ->
+      refused_with "invalid UTF-8 is located by the same lines" "invalid UTF-8 at byte 4 (line 3, byte column 1)" (fun () ->
           Source.make ~uri:"cr.grd" ~version:0 "a\rb\r\255");
       let position line character = {Source.line; character} in
       let apart = Source.make ~uri:"cr.grd" ~version:0 "a\rX\nb" in
@@ -210,7 +233,7 @@ let () =
           check "rendered location" (String.starts_with ~prefix:"Example.grd:1:11:" (Diagnostic.to_string diagnostic));
           check_eq "failures beneath a declaration become diagnostics" ~show:Fun.id "bad input"
             (match Diagnostic.protect ~code:(Diagnostic.code_of_name "x") ~phase:Diagnostic.Declaration (Source.whole source)
-                     (fun () -> failwith "bad input") with
+                     (fun () -> Refusal.refuse "bad input") with
              | Ok () -> "no diagnostic" | Error diagnostic -> diagnostic.message);
           let located = Diagnostic.error ~code:(Diagnostic.code_of_name "located") ~phase:Diagnostic.Declaration (Source.range source 4 10) "here" in
           check "a located rejection is returned unchanged"

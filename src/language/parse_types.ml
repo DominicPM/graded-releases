@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Kernel
 
 type inferred_type = { ty : simple_type; flexible : simple_type list }

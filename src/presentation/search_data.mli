@@ -21,20 +21,23 @@ val files : bodies:string -> (unit -> Documentation_snapshot.search Seq.t) ->
   (string -> string -> unit) -> string list
 (** Emit the search's scripts from frozen rows, each theory's as the
     sequence gives them, whose texts are in the store at [bodies], one
-    complete file at a time. Return their paths in index, term-shard and
-    text-shard order. The sequence is read afresh for each of three passes,
+    complete file at a time. Return their paths in index, entries,
+    term-shard and text-shard order. The sequence is read afresh for each of three passes,
     as {!Documentation_snapshot.Reader.searches} reads it from a snapshot.
     The callback must not retain its contents. In the text pass, each
     theory's texts are read once while postings are spooled and completed
     text shards are emitted. Term shards are emitted afterwards, one at a
     time. Temporary postings live beside the store.
-    Raise [Failure] as {!Documentation_snapshot.search_texts} does.
+    Raise {!Publication_error.Failed} as {!Documentation_snapshot.search_texts} does.
 
     [assets/search-index.js] defines [window.gradedSearch], an object of
     [words], the kinds and keywords of entries, [theories], the theories
-    whose pages entries link, [entries], a row for each declaration and
-    theory, [terms], the key of every shard of terms, and [text], the
-    number of entries in a shard of text. A row has the positions of its
+    whose pages entries link, [terms], the key of every shard of terms, and
+    [text], the number of entries in a shard of text.
+    [assets/search/entries.js] sets [window.gradedSearchEntries], a row for
+    each declaration and theory; a library with many entries writes it in
+    parts as {!Site_content.script_asset} does, which loading the asset loads
+    together. A row has the positions of its
     kind and of the keyword that declared it in [words], the position of
     its theory, its name within that theory (empty for the theory itself,
     or its whole name, alone in an array, when it is not within the

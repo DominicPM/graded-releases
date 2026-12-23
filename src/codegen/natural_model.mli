@@ -1,6 +1,6 @@
 (** An explicitly contracted target implementation of checked naturals. *)
 type role = Literal | Small_literal | Successor | Add | Subtract | Multiply | Equal | Compare | Divide_remainder | Predecessor
-  | Low_bits | Index | Of_index | Slot | Decimal
+  | Low_bits | Index | Of_index | Slot | Decimal | Is_small | To_small
 
 (** How a target's naturals reach their operations. *)
 type representation =
@@ -10,7 +10,10 @@ type representation =
           that integer itself, unboxed, and every unboxed value of the type
           is such a natural, as Zarith's integers are in OCaml. Generated
           code computes on two such naturals natively, inline, wherever the
-          result cannot overflow, and calls the role's path otherwise. *)
+          result cannot overflow, and calls the role's path otherwise. The
+          model supplies the [Is_small], [To_small] and [Small_literal]
+          roles that say whether a natural is that unboxed integer, read it
+          and make one, so generated code never reinterprets the type. *)
 
 type t = {
   target_type : string list;
@@ -36,7 +39,9 @@ type t = {
     tests the index against the length alone. [Decimal], when supplied,
     consumes a natural and returns its decimal digits as the target's
     string, as {!Literal} reads them, so that a term codec writes the
-    natural as a numeral. Target code, precision and failure behavior remain external
+    natural as a numeral. [Is_small] borrows a natural and says whether it
+    fits a native integer, and [To_small] reads such a natural as that
+    integer; a hybrid representation requires both. Target code, precision and failure behavior remain external
     obligations. *)
 
 val path : t -> role -> string list option

@@ -306,6 +306,144 @@ let () =
       Domain_cache.clear (); Gc.full_major (); Gc.full_major ();
       check "the abandoned source record is not retained by bookkeeping" (not (Weak.check weak 0)));
 
+  (* A check several loads await belongs to all of them: its leader's
+     cancellation withdraws the leader alone, and the last load to leave
+     stops it. Each case holds the leader inside its backend, which polls the
+     control it is given exactly as a running proof does, and advances only
+     when the test says so, so that no outcome depends on timing. *)
+  let flights ancestor =
+    let authority = Theory_loader.authority base in
+    let checks = Atomic.make 0 and polls = Atomic.make 0 and cancellations = Atomic.make 0
+    and awaiting = Atomic.make 0 and release = Atomic.make false and proceed = Atomic.make true in
+    let read name =
+      let name = Theory_name.to_string name in
+      match name with
+      | "Ancestor" -> Ok (source name 1 ancestor)
+      | "Left" | "Right" | "Late" -> Ok (source name 1 ("theory " ^ name ^ " where import Ancestor"))
+      | _ -> Error "missing" in
+    let backend control _ _ document =
+      if Theory_name.to_string document.Theory_syntax.name = "Ancestor" && Atomic.fetch_and_add checks 1 = 0 then (
+        let deadline = patient_deadline () in
+        while not (Atomic.get release) do
+          (match Search_control.poll control with
+           | () -> Atomic.incr polls
+           | exception Search_control.Cancelled ->
+               Atomic.incr cancellations;
+               while not (Atomic.get proceed) do
+                 if Deadline.expired deadline then failwith "the cancelled check was never allowed to unwind";
+                 Unix.sleepf 0.001
+               done;
+               raise Search_control.Cancelled);
+          if Deadline.expired deadline then failwith "the shared check was never released";
+          Unix.sleepf 0.001
+        done);
+      Ok None in
+    let on_activity = function
+      | Theory_loader.Awaiting (name, _) when Theory_name.to_string name = "Ancestor" -> Atomic.incr awaiting
+      | _ -> () in
+    let load ?control name = Theory_loader.shared_load ~jobs:1 ?control ~backend:(Theory_document.backend backend)
+        ~on_activity ~requester:name authority ~read (theory_name name) in
+    let wait what condition =
+      let deadline = patient_deadline () in
+      while not (condition ()) do
+        if Deadline.expired deadline then failwith ("never reached: " ^ what);
+        Unix.sleepf 0.001
+      done in
+    (* The backend polls again after [at], so that a cancellation set before
+       it has been observed by the check. *)
+    let polled_after what at = wait what (fun () -> Atomic.get polls >= at + 2) in
+    let cancelled_load name flag =
+      let control = Search_control.start {Search_control.default with cancelled = (fun () -> Atomic.get flag)} in
+      Domain.spawn (fun () -> try ignore (load ~control name); `Finished with Search_control.Cancelled -> `Cancelled) in
+    let finished name = Domain.spawn (fun () -> load name) in
+    authority, checks, polls, cancellations, awaiting, release, proceed, wait, polled_after, cancelled_load, finished in
+
+  run "a leader's cancellation leaves the shared check running for the loads awaiting it" (fun () ->
+      let authority, checks, polls, cancellations, awaiting, release, _, wait, polled_after, cancelled_load, finished =
+        flights "theory Ancestor where def marker : prop where marker = ⊤" in
+      let leader_flag = Atomic.make false in
+      let leader = cancelled_load "Left" leader_flag in
+      wait "the leader's check" (fun () -> Atomic.get polls > 0);
+      let right = finished "Right" and late = finished "Late" in
+      wait "the followers' wait" (fun () -> Atomic.get awaiting = 2);
+      (match (Theory_loader.traffic authority).checks with
+       | [{theory_name = "Ancestor"; requester = "Left"; followers = 2; _}] -> ()
+       | _ -> failwith "expected the leader's check with two followers");
+      Atomic.set leader_flag true;
+      polled_after "the check polling after the leader's cancellation" (Atomic.get polls);
+      check "the check is not cancelled by its leader's cancellation" (Atomic.get cancellations = 0);
+      (match (Theory_loader.traffic authority).checks with
+       | [{theory_name = "Ancestor"; followers = 2; _}] -> ()
+       | _ -> failwith "expected the check to keep its followers");
+      Atomic.set release true;
+      let right = Domain.join right and late = Domain.join late in
+      check "the followers take the verdict of the check its leader was cancelled from" (Result.is_ok right && Result.is_ok late);
+      check "the leader ends with its own cancellation once the check has ended" (Domain.join leader = `Cancelled);
+      check_eq "the theory is checked once" ~show:string_of_int 1 (Atomic.get checks);
+      let ancestor = function
+        | Ok (_, (entry : Theory_loader.entry)) -> Some (List.assoc (theory_name "Ancestor") entry.dependencies)
+        | Error _ -> None in
+      check "both followers depend on one ancestor"
+        (match ancestor right, ancestor late with Some a, Some b -> a == b | _ -> false);
+      check "nothing remains in flight" ((Theory_loader.traffic authority).checks = []));
+
+  run "the last load to leave a shared check cancels it, once" (fun () ->
+      let authority, checks, polls, cancellations, awaiting, _, _, wait, polled_after, cancelled_load, _ =
+        flights "theory Ancestor where def marker : prop where marker = ⊤" in
+      let leader_flag = Atomic.make false and follower_flag = Atomic.make false in
+      let leader = cancelled_load "Left" leader_flag in
+      wait "the leader's check" (fun () -> Atomic.get polls > 0);
+      let follower = cancelled_load "Right" follower_flag in
+      wait "the follower's wait" (fun () -> Atomic.get awaiting = 1);
+      Atomic.set follower_flag true;
+      check "the follower's cancellation ends its own load" (Domain.join follower = `Cancelled);
+      polled_after "the check polling after the follower left" (Atomic.get polls);
+      check "the leader still wants the check" (Atomic.get cancellations = 0);
+      Atomic.set leader_flag true;
+      check "the last load's cancellation ends its load" (Domain.join leader = `Cancelled);
+      check_eq "the check was cancelled exactly once" ~show:string_of_int 1 (Atomic.get cancellations);
+      check_eq "the theory was checked once" ~show:string_of_int 1 (Atomic.get checks);
+      check "nothing remains in flight" ((Theory_loader.traffic authority).checks = [] && (Theory_loader.traffic authority).loads = []));
+
+  run "a load reaching a check every load has left starts its own and keeps no cancellation" (fun () ->
+      let authority, checks, polls, cancellations, awaiting, _, proceed, wait, _, cancelled_load, finished =
+        flights "theory Ancestor where def marker : prop where marker = ⊤" in
+      Atomic.set proceed false;
+      let flag = Atomic.make false in
+      let leader = cancelled_load "Left" flag in
+      wait "the leader's check" (fun () -> Atomic.get polls > 0);
+      ignore awaiting;
+      Atomic.set flag true;
+      wait "the check cancelled and still unwinding" (fun () -> Atomic.get cancellations = 1);
+      (match (Theory_loader.traffic authority).checks with
+       | [{theory_name = "Ancestor"; followers = 0; _}] -> ()
+       | _ -> failwith "expected the abandoned check to remain pending");
+      let late = finished "Late" in
+      check "the late load checks the theory itself" (Result.is_ok (Domain.join late));
+      check_eq "the late load did not wait for the abandoned check" ~show:string_of_int 2 (Atomic.get checks);
+      Atomic.set proceed true;
+      check "the abandoned check ends with its cancellation" (Domain.join leader = `Cancelled);
+      check "the cancellation reached no other load" (Atomic.get cancellations = 1);
+      check "nothing remains in flight" ((Theory_loader.traffic authority).checks = []);
+      let again = finished "Right" in
+      check "a load after the cancellation takes the published theory" (Result.is_ok (Domain.join again)));
+
+  run "a shared check's verdict, a failure included, reaches every load awaiting it" (fun () ->
+      let authority, checks, polls, _, awaiting, release, _, wait, _, _, finished =
+        flights "theory Ancestor where lemma bad: shows ⊥ by truth" in
+      let left = finished "Left" in
+      wait "the leader's check" (fun () -> Atomic.get polls > 0);
+      let right = finished "Right" in
+      wait "the follower's wait" (fun () -> Atomic.get awaiting = 1);
+      Atomic.set release true;
+      let left = Domain.join left and right = Domain.join right in
+      (match left, right with
+       | Error (left : Diagnostic.t), Error (right : Diagnostic.t) ->
+           check "both loads receive the failure of the one check" (left.message = right.message && left.code = right.code)
+       | _ -> failwith "expected both loads to fail");
+      check_eq "the theory is checked once" ~show:string_of_int 1 (Atomic.get checks);
+      check "nothing remains in flight" ((Theory_loader.traffic authority).checks = []));
+
   run "evicted alias-only canonical metadata does not use an inherited signature as a root" (fun () ->
       let weak = Weak.create 1 in
       let read name =
@@ -427,6 +565,23 @@ let () =
       check "a live copied context retains its actual declarations"
         (Kernel.Signature.admits (Theory.signature pinned) theorem));
 
+  run "memory pressure sheds the warm theories of an authority" (fun () ->
+      let read name =
+        let name = Theory_name.to_string name in
+        if String.starts_with ~prefix:"Warm" name then Ok (source name 1 ("theory " ^ name ^ " where def value : prop where value = ⊤"))
+        else Error "missing" in
+      let authority = Theory_loader.authority base in
+      for index = 1 to 24 do
+        ignore (Theory_loader.shared_load ~jobs:1 authority ~read (theory_name ("Warm" ^ string_of_int index)) |> success)
+      done;
+      let before = (Theory_loader.cache_usage authority).hot in
+      let physical = 1_000_000_000_000 in
+      let restore () = Runtime_memory.install_host ~physical_bytes:0 ~footprint:(fun () -> 0) ~available:(fun () -> 0) in
+      Fun.protect ~finally:restore (fun () ->
+          Runtime_memory.install_host ~physical_bytes:physical ~footprint:(fun () -> physical / 2) ~available:(fun () -> 0);
+          Runtime_memory.relieve ());
+      let after = (Theory_loader.cache_usage authority).hot in
+      check (Printf.sprintf "a quarter of the warm theories went (%d, then %d)" before after) (before > 0 && after < before));
   run "theory discovery observes cancellation before converting a radix literal" (fun () ->
       let document = source "Root" 1 ("theory Root where\ndef value : nat where value = 0x" ^ String.make 8000 'F' ^ "\n") in
       let before = Gc.allocated_bytes () in
@@ -1450,6 +1605,75 @@ let () =
           check "canonical verdicts agree with the ordinary loader" (verdicts streamed = verdicts retained);
           check_eq "all passing theories are delivered exactly once" ~show:(String.concat ", ")
             ["Ancestor"; "Good"; "Left"; "Right"] (List.sort String.compare !confirmed)) [1; 2]);
+  run "a wide closure beneath one failed theory reports every theory blocked, in linear work" (fun () ->
+      (* Layers of sixty theories, each importing two of the layer below; the
+         first theory of the first layer fails. Imports may nest only so
+         deep, so the closure is wide rather than a single chain. *)
+      let width = 60 in
+      let name layer position = Printf.sprintf "Cell%dc%d" layer position in
+      let root = "Cap" in
+      let blocked depth =
+        let read theory =
+          let key = Theory_name.to_string theory in
+          let cell layer position =
+            if layer = 0 && position = 0 then "theory " ^ key ^ " where lemma bad: shows ⊥ by truth"
+            else if layer = 0 then "theory " ^ key ^ " where"
+            else Printf.sprintf "theory %s where import %s import %s" key (name (layer - 1) position)
+                (name (layer - 1) ((position + 1) mod width)) in
+          if key = root then
+            Ok (source key 1 ("theory Cap where" ^ String.concat "" (List.init width (fun position -> " import " ^ name (depth - 1) position))))
+          else match Scanf.sscanf_opt key "Cell%dc%d" (fun layer position -> layer, position) with
+            | Some (layer, position) when layer < depth && position < width -> Ok (source key 1 (cell layer position))
+            | Some _ | None -> Error "missing" in
+        Gc.full_major ();
+        let before = Gc.allocated_bytes () in
+        let closure = success (Theory_loader.check_publication ~jobs:1 ~on_checked:(fun _ _ -> ()) base ~read (theory_name root)) in
+        let allocated = Gc.allocated_bytes () -. before in
+        check_eq "every theory is reported" ~show:string_of_int (width * depth + 1) (List.length closure);
+        check "each theory that imports the failed one is blocked by it"
+          (List.for_all (fun (theory, status) -> match status with
+               | Theory_loader.Failed _ -> Theory_name.to_string theory = name 0 0
+               | Blocked cause -> Theory_name.to_string cause = name 0 0
+               | Passed -> Theory_name.to_string theory <> root) closure);
+        allocated in
+      let shallow = blocked 30 and deep = blocked 60 in
+      (* Twice the layers is twice the theories. Materialising each theory's
+         ancestry would make the work four times as much. *)
+      check (Printf.sprintf "work is linear in the closure (%.0f MB for 30 layers, %.0f MB for 60)" (shallow /. 1e6) (deep /. 1e6))
+        (deep < 3. *. shallow));
+  run "a publication holds the checked theories its unchecked importers still need, not the closure" (fun () ->
+      (* An umbrella over a hundred leaves and a chain two hundred deep: the
+         umbrella needs every leaf at once, while each link of the chain is
+         needed only until the next begins. *)
+      let leaves = 100 and links = 200 in
+      let leaf index = Printf.sprintf "Leaf%d" index and link index = Printf.sprintf "Link%d" index in
+      let read theory =
+        let key = Theory_name.to_string theory in
+        let text = match Scanf.sscanf_opt key "Leaf%d%!" Fun.id, Scanf.sscanf_opt key "Link%d%!" Fun.id with
+          | Some index, _ when index < leaves -> Some ("theory " ^ key ^ " where def value : prop where value = ⊤")
+          | _, Some 0 -> Some ("theory " ^ key ^ " where def value : prop where value = ⊤")
+          | _, Some index when index < links -> Some ("theory " ^ key ^ " where import " ^ link (index - 1))
+          | _, _ when key = "Top" ->
+              Some ("theory Top where" ^ String.concat "" (List.init leaves (fun index -> " import " ^ leaf index))
+                    ^ " import " ^ link (links - 1))
+          | _, _ -> None in
+        match text with Some text -> Ok (source key 1 text) | None -> Error "missing" in
+      let delivered = ref [] and most = ref 0 and count = ref 0 and lock = Mutex.create () in
+      let on_checked _ (checked : Theory_document.checked) =
+        Mutex.protect lock (fun () ->
+            incr count;
+            let weak = Weak.create 1 in
+            Weak.set weak 0 (Some checked.theory);
+            delivered := weak :: !delivered;
+            if !count mod 25 = 0 then begin
+              Gc.full_major ();
+              let alive = List.length (List.filter (fun weak -> Weak.check weak 0) !delivered) in
+              most := max !most alive
+            end) in
+      let closure = success (Theory_loader.check_publication ~jobs:1 ~on_checked base ~read (theory_name "Top")) in
+      check_eq "every theory passed" ~show:string_of_int (leaves + links + 1) (List.length (List.filter (fun (_, status) -> status = Theory_loader.Passed) closure));
+      check (Printf.sprintf "at most the leaves and the link in hand are held at once (%d of %d)" !most (leaves + links))
+        (!most <= leaves + 20));
   run "failure retains warm entries for later branches" (fun () ->
       let authority = Theory_loader.authority base in
       let old = source "B" 1 "theory B where data flag = Off | On nat " in
@@ -1728,6 +1952,37 @@ by truth|};
            let shown = Diagnostic.to_string diagnostic in
            check ("a lone reading on a hidden instance names its import: " ^ shown)
              (contains shown "which is not visible here: import the theory that declares it")));
+  run "a dictionary the context fixes at a compound type is the instance there" (fun () ->
+      (* [M] fixes a [strong nat] dictionary, so [mk n] reads [marked nat]
+         as [M]'s projection, whether the global [marked nat] instance is
+         hidden, as when [Private] imports it, or visible: the reading does
+         not change with the imports. Read at the global instance, the
+         claim would not be its assumption. *)
+      let library = [
+        "Classes", "theory Classes where\nclass marked α where\n  mk : α → prop\nclass marked α ⇒ strong α where\n  sharp : α → prop";
+        "Instances", "theory Instances where\nopen import Classes\ninstance marked nat where\n  def mk : nat → prop where\n    mk n = ⊤\nby truth";
+        "Private", "theory Private where import Instances"] in
+      let load importer =
+        let root = String.concat "\n" [
+            "theory Root where";
+            "open import Classes";
+            "import " ^ importer;
+            "lemma local:";
+            "    fixes M : strong nat";
+            "      and n : nat";
+            "  assumes given: @mk (@strong.super_marked M) n";
+            "    shows mk n";
+            "using given";
+            "by assumption"] in
+        let files = ("Root", root) :: library in
+        let read name = match List.assoc_opt (Theory_name.to_string name) files with
+          | Some text -> Ok (source (Theory_name.to_string name) 1 text) | None -> Error "missing" in
+        Result.map snd (Theory_loader.load (Theory_loader.create base) ~read (theory_name "Root")) in
+      List.iter (fun (name, importer) ->
+          match load importer with
+          | Ok _ -> ()
+          | Error diagnostic -> check (name ^ ": " ^ Diagnostic.to_string diagnostic) false)
+        ["over a hidden instance", "Private"; "over a visible instance", "Instances"]);
   run "independent instances of one class and head conflict at their join, naming both" (fun () ->
       let instance name = "theory " ^ name ^ " where import Lib\ninstance Lib.pointed Lib.colour where\n  def point : Lib.colour where\n    point = Lib.Red\nby truth" in
       let files = [
@@ -2202,60 +2457,6 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       check "both loads complete" (Result.is_ok left && Result.is_ok right);
       check "the ancestor is checked once" (Atomic.get checks = 1);
       check "the awaited follower made the leading load awaited" (Theory_scheduler.is_awaited speculative));
-  run "loads awaiting a cancelled check share the theory again" (fun () ->
-      (* Two loads await the first load's check of the ancestor, which is
-         then cancelled.  Checking it again each on its own, they would hold
-         distinct objects of one theory, and no context could join them. *)
-      let authority = Theory_loader.authority base in
-      let files = [
-        "Ancestor", source "Ancestor" 1 "theory Ancestor where lemma identity: shows p ⇒ p by iprover ";
-        "First", source "First" 1 "theory First where import Ancestor ";
-        "Left", source "Left" 1 "theory Left where import Ancestor ";
-        "Right", source "Right" 1 "theory Right where import Ancestor "] in
-      let read name = match List.assoc_opt (Theory_name.to_string name) files with
-        | Some source -> Ok source | None -> Error "missing" in
-      let checks = Atomic.make 0 in
-      let backend control _ _ document =
-        if Theory_name.to_string document.Theory_syntax.name = "Ancestor" && Atomic.fetch_and_add checks 1 = 0 then (
-          let deadline = patient_deadline () in
-          while true do
-            Search_control.poll control;
-            if Deadline.expired deadline then failwith "the first check was never cancelled";
-            Unix.sleepf 0.001
-          done);
-        Ok None in
-      let awaiting = Atomic.make 0 and stop = Atomic.make false in
-      let on_activity = function
-        | Theory_loader.Awaiting (name, _) when Theory_name.to_string name = "Ancestor" -> Atomic.incr awaiting
-        | _ -> () in
-      let first = Domain.spawn (fun () ->
-          let control = Search_control.start {Search_control.default with cancelled = (fun () -> Atomic.get stop)} in
-          match Theory_loader.shared_load ~jobs:1 ~backend:(Theory_document.backend backend) ~control ~requester:"the first" authority ~read (theory_name "First") with
-          | _ -> false
-          | exception Search_control.Cancelled -> true) in
-      let deadline = patient_deadline () in
-      while Atomic.get checks = 0 do
-        if Deadline.expired deadline then failwith "the first load never reached the ancestor";
-        Unix.sleepf 0.001
-      done;
-      let follow name = Domain.spawn (fun () ->
-          Theory_loader.shared_load ~jobs:1 ~backend:(Theory_document.backend backend) ~on_activity authority ~read (theory_name name)) in
-      let left = follow "Left" and right = follow "Right" in
-      let deadline = patient_deadline () in
-      while Atomic.get awaiting < 2 do
-        if Deadline.expired deadline then failwith "the loads never awaited the ancestor";
-        Unix.sleepf 0.001
-      done;
-      Atomic.set stop true;
-      check "the first load is cancelled" (Domain.join first);
-      let left = Domain.join left and right = Domain.join right in
-      check "both awaiting loads complete" (Result.is_ok left && Result.is_ok right);
-      check "the ancestor is checked once more, not once for each" (Atomic.get checks = 2);
-      let ancestor = function
-        | Ok (_, (entry : Theory_loader.entry)) -> Some (List.assoc (theory_name "Ancestor") entry.dependencies)
-        | Error _ -> None in
-      check "both depend on one ancestor"
-        (match ancestor left, ancestor right with Some a, Some b -> a == b | _ -> false));
   run "overlapping loads stopped by one failure report the same prefix" (fun () ->
       let authority = Theory_loader.authority base in
       let read name = if Theory_name.to_string name <> "Broken" then Error "missing"

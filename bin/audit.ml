@@ -79,7 +79,7 @@ let spelling pre canonical =
   let reached = try
       List.exists (fun (entity : Documentation.entity) -> Ident.components entity.name = Ident.components identity)
         (Theory.resolve_entities pre (Some Documentation.Class) short)
-    with Failure _ | Kernel.Refused _ | Graded.Refusal.Refused _ -> false in
+    with Graded.Refusal.Refused _ -> false in
   if reached then Ident.to_string short, None
   else
     let components = Ident.components identity in
@@ -91,7 +91,7 @@ let spelling pre canonical =
    is a defect, raised. *)
 let superclasses pre written =
   match Theory.resolve_entities pre (Some Documentation.Class) (Ident.of_string written) with
-  | [] | exception (Failure _ | Kernel.Refused _ | Graded.Refusal.Refused _) -> []
+  | [] | exception Graded.Refusal.Refused _ -> []
   | [entity] ->
       List.map (fun (operation : Type_class.operation) -> fst (Syntax.destruct_type operation.ty))
         (Theory.type_class pre entity.Documentation.name).superclasses
@@ -180,7 +180,7 @@ let audit_theory mode name (checked : Theory_document.checked) =
                   incr unaudited;
                   Printf.eprintf "%s:%d: %s: its changes could not be made: %s\n%!" (Theory_name.to_string name) line
                     (Ident.to_string lemma.name)
-                    (match exn with Failure message | Kernel.Refused message | Graded.Refusal.Refused message -> message | exn -> Printexc.to_string exn);
+                    (match exn with Graded.Refusal.Refused message -> message | exn -> Printexc.to_string exn);
                   [] in
             let report finding =
               Printf.printf "%s:%d: %s: %s\n%!" (Theory_name.to_string name) line (Ident.to_string lemma.name) finding in

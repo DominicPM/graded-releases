@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** The transport limits of each protocol; see the interface. *)
 
 type t = { max_bytes : int; max_depth : int; max_nodes : int }

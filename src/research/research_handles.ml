@@ -273,19 +273,19 @@ let add table value =
     let total = size + List.fold_left (fun bytes (key, size) -> if Numbers.mem key state.shared then bytes else bytes + size) 0 shares in
     let owned = size + List.fold_left (fun bytes (key, size) -> if Owners.mem (owner, key) state.owned_shares then bytes else bytes + size) 0 shares in
     if total > byte_limit - state.total_bytes || owned > owner_byte_limit - own_bytes then
-      Tool_failure.fail "handle.memory_limit" "retained research source payloads reached their memory allowance; release unused handles";
+      Tool_failure.fail Handle_memory_limit "retained research source payloads reached their memory allowance; release unused handles";
     Option.iter (fun most ->
         let held = Names.fold (fun _ entry held -> match !(entry.value) with
             | Some value when table.kind value = kind -> held + 1
             | Some _ | None -> held) (owner_objects state owner) 0 in
         if held >= most then
-          Tool_failure.fail "handle.limit" (Printf.sprintf
+          Tool_failure.fail Handle_limit (Printf.sprintf
             "this connection holds %d %s handles, the most it may; release unused ones, or reuse or extend one already open" held kind))
       kind_limit;
     let attempt = Research_scheduler.current () in
     if Option.fold ~none:false ~some:Research_scheduler.abandoned attempt then raise Graded.Search_control.Cancelled;
     if held_state state owner >= limit then
-      Tool_failure.fail "handle.limit" "research object limit reached; release unused handles";
+      Tool_failure.fail Handle_limit "research object limit reached; release unused handles";
     let serial = state.serial + 1 in
     let id = Printf.sprintf "%s:%s:%d" kind table.nonce serial in
     let shared, owned_shares = List.fold_left (fun (shared, owned_shares) (key, _) ->
@@ -325,7 +325,7 @@ let unknown table id =
   let advice = match String.split_on_char ':' id with
     | [kind; _; _] -> table.recovery kind
     | _ -> table.recovery "" in
-  Tool_failure.fail "handle.unknown"
+  Tool_failure.fail Handle_unknown
     ("unknown or released research handle; handles belong to the connection that created them, so " ^ advice)
 
 let resize table id ~weight =
@@ -341,7 +341,7 @@ let resize table id ~weight =
       let delta = weight - entry.size in
       let own_bytes = count owner state.bytes in
       if delta > byte_limit - state.total_bytes || delta > owner_byte_limit - own_bytes then
-        Tool_failure.fail "handle.memory_limit" "retained research payloads reached their memory allowance; release unused handles";
+        Tool_failure.fail Handle_memory_limit "retained research payloads reached their memory allowance; release unused handles";
       let next = {state with objects = Names.add id {entry with size = weight} state.objects;
                              total_bytes = state.total_bytes + delta;
                              bytes = Numbers.add owner (own_bytes + delta) state.bytes} in
@@ -355,7 +355,7 @@ let get table id =
     | Some {owner = holder; client = created; value; _} when holder = owner && visible ~client created ->
         (match !value with Some value -> value | None -> unknown table id)
     | Some {owner = holder; client = created; _} when holder = owner ->
-        Tool_failure.fail "handle.unknown"
+        Tool_failure.fail Handle_unknown
           (Printf.sprintf "research handle %s was created by %s of this connection, not by client %s; \
                            call as that client, or without a client"
              id (Option.fold ~none:"an untagged call" ~some:(Printf.sprintf "client %s") created)

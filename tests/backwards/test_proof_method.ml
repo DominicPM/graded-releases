@@ -13,7 +13,9 @@ let goal text = Tactics.mk_goal ~bound:World.choice (Statement.conclusion (Theor
 
 (* A spent search budget, with what a source can do about it. *)
 let spent = "search step budget exhausted; in a source theory, a method's work option, (work n), (limit n), \
-             (steps n) or (nodes n), raises the theory's step allowance by n"
+             (steps n) or (nodes n), raises the theory's step allowance by n; before raising it, repeat \
+             the step in graded_experiment with trace: true to see where the steps go, and prefer \
+             splitting the goal or citing fewer facts"
 
 let () =
   run "auto processes all pending goals without mixing their contexts" (fun () ->
@@ -94,7 +96,15 @@ let () =
         (match outcome (fun () -> raise Control_exception.Cancelled) "raising" with
          | _ -> false | exception Control_exception.Cancelled -> true);
       rejected "a refusal is the method's failure" ~code:"proof.failed" ~message:"an injected refusal"
-        (outcome (fun () -> failwith "an injected refusal") "raising");
+        (outcome (fun () -> Refusal.refuse "an injected refusal") "raising");
+      check "an alternative recovers from a refusal"
+        (match outcome (fun () -> Refusal.refuse "an injected refusal") "raising | truth" with
+         | _ -> true | exception _ -> false);
+      check "a stray Failure is a defect: no method failure, no alternative and no try recovers from it"
+        (List.for_all (fun text ->
+             match outcome (fun () -> failwith "a stray failure") text with
+             | _ -> false | exception Failure message -> message = "a stray failure" | exception _ -> false)
+            ["raising"; "raising | truth"; "try raising"; "repeat raising"]);
       (* Two subgoals justified as if they were one: the defect surfaces when
          the proof is reconstructed, as a broken invariant. *)
       let duplicate = Ident.of_string "ScriptTest.duplicate", fun _ (g : Tactics.goal) -> [g; g], Tactics.one_just in

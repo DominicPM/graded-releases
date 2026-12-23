@@ -77,7 +77,7 @@ let analyse_compiled environment ?control ?resolve ~tuple ?(parameters = []) (so
   let signature = Environment.signature environment in
   let first = Internal_error.head source.clauses in
   let arity = List.length first.arguments in
-  if arity > 512 then raise (Search_control.Resource_limit "recursive function arity exceeds 512");
+  if arity > 512 then Search_control.exceeded "recursive function arity exceeds 512";
   let count = List.length source.context + List.length parameters in
   let prefix = Pattern_match.fixed_parameters ~package:"recursion" ~count source in
   if not (List.equal term_equal (List.filteri (fun index _ -> index >= List.length source.context) prefix) parameters) then
@@ -105,7 +105,7 @@ let analyse_compiled environment ?control ?resolve ~tuple ?(parameters = []) (so
     match !pending with
     | [] -> ()
     | (expression, depth) :: rest ->
-        if depth > 512 then raise (Search_control.Resource_limit "recursive certificate depth exceeds 512");
+        if depth > 512 then Search_control.exceeded "recursive certificate depth exceeds 512";
         pending := rest;
         (match expression with
          | Return _ | Call _ -> ()
@@ -436,7 +436,7 @@ let finish environment ?control ?(simp = true) ~tuple ~fact ~bound prepared term
          may pass [f]. An operation read through the map of its function,
          [op (λg. g) (map F v)], is read back as [op F v] by its naturality
          law, on both sides alike. *)
-      let eta term = try Matching.binder_eta_conversion term with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> reflexive term in
+      let eta term = try Matching.binder_eta_conversion term with Refusal.Refused _ -> reflexive term in
       let natural = match Recursive_expression.naturality_laws prepared.expression with
         | [] -> reflexive
         | laws -> then_conversion (pure_rewrite_conversion laws) beta_normalise_conversion in

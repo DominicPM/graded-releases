@@ -216,11 +216,11 @@ let decided_tests ~control (environment : Algebra_laws.environment) ~bound terms
   let consequent body = Syntax.left_side (snd (Syntax.destruct_implication body)) in
   let instance t law =
     match Rewrite.part_match consequent law t with
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception Refusal.Refused _ -> None
     | instance when World.leq (Tactics.support instance) bound && alpha_equal (consequent (conclusion instance)) t ->
         Some instance
     | _ -> None in
-  let tests = ref [] and seen = Term_nodes.create 32 in
+  let tests = ref [] and met = Algebra_terms.Alpha.create 32 and seen = Term_nodes.create 32 in
   let rec walk term =
     Search_control.step control;
     if not (Term_nodes.mem seen term) then begin
@@ -231,10 +231,10 @@ let decided_tests ~control (environment : Algebra_laws.environment) ~bound terms
            | Constant (symbol, _)
              when not (Syntax.is_logical_symbol symbol) && not (type_equal (type_of term) prop_type)
                   && not (type_equal (type_of x) prop_type)
-                  && not (List.exists (alpha_equal term) (List.map fst !tests)) ->
+                  && not (Algebra_terms.Alpha.mem met term) ->
                (match laws (fst (Syntax.destruct_constant (fst (Syntax.strip_applications r)))) with
                 | [] -> ()
-                | found -> tests := (term, found) :: !tests)
+                | found -> Algebra_terms.Alpha.add met term (); tests := (term, found) :: !tests)
            | Variable _ | Constant _ | Application _ | Abstraction _ -> ());
           walk r; walk x; walk y
       | Application (f, x, _) -> walk f; walk x
@@ -313,7 +313,7 @@ let instances ~control used theorem =
     match List.filter_map (fun instantiation ->
         match instantiate_type_variables instantiation theorem with
         | instance -> Some instance
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) found with
+        | exception Refusal.Refused _ -> None) found with
     | [] -> Error "no ground term fixes a type variable"
     | instances -> Ok instances
 
@@ -340,7 +340,7 @@ let class_instances ~control ~(goal : Tactics.goal) (environment : Algebra_laws.
     match Algebra_laws.at_dictionaries ~resolve:environment.resolve ~is_class:environment.is_class
             ~dictionaries:environment.dictionaries ~scope instance with
     | settled -> settled
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | exception Refusal.Refused _ -> None in
   match instances ~control used (Algebra_laws.dictionaries_first environment.is_class theorem) with
   | Error reason -> Error reason
   | Ok instances ->
@@ -407,7 +407,7 @@ let left_out left =
 let replaying span stage =
   match Proof_trace.span Proof_trace.Engine span stage with
   | result -> result
-  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason | Invalid_argument reason | Internal_error.Violated reason) -> defect reason
+  | exception (Refusal.Refused reason | Invalid_argument reason | Internal_error.Violated reason) -> defect reason
   | exception Certificate_replay.Lacking_laws reason -> refused reason
   | exception Linear_weights.Beyond_allowance reason ->
       refused ("the refutation exceeds the allowances of its replay: " ^ reason)
@@ -578,7 +578,7 @@ let rec refute ?extensional ~control ~signature ~(goal : Tactics.goal) ?arithmet
   let types = types ~control (ground @ facts) in
   let words = match words ~control ~goal ?computation interfaces types with
     | words -> words
-    | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> refused reason in
+    | exception Refusal.Refused reason -> refused reason in
   (* Machine words that only the interface of sat's word route registers
      would be uninterpreted: the engine would only find a model of their
      abstraction, at the cost of a search. *)
@@ -1347,11 +1347,11 @@ let rec attempt ~pointwise ~control ~signature ?arithmetic ?computation ~interfa
   let run () =
     match opened ~classical:!classical ~goal (List.concat_map (prenex ~classical:!classical) premises) start with
     | exception Stopped outcome -> outcome
-    | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Defect reason
+    | exception Refusal.Refused reason -> Defect reason
     | theorem ->
         match Proof_state.certify signature goal ~operation:"smt" theorem with
         | certified -> if World.leq (grade certified) premised then Proved certified else Classical certified
-        | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Defect reason in
+        | exception Refusal.Refused reason -> Defect reason in
   (* A denied universal premise, or one that the goal assumes, is read as
      an existential only by reductio, so only when the bound admits C and
      the goal is not proved without it. *)
@@ -1376,8 +1376,19 @@ let rec attempt ~pointwise ~control ~signature ?arithmetic ?computation ~interfa
        | Refused _ | Defect _ -> refused)
   | (Proved _ | Classical _ | Refused _ | Defect _) as outcome -> outcome
 
+(* The engine is generated code that the library's equations were exported
+   to. Where the library has changed since, its refutations fail the kernel's
+   replay in ways that read as defects of the route, so the build's staleness
+   is diagnosed first, as a native search's is. The replay of an arithmetic
+   lemma runs arith, whose own generated searches must be current too. *)
+let stale_engine = Fun.flip Option.bind (fun (computation : Computation.environment) ->
+    Native_providers.stale computation.algebra ~exports:["smt_engine"; "lra"; "integers"])
+
 let prove ~control ~signature ?arithmetic ?computation ?(interfaces = Reflection_registry.empty) ?datatypes
     ?vocabulary ~search facts goal =
+  match stale_engine computation with
+  | Some reason -> Refused reason
+  | None ->
   let outcome = attempt ~pointwise:{below = max_int; left = ref pointwise_attempts} ~control ~signature
       ?arithmetic ?computation ~interfaces ?datatypes ?vocabulary ~search facts goal in
   Search_control.report control ~engine:"smt engine" (match outcome with

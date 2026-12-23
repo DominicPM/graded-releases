@@ -63,12 +63,12 @@ val display : string -> string
 val state_directory : t -> string -> string
 (** The directory [.graded/NAME] beneath the root, where research keeps what
     must outlive a server, created private to the user as needed. Raises
-    [Failure] when it or [.graded] is not a directory the user owns, or is a
+    {!Refusal.Refused} when it or [.graded] is not a directory the user owns, or is a
     symbolic link. *)
 
 val create_parents : t -> string -> string list
 (** Create the missing ancestor directories of this absolute file path, which
     must lie beneath the root: its nearest existing ancestor must resolve
     there. Returns the directories created, outermost first; on failure it
-    removes those it created and re-raises. Raises [Failure] for a path
+    removes those it created and re-raises. Raises {!Refusal.Refused} for a path
     outside the root, and [Unix.Unix_error] when a directory cannot be made. *)

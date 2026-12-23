@@ -8,7 +8,7 @@ val declare : ?control:Search_control.t -> ?world:World.t -> Theory.t -> Native_
     laws. A ground view proves its width equality through ordinary
     simplification; a family, declared over a class context, is checked at its
     dictionaries and has no width until an instance fixes one. Invalid source
-    input raises [Failure]; cancellation and resource exhaustion propagate.
+    input raises {!Refusal.Refused}; cancellation and resource exhaustion propagate.
     All source facts, definition witnesses and derived proofs remain attached
     to the admitted package.
     A datatype presentation is checked by {!datatype}, an arbitrary-precision
@@ -30,7 +30,7 @@ val datatype : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:I
     {!Native_datatype_package.make} checks against its short-circuit
     definition; a list's scans answer in the truth values of the one Boolean
     presentation in scope for their result type. Invalid source input raises
-    [Failure]. *)
+    {!Refusal.Refused}. *)
 
 val natural : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:Ident.t ->
   source_type:Kernel.simple_type -> laws:(Native_natural_package.role * Ident.t * Source.range) list ->
@@ -41,7 +41,7 @@ val natural : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:Id
     value is that of the one Boolean presentation of its result type in scope,
     and the division law's pair the constructor of the one tuple presentation
     of its result, instantiated there; a missing or ambiguous presentation is
-    refused. Invalid source input raises [Failure]. *)
+    refused. Invalid source input raises {!Refusal.Refused}. *)
 
 val array : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:Ident.t ->
   source_type:Kernel.simple_type -> wrap:Kernel.term ->
@@ -53,7 +53,7 @@ val array : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:Iden
     one theorem, which {!Native_array_package.make} checks against its
     constructor-anchored definition; the index law's option constructors are
     those of the one option presentation of its result type in scope.
-    Invalid source input raises [Failure]. *)
+    Invalid source input raises {!Refusal.Refused}. *)
 
 val recursion : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:Ident.t ->
   source_type:Kernel.simple_type -> relation:Kernel.term ->
@@ -65,7 +65,7 @@ val recursion : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:
     many-call constructor holds, a checked datatype of two constructors. Each
     law fact must select one theorem. {!Native_recursion_package.make} checks
     the constants' types and the laws. Invalid source input raises
-    [Failure]. *)
+    {!Refusal.Refused}. *)
 
 val branching : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:Ident.t ->
   source_type:Kernel.simple_type -> relation:Kernel.term ->
@@ -75,7 +75,7 @@ val branching : ?control:Search_control.t -> ?world:World.t -> Theory.t -> name:
     datatype at three distinct type variables, whose two constructors, in
     order, settle and branch. {!Native_recursion_package.make_branching}
     checks the constants' types and the laws. Invalid source input raises
-    [Failure]. *)
+    {!Refusal.Refused}. *)
 
 val unsigned : ?control:Search_control.t -> ?world:World.t -> ?evaluation:Ident.t -> Theory.t -> name:Ident.t ->
   source_type:Kernel.simple_type -> width:int -> encode:Kernel.term -> decode:Kernel.term ->
@@ -94,7 +94,7 @@ val family : ?control:Search_control.t -> ?world:World.t -> ?evaluation:Ident.t 
 val width_equality : ?control:Search_control.t -> ?world:World.t -> Theory.t -> Kernel.term -> int -> Kernel.thm
 (** A kernel proof, by the theory's simplifier, that a closed natural term
     equals {!Native_mapping_registry.width_numeral} of the width. Raises
-    [Failure] when simplification does not prove it. *)
+    {!Refusal.Refused} when simplification does not prove it. *)
 
 type refusal =
   | Not_instance  (** The type is not a ground instance of the family's source type. *)

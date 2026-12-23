@@ -8,8 +8,17 @@ type argument =
       (** A field of an existing type, which mentions no sort of the group. *)
   | Rec of int
       (** Sort [i] of the group, at exactly the declared parameters. *)
+  | Instance of instance
+      (** A sort of the group at other arguments than its declared
+          parameters: a nonuniform recursive occurrence. *)
   | Nested of nested
       (** A sort of the group stored inside an existing type. *)
+
+(** A nonuniform recursive occurrence: sort [instance_of] of the group
+    applied to [arguments], one for each declared parameter, which mention
+    declared parameters only and are not all those parameters themselves,
+    as [α × α] in [seq (α × α)] within the declaration of [seq α]. *)
+and instance = { instance_of : int; arguments : Kernel.simple_type list }
 
 (** A nested argument: the type [body], in which the type variable [hole]
     stands for sort [sort] of the group at the declared parameters, and

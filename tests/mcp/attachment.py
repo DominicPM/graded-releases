@@ -1,7 +1,6 @@
 """graded_mcp attaches to a language server of any build speaking its bridge
 protocol, and keeps serving when it cannot attach or when the language
 server goes away, saying why in graded_status."""
-import hashlib
 import json
 import os
 import pathlib
@@ -18,7 +17,7 @@ import unittest
 PROBE = str(pathlib.Path(sys.argv.pop(3)).resolve())
 
 # dogfood.py takes graded_mcp and graded_lsp.
-from dogfood import Client, PATIENCE
+from dogfood import Client, PATIENCE, socket_path
 
 
 class AttachmentTests(unittest.TestCase):
@@ -161,9 +160,7 @@ class AttachmentTests(unittest.TestCase):
             probe.stdout.close()
 
     def test_an_authority_of_another_protocol_is_refused_visibly(self):
-        directory = pathlib.Path("/tmp") / f"graded-{os.getuid()}"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        path = directory / (hashlib.md5(str(self.root).encode()).hexdigest() + ".sock")
+        path = socket_path(self.root)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(path))
         self.addCleanup(path.unlink)
@@ -254,9 +251,7 @@ class AttachmentTests(unittest.TestCase):
 
     def test_an_editor_that_cannot_answer_the_buffer_query_refuses_an_apply(self):
         # A server built before the query closes the connection unanswered.
-        directory = pathlib.Path("/tmp") / f"graded-{os.getuid()}"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        path = directory / (hashlib.md5(str(self.root).encode()).hexdigest() + ".sock")
+        path = socket_path(self.root)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(path))
         self.addCleanup(path.unlink)

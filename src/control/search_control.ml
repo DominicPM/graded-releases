@@ -18,7 +18,8 @@ let default = {max_steps = 1_000_000; cancelled = (fun () -> false); trace = Non
 type t = { config : config; every_step : bool; remaining : int Atomic.t; ticks : int Atomic.t; details : bool Atomic.t;
            stopped : string option Atomic.t; generation : int; origin : int }
 
-let generations = Atomic.make 0
+(* Read by every request that polls, written by every one that starts. *)
+let generations = Atomic.make_contended 0
 
 (* Saved justifications may capture an earlier invocation's control. Their
    later reconstruction belongs to the new request, without mutating any
@@ -50,15 +51,17 @@ exception Cancelled = Control_exception.Cancelled
 
 exception Resource_limit = Control_exception.Resource_limit
 
-let step_budget_exhausted = "search step budget exhausted"
+let exceeded = Control_exception.exceeded
 
-let memory_budget_reached = "the memory budget was reached"
+let steps_exhausted () = exceeded ~cause:Control_exception.Steps "search step budget exhausted"
 
-let memory_budget_message exhaustion = memory_budget_reached ^ ": " ^ Runtime_memory.describe_exhaustion exhaustion
+let memory_reached exhaustion =
+  exceeded ~cause:Control_exception.Memory
+    ("the memory budget was reached: " ^ Runtime_memory.describe_exhaustion exhaustion)
 
 let () = Proof_trace.classify (function
     | Cancelled -> Some Proof_trace.Cancelled
-    | Resource_limit message -> Some (Proof_trace.Exhausted message)
+    | Resource_limit {message; _} -> Some (Proof_trace.Exhausted message)
     | Work_budget.Exhausted -> Some (Proof_trace.Exhausted "kernel work budget exhausted")
     | _ -> None)
 
@@ -89,7 +92,7 @@ let poll control =
         Domain.DLS.set polling next;
         if control.config.cancelled () then raise Cancelled;
         match Runtime_memory.exhaustion () with
-        | Some exhaustion -> raise (Resource_limit (memory_budget_message exhaustion))
+        | Some exhaustion -> memory_reached exhaustion
         | None -> ())
   end
 
@@ -179,6 +182,15 @@ let counter control = match Domain.DLS.get detachment with
    count happened to stand at zero. *)
 let exhausted_count : int Atomic.t option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
 
+(* Within {!limited}, the allowances still to be spent, innermost first, each
+   with the last generation it covers. They are charged beside the request's
+   count, not in place of it. *)
+let allowances : (int ref * int) list Domain.DLS.key = Domain.DLS.new_key (fun () -> [])
+
+(* The allowance whose exhaustion this domain last raised, so that the scope
+   it belongs to, and no other, ends without a result. *)
+let exhausted_allowance : int ref option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+
 (* A charge of [steps] polls if any of as many ticks would have, and takes
    what remains of the budget before refusing the rest. *)
 let charge control steps =
@@ -190,7 +202,8 @@ let charge control steps =
     let counter = counter control in
     let exhausted () =
       Domain.DLS.set exhausted_count (if counter == control.remaining then None else Some counter);
-      raise (Resource_limit step_budget_exhausted) in
+      Domain.DLS.set exhausted_allowance None;
+      steps_exhausted () in
     let rec take () =
       let remaining = Atomic.get counter in
       if remaining = 0 then exhausted ();
@@ -198,7 +211,15 @@ let charge control steps =
       if Atomic.compare_and_set counter remaining (remaining - taken) then taken else take () in
     let taken = take () in
     Proof_trace.steps taken;
-    if taken < steps then exhausted ()
+    if taken < steps then exhausted ();
+    List.iter (fun (allowance, cutoff) ->
+        if control.origin <= cutoff then begin
+          allowance := !allowance - taken;
+          if !allowance < 0 then begin
+            Domain.DLS.set exhausted_allowance (Some allowance);
+            steps_exhausted ()
+          end
+        end) (Domain.DLS.get allowances)
   end
 
 let step control = charge control 1
@@ -211,9 +232,19 @@ let detached ~steps action =
   let finally () = Domain.DLS.set detachment previous in
   match protect_scope ~finally (fun () -> Domain.DLS.set detachment next; action ()) with
   | result -> Some result
-  | exception Resource_limit message
-    when String.starts_with ~prefix:step_budget_exhausted message
-         && (match Domain.DLS.get exhausted_count with Some exhausted -> exhausted == count | None -> false) -> None
+  | exception Resource_limit {cause = Control_exception.Steps; _}
+    when (match Domain.DLS.get exhausted_count with Some exhausted -> exhausted == count | None -> false) -> None
+
+let limited ~steps action =
+  if steps < 1 then invalid_arg "a limited step count must be positive";
+  let allowance = ref steps in
+  let previous = Domain.DLS.get allowances in
+  let next = (allowance, Atomic.get generations) :: previous in
+  let finally () = Domain.DLS.set allowances previous in
+  match protect_scope ~finally (fun () -> Domain.DLS.set allowances next; action ()) with
+  | result -> Some result
+  | exception Resource_limit {cause = Control_exception.Steps; _}
+    when (match Domain.DLS.get exhausted_allowance with Some exhausted -> exhausted == allowance | None -> false) -> None
 
 let bounded_proposal ?spent ~allowance ~charge control search =
   if charge < 1 then invalid_arg "proposal charge must be positive";

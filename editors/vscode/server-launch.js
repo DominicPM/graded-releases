@@ -2,6 +2,10 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFile } = require('node:child_process');
+
+/** The command that builds Graded in its checkout, which every message about a missing or stale server names. */
+const buildCommand = 'opam exec -- make build';
 
 /** A setting with ${workspaceFolder} replaced by the workspace directory. */
 function expand(value, workspace) {
@@ -15,6 +19,20 @@ function resolveCommand(value, workspace) {
 }
 
 /**
+ * Where a workspace build of the server would be: the build of the workspace
+ * itself and of its nearest enclosing Dune project, in the order they are
+ * preferred.
+ */
+function buildCandidates(workspace) {
+  const candidates = [];
+  for (let directory = path.resolve(workspace); ; directory = path.dirname(directory)) {
+    const project = fs.existsSync(path.join(directory, 'dune-project'));
+    if (directory === path.resolve(workspace) || project) candidates.push(path.join(directory, '_build', 'default', 'bin', 'graded_lsp.exe'));
+    if (project || path.dirname(directory) === directory) return candidates;
+  }
+}
+
+/**
  * Prefer a workspace build or its nearest enclosing Dune project's build,
  * and otherwise graded_lsp on PATH. Only when no build is found are the
  * places looked in passed to [trace], since that is when they explain
@@ -23,17 +41,12 @@ function resolveCommand(value, workspace) {
 function serverCommand(configured, workspace, trace = () => {}) {
   if (expand(configured, workspace)) return resolveCommand(configured, workspace);
   const attempts = [];
-  for (let directory = path.resolve(workspace); ; directory = path.dirname(directory)) {
-    const project = fs.existsSync(path.join(directory, 'dune-project'));
-    if (directory === path.resolve(workspace) || project) {
-      const built = path.join(directory, '_build', 'default', 'bin', 'graded_lsp.exe');
-      try {
-        fs.accessSync(built, fs.constants.X_OK);
-        if (fs.statSync(built).isFile()) return built;
-        attempts.push(`${built}: not a file`);
-      } catch (error) { attempts.push(`${built}: ${error.message}`); }
-    }
-    if (project || path.dirname(directory) === directory) break;
+  for (const built of buildCandidates(workspace)) {
+    try {
+      fs.accessSync(built, fs.constants.X_OK);
+      if (fs.statSync(built).isFile()) return built;
+      attempts.push(`${built}: not a file`);
+    } catch (error) { attempts.push(`${built}: ${error.message}`); }
   }
   for (const attempt of attempts) trace(`Server discovery: ${attempt}`);
   return 'graded_lsp';
@@ -59,6 +72,42 @@ function executablePath(command, environment = process.env, platform = process.p
     }
   }
   return undefined;
+}
+
+/**
+ * The file whose replacement means a new server: the executable [settings]
+ * run, or, where none is found, the build of the enclosing Dune project
+ * that automatic discovery would use once it exists, so that a server built
+ * after a failed start is noticed.
+ */
+function watchedExecutable(settings, workspace) {
+  const found = executablePath(settings.command);
+  if (found) return found;
+  if (/[/\\]/.test(settings.command)) return settings.command;
+  return settings.configured ? undefined : buildCandidates(workspace).at(-1);
+}
+
+/** The size and modification time of a file, as a string that changes when it is replaced; undefined if there is no such file. */
+async function fileStamp(file) {
+  try {
+    const stat = await fs.promises.stat(file);
+    return stat.isFile() ? `${stat.mtimeMs}:${stat.size}` : undefined;
+  } catch (_) { return undefined; }
+}
+
+/**
+ * The build stamp an executable reports for itself, which is also the
+ * `serverInfo.version` its server gives when it starts; rejects when it
+ * cannot be run or says nothing recognisable.
+ */
+function executableBuild(file) {
+  return new Promise((resolve, reject) => {
+    execFile(file, ['--version'], { timeout: 15000, windowsHide: true }, (error, stdout) => {
+      const build = /\bbuild ([0-9a-f]{64})\b/.exec(stdout || '')?.[1];
+      if (build) resolve(build);
+      else reject(error || new Error(`${file} --version did not report a build`));
+    });
+  });
 }
 
 /**
@@ -119,7 +168,7 @@ function serverArguments(settings) {
 function startupFailure(command, error) {
   const detail = error.message || String(error);
   const remedy = /ENOENT/.test(detail)
-    ? 'Build Graded with dune build @all in its checkout, or set graded.serverPath to the built executable.'
+    ? `Build Graded with ${buildCommand} in its checkout, or set graded.serverPath to the built executable.`
     : 'Check the Graded output channel and graded.serverPath.';
   return `Could not start Graded server "${command}". ${detail}\n${remedy} Then run Graded: Restart Server.`;
 }
@@ -133,7 +182,7 @@ function protocolMismatch(command, version, expected) {
   const remedy = Number.isSafeInteger(version) && version > expected
     ? 'The extension is older than the server: build it with make editor-package in the Graded checkout, install '
       + 'editors/vscode/graded-theories.vsix with Extensions: Install from VSIX, then reload the window.'
-    : 'The server is older than the extension: rebuild it with dune build @all in its checkout, then run Graded: Restart Server.';
+    : `The server is older than the extension: rebuild it with ${buildCommand} in its checkout, then run Graded: Restart Server.`;
   return `The Graded server "${command}" speaks ${spoken}, but this extension requires proof protocol ${expected}. ${remedy}`;
 }
 
@@ -194,5 +243,5 @@ function setupDiagnostics(vscode, folder, state, protocolVersion, runtime) {
   ];
 }
 
-module.exports = { serverCommand, executablePath, serverSettings, folderSettings, serverArguments, startupFailure, protocolMismatch, restartPolicy,
+module.exports = { buildCommand, buildCandidates, watchedExecutable, fileStamp, executableBuild, serverCommand, executablePath, serverSettings, folderSettings, serverArguments, startupFailure, protocolMismatch, restartPolicy,
   setupDiagnostics };

@@ -57,7 +57,7 @@ test('the bundled extension draws every alphabet and extension without node_modu
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'graded-maths-bundle-'));
   try {
     require('../build').build(directory);
-    const bundle = path.join(directory, 'maths.js');
+    const bundle = path.join(directory, 'maths-worker.js');
     const formulas = [String.raw`\mathbb{R}`, String.raw`\mathfrak{g}`, String.raw`\mathcal{C}`, String.raw`\mathscr{F}`,
       String.raw`\mathsf{X}`, String.raw`\mathtt{x}`, String.raw`\twoheadrightarrow`, String.raw`\llbracket t\rrbracket`,
       String.raw`\cancel{x}`, String.raw`\begin{cases}x&x>0\\0&x=0\end{cases}`, String.raw`\ce{H2O}`, String.raw`\qty{x}`];

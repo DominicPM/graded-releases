@@ -127,7 +127,7 @@ const server = http.createServer((req, res) => {
     assert.ok(!outcome.text.includes('could not be loaded'), outcome.text);
     // Texts that fail are announced: unsearched where they were needed to
     // search, and unshown where only to show.
-    outcome = await shardsRead(['/assets/search/'], 'latedeclarationkeyword', () => document.querySelector('#graded-results .empty')?.textContent.startsWith('No declaration'));
+    outcome = await shardsRead(['/assets/search/terms/', '/assets/search/text/'], 'latedeclarationkeyword', () => document.querySelector('#graded-results .empty')?.textContent.startsWith('No declaration'));
     assert.equal(outcome.text, 'No declaration matches. Some statements and documentation could not be loaded, so they were not searched.');
     outcome = await shardsRead(['/assets/search/text/'], 'latedeclarationkeyword', found, 'long_statement');
     assert.ok(outcome.text.endsWith('Some statements and documentation could not be loaded, so they are not shown.'), outcome.text);
@@ -138,6 +138,7 @@ const server = http.createServer((req, res) => {
     const options = more.locator('#graded-results-list [role="option"]');
     await more.locator('#graded-results .more').waitFor();
     assert.equal(await options.count(), 51, 'a first page of results and the way to more');
+    assert.match(await more.locator('#graded-results .more').getAttribute('aria-label'), /^Show more matches, \d+ remaining$/, 'the way to more says how much more');
     await more.locator('#graded-search').press('ArrowUp');
     assert.equal(await more.locator('#graded-results .more').getAttribute('aria-selected'), 'true');
     await more.locator('#graded-search').press('Enter');

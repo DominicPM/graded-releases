@@ -35,13 +35,18 @@ val resolve : ?coherent_parents:bool -> Syntax_context.t -> scope:(string * simp
   (term, string) result
 (** The canonical dictionary of a class type, or why there is none.
 
-    At a type constructor the instance declared for it is used, and its own
-    context is resolved in turn; at a type variable every variable of
-    [scope] that already carries a dictionary of that class or of a subclass
-    is a candidate, the superclass coercions being applied to reach it. Their
-    position in [scope] confers no preference: the candidates must agree. A variable carrying the class exactly is preferred to one reached by
-    coercion, so a scope holding both an order and a preorder on the same
-    variable is not ambiguous. Shared ancestors within a single dictionary
+    Every variable of [scope] that already carries a dictionary of that
+    class or of a subclass at the type itself is a candidate, the
+    superclass coercions being applied to reach it. At a type constructor
+    such a candidate comes before every instance, visible or not: a
+    dictionary fixed at a compound type, such as [M : field (ℕ → bool)],
+    is what the source means there, whichever instances the imports make
+    visible. Otherwise the instance declared for the constructor is used,
+    and its own context is resolved in turn. The candidates' position in
+    [scope] confers no preference: they must agree. A variable carrying the
+    class exactly is preferred to one reached by coercion, so a scope
+    holding both an order and a preorder on the same type is not
+    ambiguous. Shared ancestors within a single dictionary
     agree by the class's checked coherence laws; unrelated dictionaries do
     not. Neither do the dictionaries a sort such as [{total, decided}]
     introduces in themselves, but a statement taking them also takes the
@@ -83,12 +88,14 @@ val requirements : Syntax_context.t -> simple_type -> ((Ident.t * simple_type) l
     no import makes visible, or not at all. *)
 type satisfiability = Visible | Hidden_only | Impossible
 
-val satisfiable : Syntax_context.t -> simple_type -> satisfiability
+val satisfiable : Syntax_context.t -> scope:(string * simple_type) list -> simple_type -> satisfiability
 (** Whether some scope could give a class type a dictionary: [Impossible]
-    only when the instances in scope rule it out at every type the type's
-    variables could become, as when no instance of the class is declared at
-    its head constructor and no conditional instance applies. A type
-    variable is [Visible], since a scope may carry a dictionary for it, and
+    only when neither [scope] nor the instances in scope can supply it at
+    any type the type's variables could become, as when no variable of
+    [scope] carries the class at that carrier, no instance of the class is
+    declared at its head constructor and no conditional instance applies.
+    A type variable is [Visible], since a scope may carry a dictionary for
+    it, and
     so is a type whose head constructor carries an instance declared at a
     closed compound type while a variable remains among its arguments,
     since solving it may yet give that type. A type is [Hidden_only] when

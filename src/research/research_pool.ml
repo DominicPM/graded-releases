@@ -156,7 +156,7 @@ let give worker work =
       member.claim <- worker.link;
       Condition.signal member.wake;
       Mutex.unlock pool.lock
-  | Taken -> Mutex.unlock pool.lock; failwith "the pooled research domain ended before it was given work"
+  | Taken -> Mutex.unlock pool.lock; Graded.Internal_error.violated "the pooled research domain ended before it was given work"
   | Given | Returned -> Mutex.unlock pool.lock; invalid_arg "Research_pool.give: the worker has already had work"
 
 let put_back worker =

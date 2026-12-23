@@ -36,8 +36,8 @@ let sign = function
   | Small n -> Int.compare n 0
   | Large (negative, _) -> if negative then -1 else 1
 
-let is_zero a = a = Small 0
-let is_one a = a = Small 1
+let is_zero = function Small n -> n = 0 | Large (_, _) -> false
+let is_one = function Small n -> n = 1 | Large (_, _) -> false
 let is_negative a = sign a < 0
 
 let neg = function
@@ -79,7 +79,8 @@ let sub a b = add a (neg b)
 
 let mul a b =
   match a, b with
-  | Small x, Small y when Stdlib.abs x < 1 lsl 30 && Stdlib.abs y < 1 lsl 30 -> Small (x * y)
+  (* Below 2 ^ 31 each, the product is below 2 ^ 62, a machine integer. *)
+  | Small x, Small y when Stdlib.abs x < 1 lsl 31 && Stdlib.abs y < 1 lsl 31 -> Small (x * y)
   | (Small _ | Large _), (Small _ | Large _) ->
       let na, ma = big a and nb, mb = big b in
       of_natural_signed (na <> nb) (Big_natural.mul ma mb)
@@ -95,7 +96,11 @@ let compare a b =
        | false, false -> Big_natural.compare ma mb
        | true, true -> Big_natural.compare mb ma)
 
-let equal a b = a = b
+let equal a b =
+  match a, b with
+  | Small x, Small y -> Int.equal x y
+  | Large (negative, m), Large (other, n) -> Bool.equal negative other && Big_natural.compare m n = 0
+  | Small _, Large (_, _) | Large (_, _), Small _ -> false
 
 let is_even = function
   | Small n -> n land 1 = 0

@@ -34,8 +34,9 @@
 # name a line) translates other roots, and SAIL_ROOTS=all the whole model;
 # Whole-model runs add the subjects in arm/whole-shards.tsv. SAIL_SHARDS
 # names another table, and SAIL_SHARDS=none writes one Functions theory.
-# SAIL_REQUIRE_COMPLETE=true rejects refused declarations
-# and SAIL_REGISTER_INITIALIZERS=true generates the source initialization.
+# SAIL_ALLOW_PARTIAL=true writes theories for a partial translation, leaving
+# out refused declarations; without it they are rejected.
+# SAIL_REGISTER_INITIALIZERS=true generates the source initialization.
 # SAIL_STATE_SHARDS=true enables State theory shards and the Arm subgroup
 # overlay. The default whole-model shard table then also places the MPAM
 # initialization constants in System.Partitioning. Explicit function shard
@@ -105,10 +106,10 @@ case "${SAIL_SAVE_SNAPSHOT:-true}" in
   *) echo "survey.sh: SAIL_SAVE_SNAPSHOT must be true or false." >&2; exit 1 ;;
 esac
 selection=()
-case "${SAIL_REQUIRE_COMPLETE:-false}" in
-  true) selection+=(--graded-require-complete) ;;
+case "${SAIL_ALLOW_PARTIAL:-false}" in
+  true) selection+=(--graded-allow-partial) ;;
   false) ;;
-  *) echo "survey.sh: SAIL_REQUIRE_COMPLETE must be true or false." >&2; exit 1 ;;
+  *) echo "survey.sh: SAIL_ALLOW_PARTIAL must be true or false." >&2; exit 1 ;;
 esac
 case "${SAIL_REGISTER_INITIALIZERS:-false}" in
   true) selection+=(--graded-register-initializers) ;;

@@ -128,6 +128,27 @@ declarations use each result, finishes the snapshot and writes any pending
 theory images. A separate process renders the snapshot without loading the
 proof graphs.
 
+The checker dispatches theories in the order a depth-first walk down from
+the theories nothing imports finishes them, and drops a theory's checked
+entry once every theory importing it has begun. What it holds is the
+theories a running theory still imports, which grows with the fan-out of
+the library's umbrella theories and not with its size. A theory whose
+imports run embedded OCaml keeps its ancestors' documents, and the
+ancestors that run OCaml whole, for the extension host that starts
+beside it.
+
+The checker reads every theory of the closure at the start to learn its
+imports, but keeps the syntax of none it has yet to check: it parses a
+theory again, from its source, when it is dispatched.
+
+The declaration cards of a transported declaration are printed in the
+theory where its copy was made, so the site keeps that theory's printing
+scope. It keeps those of the prelude, of theories importing no other
+indexed theory, of theories that declare an interpretation, and of theories
+that make a copy no import already has, and no others. Each keeps only the
+facts an interpretation transported. Scopes are the one part of this that
+grows with the size of the library.
+
 The snapshot and its files can take several gigabytes. Leave space beside
 the destination directory. A subsequent run at the same destination removes
 abandoned staging and snapshot directories after an interrupted run.
@@ -135,8 +156,15 @@ abandoned staging and snapshot directories after an interrupted run.
 The checker limits concurrent page preparation to 4 MiB of source at a
 time. The renderer limits concurrent writes to 64 MiB of page bodies.
 It handles an item larger than the corresponding limit on its own.
-Large scripts, including search data, are split into parts of at most
-16 MiB under `assets/parts/`. The page loads the parts together.
+Large scripts are split into parts of at most 16 MiB under `assets/parts/`,
+and the page loads the parts together. This holds for the library tree
+(`assets/library-tree.js`), the search entries (`assets/search/entries.js`) and
+every shard of the search's terms and text, so no asset of the site has a
+fixed ceiling on the size of the library it indexes. The rest of the search
+index, `assets/search-index.js`, holds the vocabulary of the library (its
+words, theory names and shard keys) in one file of at most 16 MiB; a library
+whose vocabulary exceeds that stops publication with a message rather than
+writing a truncated index.
 
 Each phase reports live data after collection, heap size, process footprint,
 peak sizes and host swap usage. The checker prints progress regularly.
@@ -151,6 +179,10 @@ page writing each reduce concurrency to one under any of these conditions.
   allowance would occupy 70% of physical memory.
 - The process footprint reaches 85% of physical memory.
 - The host reports less than 20% of memory available.
+
+When checking is held back for memory, a server also drops the warm theories
+it retains, a quarter at a time, at most once a second, since running fewer
+tasks frees none of them.
 
 Checking stops if confirmed live data reaches the full budget. This budget
 does not cover every allocation or the memory used by other processes.
@@ -238,6 +270,16 @@ only in the drawing's working directory. It can read that directory, system
 libraries and programs, and the TeX trees and configuration directories
 that `kpsewhich` finds through `$TEXMF` and `$TEXMFCNF`. Install any required
 package in a TeX tree.
+
+The sandbox is the boundary; the source check is not. Before a drawing is
+compiled, Graded refuses control sequences that read or write files, run code,
+load packages or build other control sequences, so that a mistake fails early
+with a message at the figure. That list cannot make TeX safe, because TeX
+can spell the same operation in many ways, and no drawing relies on it: a
+drawing is compiled only inside Seatbelt or Bubblewrap, and Graded refuses to
+compile one where neither is available. Apple has deprecated `sandbox-exec`,
+though it still enforces profiles; if a macOS release removes it, TikZ
+rendering stops rather than runs unconfined.
 
 To show figure syntax in a how-to chapter, quote the entire fence as code with
 a longer outer fence. An unquoted `tikz`, `mermaid` or `interactive` fence is a

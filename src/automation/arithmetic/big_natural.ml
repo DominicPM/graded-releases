@@ -135,7 +135,9 @@ let of_bits digits =
   normalise limbs
 
 (* Zarith reads and writes a magnitude as its bytes, least significant
-   first, so each conversion is one pass over the limbs. *)
+   first, so each conversion is one pass over the limbs. A limb starts within
+   a byte and spans at most five: its first seven bits at most and its own
+   thirty. *)
 let to_z ~step (a : t) =
   check a;
   let length = bit_length a in
@@ -143,13 +145,13 @@ let to_z ~step (a : t) =
   Array.iteri (fun index limb ->
       step ();
       poll_at index;
-      for offset = 0 to limb_bits - 1 do
-        if (limb lsr offset) land 1 = 1 then begin
-          let at = index * limb_bits + offset in
-          let byte = at / 8 in
-          Bytes.set bytes byte (Char.chr (Char.code (Bytes.get bytes byte) lor (1 lsl (at mod 8))))
-        end
-      done) a;
+      let start = index * limb_bits in
+      let rec store at rest =
+        if rest <> 0 then begin
+          Bytes.set bytes at (Char.chr (Char.code (Bytes.get bytes at) lor (rest land 0xff)));
+          store (at + 1) (rest lsr 8)
+        end in
+      store (start / 8) (limb lsl (start mod 8))) a;
   Z.of_bits (Bytes.unsafe_to_string bytes)
 
 let of_z ~step value =
@@ -164,11 +166,12 @@ let of_z ~step value =
   Array.iteri (fun index _ ->
       step ();
       poll_at index;
-      for offset = 0 to limb_bits - 1 do
-        let at = index * limb_bits + offset in
-        if at < length && (Char.code (String.get bytes (at / 8)) lsr (at mod 8)) land 1 = 1 then
-          limbs.(index) <- limbs.(index) lor (1 lsl offset)
-      done) limbs;
+      let start = index * limb_bits in
+      let rec load offset =
+        let at = start / 8 + offset in
+        if offset = 5 || at >= String.length bytes then 0
+        else (Char.code (String.get bytes at) lsl (8 * offset)) lor load (offset + 1) in
+      limbs.(index) <- (load 0 lsr (start mod 8)) land mask) limbs;
   normalise limbs
 
 let compare (a : t) (b : t) =

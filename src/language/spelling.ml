@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Edit distances are computed over code points rather than bytes. *)
 
 let code_points ?(poll = fun () -> ()) text =

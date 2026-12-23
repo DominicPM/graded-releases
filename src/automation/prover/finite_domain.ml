@@ -13,7 +13,7 @@ let normal (env : Computation.environment) evaluator =
   fun proposition ->
     let evaluate proposition = match Computation.evaluate evaluator proposition with
       | theorem -> Some theorem
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+      | exception Refusal.Refused _ -> None in
     (* A computation to [⊥] fails, so falsity is found through the negation. *)
     let computed = match evaluate proposition with
       | Some theorem -> theorem
@@ -175,7 +175,7 @@ let facts (env : Computation.environment) (goal : Tactics.goal) given =
                   let values = List.map literal assignment in
                   let closed = substitute (List.map2 (fun v h -> v, to_variable h) values holes) shape in
                   match normal closed with
-                  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+                  | exception Refusal.Refused _ -> None
                   | decided ->
                       let result = right_side (conclusion decided) in
                       if not (alpha_equal result truth_term || alpha_equal result falsity_term) then None
@@ -210,7 +210,7 @@ let facts (env : Computation.environment) (goal : Tactics.goal) given =
           Terms.fold (fun t (less, size) facts ->
               Search_control.step control;
               match cover less size with
-              | exception (Simp.Not_applicable | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> facts
+              | exception (Simp.Not_applicable | Refusal.Refused _) -> facts
               | cover ->
               let cover = Logic.specialise t cover in
               let pairs = List.concat (List.init size (fun i ->

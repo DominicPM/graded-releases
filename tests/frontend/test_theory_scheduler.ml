@@ -22,9 +22,7 @@ let () =
   (* The tests below would wait for a second worker that never comes. *)
   if not enough then finish ();
   run "worker startup faults are synchronous and never strand other loads" (fun () ->
-      match Unix.fork () with
-      | 0 ->
-          (try
+      check "startup aborts settle ownership and preserve independent loads" (succeeds_in_child ["graded: a theory task callback failed: "] (fun () ->
              let ensure message condition = if not condition then failwith message in
              let await message predicate =
                let deadline = patient_deadline () in
@@ -159,23 +157,11 @@ let () =
              let body_error = Failure "body fault" in
              let domain = Domain_budget.spawn (fun () -> raise body_error) in
              ensure "work failure was confused with startup failure"
-               (try ignore (Domain.join domain); false with caught -> caught == body_error);
-             Unix._exit 0
-           with error -> prerr_endline (Printexc.to_string error); Unix._exit 1)
-      | pid ->
-          let deadline = patient_deadline () in
-          let rec wait () = match Unix.waitpid [Unix.WNOHANG] pid with
-            | 0, _ when not (Deadline.expired deadline) -> Unix.sleepf 0.01; wait ()
-            | 0, _ -> Unix.kill pid Sys.sigkill; ignore (Unix.waitpid [] pid); false
-            | _, Unix.WEXITED 0 -> true
-            | _ -> false in
-          check "startup aborts settle ownership and preserve independent loads" (wait ()));
+               (try ignore (Domain.join domain); false with caught -> caught == body_error))));
 
   run "pool handoff faults preserve task leases, nursery and worker capacity" (fun () ->
       (* Bound a stranded-task regression before the parent starts domains. *)
-      match Unix.fork () with
-      | 0 ->
-          (try
+      check "injected handoffs drain and all permanent capacity remains usable" (succeeds_in_child ["graded: a theory task callback failed: "] (fun () ->
              let ensure message value = if not value then failwith message in
              let await message predicate =
                let deadline = patient_deadline () in
@@ -306,23 +292,11 @@ let () =
                  let exact = try Domain_budget.idle (fun () -> if Sys.opaque_identity true then raise error); false with caught -> caught == error in
                  ensure "idle changed a failure's identity or kept the small nursery"
                    (exact && (Gc.get ()).minor_heap_size = before))
-               [Out_of_memory; Stack_overflow; Search_control.Cancelled];
-             Unix._exit 0
-           with error -> prerr_endline (Printexc.to_string error); Unix._exit 1)
-      | pid ->
-          let deadline = patient_deadline () in
-          let rec wait () = match Unix.waitpid [Unix.WNOHANG] pid with
-            | 0, _ when not (Deadline.expired deadline) -> Unix.sleepf 0.01; wait ()
-            | 0, _ -> Unix.kill pid Sys.sigkill; ignore (Unix.waitpid [] pid); false
-            | _, Unix.WEXITED 0 -> true
-            | _ -> false in
-          check "injected handoffs drain and all permanent capacity remains usable" (wait ()));
+               [Out_of_memory; Stack_overflow; Search_control.Cancelled])));
 
   run "a worker takes queued work without an idle boundary" (fun () ->
       (* A fresh process: every worker the pool spawns is one holding a core. *)
-      match Unix.fork () with
-      | 0 ->
-          (try
+      check "queued work is taken directly and only waiting workers idle" (succeeds_in_child [] (fun () ->
              let ensure message value = if not value then failwith message in
              let await message predicate =
                let deadline = patient_deadline () in
@@ -367,17 +341,7 @@ let () =
                  Theory_scheduler.For_test.resting () = (Theory_scheduler.usage ()).workers);
              Atomic.set restores 0;
              load ~hook:counting ~jobs:2 (fun _ _ -> ());
-             ensure "a resting worker took work without restoring its nursery" (Atomic.get restores >= 1);
-             Unix._exit 0
-           with error -> prerr_endline (Printexc.to_string error); Unix._exit 1)
-      | pid ->
-          let deadline = patient_deadline () in
-          let rec wait () = match Unix.waitpid [Unix.WNOHANG] pid with
-            | 0, _ when not (Deadline.expired deadline) -> Unix.sleepf 0.01; wait ()
-            | 0, _ -> Unix.kill pid Sys.sigkill; ignore (Unix.waitpid [] pid); false
-            | _, Unix.WEXITED 0 -> true
-            | _ -> false in
-          check "queued work is taken directly and only waiting workers idle" (wait ()));
+             ensure "a resting worker took work without restoring its nursery" (Atomic.get restores >= 1))));
 
   (* First, so that the pool's workers are spawned after the choice: the
      runtime would start them at its default minor heap. *)
@@ -880,6 +844,19 @@ let () =
       check "the load finishes while the cores are still held" finished;
       check "nothing is prepared for a worker" (not (Atomic.get prepared));
       check "every result is published, in canonical order" (List.rev !published = List.init chain (fun index -> (index, index))));
+  run "results at hand are probed by priority, a few at a time between publications" (fun () ->
+      (* A library of unchanged theories must not be held whole before the
+         first is published: each result stands for a theory's checked
+         environment. *)
+      let tasks = 200 in
+      let probed = ref [] and unpublished = ref 0 and most = ref 0 in
+      Theory_scheduler.run ~priority:(fun index -> index) ~ready:(fun index ->
+          probed := index :: !probed; incr unpublished; most := max !most !unpublished; Some index)
+        ~independent:false ~jobs:2 ~control:(Search_control.start Search_control.default)
+        ~dependencies:(Array.make tasks []) ~prepare:(fun _ _ -> -1) ~successful:(fun _ -> true)
+        ~complete:(fun _ _ -> ()) ~publish:(fun _ _ -> decr unpublished);
+      check "every task was probed once, the highest priority first" (List.rev !probed = List.init tasks (fun index -> tasks - 1 - index));
+      check (Printf.sprintf "at most a batch is held before publication (%d)" !most) (!most <= 16));
   run "the pool runs awaited work first, then the loads of a class in turn, whatever their priorities" (fun () ->
       (* Every core is held, each by a task of its own; a speculative load
          queues work of priority 1, another work of priority 5, and an

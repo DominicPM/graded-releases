@@ -163,7 +163,7 @@ let () =
   run "conflicting nominal declarations are rejected" (fun () ->
       let left = branch "Collision" "data flag = Off | On nat" in
       let right = branch "Collision" "data flag = Off | On nat" in
-      fails_with "same spelling does not unify branches"
+      refused_with "same spelling does not unify branches"
         "theory Collision is reached through two separate checks of it, whose declarations are distinct: \
          join only theories loaded together, from the current sources"
         (fun () -> Theory.import ~name:(theory_name "Join") base [left; right]));
@@ -179,7 +179,7 @@ let () =
       check "the same check joins again" (Theory_name.to_string (Theory.name (Theory.join context [earlier])) = "Research");
       check "a view of the same check joins"
         (Theory_name.to_string (Theory.name (Theory.join context [Theory.with_scope earlier (Theory.scope earlier)])) = "Research");
-      fails_with "a later check is rejected by name"
+      refused_with "a later check is rejected by name"
         "theory Pointed is reached through two separate checks of it, whose declarations are distinct: \
          join only theories loaded together, from the current sources"
         (fun () -> Theory.join context [user]));

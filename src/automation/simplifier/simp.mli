@@ -138,7 +138,9 @@ val with_scope : simpset -> term list -> simpset
 
 (** The grade a simplification must stay within: the goal's, which the
     simplification tactics set.  A rewrite rule, congruence rule or split
-    rule whose {!Tactics.support} exceeds it is never tried, and the result
+    rule whose {!Tactics.support} exceeds it is never tried, a rewrite
+    rule's instance that exceeds it, through the dictionaries its match
+    chose at a type whose instance is stronger, is not used, and the result
     of a procedure or the solver that exceeds it is not used; each one
     passed over where it would have applied is reported to the trace as
     skipped for grade.  Where a tactic then finds nothing to simplify, it
@@ -456,7 +458,9 @@ val configure : simpset -> Search_control.config -> simpset
     default budget is 10000 normalisation visits, including unconditional
     rewrites and recursive procedure calls using the supplied simpset. Each
     top-level conversion gets a fresh counter. Active invocations cannot be
-    reconfigured. Exhaustion raises {!Search_control.Resource_limit};
+    reconfigured. Exhaustion raises {!Search_control.Resource_limit}, whose
+    message names the cap and the steps the request has taken of its own
+    allowance;
     cancellation raises {!Search_control.Cancelled}. Neither is rewrite failure.
     Unlike a search engine's node limit, this cap is a guard against a simpset
     that loops, a defect to be reported rather than a goal to give up on, so

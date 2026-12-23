@@ -24,7 +24,15 @@ When a language server serves that root, the connection attaches to it and
 shares its checked theory authority. Otherwise it tries a shared headless
 authority, then runs standalone if neither is available. The bridge only
 relays MCP messages by their top-level `id` and `method`. The handshake
-compares bridge protocol versions, so the two builds may differ. After
+compares bridge protocol versions, so the two builds may differ. An authority
+of another build than the bridge serves the session by its own rules, and the
+style, structure and proof checks of a commit and apply are its; the bridge
+says so on standard error and, once the client has initialized, in an MCP
+`notifications/message` of level `warning`. An editor of another build beside a
+headless authority of the bridge's own build yields to that authority.
+`--require-build-match` refuses an authority of another build for good, as one
+of another bridge protocol is refused, so that the session uses another
+authority or, unless `--require-shared` is given, a standalone service. After
 listing the tools, a session that moves to another authority or to a
 standalone service receives `notifications/tools/list_changed`. List the
 tools again when you receive it.
@@ -32,10 +40,15 @@ An attached client uses the authority's settings. Bridge flags such as
 `--jobs`, `--memory-limit` and worker settings apply to standalone execution.
 `--standalone` opts out of attachment.
 
-The transport is a Unix-domain socket in `/tmp/graded-<uid>/`, a directory
-that must be owned by the current user and closed to everyone else, with the
-socket itself readable and writable by its owner only. Only that user's
-processes can attach.
+The transport is a Unix-domain socket in `graded-<uid>/` beneath
+`$XDG_RUNTIME_DIR`, else `$TMPDIR`, else `/tmp`. The first of these is used
+only if the socket names fit beneath it within the operating system's limit of
+about 100 bytes for a socket path (a macOS `TMPDIR` usually does not, so that
+`/tmp` serves). The directory must be owned by the current user and closed to
+everyone else, with the socket itself readable and writable by its owner only.
+Only that user's processes can attach. The editor, the headless authority and
+the bridge find each other only if they see the same environment, so start them
+from one session.
 
 For several headless agents, start one foreground authority for their common
 physical source root:
@@ -50,6 +63,11 @@ refuses to create an independent service if an authority is missing, full,
 disconnected or speaks another bridge protocol. The bridge reconnects when an
 authority returns, but its old handles must be reopened. Stop the foreground server
 with SIGINT or SIGTERM, or manage it with the operating system's supervisor.
+The first signal begins an orderly stop, which cancels every call and job and waits
+for each connection for up to 45 seconds (a call that has not stopped then is
+reported and left to end on its own); a second signal, or an orderly stop that
+takes longer than 120 seconds, exits at once. A language server's shutdown
+likewise waits at most 30 seconds for its cancelled checks.
 Agent disconnection does not stop it. With `--idle-seconds SECONDS`, the server
 stops after the specified interval without a connected agent, an open
 editor window on the root, or a running or queued operation or job.
@@ -79,6 +97,12 @@ of another build than the bridge. When research runs in a standalone service,
 `fallback` says why: no authority serves the root, the one there refused or
 could not take the session, or the attached one went away. It is `null` for a
 shared authority.
+
+Use `graded_status` to see, under `typicalSeconds`, how long each tool's
+recent operations took. A `graded_commit` that typically takes long is
+preparing theories with slow declarations; the `slow` list of its receipts
+names them and says what to do (see
+[slow declarations and theories](#slow-declarations-and-theories)).
 
 Use `graded_status.theoryPool` to see how the server divides work.
 
@@ -115,6 +139,14 @@ After discovery, compare `checkedTheories` with `closureTheories` for
 progress. `failedTheories` names the theories that failed their own checks.
 
 ### Upgrades, restarts and reconnection
+
+A bridge never waits for its client to read: it queues its output, up to 64 MiB,
+and writes it from a domain of its own, so that a client slow to read cannot make
+the shared authority drop the connection. A client that stops reading altogether
+ends its own session, visibly. When the shared authority is lost and the session
+carries on in a standalone service, the bridge also sends the client an MCP
+`notifications/message` of level `warning` saying that the handles the authority
+issued are gone and must be reopened.
 
 Restart the authority to run new engine code. Until then, any new bridge
 still attaches to the running authority. Existing bridges reconnect when
@@ -212,7 +244,11 @@ The result must say `status: "proved"` after kernel reconstruction. An empty
 goal list alone is not a proof receipt.
 
 Contexts can instead name a theory, import several owners or resume a checked
-source position. Keep imports narrow enough to reveal the interfaces the proof
+source position. For the last, give `uri`, `line` and `character`; the schema
+states that the position is required with `uri`. `version` is optional and by
+default the current version, as the editor numbers it, which is 0 for a file
+no editor has open. A `version` that is not the current one, older or newer,
+refuses the capture as `source.version`, naming the current version. Keep imports narrow enough to reveal the interfaces the proof
 actually needs. A broad scratch context can hide a missing direct import in the
 published theory.
 
@@ -267,7 +303,20 @@ the full totals by code and `hintsTruncated` marks omitted detail. To read
 all hints for one file, call `graded_commit` with `action: "hints"` and its
 file edit token. Pass the returned `nextHintOffset` as `hintOffset` until it
 is null. Hints do not prevent an edit. A suggested fix includes a title
-and edits giving the `uri` or `argument`, `range` and exact `newText`.
+and `files`, each naming once the `uri` or `argument` it edits, with `edits`
+giving the `range` and exact `newText` of each change there.
+
+A failed proof's `goals` show at most 50 variables and 50 assumptions each,
+those introduced last, with `omittedVariables` or `omittedAssumptions` counting
+the rest; `graded_inspect` on the branch lists them all. A result beyond the
+transport's limit of about 5 MiB is sent with its longest strings cut to 64, 8
+or 1 KiB and its longest arrays cut to 2000, 200 or 20 elements, whichever is
+the least cutting that fits, and a `truncated` array naming each cut field and
+how much of it was omitted. Only a result no cutting can fit is replaced by a
+`response.unencodable` failure; for `graded_apply` that failure says the files
+were applied, and applying the same token with the same idempotency key replays
+the record of the application. A job's result is cut the same way to fit its
+1 MiB allowance.
 
 | Hint | What to review |
 | --- | --- |
@@ -277,19 +326,74 @@ and edits giving the `uri` or `argument`, `range` and exact `newText`.
 | `proof.unreached_method` | The first alternative always succeeded, so the second never ran |
 | `statement.unused_premise` | The proof never used a premise |
 | `style.advice` | A long line, fact list, method script or proof, or deeply nested reasoning |
+| `performance.slow_proof` | A declaration took at least 5 s to check; the hint says where the time went and what to do |
+| `performance.slow_theory` | The theory takes a minute or has five slow declarations; the hint lists its sections with their seconds |
 
 Style advice covers lines over 120 characters, steps citing more than eight
 facts, methods given more than ten facts, scripts of four or more methods,
 three levels of `[OF]`, proofs longer than 150 lines and six levels of
 structured blocks.
 
+### Slow declarations and theories
+
+Checking times every command and the method calls inside its proofs. A
+prepare reports what that measured as slow, as advice that never refuses an
+edit and costs no further measurement.
+
+Each file's receipt, each member of a batch and the top level of a batch
+carry `slow`, a compact list, so that the advice is seen without paging the
+hints. A `performance.slow_proof` hint, at the declaration's first line,
+accompanies each declaration entry, and a `performance.slow_theory` hint, at
+the theory's first line, accompanies a theory entry. They are listed before
+other hints, so the listing's bound never drops them, and `hintCounts`
+counts them. A declaration is `slow` from 5 s and `verySlow` from 30 s,
+shown as information and as a warning. The theory is reported when its
+declarations take 60 s together, or five of them are slow.
+
+| Entry field | Meaning |
+| --- | --- |
+| `theory`, `uri`, `kind` | The file, and `declaration` or `theory` |
+| `line`, `declaration` | The first line, from one, and its text; null for the theory |
+| `seconds`, `share`, `severity` | Time taken, its share of the theory's total, and `slow` or `verySlow` |
+| `advice` | The remedy chosen from the measurements, below |
+| `method`, `methodLine`, `methodSeconds`, `steps`, `stepBudget` | The slowest method call of a declaration, its time, and the search steps it charged against its budget; `method` is null when no call was measured |
+| `slowDeclarations`, `sections` | For a theory, how many declarations were slow, and each section as `{title, firstLine, lastLine, seconds}` |
+
+| `advice` | Evidence | What to do |
+| --- | --- | --- |
+| `closing_call` | One method call took at least 70% of the declaration's time | Split the goal around that call with `consider`, `obtain` or `have`, so each step searches a small space; cite the facts a step needs rather than leaving the method to search; or prove helper lemmas. Repeat the step in `graded_experiment` with `trace: true` to see where the search goes |
+| `spread` | No call dominates, and method calls account for over 30% | Extract the slowest steps, named with their lines, into helper lemmas |
+| `outside_methods` | Method calls account for under 30% | The time went into reading the statement, a definition package or reconstruction: state less per declaration |
+| `split_theory` | The theory takes 60 s, or has five slow declarations | Split along the listed sections into theories of a subject directory with an umbrella theory, as the [library style guide](library/style.md) requires; a theory without headings first needs `section` headings |
+
+A call that used half of its step budget says so, with the steps used and the
+budget. Raising the limit does not repair that: the next larger goal fails
+with `proof.resource`, whose message points to a traced experiment. A call
+that reaches the call's `seconds` fails with `research.timeout`, and for
+`graded_commit`, `graded_apply` and `graded_context` the failure advises
+submitting a job with more seconds and reading `slow`.
+
+The limits are read from the process environment each time a check is
+reported: `GRADED_SLOW_PROOF_WARN_SECONDS`, `GRADED_SLOW_PROOF_STRONG_SECONDS`,
+`GRADED_SLOW_THEORY_SECONDS` and `GRADED_SLOW_THEORY_DECLARATIONS`. A value
+that is not a positive number is ignored. A declaration of the file's
+unchanged prefix, which a check reuses rather than runs, is reported with
+the time of the check that ran it; a command a theory image supplied has no
+measurement and says nothing. The editor shows the same hints for the
+document in view.
+
 Nothing except `graded_apply` writes the `.grd` source. Proposals accept complete
 text, a validated temporary `textFile`, or sequential replacements whose `old`
 text must occur exactly once. A `textFile` must be an owned regular file under
 the system temporary directory, outside the theory root; application verifies
-that its content still matches preparation. An edit can also specify a guarded `moveFrom` or
+that its content still matches preparation, and refuses with
+`commit.text_file_changed` once it does not. An edit can also specify a guarded `moveFrom` or
 an explicit deletion. Move sources and destinations must not overlap or form
 chains; replacing an existing destination requires its base digest.
+A symbolic link to a theory file is written through, so that its target
+takes the text and the link remains, but it is never deleted or moved through
+its theory: a `delete` or `moveFrom` naming the link is refused as
+`argument.invalid`, and names the file it links to instead.
 Each proposed source is limited to 8 MiB. The original and proposed sources
 in a batch, including any move sources, are limited to 64 MiB in total by
 default. Start a dedicated authority with `GRADED_COMMIT_SOURCE_LIMIT_MB` set
@@ -383,6 +487,12 @@ each receipt before retrying. Applying the same token again guards only
 the files it still changes. The idempotency key binds the recorded
 application and replays its result. Use a new key for different work.
 Records are retained for thirty days.
+A record an interrupted server left `in_progress` may describe a partly
+finished application. Replaying its key returns the retryable failure
+`commit.indeterminate`, listing the files, rather than a success: read the
+files, prepare the intended edit again and apply it under a new key.
+Application creates missing directories beneath the theory root, and a move
+or deletion synchronises the directory it changed.
 
 ### Stale tokens
 
@@ -418,7 +528,10 @@ maximums are 600 seconds and ten million steps. A background job can take up to
 wall limit includes queueing and loading as well as its search.
 
 For long operations, call `graded_manage` with `action: "submit"`, the
-target tool and its arguments. Poll the returned job with `waitSeconds`.
+target tool and its arguments. Poll the returned job with `waitSeconds`, which
+waits up to that many seconds (at most 600) for the job to finish, however
+the poll's own `seconds` is set: a poll is not a bounded operation, and only the
+client's cancellation ends its wait early.
 A job can wait indefinitely for a place. Its time allowance starts when
 the server admits it.
 
@@ -484,6 +597,7 @@ identities. Compare samples with the same handles open.
 | Completed job result | At most 1 MiB encoded; resident JSON constructors, strings and lists are separately charged before publication, beyond the job's initial 1 MiB reservation |
 | Proposed source/batch text | 8 MiB per source; 64 MiB for original/proposed/move-source texts in one batch |
 | Queued protocol payloads | Count limits; independent 64 MiB allowances for encoded requests and decoded JSON plus copied request IDs |
+| Queued protocol output | 64 MiB per connection (and per stdio bridge) for a client that has stopped reading, and 256 MiB across the process's connections; a connection that passes either is shut down, its outstanding responses dropped, and one line on standard error says why |
 
 These are cooperative guards, not an operating-system limit. The live-data
 budget excludes minor heaps and native allocations; the footprint (macOS
@@ -543,6 +657,7 @@ indicates whether a later attempt may succeed.
 | `handle.unknown`, `context.stale`, `source.version` | Reopen state against the current session/source |
 | `branch.open`, `proof.failed` | Inspect and complete the mathematical proof |
 | `commit.destination_changed`, `commit.dependency_changed` | Reconcile source and reprepare |
+| `commit.indeterminate` | An application of this token ended without a recorded outcome, as when the server stopped during it: read the listed files, prepare the intended edit again and apply it under a new key |
 | `commit.unsaved`, `commit.editor` | Resolve the editor/source guard |
 | `commit.breaks`, `commit.errors`, `commit.importers`, `commit.links` | Repair the coherent changed/importer set, with every link to a removed theory |
 | `commit.structure` | Add, remove or reorder the directory owners' public imports the message lists, in the same batch, or follow the placement and naming convention it names |
@@ -551,6 +666,21 @@ indicates whether a later attempt may succeed.
 | `handle.memory_limit`, `commit.source_limit`, `response.unencodable` | Release state or request a smaller batch/result |
 | `research.timeout`, `request.resource_limit` | Inspect the trace/workload before changing a budget |
 | `internal.exception` | Report a prover defect with its reproducing request |
+| `handle.in_use`, `handle.limit`, `job.running` | Release the containing batch, or other handles, or cancel and poll the running job first |
+| `branch.proved`, `branch.foreign` | Formulate another goal in the result context, or use a helper whose declarations the destination sees |
+| `source.unavailable`, `source.context_unavailable` | Make the named source readable, or open the context where it is |
+| `commit.key_conflict`, `commit.applied`, `commit.batch` | Use a new idempotency key for different work; a token applied in whole or part is replayed, not refreshed; apply a batch by its own token |
+| `commit.source_changed`, `commit.text_file`, `commit.replacement`, `commit.source_encoding` | Reprepare with the file's current content, a text file that satisfies the rules above, replacements whose `old` text occurs exactly once, or valid UTF-8 |
+| `commit.embedded_ml`, `commit.import_index`, `commit.record_too_large` | Remove new embedded OCaml, retry once the file the import index read is stable, or apply fewer files in one call |
+| `checkpoint.format`, `checkpoint.unresumable` | Take a new checkpoint with this server |
+| `job.limit`, `job.no_profile`, `capacity`, `capacity.saturated` | Wait for jobs to finish, submit with `theoryProfile`, or retry after `retryAfterSeconds` |
+| `research.unavailable`, `research.aborted`, `research.cancelled` | The operation did not run to an end: retry, or ask again when the server is ready |
+| `resource.memory_exhausted`, `resource.memory_pressure`, `resource.stack_exhausted` | Retry once other work has finished, or ask for less in one call |
+| `operation.failed`, `workspace.io` | Read the error text: a refusal no other code describes, or a file-system fault |
+
+Each `code` is the text of one `Tool_failure.Code` constructor, or the
+code of a source diagnostic, such as `parse.input`, that a located failure
+carries.
 
 New embedded OCaml is refused in private/proposed source. Loading existing trusted
 project sources can still execute their existing `ML` blocks in isolated

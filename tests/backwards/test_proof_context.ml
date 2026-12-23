@@ -11,7 +11,7 @@ let root () = Proof_context.create signature (Tactics.mk_goal ~bound:World.intui
 let rejects name expected action =
   match action () with
   | _ -> check (name ^ " (accepted)") false
-  | exception (Failure actual | Kernel.Refused actual | Refusal.Refused actual) -> check_eq name ~show:Fun.id expected actual
+  | exception Refusal.Refused actual -> check_eq name ~show:Fun.id expected actual
   | exception Proof_facts.Rejected diagnostic -> check_eq name ~show:Fun.id expected diagnostic.message
 let one c name = List.hd (Option.get (Proof_context.find c name))
 let export inner outer th = Proof_context.export ~control:(control ()) inner outer th
@@ -609,12 +609,12 @@ let () =
       let calls = ref 0 in
       let retry ?expected _ =
         incr calls;
-        match expected with Some _ -> failwith "expected type refused" | None -> Syntax.truth_term in
+        match expected with Some _ -> Refusal.refuse "expected type refused" | None -> Syntax.truth_term in
       let result = evaluate retry in
       check "an ordinary typed refusal is retried without an expected type"
         (!calls = 2 && List.length result = 1);
       let faults = [Work_budget.Exhausted; Control_exception.Cancelled;
-                    Control_exception.Resource_limit "limit"; Stack_overflow; Out_of_memory; Sys.Break;
+                    Control_exception.limit "limit"; Stack_overflow; Out_of_memory; Sys.Break;
                     Internal_error.Violated "fault"] in
       List.iter (fun fault ->
           calls := 0;
@@ -771,8 +771,16 @@ let () =
       let named = List.map Proof_case.ordinary in
       rejects "more names than branches" "case metadata has more branches than the rule"
         (fun () -> Proof_state.name_goals (named ["a"; "b"; "c"]) state);
-      rejects "repeated names" "the rule's case names must be distinct"
-        (fun () -> Proof_state.name_goals (named ["a"; "a"]) state);
+      let three = Proof_state.apply (fun goal -> [goal; goal; goal], (fun _ -> Logic.truth))
+          (Proof_state.start signature (Tactics.mk_goal ~bound:World.intuitionistic Syntax.truth_term)) in
+      rejects "a name repeated apart from its group" "the rule's case names must name adjacent branches when they repeat"
+        (fun () -> Proof_state.name_goals (named ["a"; "b"; "a"]) three);
+      let grouped = Proof_state.name_goals (named ["a"; "a"; "b"]) three in
+      check "a name repeated over adjacent branches names them as one group"
+        (Proof_state.cases grouped = [Some "a"; Some "a"; Some "b"]);
+      let rest = Proof_state.apply (Tactics.accept_tac Logic.truth) (Proof_state.focus "a" grouped) in
+      check "selecting the group's name again finds its next unfinished member"
+        (Proof_state.cases (Proof_state.focus "a" rest) = [Some "a"; Some "b"]);
       rejects "an absent case" "no pending case named c" (fun () -> Proof_state.focus "c" state);
       rejects "metadata for an absent case" "no pending case named c" (fun () -> Proof_state.case "c" state);
       let finished = Proof_state.apply (Tactics.accept_tac Logic.truth) (Proof_state.apply (Tactics.accept_tac Logic.truth) state) in

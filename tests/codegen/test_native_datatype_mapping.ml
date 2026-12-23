@@ -81,7 +81,7 @@ let () =
       check "documentation is retained" (Option.is_some
           (Theory.documentation checked.theory {Documentation.kind = Mapping; name = boolean.name}));
       check "packages revalidate in their signature" (List.for_all (fun entry ->
-          try P.validate (Theory.signature checked.theory) entry; true with Failure _ -> false) [boolean; option; tuple]);
+          try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false) [boolean; option; tuple]);
       (* Exhaustion alone does not make the presented constants free
          constructors, which native constructors are. *)
       let restated evidence =
@@ -147,7 +147,7 @@ by (simp add: falsifies.def conjunction.def)
         (Option.map name (P.find entry (Connective Conjunction)) = Some "Data.Boolean.Basic.conjunction"
          && Option.map name (P.find entry (Connective Disjunction)) = Some "Data.Boolean.Basic.disjunction");
       check "the package revalidates with its laws"
-        (try P.validate (Theory.signature checked.theory) entry; true with Failure _ -> false);
+        (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false);
       check "a connective may be left unbound"
         (Option.is_none (P.find (List.find (fun (entry : P.entry) -> P.kind entry.presentation = "boolean")
             (entries (chosen (load (mapping "  conjunction boolean_conjunction\n"))).theory)) (Connective Disjunction)));
@@ -169,7 +169,7 @@ by (simp add: empty_false.def)
       let presented = (library ["List"]).theory in
       let entry = kind_of "list" presented in
       check "the library package revalidates with its laws"
-        (try P.validate (Theory.signature presented) entry; true with Failure _ -> false);
+        (try P.validate (Theory.signature presented) entry; true with Refusal.Refused _ -> false);
       check "the library list binds both scans, in order"
         (List.map (fun (law : P.law) -> P.keyword law.operation) entry.laws = ["exists"; "for_all"]);
       check "each law binds the library scan"

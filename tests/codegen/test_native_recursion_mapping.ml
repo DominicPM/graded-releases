@@ -289,7 +289,7 @@ let () =
       check "documentation is retained" (Option.is_some
           (Theory.documentation checked.theory {Documentation.kind = Mapping; name = entry.name}));
       check "the package revalidates in its signature"
-        (try P.validate (Theory.signature checked.theory) entry; true with Failure _ -> false));
+        (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false));
   run "a checked sequential model binds its actual-result continuation law" (fun () ->
       let checked = chosen (load (header ^ sequential)) in
       let entry = List.find (fun (entry : P.entry) ->
@@ -299,7 +299,7 @@ let () =
       check "the final law is the checked sequential evaluation statement"
         ((P.find entry P.Bind).fact = Ident.of_string "RecursionMappingExample.sequence_evaluates_bind_iff");
       check "the package revalidates in the actual signature"
-        (try P.validate (Theory.signature checked.theory) entry; true with Failure _ -> false);
+        (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false);
       let without_binding = String.concat "\n" (List.filter (fun line ->
           String.trim line <> "bind sequence_evaluates_bind_iff") (String.split_on_char '\n' sequential)) in
       check "the sequential constructor needs its actual law"
@@ -349,7 +349,7 @@ let () =
         (not (List.exists (fun (entry : P.entry) -> Ident.to_string entry.name = "RecursionMappingExample.branching")
                 (entries checked.theory)));
       check "the package revalidates in its signature"
-        (try P.validate_branching (Theory.signature checked.theory) entry; true with Failure _ -> false));
+        (try P.validate_branching (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false));
   run "the branching model is checked by its shapes" (fun () ->
       check "the relation has the branching evaluation type"
         (refused "does not have its required type" (header ^ branching ~relation:"evaluates" ()));

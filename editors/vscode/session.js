@@ -7,9 +7,14 @@
  */
 const launch = require('./server-launch');
 const { states } = require('./media/protocol');
+const { protocolVersion, notifications, requests, heartbeatRequest, readChecks, readTheories } = require('./server-protocol');
 
-/** The proof protocol version this extension speaks; see docs/editor-protocol.md. */
-const protocolVersion = 13;
+/**
+ * How often a server's executable is looked at, and how a silent server is
+ * detected: a cheap request is sent every [every] milliseconds, and the server
+ * is called silent if it has not answered within [patience]. All in milliseconds.
+ */
+const watching = Object.freeze({ executable: 5000, every: 30000, patience: 30000 });
 
 /** The LSP errors of a request that was cancelled, by its sender or the
  * server, and of one whose generation the server has superseded. */
@@ -84,19 +89,29 @@ class Sessions {
    * for, {done, total};
    * [started] a server starting with resolved settings, as it first starts
    * or comes back by itself; [restarted] a server that came back by itself;
-   * [lost] a server that stopped with the message to show in its place; and
-   * [middleware] is the language client middleware.
+   * [lost] a server that stopped with the message to show in its place;
+   * [health] a folder's server being found silent, answering again, or
+   * running an executable that has since been rebuilt; and [middleware] is
+   * the language client middleware. [timers] are the setTimeout and
+   * clearTimeout to use.
    */
-  constructor(vscode, client, output, notify, hooks) {
+  constructor(vscode, client, output, notify, hooks, timers = { setTimeout, clearTimeout }) {
     this.vscode = vscode;
     this.client = client;
     this.output = output;
     this.notify = notify;
     this.hooks = hooks;
+    this.timers = timers;
     this.sessions = new Map();
     this.failures = new Map();
     // What each started server is doing, for Setup Diagnostics.
     this.conditions = new Map();
+    // Each folder's server executable as last seen, to notice a rebuild.
+    this.watches = new Map();
+    // The folders whose server executable has been rebuilt since it started, with the new build.
+    this.rebuilt = new Map();
+    // The folders whose server has not answered a request in time.
+    this.silent = new Set();
     this.generations = new Map();
     this.states = new Map();
     this.sequence = 0;
@@ -148,8 +163,16 @@ class Sessions {
     if (failure) return `${failure.status}: ${failure.message}`;
     const condition = this.conditions.get(key);
     if (!condition) return 'not started; it starts when a theory of this folder is opened';
-    return condition.state === 'running' ? `running, speaking proof protocol ${condition.protocol}` : condition.state;
+    if (condition.state !== 'running') return condition.state;
+    const notes = [this.silent.has(key) && 'not responding', this.rebuilt.has(key) && 'its executable has been rebuilt since it started'].filter(Boolean);
+    return `running, speaking proof protocol ${condition.protocol}${notes.length ? `; ${notes.join('; ')}` : ''}`;
   }
+
+  /** Whether a folder's server has not answered in time. */
+  unresponsive(key) { return this.silent.has(key); }
+
+  /** The build of a folder's server executable if it has been rebuilt since the server started. */
+  rebuiltBuild(key) { return this.rebuilt.get(key); }
 
   /** The identity and cache reported by this folder's current server. */
   runtime(key) { return this.conditions.get(key)?.runtime; }
@@ -209,6 +232,7 @@ class Sessions {
       return Promise.resolve(undefined);
     }
     this.hooks.started(key, settings);
+    this.watch(key, folder, settings);
     this.output.info(`Starting Graded: workspace=${folder.uri.fsPath}; configured server=${JSON.stringify(settings.configured)}; executable=${command}`);
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '**/*.grd'));
     const pattern = this.patternOf(folder);
@@ -240,28 +264,28 @@ class Sessions {
     const current = () => this.sessions.get(key) === starting;
     const opened = uri => vscode.workspace.textDocuments.find(open => open.uri.toString() === uri);
     const subscriptions = [
-      client.onNotification('graded/status', message => {
+      client.onNotification(notifications.status, message => {
         if (!current() || !this.acceptGeneration(key, message)) return;
         if (opened(message.uri)?.version !== message.version) return;
         const before = this.states.get(message.uri);
         this.states.set(message.uri, message);
         this.hooks.status({ ...message, session: session.id }, before);
       }),
-      client.onNotification('graded/progress', message => {
+      client.onNotification(notifications.progress, message => {
         if (!current() || !this.acceptGeneration(key, message) || !Array.isArray(message?.commands)
             || opened(message.uri)?.version !== message.version) return;
         this.hooks.progress({ ...message, session: session.id });
       }),
-      client.onNotification('graded/checks', message => {
-        const count = value => Number.isSafeInteger(value) && value >= 0;
-        if (!current() || !count(message?.done) || !count(message?.total)) return;
-        this.hooks.checks(key, { done: message.done, total: message.total });
+      client.onNotification(notifications.checks, message => {
+        const checks = readChecks(message);
+        if (current() && checks) this.hooks.checks(key, checks);
       }),
-      client.onNotification('graded/theories', message => {
-        if (!current() || !this.acceptGeneration(key, message) || !Array.isArray(message?.theories)) return;
+      client.onNotification(notifications.theories, message => {
+        const theories = readTheories(message);
+        if (!current() || !this.acceptGeneration(key, message) || !theories) return;
         const uri = value => vscode.Uri.parse(value).toString();
         this.hooks.theories({ generation: message.generation,
-          theories: message.theories.filter(theory => typeof theory?.uri === 'string' && typeof theory.state === 'string')
+          theories: theories
             .map(theory => ({ uri: uri(theory.uri), state: theory.state, verdict: theory.verdict,
               changed: typeof theory.changed === 'string' ? uri(theory.changed) : undefined,
               imports: Array.isArray(theory.imports) ? theory.imports.filter(value => typeof value === 'string').map(uri) : [] })) });
@@ -300,12 +324,16 @@ class Sessions {
         this.conditions.set(key, { state: 'running', protocol: experimental?.gradedProofProtocol,
           runtime: runtime && { ...runtime, build: initialized.serverInfo?.version } });
         this.applyTrace(session);
+        // A server that came back by itself runs whatever executable is there now.
+        if (this.rebuilt.get(key) === initialized?.serverInfo?.version) this.rebuilt.delete(key);
+        this.heartbeat(session);
         if (wasRunning) { session.id = ++this.sequence; this.hooks.started(key, settings); this.hooks.restarted(key); }
         wasRunning = true;
       } else if (event.newState === State.Stopped && wasRunning && (stopReason || (event.oldState === State.Starting && !restartInProgress))) {
         // Given up after repeated crashes, or a restart that failed to start.
         this.stopped(key, stopReason || 'The Graded server could not be restarted.');
       } else if (event.oldState === State.Running) {
+        this.silent.delete(key);
         this.forget(key);
         this.conditions.set(key, { state: 'restarting after it stopped unexpectedly' });
         this.hooks.lost(key, 'The Graded server stopped unexpectedly and is restarting.');
@@ -349,6 +377,7 @@ class Sessions {
   unavailable(key, status, message) {
     this.failures.set(key, { status, message });
     this.conditions.delete(key);
+    this.silent.delete(key); this.rebuilt.delete(key);
     this.output.error(message);
     this.hooks.lost(key, message);
     Promise.resolve(this.notify('Error', message, 'Restart Server', 'Show Setup Diagnostics'))
@@ -360,6 +389,117 @@ class Sessions {
       .catch(error => this.output.error(String(error)));
   }
 
+  /** Stop looking at a folder's server executable, and forget what that found. */
+  unwatch(key) {
+    const watch = this.watches.get(key);
+    if (watch) this.timers.clearTimeout(watch.timer);
+    this.watches.delete(key);
+    this.rebuilt.delete(key);
+    this.silent.delete(key);
+  }
+
+  /**
+   * Look at the executable a folder's server was started from, every few
+   * seconds, for as long as the folder's server is wanted: whether it is
+   * running or was given up on, since a server built after a failed start
+   * is the remedy that failure asked for. A new executable that has stopped
+   * changing, so that the build that wrote it has finished, is acted on by
+   * [replaced].
+   */
+  watch(key, folder, settings) {
+    this.unwatch(key);
+    const file = launch.watchedExecutable(settings, folder.uri.fsPath);
+    if (!file) return;
+    const watch = { file, looked: false, settled: undefined, seen: undefined, tried: undefined, timer: undefined };
+    this.watches.set(key, watch);
+    const current = () => this.watches.get(key) === watch && !this.disposed;
+    const poll = async () => {
+      const stamp = await launch.fileStamp(file);
+      if (!current()) return;
+      // The first look is of the executable the server starts with.
+      if (!watch.looked) { watch.looked = true; watch.settled = stamp; }
+      else if (stamp !== undefined && stamp === watch.seen && stamp !== watch.settled && stamp !== watch.tried) {
+        watch.tried = stamp;
+        await this.replaced(key, watch, stamp, folder).catch(error => this.output.warn(`Server executable: ${error.message || error}`));
+      }
+      if (!current()) return;
+      watch.seen = stamp;
+      watch.timer = this.timers.setTimeout(poll, watching.executable);
+    };
+    watch.timer = this.timers.setTimeout(poll, 0);
+  }
+
+  /**
+   * A folder's server executable has been replaced. A server that is not
+   * running is started again with it, with a notice saying so. A running
+   * server is compared by build with the new executable, which reports it
+   * with --version: the same build is nothing to do, and another is offered
+   * as a restart, or performed with a notice under graded.autoRestartOnRebuild.
+   */
+  async replaced(key, watch, stamp, folder) {
+    const restart = () => this.vscode.commands.executeCommand('graded.restartServer', key);
+    if (this.failures.has(key)) {
+      watch.settled = stamp;
+      this.output.info(`The Graded server executable ${watch.file} appeared or changed; starting the server again.`);
+      Promise.resolve(this.notify('Information', 'The Graded server was built. Starting it again.')).catch(error => this.output.error(String(error)));
+      await restart();
+      return;
+    }
+    const running = this.conditions.get(key);
+    if (running?.state !== 'running') { watch.tried = undefined; return; }
+    const build = await launch.executableBuild(watch.file);
+    if (!this.watches.has(key) || this.watches.get(key) !== watch) return;
+    watch.settled = stamp;
+    if (build === running.runtime?.build) return;
+    if (this.rebuilt.get(key) === build) return;
+    this.rebuilt.set(key, build);
+    this.output.info(`The Graded server executable ${watch.file} was rebuilt (build ${build}); the server running is build ${running.runtime?.build ?? 'unknown'}.`);
+    this.hooks.health(key);
+    if (this.vscode.workspace.getConfiguration('graded', folder.uri).get('autoRestartOnRebuild', false)) {
+      Promise.resolve(this.notify('Information', 'The Graded server was rebuilt. Restarting it to use the new build.')).catch(error => this.output.error(String(error)));
+      await restart();
+      return;
+    }
+    Promise.resolve(this.notify('Information', 'The Graded server was rebuilt. Restart it to check with the new build.', 'Restart Server'))
+      .then(choice => { if (choice === 'Restart Server') return restart(); return undefined; })
+      .catch(error => this.output.error(String(error)));
+  }
+
+  /**
+   * Ask a running server something cheap, now and then, and say when it does
+   * not answer in time: a server stuck in a loop still has a process, so
+   * nothing else would tell. It is called silent until its next reply. Any
+   * answer, even an error, shows the server alive; its death is the language
+   * client's to report.
+   */
+  heartbeat(session) {
+    const { key } = session;
+    this.timers.clearTimeout(session.beat);
+    // A server that came back by itself starts a new chain of beats, and the old one ends.
+    const epoch = session.epoch = (session.epoch ?? 0) + 1;
+    const beat = () => {
+      if (this.disposed || !session.isCurrent() || session.epoch !== epoch) return;
+      let answered = false;
+      const late = this.timers.setTimeout(() => {
+        if (answered || !session.isCurrent() || this.silent.has(key)) return;
+        this.silent.add(key);
+        this.output.warn(`The Graded server has not answered for ${watching.patience / 1000} seconds.`);
+        this.hooks.health(key);
+        Promise.resolve(this.notify('Warning', `The Graded server has not answered for ${watching.patience / 1000} seconds. It may be busy with a large check; restart it if it stays silent.`, 'Restart Server'))
+          .then(choice => { if (choice === 'Restart Server') return this.vscode.commands.executeCommand('graded.restartServer', key); return undefined; })
+          .catch(error => this.output.error(String(error)));
+      }, watching.patience);
+      const done = () => {
+        answered = true;
+        this.timers.clearTimeout(late);
+        if (this.silent.delete(key)) this.hooks.health(key);
+        if (session.isCurrent() && !this.disposed && session.epoch === epoch) session.beat = this.timers.setTimeout(beat, watching.every);
+      };
+      Promise.resolve(session.client.sendRequest(heartbeatRequest, { query: '' })).then(done, done);
+    };
+    session.beat = this.timers.setTimeout(beat, watching.every);
+  }
+
   /** Forget a document's state, when it is edited or closed. */
   forgetDocument(uri) { this.states.delete(uri); }
 
@@ -368,6 +508,7 @@ class Sessions {
     const message = `${reason} Run Graded: Restart Server to start it again; the Graded output channel has its messages.`;
     this.failures.set(key, { status: 'server stopped', message });
     this.conditions.delete(key);
+    this.silent.delete(key); this.rebuilt.delete(key);
     this.output.error(message);
     this.forget(key);
     this.hooks.lost(key, message);
@@ -378,6 +519,8 @@ class Sessions {
 
   retire(session) {
     session.watcher.dispose();
+    this.timers.clearTimeout(session.beat);
+    session.beat = undefined;
     for (const subscription of session.subscriptions) subscription.dispose();
   }
 
@@ -393,6 +536,7 @@ class Sessions {
     this.sessions.delete(key);
     this.failures.delete(key);
     this.conditions.delete(key);
+    this.unwatch(key);
     this.forget(key);
     const session = await starting;
     if (session) await this.shutdown(session);
@@ -408,12 +552,14 @@ class Sessions {
     this.sessions.delete(key);
     this.failures.delete(key);
     this.conditions.delete(key);
+    this.unwatch(key);
     this.forget(key, contains);
     starting?.then(session => session && this.shutdown(session)).catch(error => this.output.error(String(error)));
   }
 
   async stopAll() {
     this.disposed = true;
+    for (const key of [...this.watches.keys()]) this.unwatch(key);
     await Promise.all([...this.sessions.values()].map(async starting => {
       const session = await starting;
       if (session) await this.shutdown(session);
@@ -458,7 +604,7 @@ class Sessions {
     }
     await Promise.all([...asked].map(async ([session, names]) => {
       try {
-        const reply = await session.client.sendRequest('graded/check', { names });
+        const reply = await session.client.sendRequest(requests.check, { names });
         for (const { name, message } of reply?.refused ?? []) refuse(name, message);
       } catch (error) { for (const name of names) refuse(name, error); }
     }));
@@ -469,14 +615,14 @@ class Sessions {
   async cancelChecks(keys) {
     await Promise.all(keys.map(async key => {
       const session = await this.sessions.get(key);
-      if (session) await session.client.sendRequest('graded/checkCancel', {});
+      if (session) await session.client.sendRequest(requests.checkCancel, {});
     }));
   }
 
   /** The source locations of a declaration, by its canonical kind and name. */
   async definition(document, kind, name) {
     const session = await this.require(document);
-    const locations = await session.client.sendRequest('graded/definition', {
+    const locations = await session.client.sendRequest(requests.definition, {
       textDocument: { uri: document.uri.toString() }, kind, name });
     const { vscode } = this;
     return (locations || []).map(location => new vscode.Location(vscode.Uri.parse(location.uri),
@@ -484,4 +630,4 @@ class Sessions {
   }
 }
 
-module.exports = { Sessions, protocolVersion, errorCodes, theoryPattern };
+module.exports = { Sessions, errorCodes, theoryPattern };

@@ -37,18 +37,6 @@ let at start stop reading =
       | Choice {readings; _} -> List.find_map term readings in
   match reading with Term_tree tm -> term tm | Type_tree ty -> typ ty
 
-(* The declarations of a notation table by the names its readings carry,
-   found once per table. *)
-let declarations : (Notation.t, (string, Mixfix.t) Hashtbl.t) Identity_cache.t =
-  Identity_cache.create ~capacity:8 ~same:(==)
-
-let declared notation =
-  Identity_cache.find_or_compute declarations notation (fun () ->
-      let table = Hashtbl.create 64 in
-      List.iter (fun (declaration : Mixfix.t) -> Hashtbl.replace table (Ident.to_string declaration.name) declaration)
-        (Notation.mixfixes notation);
-      table)
-
 (* Whether a notation binds as far right as it can, as a quantifier does:
    opening with a literal and ending at a slot read at 0. *)
 let reaches (declaration : Mixfix.t) =
@@ -97,7 +85,7 @@ let shapes declared (tm : Math_syntax.term) =
                  | [] -> false);
              binder = reaches declaration;
              family = Some (family declaration)})
-          (Hashtbl.find_opt declared id)
+          (declared id)
     | Abstraction _ ->
         Some {declaration = None; precedence = 0; infix = false; binder = true; family = None}
     | Application ({node = Application (operator, left); _}, right)
@@ -116,61 +104,118 @@ let shapes declared (tm : Math_syntax.term) =
   | Application _ | Abstraction _ | Explicit_abstraction _ | Ascription _ | Bound _ | Pattern_or _ | Pattern_as _
   | Pattern_when _ | Case _ | Notated _ -> Option.to_list (shape tm)
 
+(* Whether a notation opens a bracket straight after its operand on the
+   left, as an update [f(x := y)], a subscript [a[i]] or a substitution
+   [t[x := u]] does: a suffix, which a reader cannot tell from an argument
+   of an application written before it, whether that application is its
+   operand, as in [(f P)(x)], or it is that application's argument, as in
+   [map ((g x)(i := a)) xs]. *)
+let suffixed (declaration : Mixfix.t) = match[@warning "-4"] declaration.pattern with
+  | Mixfix.Argument _ :: Literal (spelling :: _) :: _ ->
+      (match Keywords.bracket ~squares:true [] spelling with Keywords.Opens _ -> true | Closes | Plain -> false)
+  | _ -> false
+
 (* Whether a reader needs the parentheses around syntax of the shape
    [inner] written as the operand of the notation [outer] at its left or
    right edge, though the grammar reads it the same without them. A reader
-   knows the relative precedence of the notation of one family, and that
-   operators of one precedence group from the left; that a relation binds
-   more loosely than operations and more tightly than connectives; and that
-   a binder reaches as far right as it can after a connective, as a
-   quantifier does, and that application binds tightest. A reader does not
-   know how a relation reads as the operand of another relation, an infix
-   expression or, after an operator spelled as a word, an application as a
-   prefix operator's operand, where a binder written as the right operand
-   of a relation or operation ends, as in (Σi ∈ s. f i) = (Σi ∈ s. g i),
-   that an application before a bracket the notation opens, as the
-   polynomial of (f P)(x), is not the bracket's neighbour alone, or how
-   operators of different families, or of one family and one precedence
-   grouped to the right, read together. *)
+   knows the relative precedence of the notation of one family at
+   different precedences; that a relation binds more loosely than
+   operations and more tightly than connectives; that a binder reaches as
+   far right as it can after a connective, as a quantifier does; and that
+   an operator repeated at one precedence groups as it associates. A
+   reader does not know how a relation reads as the operand of another
+   relation, an infix expression or an application as a prefix operator's
+   operand, the second of which reads as the operator applied to the
+   function alone, as ↑f x may, where a binder written as the right
+   operand of a relation or operation ends, as in
+   (Σi ∈ s. f i) = (Σi ∈ s. g i), that an application before a bracket the
+   notation opens ({!suffixed}), as the polynomial of (f P)(x), is not the
+   bracket's neighbour alone, or how different operators at one
+   precedence, of one family or of different families, or operators of
+   different families at one rank, read together, as in (x mod p) ⋅ y. *)
 let illegible (outer : Mixfix.t) ~left inner =
   let rank precedence = compare precedence Mixfix.relation_precedence in
   let infix = Option.is_some (Mixfix.infix_operands outer) and prefix = Option.is_some (Mixfix.prefix_operand outer) in
-  let word = match Mixfix.operator_literals outer with (spelling :: _) :: _ -> Ident.word spelling | [] | [] :: _ -> false in
   let application = inner.declaration = None && inner.precedence = Mixfix.application_precedence in
-  let opens = match[@warning "-4"] outer.pattern with
-    | Mixfix.Argument _ :: Literal (spelling :: _) :: _ ->
-        (match Keywords.bracket [] spelling with Keywords.Opens _ -> true | Closes | Plain -> false)
-    | _ -> false in
   (outer.precedence = Mixfix.relation_precedence && inner.precedence = Mixfix.relation_precedence)
-  || (not left && prefix && (inner.infix || (word && application)))
+  || (not left && prefix && (inner.infix || application))
   || (not left && (infix || prefix) && rank outer.precedence >= 0 && inner.binder)
-  || (left && opens && application)
+  || (left && suffixed outer && application)
   || (infix && inner.infix
       && inner.declaration <> Some (Ident.to_string outer.name)
       && rank inner.precedence = rank outer.precedence
-      && not (inner.family = Some (family outer) && (inner.precedence > outer.precedence || left)))
+      && not (inner.family = Some (family outer) && inner.precedence > outer.precedence))
+
+(* The tokens of an input and the groups its reading found, indexed once
+   by the offsets the passes below ask about at every turn, so that none of
+   them scans the tokens or the groups for each group or notation it
+   considers. Parentheses are matched, so groups nest or lie apart. *)
+type frame = {
+  tokens : Lexer.token array;
+  groups : (Source.range * Source.range) list;
+  index : (int, int) Hashtbl.t;  (* Where a token starts, to its position among the tokens. *)
+  opened : (int, Source.range * Source.range) Hashtbl.t;  (* Where a group's opening parenthesis starts. *)
+  closed : (int, Source.range * Source.range) Hashtbl.t;  (* Where a group's closing parenthesis stops. *)
+  closings : (int, unit) Hashtbl.t;  (* Where a group's closing parenthesis starts. *)
+  enclosing : (int * int, Source.range * Source.range) Hashtbl.t;
+  (* The innermost group around a group, by where the group's text starts and stops. *)
+}
+
+(* The frame of [tokens] and of [groups], which are sorted outermost first. *)
+let frame tokens groups =
+  let index = Hashtbl.create (Array.length tokens) in
+  Array.iteri (fun position (token : Lexer.token) ->
+      if not (Hashtbl.mem index token.range.start) then Hashtbl.add index token.range.start position) tokens;
+  let opened = Hashtbl.create 16 and closed = Hashtbl.create 16 and closings = Hashtbl.create 16 in
+  let enclosing = Hashtbl.create 16 in
+  (* The groups still open where the group in hand starts, innermost first. *)
+  let around = ref [] in
+  List.iter (fun (((opening : Source.range), (closing : Source.range)) as group) ->
+      Hashtbl.add opened opening.start group;
+      Hashtbl.add closed closing.stop group;
+      Hashtbl.replace closings closing.start ();
+      let rec nearest = function
+        | ((outer : Source.range), (outer_closing : Source.range)) :: rest
+          when not (outer.start < opening.start && closing.stop < outer_closing.stop) -> nearest rest
+        | open_groups -> open_groups in
+      around := nearest !around;
+      (match !around with
+       | outer :: _ -> Hashtbl.replace enclosing (opening.start, closing.stop) outer
+       | [] -> ());
+      around := group :: !around) groups;
+  {tokens; groups; index; opened; closed; closings; enclosing}
+
+(* The position of the first token that starts at or after the offset. *)
+let first_from frame offset =
+  let rec search low high =
+    if low >= high then low
+    else
+      let middle = (low + high) / 2 in
+      if frame.tokens.(middle).Lexer.range.start < offset then search (middle + 1) high else search low middle in
+  search 0 (Array.length frame.tokens)
 
 (* The groups a reading certainly needs, by the offsets of their text, each
    of which would read otherwise without its parentheses, so that none is
    read again: an application, abstraction or notation looser than an atom
    written as the argument of an application in the source, which takes an
-   atom there; a type constructor's argument that is itself applied; and
-   the operand at either edge of a notation that its slot there cannot read
-   bare, a notation or application looser than the slot's precedence, or a
-   binder on the left, which would reach over the rest. An application a
-   notation's expansion makes is headed by the constant its template names,
+   atom there, and a suffixed notation ({!suffixed}) written there, which a
+   reader would take to suffix the application; a type constructor's
+   argument that is itself applied; and the operand at either edge of a
+   notation that its slot there cannot read bare, a notation or application
+   looser than the slot's precedence, or a binder on the left, which would
+   reach over the rest. An application a notation's expansion makes is headed by the constant its template names,
    or lies at the notation's text, and is not one written in the source,
    which lies between its function and its argument, within any
    parentheses around it. With them are the operands at a term notation's
    edges that a reader needs ({!illegible}). A group taken for needed is
    only left unread, so a mistake here loses a hint and never makes one. *)
-let needed notation groups readings =
+let needed notation frame readings =
   let found = Hashtbl.create 16 in
   let note (range : Source.range) = Hashtbl.replace found (range.start, range.stop) () in
-  let declared = declared notation in
+  let declared = Notation.find notation in
   (* How tightly a notation binds, and whether it is a binder. *)
   let notation id = Option.map (fun (declaration : Mixfix.t) -> declaration.precedence, reaches declaration)
-      (Hashtbl.find_opt declared id) in
+      (declared id) in
   (* How tightly a group's syntax binds, and whether it is a binder. *)
   let binding = function
     | Math_syntax.Term_tree tm ->
@@ -186,6 +231,11 @@ let needed notation groups readings =
          | Type_notated (id, _, _) -> notation id
          | Type_name (_, _ :: _) | Type_constructor (_, _ :: _) -> Some (Mixfix.application_precedence, false)
          | Type_name (_, []) | Type_constructor (_, []) | Type_variable _ | Type_sorted _ -> None) in
+  (* Whether a term is, in some reading, written with a suffixed notation. *)
+  let suffix tm = List.exists (fun shape ->
+      match Option.bind shape.declaration declared with
+      | Some declaration -> suffixed declaration
+      | None -> false) (shapes declared tm) in
   (* Whether a reader needs a group's parentheses at an edge of a term
      notation; type syntax, whose few operators have their conventional
      precedence, is left to the grammar. *)
@@ -198,8 +248,8 @@ let needed notation groups readings =
   let rec unparenthesised (range : Source.range) =
     let text = Source.text range.source in
     let blank = function ' ' | '\n' | '\t' | '\r' -> true | _ -> false in
-    match List.find_opt (fun ((opening : Source.range), (closing : Source.range)) ->
-        opening.start = range.start && closing.stop = range.stop) groups with
+    match List.find_opt (fun ((_ : Source.range), (closing : Source.range)) -> closing.stop = range.stop)
+            (Hashtbl.find_all frame.opened range.start) with
     | Some ((opening : Source.range), (closing : Source.range)) ->
         let rec forward i = if i < closing.start && blank text.[i] then forward (i + 1) else i in
         let rec backward i = if i > opening.stop && blank text.[i - 1] then backward (i - 1) else i in
@@ -212,20 +262,20 @@ let needed notation groups readings =
     Option.iter (fun (declaration : Mixfix.t) ->
         let operand ~left item =
           Option.iter (fun slot ->
+              let edges = if left then Hashtbl.find_all frame.opened range.start else Hashtbl.find_all frame.closed range.stop in
               List.iter (fun ((opening : Source.range), (closing : Source.range)) ->
-                  let edge = if left then opening.start = range.start && closing.stop < range.stop
-                    else closing.stop = range.stop && opening.start > range.start in
+                  let edge = if left then closing.stop < range.stop else opening.start > range.start in
                   if edge then
                     Option.iter (fun group ->
                         let unreadable = match binding group with
                           | Some (precedence, binds) -> if binds then left else precedence < slot
                           | None -> false in
                         if unreadable || not (legible declaration ~left group) then
-                          note (Source.range range.source opening.start closing.stop)) (at opening.start closing.stop reading)) groups)
+                          note (Source.range range.source opening.start closing.stop)) (at opening.start closing.stop reading)) edges)
             (Mixfix.argument_precedence item) in
         match declaration.pattern, List.rev declaration.pattern with
         | first :: _, last :: _ -> operand ~left:true first; operand ~left:false last
-        | [], _ | _, [] -> ()) (Hashtbl.find_opt declared id) in
+        | [], _ | _, [] -> ()) (declared id) in
   let rec typ (ty : Math_syntax.typ) = match ty.type_node with
     | Type_variable _ | Type_sorted _ -> ()
     | Type_name (_, arguments) | Type_constructor (_, arguments) ->
@@ -248,7 +298,7 @@ let needed notation groups readings =
         if f.range.stop <= x.range.start && tm.range.start <= f.range.start && x.range.stop <= tm.range.stop && written f then
           (match binding (Term_tree x) with
            | Some (precedence, _) when precedence < Mixfix.atom_precedence -> note x.range
-           | Some _ | None -> ());
+           | Some _ | None -> if suffix x then note x.range);
         term f; term x
     | Explicit_abstraction (f, x) | Pattern_or (f, x) | Pattern_when (f, x) -> term f; term x
     | Abstraction (binders, body) -> List.iter binder binders; term body
@@ -269,10 +319,11 @@ let needed notation groups readings =
    further operand or a closing bracket after the body would read as part
    of it. The binder's own body is decided by the notation around the
    group ({!illegible}). *)
-let bodies notation (tokens : Lexer.token array) groups readings =
-  let declared = declared notation in
+let bodies notation frame readings =
+  let tokens = frame.tokens in
+  let declared = Notation.find notation in
   let binder (tm : Math_syntax.term) = List.exists (fun shape -> shape.binder) (shapes declared tm) in
-  let index_of (paren : Source.range) = Array.find_index (fun (token : Lexer.token) -> token.range.start = paren.start) tokens in
+  let index_of (paren : Source.range) = Hashtbl.find_opt frame.index paren.start in
   (* Whether a notation's literals stand on either side of the group, the
      one after it closing the notation. *)
   let rec fills (before : Source.range) (after : Source.range) (tm : Math_syntax.term) =
@@ -290,8 +341,8 @@ let bodies notation (tokens : Lexer.token array) groups readings =
      may all be applied. *)
   let rec widest first last =
     if first > 0 && last + 1 < Array.length tokens
-       && List.exists (fun ((outer : Source.range), (outer_closing : Source.range)) ->
-           outer.start = tokens.(first - 1).range.start && outer_closing.start = tokens.(last + 1).range.start) groups
+       && List.exists (fun ((_ : Source.range), (outer_closing : Source.range)) ->
+           outer_closing.start = tokens.(last + 1).range.start) (Hashtbl.find_all frame.opened tokens.(first - 1).range.start)
     then widest (first - 1) (last + 1) else first, last in
   List.filter (fun ((opening : Source.range), (closing : Source.range)) ->
       match index_of opening, index_of closing with
@@ -302,9 +353,9 @@ let bodies notation (tokens : Lexer.token array) groups readings =
           (holds opening.start closing.stop || holds tokens.(first).range.start tokens.(last).range.stop)
           && last + 1 < Array.length tokens
           && (let (after : Lexer.token) = tokens.(last + 1) in
-              not (List.exists (fun (_, (outer : Source.range)) -> outer.start = after.range.start) groups)
+              not (Hashtbl.mem frame.closings after.range.start)
               && not (first > 0 && List.exists (fills tokens.(first - 1).range after.range) terms))
-      | (Some _ | None), (Some _ | None) -> false) groups
+      | (Some _ | None), (Some _ | None) -> false) frame.groups
 
 let find ?(cancelled = fun () -> false) ?(equated = false) ~notation ~reader ~delimited ~readings ~groups ~budget (input : Source.range) =
   let outermost ((left : Source.range), (left_closing : Source.range)) ((right : Source.range), (right_closing : Source.range)) =
@@ -314,19 +365,21 @@ let find ?(cancelled = fun () -> false) ?(equated = false) ~notation ~reader ~de
   let text = Source.text input.source in
   let tokens = try Lexer.scan ~cancelled ~symbols:(Math_syntax.lexicon_symbols (Math_syntax.lexicon notation)) input
     with Lexer.Error _ -> [||] in
-  let index_of (paren : Source.range) = Array.find_index (fun (token : Lexer.token) -> token.range.start = paren.start) tokens in
+  let frame = frame tokens groups in
+  let index_of (paren : Source.range) = Hashtbl.find_opt frame.index paren.start in
   (* A pair the reading certainly needs is not read again, unless it holds
      only another pair, as the outer of [f ((g x))] does; the pair it
      holds is then needed in its place, so that a reader keeps one. *)
-  let needed = needed notation groups readings in
+  let needed = needed notation frame readings in
   let need ((opening : Source.range), (closing : Source.range)) = Hashtbl.replace needed (opening.start, closing.stop) () in
-  List.iter need (bodies notation tokens groups readings);
+  List.iter need (bodies notation frame readings);
   let held (opening, (closing : Source.range)) = match index_of opening with
     | Some index when index + 1 < Array.length tokens && Lexer.spelled tokens.(index + 1) "(" ->
-        List.find_opt (fun ((inner : Source.range), (inner_closing : Source.range)) ->
-            inner.start = tokens.(index + 1).range.start && inner_closing.stop <= closing.start
-            && Array.for_all (fun (token : Lexer.token) -> token.range.start < inner_closing.stop || token.range.start >= closing.start) tokens)
-          groups
+        List.find_opt (fun ((_ : Source.range), (inner_closing : Source.range)) ->
+            inner_closing.stop <= closing.start
+            && (let after = first_from frame inner_closing.stop in
+                after >= Array.length tokens || tokens.(after).range.start >= closing.start))
+          (Hashtbl.find_all frame.opened tokens.(index + 1).range.start)
     | Some _ | None -> None in
   let doubled group = Option.is_some (held group) in
   (* The right side of an equation the command writes is that equation's
@@ -336,7 +389,7 @@ let find ?(cancelled = fun () -> false) ?(equated = false) ~notation ~reader ~de
         if index_of opening = Some 0 && index_of closing = Some (Array.length tokens - 1)
            && List.exists (function
                | Math_syntax.Term_tree tm ->
-                   List.exists (fun shape -> shape.precedence = Mixfix.relation_precedence) (shapes (declared notation) tm)
+                   List.exists (fun shape -> shape.precedence = Mixfix.relation_precedence) (shapes (Notation.find notation) tm)
                | Type_tree _ -> false) (List.filter_map (at opening.start closing.stop) readings)
         then need group) groups;
   List.iter (fun (((opening : Source.range), (closing : Source.range)) as group) ->
@@ -385,30 +438,25 @@ let find ?(cancelled = fun () -> false) ?(equated = false) ~notation ~reader ~de
      around it, so an edit within the innermost group around it is decided
      by reading that group's text alone: it must read, the one way, as what
      every reading read there. *)
-  let within ((opening : Source.range), (closing : Source.range)) =
-    List.fold_left (fun innermost (((outer : Source.range), (outer_closing : Source.range)) as group) ->
-        if outer.start < opening.start && closing.stop < outer_closing.stop then
-          match innermost with
-          | Some ((best : Source.range), _) when best.start >= outer.start -> innermost
-          | Some _ | None -> Some group
-        else innermost) None groups in
+  let within ((opening : Source.range), (closing : Source.range)) = Hashtbl.find_opt frame.enclosing (opening.start, closing.stop) in
   let reads_alone group edits = match within group with
     | None -> reads edits
     | Some ((outer : Source.range), (outer_closing : Source.range)) ->
         let found = List.map (at outer.start outer_closing.stop) readings in
         if List.mem None found then reads edits
-        else
-          let found = List.filter_map Fun.id found in
-          read (fun () ->
-              let range = rewritten outer.stop outer_closing.start edits in
-              let alone = match List.hd found, reader with
-                | Math_syntax.Term_tree _, Packed ->
-                    Result.map (fun (term, _) -> [Math_syntax.Term_tree term]) (Math_syntax.parse_term ~cancelled notation range)
-                | Term_tree _, Trees _ -> Math_syntax.parse ~cancelled notation Math_syntax.Term range
-                | Type_tree _, (Packed | Trees _) -> Math_syntax.parse ~cancelled notation Math_syntax.Type range in
-              match alone with
-              | Ok [reading] -> List.for_all (Math_syntax.same_reading reading) found
-              | Ok _ | Error _ -> false) in
+        else match List.filter_map Fun.id found with
+          | [] -> reads edits
+          | first :: _ as found ->
+              read (fun () ->
+                  let range = rewritten outer.stop outer_closing.start edits in
+                  let alone = match first, reader with
+                    | Math_syntax.Term_tree _, Packed ->
+                        Result.map (fun (term, _) -> [Math_syntax.Term_tree term]) (Math_syntax.parse_term ~cancelled notation range)
+                    | Term_tree _, Trees _ -> Math_syntax.parse ~cancelled notation Math_syntax.Term range
+                    | Type_tree _, (Packed | Trees _) -> Math_syntax.parse ~cancelled notation Math_syntax.Type range in
+                  match alone with
+                  | Ok [reading] -> List.for_all (Math_syntax.same_reading reading) found
+                  | Ok _ | Error _ -> false) in
   let alone = List.filter_map (fun ((opening, closing) as group) ->
       if !spent >= budget then None
       else

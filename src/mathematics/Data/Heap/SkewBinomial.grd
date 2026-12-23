@@ -1,0 +1,638 @@
+/// Skew binomial heaps: mergeable priority queues held in a list of
+/// heap-ordered skew trees with ranks, inserting in constant time.
+///
+/// A [`skew_tree`] is a rose tree whose nodes also carry a list of extra
+/// labels. A [`skew_heap`] is a ranked forest (`Data.Heap.Ranked`) of skew
+/// trees whose ranks increase, except that the two least may be equal.
+/// Inserting a value, [`insert`], links the two least trees under it with
+/// [`skew_link`] when their ranks are equal, keeping whichever of the value
+/// and the linked root has the smaller key on top and the other as an extra
+/// label, and otherwise adds a tree of rank 0; it never carries further.
+/// Merging, [`merge`], first [normalises][`normalise`] both heaps so that
+/// their ranks strictly increase and then merges them as binomial heaps,
+/// linking trees of equal rank with [`link`]. Deleting the minimum removes
+/// the tree whose root has the least key, merges its children back into the
+/// rest and inserts its extra labels one by one ([`insert_all`]).
+///
+/// Labels are compared by a key, `key : α → κ` into a decidable order, and
+/// every operation takes the key: the minimum is a label of least key, and
+/// labels of equal key may be distinct. Heaps of a decidable order use the
+/// identity as key. A key such as the root of a heap lets skew binomial
+/// heaps hold heaps themselves, as bootstrapped heaps do
+/// (`Data.Heap.Bootstrapped`). Skew trees derive their structural
+/// operations, and the labels in [`preorder`] are members of their tree
+/// ([`member_preorder`]), so a datatype may recurse through the values it
+/// stores in skew trees and skew binomial heaps.
+///
+/// The [`elements`] of a heap form the multiset of the labels of its trees.
+/// The invariant here is heap order alone ([`ordered`]): the key of the root
+/// of every node is at most those of its extra labels and of every label
+/// below it. Every operation keeps it and correctness needs nothing more, so
+/// skew binomial heaps of a decidable order, keyed by the identity, implement
+/// the mergeable priority queues of `Data.Interface.PriorityQueue`
+/// ([`interpretation@Queue`]) (Okasaki, section 9.3.2). The shape of the
+/// trees and the skew order of the ranks give constant-time insertion and
+/// logarithmic merging and deletion; they are not proved here.
+theory Data.Heap.SkewBinomial where
+
+open import Algebra.Monoid
+open import Arithmetic.Natural.Basic
+open import Data.Boolean.Basic
+import Data.Heap.Ranked as Ranked
+open import Data.Interface.PriorityQueue
+open import Data.List.Basic
+open import Data.List.Container
+open import Data.Maybe.Basic
+open import Data.Multiset.Basic as Multiset
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import Function.Basic as Function
+open import Order.Linear
+// PROVER-WORKAROUND(P2): `deriving related` finds its derivation only when
+// Relation.Basic is opened, which makes identity, empty, union and compose
+// ambiguous below; they are qualified until a plain import suffices.
+open import Relation.Basic
+
+/// Skew trees, their labels, heap order and links.
+section Skew trees
+
+/// A skew tree: a node with a label, a list of extra labels and its
+/// children, from left to right. Its structural operations act on every
+/// label: `skew_tree.map` maps them, `skew_tree.member x t` holds when `x`
+/// is a label of `t`, and `skew_tree.every` and `skew_tree.related` hold of
+/// every label. With them a datatype can store values of its own type in
+/// skew trees and skew binomial heaps.
+data skew_tree α
+  /// A node with its label, its extra labels and its children.
+  = Node α (list α) (list (skew_tree α))
+  deriving (map, member, every, related)
+
+/// The label at the root.
+fun root_label : skew_tree α → α where
+  root_label (Node x _ _) = x
+
+/// The labels with each node, then its extra labels, before its children.
+fun preorder : skew_tree α → list α where
+  preorder (Node x xs cs) = x # xs ++ concat [preorder c | c ← cs]
+
+/// Every label in the preorder of a tree is a member of the tree. As a
+/// recursion law it lets a function on a datatype stored in skew trees
+/// recurse on each label of a tree.
+lemma member_preorder [recursion]:
+  assumes x ∈ preorder t
+    shows skew_tree.member x t
+using assms
+by (induct t) (auto simp: member_concat)
+
+/// The multiset of labels of a list of trees.
+def forest_labels : list (skew_tree α) → multiset α where
+  forest_labels cs = of_list (concat [preorder c | c ← cs])
+
+/// The multiset of labels of a tree.
+def labels : skew_tree α → multiset α where
+  labels t = of_list (preorder t)
+
+/// The empty forest has no labels.
+lemma forest_labels_nil [simp]:
+  shows forest_labels ([] : list (skew_tree α)) = 0
+by (simp add: forest_labels.def zero_eq_empty Multiset.empty.def)
+
+/// A forest's labels are those of its first tree and of the rest.
+lemma forest_labels_cons [simp]:
+  shows forest_labels (t # ts) = labels t + forest_labels ts
+by (simp add: forest_labels.def labels.def add_eq_union)
+
+/// A node's labels are its own label, its extra labels and those of its
+/// children.
+lemma labels_node [simp]:
+  shows labels (Node x xs cs) = {#x#} + of_list xs + forest_labels cs
+by (simp add: forest_labels.def labels.def add_eq_union singleton.def)
+
+/// A single node without extra labels holds just its label.
+lemma labels_singleton [simp]:
+  shows labels (Node x [] []) = {#x#}
+by (simp add: of_list_nil)
+
+/// A tree is heap ordered by a key when the key of every node's label is at
+/// most that of its extra labels and of every label of its children's trees,
+/// and the children are heap ordered.
+fun heap_ordered : preorder κ ⇒ (α → κ) → skew_tree α → prop where
+  heap_ordered key (Node x xs cs) =
+    (∀y ∈# of_list xs. key x ≤ key y) ∧ (∀y ∈# forest_labels cs. key x ≤ key y) ∧
+      ∀c ← cs. heap_ordered key c
+
+/// The root of a heap-ordered tree carries a label of least key.
+theorem root_least:
+    fixes κ : {preorder}
+      and key : α → κ
+  assumes heap_ordered key t
+      and y ∈# labels t
+    shows key (root_label t) ≤ key y
+using assms
+by (cases t) auto
+
+/// The root label is one of the labels.
+lemma root_member:
+  shows root_label t ∈# labels t
+by (cases t) simp
+
+/// Link two trees, making the one whose root has the greater key the first
+/// child of the other. Roots whose keys compare equal keep the first tree on
+/// top.
+fun link : decidable_order κ ⇒ (α → κ) → skew_tree α → skew_tree α → skew_tree α where
+  link key ((Node x xs cs) as s) ((Node y ys ds) as t) =
+    if key x ≤? key y then Node x xs (t # cs) else Node y ys (s # ds)
+
+/// Link two trees under a new label: link them, then keep whichever of the
+/// new label and the linked root has the smaller key on top and the other as
+/// an extra label.
+def skew_link : decidable_order κ ⇒ (α → κ) → α → skew_tree α → skew_tree α → skew_tree α where
+  skew_link key z s t =
+    case link key s t of Node y ys cs ⇒ if key z ≤? key y then Node z (y # ys) cs else Node y (z # ys) cs
+
+/// Linking keeps the labels of both trees.
+lemma labels_link [simp]:
+  fixes κ : {decidable_order}
+    and key : α → κ
+    and s t : skew_tree α
+  shows labels (link key s t) = labels s + labels t
+proof (cases s)
+  case (Node x xs cs)
+  show ?thesis
+  proof (cases t)
+    case (Node y ys ds)
+    then show ?thesis
+      using ‹s = Node x xs cs›
+      by (cases (key x ≤? key y)) (simp; ring)
+  qed
+qed
+
+/// Linking keeps trees heap ordered: the smaller root bounds the other root,
+/// hence every label of the other tree.
+theorem heap_ordered_link:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and s t : skew_tree α
+  assumes heap_ordered key s
+      and heap_ordered key t
+    shows heap_ordered key (link key s t)
+proof (cases s)
+  case (Node x xs cs)
+  show ?thesis
+  proof (cases t)
+    case (Node y ys ds)
+    show ?thesis
+    proof (cases (key x ≤? key y))
+      case True
+      then have key x ≤ key y
+        by simp
+      then have ∀z ∈# labels t. key x ≤ key z
+        using root_least[OF assms_2] ‹t = Node y ys ds›
+        by (auto intro: le_trans)
+      then show ?thesis
+        using True assms ‹s = Node x xs cs› ‹t = Node y ys ds›
+        by auto
+    next
+      case False
+      then have key y ≤ key x
+        by (auto intro: less_le simp: not_le_iff)
+      then have ∀z ∈# labels s. key y ≤ key z
+        using root_least[OF assms_1] ‹s = Node x xs cs›
+        by (auto intro: le_trans)
+      then show ?thesis
+        using False assms ‹s = Node x xs cs› ‹t = Node y ys ds›
+        by auto
+    qed
+  qed
+qed
+
+/// Linking under a new label keeps the labels of both trees and adds the new
+/// label once.
+lemma labels_skew_link [simp]:
+  fixes κ : {decidable_order}
+    and key : α → κ
+    and s t : skew_tree α
+  shows labels (skew_link key z s t) = {#z#} + labels s + labels t
+proof (cases link key s t)
+  case (Node y ys cs)
+  have labels (Node y ys cs) = labels s + labels t
+    using Node labels_link[of key s t]
+    by simp
+  then show ?thesis
+    using Node
+    by (cases (key z ≤? key y)) (simp add: skew_link.def of_list_cons; ring)
+qed
+
+/// Linking under a new label keeps trees heap ordered: the smaller of the new
+/// label and the linked root bounds the other.
+theorem heap_ordered_skew_link:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and s t : skew_tree α
+  assumes heap_ordered key s
+      and heap_ordered key t
+    shows heap_ordered key (skew_link key z s t)
+proof (cases link key s t)
+  case (Node y ys cs)
+  have linked: heap_ordered key (Node y ys cs)
+    using heap_ordered_link[OF assms] Node
+    by simp
+  show ?thesis
+  proof (cases (key z ≤? key y))
+    case True
+    then have key z ≤ key y
+      by simp
+    then have ∀w ∈# labels (Node y ys cs). key z ≤ key w
+      using root_least[OF linked]
+      by (auto intro: le_trans)
+    then show ?thesis
+      using True Node linked
+      by (auto simp: skew_link.def of_list_cons)
+  next
+    case False
+    then have key y ≤ key z
+      by (auto intro: less_le simp: not_le_iff)
+    then show ?thesis
+      using False Node linked
+      by (auto simp: skew_link.def of_list_cons)
+  qed
+qed
+
+/// Linking keeps skew trees heap ordered, as the ranked forest laws need it.
+lemma link_ordered:
+  fixes κ : {decidable_order}
+    and key : α → κ
+  shows ∀s t : skew_tree α. heap_ordered key s ⇒ heap_ordered key t ⇒ heap_ordered key (link key s t)
+using heap_ordered_link
+by auto
+
+/// The heap and its operations.
+section Definitions
+
+/// A skew binomial heap: a list of skew trees, each paired with its rank.
+alias skew_heap α = list (ℕ × skew_tree α)
+
+/// The multiset of values in a heap.
+def elements : skew_heap α → multiset α where
+  elements h = Ranked.elements labels h
+
+/// The empty heap has no values.
+lemma elements_nil [simp]:
+  shows elements ([] : skew_heap α) = 0
+by (simp add: elements.def)
+
+/// A heap's values are those of its first tree and of the rest.
+lemma elements_cons [simp]:
+  shows elements (a # h) = labels (snd a) + elements h
+by (cases a) (simp add: elements.def)
+
+/// Every tree of a heap is heap ordered.
+def ordered : preorder κ ⇒ (α → κ) → skew_heap α → prop where
+  ordered key h = Ranked.ordered (heap_ordered key) h
+
+/// The empty heap is ordered.
+lemma ordered_nil [simp]:
+  fixes κ : {preorder}
+    and key : α → κ
+  shows ordered key ([] : skew_heap α)
+by (simp add: ordered.def)
+
+/// Insert a value: link the two least trees under it when their ranks are
+/// equal, and otherwise add it as a tree of rank 0.
+fun insert : decidable_order κ ⇒ (α → κ) → α → skew_heap α → skew_heap α where
+  insert key x [] = [(0, Node x [] [])] |
+  insert key x [a] = [(0, Node x [] []); a] |
+  insert key x ((r₁, t₁) # (r₂, t₂) # ts) =
+    if r₁ == r₂ then (Suc r₁, skew_link key x t₁ t₂) # ts
+    else (0, Node x [] []) # (r₁, t₁) # (r₂, t₂) # ts
+
+/// Make the ranks of a heap strictly increase by inserting its first tree
+/// into the rest.
+fun normalise : decidable_order κ ⇒ (α → κ) → skew_heap α → skew_heap α where
+  normalise key [] = [] |
+  normalise key (a # ts) = Ranked.insert_tree (link key) a ts
+
+/// Merge two heaps: normalise both, then merge them rank by rank.
+def merge : decidable_order κ ⇒ (α → κ) → skew_heap α → skew_heap α → skew_heap α where
+  merge key h h' = Ranked.merge (link key) (normalise key h) (normalise key h')
+
+/// Insert values one by one.
+fun insert_all : decidable_order κ ⇒ (α → κ) → list α → skew_heap α → skew_heap α where
+  insert_all key [] h = h |
+  insert_all key (x # xs) h = insert_all key xs (insert key x h)
+
+/// The root of least key, or `Nothing` for the empty heap.
+def get_min : decidable_order κ ⇒ (α → κ) → skew_heap α → maybe α where
+  get_min key h = Ranked.get_min (key ∘ root_label) root_label h
+
+/// Remove the tree whose root has the least key, merge its children, in
+/// increasing order of rank, into the rest and insert its extra labels; the
+/// empty heap stays empty.
+def delete_min : decidable_order κ ⇒ (α → κ) → skew_heap α → skew_heap α where
+  delete_min key h =
+    case Ranked.remove_min_tree (key ∘ root_label) h of
+      Nothing ⇒ []
+    | Just ((r, Node _ xs cs), rest) ⇒ insert_all key xs (merge key (reverse (Ranked.ranked r cs)) rest)
+
+/// Which values a heap holds.
+section Elements
+
+/// Inserting a value adds it once.
+lemma elements_insert [simp]:
+  fixes κ : {decidable_order}
+    and key : α → κ
+    and x : α
+  shows elements (insert key x h) = {#x#} + elements h
+proof (induct key x h rule: insert.induct)
+  case (eq1 key' y)
+  show ?case
+    by (simp add: elements.def)
+next
+  case (eq2 key' y b)
+  show ?case
+    by (cases b) (simp add: elements.def)
+next
+  case (eq3 key' y r₁ t₁ r₂ t₂ ts)
+  show ?case
+    by (cases (r₁ = r₂)) (simp add: elements.def; ring)
+qed
+
+/// Normalising keeps every value.
+lemma elements_normalise [simp]:
+  fixes κ : {decidable_order}
+    and key : α → κ
+    and h : skew_heap α
+  shows elements (normalise key h) = elements h
+by (cases h) (simp add: elements.def Ranked.elements_insert_tree)
+
+/// Merging adds the multisets of values.
+theorem elements_merge [simp]:
+  fixes κ : {decidable_order}
+    and key : α → κ
+    and h h' : skew_heap α
+  shows elements (merge key h h') = elements h + elements h'
+using elements_normalise[of key h] elements_normalise[of key h']
+by (simp add: elements.def merge.def Ranked.elements_merge)
+
+/// Inserting values one by one adds each of them.
+lemma elements_insert_all [simp]:
+  fixes κ : {decidable_order}
+    and key : α → κ
+    and xs : list α
+  shows elements (insert_all key xs h) = of_list xs + elements h
+proof (induct xs arbitrary: h)
+  case (Nil g)
+  show ?case
+    by (simp add: of_list_nil)
+next
+  case (Cons x ys g)
+  show ?case
+    using Cons.IH[of (insert key x g)]
+    by (simp add: of_list_cons; ring)
+qed
+
+/// Ranking the children of a tree keeps their labels.
+lemma elements_ranked [simp]:
+  shows elements (Ranked.ranked r cs) = forest_labels cs
+by (induct cs arbitrary: r) (simp add: elements.def)
+
+/// Heap order.
+section Heap order
+
+/// Inserting a value keeps a heap ordered.
+lemma ordered_insert:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and x : α
+  assumes ordered key h
+    shows ordered key (insert key x h)
+using assms
+proof (induct key x h rule: insert.induct)
+  case (eq1 key' y)
+  show ?case
+    by (simp add: ordered.def)
+next
+  case (eq2 key' y b)
+  then show ?case
+    by (cases b) (simp add: ordered.def)
+next
+  case (eq3 key' y r₁ t₁ r₂ t₂ ts)
+  then show ?case
+    using heap_ordered_skew_link[of key' t₁ t₂ y]
+    by (cases (r₁ = r₂)) (simp add: ordered.def)
+qed
+
+/// Normalising keeps a heap ordered.
+lemma ordered_normalise:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and h : skew_heap α
+  assumes ordered key h
+    shows ordered key (normalise key h)
+proof (cases h)
+  case Nil
+  then show ?thesis
+    using assms
+    by simp
+next
+  case (Cons a ts)
+  then show ?thesis
+    using Ranked.ordered_insert_tree[OF link_ordered[of key], of a ts] assms
+    by (simp add: ordered.def)
+qed
+
+/// Merging keeps heaps ordered.
+theorem ordered_merge:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and h h' : skew_heap α
+  assumes ordered key h
+      and ordered key h'
+    shows ordered key (merge key h h')
+using Ranked.ordered_merge[OF link_ordered[of key], of (normalise key h) (normalise key h')]
+  ordered_normalise[OF assms_1] ordered_normalise[OF assms_2]
+by (simp add: ordered.def merge.def)
+
+/// Inserting values one by one keeps a heap ordered.
+lemma ordered_insert_all:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and xs : list α
+  assumes ordered key h
+    shows ordered key (insert_all key xs h)
+using assms
+proof (induct xs arbitrary: h)
+  case (Nil g)
+  then show ?case
+    by simp
+next
+  case (Cons x ys g)
+  then show ?case
+    using Cons.IH[of (insert key x g)] ordered_insert[OF Cons.prems, of x]
+    by simp
+qed
+
+/// The least value.
+section Least value
+
+/// A heap with a least value has a least tree with that root.
+lemma get_min_just:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and h : skew_heap α
+  assumes get_min key h = Just m
+  obtains r xs cs rest where Ranked.remove_min_tree (key ∘ root_label) h = Just ((r, Node m xs cs), rest)
+proof -
+  have Ranked.get_min (key ∘ root_label) root_label h = Just m
+    using assms
+    by (simp add: get_min.def)
+  then obtain r t rest where found: Ranked.remove_min_tree (key ∘ root_label) h = Just ((r, t), rest)
+                         and root_label t = m
+    using Ranked.get_min_just
+    by auto
+  obtain y xs cs where t = Node y xs cs
+    by (cases t) auto
+  then show ?thesis
+    using found ‹root_label t = m› that
+    by simp
+qed
+
+/// Only the empty heap has no least value.
+lemma get_min_nothing:
+  fixes κ : {decidable_order}
+    and key : α → κ
+    and h : skew_heap α
+  shows get_min key h = Nothing ⇔ elements h = 0
+using Ranked.get_min_nothing[where priority = key ∘ root_label and root = root_label and labels = labels and h = h]
+  root_member
+by (simp add: get_min.def elements.def)
+
+/// The least root of an ordered heap is at most every value in it.
+theorem get_min_least:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and h : skew_heap α
+  assumes ordered key h
+      and get_min key h = Just m
+      and x ∈# elements h
+    shows key m ≤ key x
+proof -
+  have ∀(t : skew_tree α) y. heap_ordered key t ⇒ y ∈# labels t ⇒ (key ∘ root_label) t ≤ key y
+    using root_least
+    by (auto simp: Function.compose.def)
+  moreover have ∀t : skew_tree α. (key ∘ root_label) t = key (root_label t)
+    by (simp add: Function.compose.def)
+  ultimately show ?thesis
+    using Ranked.get_min_least[where key = key] assms
+    by (auto simp: ordered.def get_min.def elements.def)
+qed
+
+/// Deleting the minimum removes it once and keeps every other value.
+lemma elements_delete_min:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and h : skew_heap α
+  assumes get_min key h = Just m
+    shows elements h = {#m#} + elements (delete_min key h)
+proof -
+  obtain r xs cs rest where found: Ranked.remove_min_tree (key ∘ root_label) h = Just ((r, Node m xs cs), rest)
+    using get_min_just[OF assms]
+    by auto
+  then have elements h = {#m#} + of_list xs + forest_labels cs + elements rest
+    using Ranked.elements_remove_min_tree[OF found, of labels]
+    by (simp add: elements.def)
+  moreover have elements (delete_min key h) = of_list xs + (forest_labels cs + elements rest)
+  proof -
+    have elements (reverse (Ranked.ranked r cs)) = forest_labels cs
+      using elements_ranked[of r cs]
+      by (simp add: elements.def)
+    then show ?thesis
+      using found
+      by (simp add: delete_min.def)
+  qed
+  ultimately show ?thesis
+    by (simp; ring)
+qed
+
+/// Deleting the minimum keeps a heap ordered.
+lemma ordered_delete_min:
+    fixes κ : {decidable_order}
+      and key : α → κ
+      and h : skew_heap α
+  assumes ordered key h
+    shows ordered key (delete_min key h)
+proof (cases Ranked.remove_min_tree (key ∘ root_label) h)
+  case Nothing
+  then show ?thesis
+    by (simp add: delete_min.def ordered.def)
+next
+  case (Just p)
+  obtain r t rest where found: Ranked.remove_min_tree (key ∘ root_label) h = Just ((r, t), rest)
+    using Just
+    by (cases p) auto
+  obtain y xs cs where t = Node y xs cs
+    by (cases t) auto
+  have whole: Ranked.ordered (heap_ordered key) h
+    using assms
+    by (simp add: ordered.def)
+  have below: (∀c ← cs. heap_ordered key c) ∧ ordered key rest
+    using Ranked.ordered_remove_min_tree[OF whole found] ‹t = Node y xs cs›
+    by (simp add: ordered.def)
+  have children: ∀c ← cs. heap_ordered key c
+    using below
+    by simp
+  have ordered key (reverse (Ranked.ranked r cs))
+    using Ranked.ordered_ranked[OF children]
+    by (simp add: ordered.def)
+  then have merged: ordered key (merge key (reverse (Ranked.ranked r cs)) rest)
+    using ordered_merge[of key (reverse (Ranked.ranked r cs)) rest] below
+    by simp
+  show ?thesis
+    using ordered_insert_all[OF merged] found ‹t = Node y xs cs›
+    by (simp add: delete_min.def)
+qed
+
+/// Skew binomial heaps as mergeable priority queues.
+section Priority queues
+
+/// Skew binomial heaps of a decidable order, keyed by the identity,
+/// implement mergeable priority queues. The interface's invariant is the
+/// heap order of every tree.
+interpretation Queue: MergeablePriorityQueue ([] : skew_heap α) (insert Function.identity)
+    (get_min Function.identity) (delete_min Function.identity) (merge Function.identity) elements
+    (ordered Function.identity)
+    for α : {decidable_order}
+proof
+  show elements ([] : skew_heap α) = Multiset.empty
+    by (simp add: elements.def zero_eq_empty)
+  show ∀(x : α) h. ordered Function.identity h ⇒
+         elements (insert Function.identity x h) = Multiset.union {#x#} (elements h)
+    by (simp add: add_eq_union)
+  show ∀h : skew_heap α. ordered Function.identity h ⇒
+         (get_min Function.identity h = Nothing ⇔ elements h = Multiset.empty)
+    by (simp add: get_min_nothing zero_eq_empty)
+  show ∀h (m : α). ordered Function.identity h ⇒ get_min Function.identity h = Just m ⇒
+         elements h = Multiset.union {#m#} (elements (delete_min Function.identity h))
+    by (simp only: add_eq_union[symmetric]; auto intro: elements_delete_min)
+  show ∀h (m : α) x. ordered Function.identity h ⇒ get_min Function.identity h = Just m ⇒
+         x ∈# elements h ⇒ m ≤ x
+    using get_min_least[where key = Function.identity]
+    by (auto simp: Function.identity.def)
+  show ordered Function.identity ([] : skew_heap α)
+    by (simp add: ordered.def)
+  show ∀(x : α) h. ordered Function.identity h ⇒
+         ordered Function.identity (insert Function.identity x h)
+    using ordered_insert
+    by auto
+  show ∀h : skew_heap α. ordered Function.identity h ⇒
+         ordered Function.identity (delete_min Function.identity h)
+    using ordered_delete_min
+    by auto
+  show ∀h h' : skew_heap α. ordered Function.identity h ⇒ ordered Function.identity h' ⇒
+         elements (merge Function.identity h h') = Multiset.union (elements h) (elements h')
+    by (simp add: add_eq_union)
+  show ∀h h' : skew_heap α. ordered Function.identity h ⇒ ordered Function.identity h' ⇒
+         ordered Function.identity (merge Function.identity h h')
+    using ordered_merge
+    by auto
+qed

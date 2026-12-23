@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Preserve callback failures across source-diagnostic handlers. *)
 exception Raised of exn * Printexc.raw_backtrace
 

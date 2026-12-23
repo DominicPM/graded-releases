@@ -41,10 +41,12 @@ val refinement : t -> Tactics.goalstate
 
 val name_goals : Proof_case.t list -> t -> t
 (** Name a prefix of pending branches, the ones a rule has just produced, each
-    as a case of its own. The names must be distinct among themselves; one an
-    older pending branch also has shadows it, since {!case} and {!focus} find
-    the first pending branch of a name, so a nested case analysis may reuse
-    its enclosing analysis's names. Names are presentation metadata, not
+    as a case of its own. A name may repeat only over adjacent branches,
+    which form a group, as the completed instances of one equation do:
+    {!case} and {!focus} find the first pending branch of a name, so each
+    selection of the group's name finds its next unfinished member. One an
+    older pending branch also has shadows it, so a nested case analysis may
+    reuse its enclosing analysis's names. Names are presentation metadata, not
     evidence that a branch has been proved. Assignment charges the active
     work budget. *)
 

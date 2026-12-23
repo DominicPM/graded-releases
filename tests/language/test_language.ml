@@ -127,8 +127,7 @@ let () =
         "a definition matching on a constructor is introduced with fun, not def"
         (fun () -> Parser.parse_definition (Environment.syntax environment) ~scope:list_scope
             "def bad : list α → nat where bad Nil = Zero | bad (Cons h t) = Zero");
-      refused_at "nonuniform recursion" ~at:"1:20" "cannot unify nat with α [elaboration.type]" (fun () -> Parser.parse_datatype (Environment.syntax environment) "data bad α = Bad α (bad nat)");
-      refused_at "nonuniform nested recursion" ~at:"1:42" "cannot unify nat with α [elaboration.type]" (fun () -> Parser.parse_datatype (Environment.syntax environment) "data bad α = Bad α (Data.List.Basic.list (bad nat))");
+      refused_at "nonuniform nested recursion" ~at:"1:42" "constructor Bad: the recursive occurrence bad nat must use the declared parameters, as bad α: a nonuniform occurrence is supported only as a field of its own, not inside another type [datatype.non_regular]" (fun () -> Parser.parse_datatype (Environment.syntax environment) "data bad α = Bad α (Data.List.Basic.list (bad nat))");
       refused_at "recursion to the left of an arrow" ~at:"1:20" "a field may not take bad as an argument of a function [declaration.failed]" (fun () -> Parser.parse_datatype (Environment.syntax environment) "data bad α = Bad α (bad α → nat)");
       check "failed parses have no effects" (snapshot () = before));
 
@@ -225,7 +224,7 @@ context = [];
       let root, _ = Theory.execute restored "end" in
       check "declarations survive namespace end" (is_constant (Theory.parse_term root "SessionTest.Nested.Inner.singleton"));
       check "scope returns to root" (is_variable (Theory.parse_term root "On"));
-      fails_with "unmatched end" "end: no namespace is open" (fun () -> Theory.execute root "end"));
+      refused_with "unmatched end" "end: no namespace is open" (fun () -> Theory.execute root "end"));
 
   run "structured relation declarations" (fun () ->
       let before = snapshot () in

@@ -69,7 +69,17 @@ let () =
       let original = resources () in
       let tight = {limits with max_tableau_variables = 5; max_fill_terms = 10} in
       check "bounded row reduction makes the actual tableau admissible"
-        (Linear_simplex.admissible ~control:(control ()) ~limits:tight ~variables:3 ~inputs:original);
+        (Linear_simplex.admissible ~control:(control ()) ~limits:tight ~variables:3 ~inputs:original = Ok ());
+      (match Linear_simplex.admissible ~control:(control ())
+               ~limits:{tight with weights = {tight.weights with max_variables = 2}} ~variables:3 ~inputs:original with
+       | Error reason -> check ("a declined problem names the limit it exceeds: " ^ reason)
+                           (reason = "3 variables exceed its limit of 2")
+       | Ok () -> check "three variables are not admitted at a limit of two" false);
+      (match Linear_simplex.admissible ~control:(control ())
+               ~limits:{tight with max_tableau_variables = 3} ~variables:3 ~inputs:original with
+       | Error reason -> check ("an oversized tableau is named: " ^ reason)
+                           (String.starts_with ~prefix:"its tableau of " reason)
+       | Ok () -> check "a tableau over its limit is not admitted" false);
       let count = ref 0 and constructed = ref 0 in
       let candidate = invoke ~limits:tight ~constructed ~variables:3
           ~seen:(fun rows trail -> count := List.length rows;
@@ -83,7 +93,7 @@ let () =
         (List.for_all (fun (at, fact) -> F.equal fact.F.form original.(at).form && fact.strict = original.(at).strict)
            (hypotheses candidate));
       check "the exact original weighted combination is inconsistent" (F.false_constant candidate.fact);
-      Printf.printf "Generated LRA resource rows: %d -> %d; reserved sparse fill %d -> %d\n%!"
+      measure "Generated LRA resource rows: %d -> %d; reserved sparse fill %d -> %d"
         (Array.length original) !count ((Array.length original) * (3 + Array.length original)) (!count * (3 + !count)));
   run "primitive direction keys compare exact boundaries and strictness without rounding" (fun () ->
       List.iter (fun (rows, expected) ->

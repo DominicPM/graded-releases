@@ -19,6 +19,10 @@ type verdict =
   | Failed of string
       (** A codec could not carry the problem or the certificate across, for
           the reason given, so the checker judged nothing. *)
+  | Stale of string
+      (** The two exports were generated for different equations of a constant
+          both hold, so the checker judged nothing: which, and the commands
+          that regenerate them. *)
 
 val problem : Generated.Logic.SMT.SMTLIB.Elaboration.Basic.problem ->
   Generated.Logic.SMT.SMTLIB.Elaboration.Basic.check_query -> Generated.Logic.SMT.Certificate.Check.problem
@@ -41,4 +45,4 @@ val check : Generated.Logic.SMT.Certificate.Check.problem ->
     caller's deadline bounds it; an exception the hook raises propagates. *)
 
 val verdict_text : verdict -> string
-(** ["accepted"], ["refused"] or ["failed"]. *)
+(** ["accepted"], ["refused"], ["failed"] or ["stale"]. *)

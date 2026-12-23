@@ -50,7 +50,7 @@ let read workspace name =
            stamp}
 
 let changed observation =
-  Tool_failure.fail "commit.dependency_changed" ("dependency changed since preparation: " ^ Theory_name.to_string observation.theory)
+  Tool_failure.fail Commit_dependency_changed ("dependency changed since preparation: " ^ Theory_name.to_string observation.theory)
 
 let verify ?read ?(poll = fun () -> ()) workspace observations =
   let read = match read with

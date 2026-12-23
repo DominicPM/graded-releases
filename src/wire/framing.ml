@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** A framing decoder owns one bounded buffer and accepts arbitrary chunking. *)
 exception Error of string
 

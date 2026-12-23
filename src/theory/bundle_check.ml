@@ -36,7 +36,7 @@ let define ?(local = false) ?fixed ?(resolve = fun _ -> None) ?on_occurrences ~c
                 | Corec _ | Class _ | Subtype _ | Quotient _ | Specification _ | Instance _ | Definition _ | Function _
                 | Match_function _ | Mutual_function _ | Partial_function _ | Type_alias _ | Pattern _ | Relation _
                 | Import _ | Open _ | Hide_pattern _ | Hide _ | Namespace _ | Include_scope _ | Rule_set _ | End | Defaulted _ ->
-                    failwith "a bundle may only contain fact registrations, notation and included bundles") in
+                    Refusal.refuse "a bundle may only contain fact registrations, notation and included bundles") in
             match result with Error diagnostic -> Error diagnostic | Ok preview -> prepare preview (command :: commands) rest in
   match declarations with
   | [] -> Error (Diagnostic.error ~code:Diagnostic.Declaration_failed ~phase:Diagnostic.Declaration range "a bundle must contain at least one declaration")

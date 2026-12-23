@@ -10,7 +10,7 @@ let assemble ?control ?(world = World.intuitionistic) ?implementations ?(context
     Result.bind (Constant_selector.resolve ~control ~source_code:Problem.QuotientConfiguration
         ~instance_code:Problem.QuotientConfiguration ~source:specification.source theory specification.source_name) (fun selector ->
       let parsed = try Ok (Parser.parse_type (Theory.syntax theory) ~scope:(Theory.scope theory) specification.quotient_type)
-        with Kernel.Refused message | Refusal.Refused message -> fail message in
+        with Refusal.Refused message -> fail message in
       Result.bind parsed (fun ty -> match Source_quotient.find theory ty with
         | None -> fail "the selected type has no checked quotient declaration"
         | Some quotient ->

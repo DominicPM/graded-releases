@@ -20,7 +20,7 @@ let rec dependencies program source =
   | Type_variable _ -> []
   (* A proposition is presented by the unit type. *)
   | _ when type_equal source prop_type -> []
-  | _ when Option.is_some (carrier context source) -> dependencies program (Option.get (carrier context source))
+  | _ when Option.is_some (carrier context source) -> dependencies program (Internal_error.expected "carrier" (carrier context source))
   (* A callable has its own reference-counted indirection, so it cannot
      create a direct representation cycle or implement Copy. *)
   | Type_application (symbol, [argument; result], _) when symbol_equal symbol Syntax.function_symbol ->
@@ -101,26 +101,26 @@ let rec ty program source =
   match source with
   | Type_variable name -> Parameter (parameter name)
   | _ when type_equal source prop_type -> Tuple []
-  | _ when Option.is_some (carrier context source) -> ty (Option.get (carrier context source))
+  | _ when Option.is_some (carrier context source) -> ty (Internal_error.expected "carrier" (carrier context source))
   | _ when is_function source ->
       check_callable_views program source;
       let arguments, result = function_type source in
       Callable (List.map ty arguments, ty result)
   | _ when Rust_program.viewed program source ->
-      Named (Rust_word.rust_type (Option.get (Rust_program.unsigned_storage program source)), [])
+      Named (Rust_word.rust_type (Internal_error.expected "Rust_program.unsigned_storage" (Rust_program.unsigned_storage program source)), [])
   | _ when native_natural context source ->
-      let model = Option.get (natural context) in
+      let model = Internal_error.expected "natural" (natural context) in
       Named (Rust_program.natural_path model model.target_type, [])
   | _ when opaque_quotient context source ->
-      let selected = Option.get (Mapping.representation input.mappings source) in
+      let selected = Internal_error.expected "Mapping.representation" (Mapping.representation input.mappings source) in
       Named (Rust_program.representation_reference program selected selected.target, [])
   | _ when Option.is_some (codata context source) ->
-      let view = Option.get (codata context source) in
+      let view = Internal_error.expected "codata" (codata context source) in
       if Type_parameters.names ~control source <> [] then
         refuse Problem.FunctionalCodata "external codata currently requires a ground source instance";
       Named (Rust_program.codata_path program view (Codata_external.target_type view), [])
   | _ when Option.is_some (native_codata context source) ->
-      let binding, arguments = Option.get (native_codata context source) in
+      let binding, arguments = Internal_error.expected "native_codata" (native_codata context source) in
       Named (Rust_program.qualified program binding.destination, List.map ty arguments)
   | Type_application _ -> let group = Rust_program.representation program source in
       (* A datatype presented natively is written as the native type

@@ -23,19 +23,19 @@ let () =
       check "weak excluded middle" (at World.weak_excluded_middle (wlem pv));
       check "prelinearity" (at World.prelinearity (prelinearity pv qv));
       check "excluded middle" (at World.classical (lem pv));
-      refused_by_kernel "type checking" "substitute: a replacement's type differs from its variable's" (fun () -> smetanich zero_term truth_term));
+      refused_by_kernel "type checking" "substitute: the replacement for the variable x does not have the variable's type" (fun () -> smetanich zero_term truth_term));
   run "sequence choice" (fun () ->
       let r = parse_term (Environment.syntax environment) "(R:nat→prop→prop)" in
       let cc = countable_choice r in
       check "countable choice"
         (alpha_equal (conclusion cc) (parse_term (Environment.syntax environment) "(∀n. ∃x. (R:nat→prop→prop) n x) ⇒ ∃f. ∀n. R n (f n)") && at World.countable_choice cc);
-      refused_by_kernel "countable choice needs the domain nat" "substitute: a replacement's type differs from its variable's" (fun () -> countable_choice (parse_term (Environment.syntax environment) "(S:prop→prop→prop)"));
+      refused_by_kernel "countable choice needs the domain nat" "substitute: the replacement for the variable x does not have the variable's type" (fun () -> countable_choice (parse_term (Environment.syntax environment) "(S:prop→prop→prop)"));
       let s = parse_term (Environment.syntax environment) "(S:prop→prop→prop)" in
       let dc = dependent_choice s in
       check "dependent choice"
         (alpha_equal (conclusion dc) (parse_term (Environment.syntax environment) "(∀x. ∃y. (S:prop→prop→prop) x y) ⇒ ∀x. ∃f. f Zero = x ∧ ∀n. S (f n) (f (Suc n))")
          && at World.dependent_choice dc);
-      refused_by_kernel "dependent choice needs a homogeneous relation" "substitute: a replacement's type differs from its variable's" (fun () -> dependent_choice (parse_term (Environment.syntax environment) "(R:nat→prop→prop)"));
+      refused_by_kernel "dependent choice needs a homogeneous relation" "substitute: the replacement for the variable x does not have the variable's type" (fun () -> dependent_choice (parse_term (Environment.syntax environment) "(R:nat→prop→prop)"));
       check "choice at the top" (at World.choice (choice (parse_term (Environment.syntax environment) "(R:nat→prop→prop)"))));
   run "natural numbers" (fun () ->
       let ne = Nat_representation.numeral_ne 1 3 in
@@ -51,7 +51,7 @@ let () =
       check "double is constructive" (World.equal (constant_support (Environment.signature environment) "double") World.intuitionistic);
       let ind = nat_induction (parse_term (Environment.syntax environment) "(P:nat→prop)") in
       check "induction" (alpha_equal (conclusion ind) (parse_term (Environment.syntax environment) "P Zero ∧ (∀n. P n ⇒ P (Suc n)) ⇒ ∀n. P n") && is_constructive ind);
-      refused_by_kernel "induction needs a predicate on nat" "substitute: a replacement's type differs from its variable's" (fun () -> nat_induction (parse_term (Environment.syntax environment) "λp:prop. ⊤")));
+      refused_by_kernel "induction needs a predicate on nat" "substitute: the replacement for the variable x does not have the variable's type" (fun () -> nat_induction (parse_term (Environment.syntax environment) "λp:prop. ⊤")));
   run "Boolean prime ideal guard" (fun () ->
       let two = Oracle.point in
       let meet = parse_term (Environment.syntax environment) "λp q:prop. p ∧ q" and join = parse_term (Environment.syntax environment) "λp q:prop. p ∨ q" in
@@ -69,7 +69,7 @@ let () =
         [ parse_term (Environment.syntax environment) "λp:prop. ⊤"; parse_term (Environment.syntax environment) "λp:prop. ⊥" ];
       let bad = boolean_prime_ideal falsity_term truth_term meet join identity identity in
       check "a non-complement fails the guard" (not (Oracle.validates two (normalise (fst (destruct_implication (Kernel.conclusion bad))))));
-      refused_by_kernel "the operations must share a type" "substitute: a replacement's type differs from its variable's" (fun () -> boolean_prime_ideal zero_term truth_term meet join neg identity));
+      refused_by_kernel "the operations must share a type" "substitute: the replacement for the variable x does not have the variable's type" (fun () -> boolean_prime_ideal zero_term truth_term meet join neg identity));
   run "skolemisation" (fun () ->
       let syntax = Environment.syntax environment in
       let rel = parse_term syntax "∀n:α. ∃x:β. (R:α→β→prop) n x" in

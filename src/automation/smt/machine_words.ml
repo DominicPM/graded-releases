@@ -231,7 +231,7 @@ let discharged words instance =
     | decided when alpha_equal (Syntax.right_side (conclusion decided)) Syntax.truth_term ->
         Some (Logic.modus_ponens instance (Logic.from_equals_truth decided))
     | _ -> None
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception Refusal.Refused _ -> None
 
 (* The operator of an instance of a law of [Foreign] operands, its
    parameters computed from the instance: the amount of an extension, the
@@ -243,7 +243,7 @@ let parameters words law instance =
   | _, [operator; _] ->
       let value term = match Computation.evaluate ~allow_unchanged:true words.closed term with
         | computed -> natural_value words (Syntax.right_side (conclusion computed))
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+        | exception Refusal.Refused _ -> None in
       (match[@warning "-4"] law.operator, List.map value (snd (Syntax.strip_applications operator)) with
        | Bv.ZeroExtend _, [Some k] -> Some (Bv.ZeroExtend k)
        | Bv.SignExtend _, [Some k] -> Some (Bv.SignExtend k)
@@ -517,7 +517,7 @@ let natural_equation words term =
   else match canonical words term with
     | equation when alpha_equal (Syntax.right_side (conclusion equation)) term -> None
     | equation -> Some equation
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception Refusal.Refused _ -> None
 
 (* [⊢ t = source_literal n] for a literal [t] of the type, [n] the
    numeral of its value, and [⊢ n = m] for a closed natural
@@ -649,7 +649,7 @@ let create ~control ~computation ~context ~bound ~instantiation (entry : Reflect
   Option.bind (computation.algebra.resolve ~scope dictionary_type) (fun dictionary ->
       let width_term = Matching.beta_norm (make_application (source_width, dictionary)) in
       match Computation.evaluate ~allow_unchanged:true evaluator width_term with
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+      | exception Refusal.Refused _ -> None
       | dimension ->
           match Evaluation.natural_machine_value numerals (Syntax.right_side (conclusion dimension)) with
           | Some width when width > 0 -> Some (words dictionary width_term dimension width)

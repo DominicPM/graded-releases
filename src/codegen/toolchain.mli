@@ -30,7 +30,6 @@ type observation = private {
   compatible : bool;
       (** At this probe, the version is compatible and its entrypoint snapshots
           agree. Each later build command needs its own snapshot checks. *)
-  tested : bool;
   problems : Problem.t list;
 }
 
@@ -42,7 +41,7 @@ val probe : ?control:Graded.Search_control.t -> ?program:string -> ?seconds:floa
     times it of {!Graded_host.Process_run.processor}, which also bounds the
     entrypoint snapshots taken around it. A below-minimum compiler is retained as an incompatible
     observation. Version compatibility is not native build validation, edition
-    testing, source certification, or an update of the profile's tested list.
+    testing or source certification.
     Preserve the configured spelling and final invocation name for multicall
     tools such as rustup. Changed snapshots retain the probe output and reported
     version in an unusable observation with explicit problems. Equal snapshots

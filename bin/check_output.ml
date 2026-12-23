@@ -1,9 +1,10 @@
 (** What checking prints; see the interface. *)
 open Graded
 
+(* A variable set to nothing is not set: that is the convention of NO_COLOR. *)
 let use_color () =
-  let present name = Option.is_some (Sys.getenv_opt name) in
-  if present "NO_COLOR" then false
+  let set name = match Sys.getenv_opt name with Some value -> value <> "" | None -> false in
+  if set "NO_COLOR" then false
   else if Sys.getenv_opt "CLICOLOR_FORCE" = Some "1" then true
   else Sys.getenv_opt "TERM" <> Some "dumb" && Unix.isatty Unix.stderr
 
@@ -28,9 +29,12 @@ let report ~display ~color collected =
 let warnings ~display ~color ~require_documentation checked =
   report ~display ~color (List.map (fun (_, checked) -> collect ~require_documentation checked) checked)
 
+let partition closure =
+  List.filter_map (function theory, Theory_loader.Failed diagnostic -> Some (theory, diagnostic) | _ -> None) closure,
+  List.filter_map (function theory, Theory_loader.Blocked by -> Some (theory, by) | _ -> None) closure
+
 let failures ~display ~color closure =
-  let failed = List.filter_map (function theory, Theory_loader.Failed diagnostic -> Some (theory, diagnostic) | _ -> None) closure
-  and blocked = List.filter_map (function theory, Theory_loader.Blocked by -> Some (theory, by) | _ -> None) closure in
+  let failed, blocked = partition closure in
   List.iter (fun (_, diagnostic) -> print ~display ~color diagnostic) failed;
   List.iter (fun (theory, by) ->
       Printf.eprintf "%s %s, since it imports %s, which failed\n%!" (style color "33" "not checked")
@@ -38,3 +42,20 @@ let failures ~display ~color closure =
   failed, blocked
 
 let crashed (diagnostic : Diagnostic.t) = diagnostic.code = Diagnostic.Internal_exception
+
+let diagnostic_json ~display (diagnostic : Diagnostic.t) =
+  match[@warning "-4"] Graded_editor.Lsp_json.diagnostic ~related:true diagnostic with
+  | Graded_wire.Json.Object fields ->
+      Graded_wire.Json.Object (("file", Graded_wire.Json.String (display (Source.uri diagnostic.primary.source))) :: fields)
+  | other -> other
+
+let json_report ~display ~theories ~exit_status ~checked ~diagnostics ~blocked =
+  let open Graded_wire.Json in
+  Object [
+    "format", integer 1;
+    "theories", Array (List.map (fun theory -> String (Theory_name.to_string theory)) theories);
+    "exitStatus", integer exit_status;
+    "checked", integer checked;
+    "diagnostics", Array (List.map (diagnostic_json ~display) diagnostics);
+    "notChecked", Array (List.map (fun (theory, by) ->
+        Object ["file", String (Graded_editor.Workspace.file theory); "importFailed", String (Graded_editor.Workspace.file by)]) blocked)]

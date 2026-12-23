@@ -60,6 +60,12 @@ type context = {
       (** The container interface the request registers, where the
           derivations that make it come before this one, as the driver
           orders them. *)
+  containers : (name:Ident.t -> hole:simple_type -> simple_type -> Datatype_registry.nesting) option;
+      (** The theory's resolution of a type to its certified container in
+          the type variable [hole], as for a nested argument of a
+          datatype, declaring what it needs under [name]'s internal
+          namespace; absent where the theory resolves no containers. A
+          field such as [list α] holds the parameter [α] through it. *)
 }
 
 type product = {

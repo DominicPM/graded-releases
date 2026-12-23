@@ -29,7 +29,7 @@ let same_snapshot left right = same_source left right && same_origin left.origin
 let bounded control (description:description) =
   let nodes = ref 0 in
   let step depth = Search_control.step control; incr nodes;
-    if depth>128 || !nodes>100_000 then raise (Search_control.Resource_limit "target mapping package exceeds 100000 nodes or depth 128") in
+    if depth>128 || !nodes>100_000 then Search_control.exceeded "target mapping package exceeds 100000 nodes or depth 128" in
   let rec ty depth = function
     | Type_variable _ -> step depth
     | Type_application (_,arguments, _) -> step depth; List.iter (ty (depth+1)) arguments in

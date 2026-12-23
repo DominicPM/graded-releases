@@ -131,10 +131,13 @@ static int group_processor_time(pid_t group, double *seconds)
   double ticks = 0.;
   struct dirent *entry;
   while ((entry = readdir(processes)) != NULL) {
-    if (entry->d_name[0] < '1' || entry->d_name[0] > '9'
-        || strspn(entry->d_name, "0123456789") != strlen(entry->d_name)) continue;
+    /* A process number is a few decimal digits; a longer name is not one,
+       and the bound lets the path below be shown to fit its buffer. */
+    size_t digits = strlen(entry->d_name);
+    if (entry->d_name[0] < '1' || entry->d_name[0] > '9' || digits > 20
+        || strspn(entry->d_name, "0123456789") != digits) continue;
     char path[64], line[1024];
-    snprintf(path, sizeof path, "/proc/%s/stat", entry->d_name);
+    snprintf(path, sizeof path, "/proc/%.20s/stat", entry->d_name);
     FILE *stat = fopen(path, "re");
     if (stat == NULL) continue;
     size_t length = fread(line, 1, sizeof line - 1, stat);

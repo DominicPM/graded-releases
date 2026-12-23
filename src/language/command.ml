@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Parsed commands, independent of their execution. Each declaration already
     contains typed terms and canonical identifiers. *)
 type t =

@@ -30,7 +30,7 @@ the hypotheses and the structure of the conclusion. It makes no inference.
 `Kernel.Image` can admit a theorem without deriving it again. This path
 also relies on the earlier check and the [trusted image store](checking.md#trusted-theory-images).
 The process can grant the admission capability only once. `Theory_image`
-claims it on initialisation and lends it only to the reader of a sealed
+claims it when it creates the first store and lends it only to the reader of a sealed
 image. The store must belong to the user and the image must carry a valid
 seal made with that user's secret. Code running as that user can read the
 secret, so the seal guards against accidents and other users, not against
@@ -83,21 +83,47 @@ Other generated files name their regeneration test on the first line.
 In handwritten code, use stable paths such as `Smt_engine.Logic.SMT.Strings`.
 Numbered parts such as `Logic1` can change when the export grows.
 
-Run `opam exec -- dune build @tests/solver-exports` to regenerate the
-profiled solvers and compare their OCaml source, interfaces and external
-assumptions with the committed files. The native tests in `make test`
+Run `opam exec -- dune build @tests/solver-exports` to generate the
+profiled solvers afresh and compare their OCaml source, interfaces and external
+assumptions with the committed files, which it leaves as they are. The native tests in `make test`
 link the committed solvers and exercise their public contracts. The
-unprofiled integer export has its own regeneration test.
+unprofiled integer export (`integers`) has its own regeneration test,
+`test_integer_solver_codegen`.
 
-To regenerate a particular solver in the checkout, build
-`tests/test_solver_exports.exe` with Dune, then run the executable from `tests/`
-with `GRADED_UPDATE_EXPECTED=1` and the profile name without `.toml`.
-Set `GRADED_EXPORT_DIRECTORY` as well to write an experimental export elsewhere.
+To regenerate the checked-in solvers, run `make regenerate-exports`. It
+regenerates every profiled export and the integer search, and each takes
+minutes. `make regenerate-exports EXPORT=smt_engine` regenerates one export:
+name a profile without `.toml`, or `integers`. The command writes each file
+whole or not at all, and a failed comparison, like the prover's refusal of a
+stale native provider, names this command. To write an experimental export
+elsewhere, set `GRADED_EXPORT_DIRECTORY` as well.
 The digest in each generated header covers the full text of the export
 profile as well as the checked definitions and laws. Regenerate the export
 even if you only change comments or spacing in the profile.
 The front end includes the generated files in its build identity, so
 changing an export can invalidate whole-theory images.
+
+An export is out of date when the library equations it was generated from
+change. Every export records the digest of each constant's equations: in its
+`Term_codec` functor, or in the file `NAME.equations` beside it, which the
+profile's OCaml option `equation_table = true` writes. The prover compares
+these with the library when a proof first calls the export, and again for
+each new declaration of a constant. A stale export is refused, naming the
+constants that changed and this command: `certify` refuses the search, `smt`
+and `sat` refuse for `smt_engine`, `sat` for `bitwise` and
+`bitvector_compiler`, and `arith` and `omega` for `lra` and `integers` where
+they would call them. No slower search stands in for a stale one.
+`graded_cli smtlib` loads no library, so it compares `smt_checker` with
+`smt_engine` and does not run the checker where the two disagree.
+The export command and the regeneration tests may load a library whose own
+proofs call a stale export, and do not refuse it.
+An export whose table is missing cannot be compared, and
+`test_native_search` fails until it is regenerated.
+`graded_cli export status` compares the header digest without generating
+anything. That digest also covers the profile's text.
+Set `GRADED_NATIVE=strict` in a checking run so that a search with no
+registered provider, or whose providers could not run, is refused instead of
+being computed by the kernel with a warning.
 
 The generated `bitvector_compiler` builds bounded circuits for fixed,
 variable and masked shifts, multiplication, signed and unsigned division
@@ -172,7 +198,8 @@ the category your code can handle.
 
 - A **refusal** reports invalid input. Use `Refusal.refuse` to raise
   `Refusal.Refused`, or a typed exception the caller handles. The kernel
-  raises `Kernel.Refused` if a rule's conditions fail. Use `Diagnostic.Rejected`
+  raises the same exception, declared there as `Kernel.Refused`, if a rule's
+  conditions fail. Use `Diagnostic.Rejected`
   when you know the source location, `Runtime_options.Usage` for a command-line
   argument and `Tool_failure.invalid_argument` for an MCP argument.
 - A **defect** is a fault in Graded. A state the code's invariants rule out
@@ -187,14 +214,11 @@ the category your code can handle.
   handler. Handle exhaustion at the document or request boundary.
 
 Never refuse input with `Failure`, `Invalid_argument` or `Not_found`, and never
-catch a refusal with `with _`. The derived rules, language, tactics, packages,
-automation and code generation already refuse only with typed refusals. The
-theory and proof layers, parts of the frontend, and the rendering, embedded
-OCaml, workspace, research and service code still refuse some input with
-`Failure`, so until they are migrated a handler that contains refusals catches
-`Failure`, `Kernel.Refused` and `Refusal.Refused` together. Migrating a module
-retypes its refusals, its callers' handlers and the tests that expect them in
-one change. The command-line
+catch a refusal with `with _`. Every layer refuses with `Refusal.Refused` or a
+typed exception of its own, so a `Failure` is always a defect and is never
+caught beside a refusal. Site and book
+publication refuse with `Graded_presentation.Publication_error.Failed`, which
+the command-line handlers catch beside them. The command-line
 [exit statuses](checking.md#read-the-result-as-a-dependency-report) and the
 MCP [failure codes](mcp.md#interpret-a-refusal) follow the same three kinds.
 
@@ -222,24 +246,63 @@ for the compiler, browser, diagram and native runtime prerequisites.
 Worker and MCP tests need subprocesses and Unix-domain sockets. Run
 `make test-integration` for the full library style and wiring check,
 the Sail golden theories, solver profile regeneration, nested datatype equality,
-library-wide CLI export examples and the CLI certificate variants.
+library-wide CLI export examples, the CLI certificate variants, the
+native code export comparisons and the cost of checking a few library theories.
 The default suite keeps a checked SMT-LIB certificate and tests status
 codes, budgets and statement output. See the [release procedure](../releases/README.md)
 for the local checks to run before publication.
+
+Two further targets are not part of `make`. `make test-seeds` repeats the
+randomised tests under each seed in `SEEDS`, and `make test-cold` runs a few
+library tests with every import checked from source. Run both after changing
+the kernel, the loader, theory images, locales or a proof search.
 
 | Setting | Effect |
 | --- | --- |
 | `GRADED_TEST_SEED` | Override the fixed random seed to reproduce a particular run. |
 | `GRADED_CORES` | Limit the OCaml domains used for CPU work in each process. The Make test targets default to two. |
 | `GRADED_TEST_IMAGES` | Choose the trusted image store for library fixtures. Set it to the empty string to check all imports from source. |
+| `GRADED_TEST_TIMEOUT` | Seconds of processor time after which a test executable ends itself, naming the block it was in. The default is 1800, and 0 removes the limit. |
+| `GRADED_TEST_VERBOSE` | Set to 1 to print measurements, the number of assertions that ran, and the blocks in which none did. |
 
 Library fixtures reuse the project's authenticated import images and check
 each test theory from its text. Code generation tests compile and run native
-clients. A missing toolchain fails the test. For the longer export comparison, run
-`opam exec -- dune build @tests/native-codegen`. The variant
+clients. A missing toolchain fails the test. To run only the longer export
+comparison, use `opam exec -- dune build @tests/native-codegen`. The variant
 `@tests/native-codegen-hybrid` uses hybrid natural numbers in OCaml.
+
+`opam exec -- dune build @tests/checking-cost` counts the kernel work of each
+declaration of a few library theories and their imports. It fails if one
+costs half as much again as `tests/frontend/checking-cost.tsv` records. The
+message gives the command that records an intended change.
+
+Set `GRADED_UPDATE_EXPECTED=1` to record an intended change to the corpus of
+exported code. Recording a newly refused root or a native check that newly fails also
+needs `GRADED_ACCEPT_REFUSALS=1`. Say in the commit why the loss is right.
 Run `opam exec -- dune build @tests/linear-performance` to check the linear
 solver's work bound on the 1,649-row Flyspeck programme.
+
+A passing test prints nothing. A test that injects a fault asserts the
+diagnostics it causes with `Check.reporting`, and reports measurements with
+`Check.measure`.
+
+To run one OCaml test, build its executable and run it from the directory
+of the built tests, where its relative paths lead:
+
+```sh
+opam exec -- dune build ./tests/test_iprover.exe
+(cd _build/default/tests && GRADED_CORES=2 ./test_iprover.exe)
+```
+
+A test that reads the library reads dune's copy of it, which building the
+executable alone does not refresh. After editing a theory, run
+`opam exec -- dune build @tests/runtest-test_ring` instead, naming the test.
+One class of the command-line tests, or one test of a class, runs with
+
+```sh
+opam exec -- dune build bin/graded_cli.exe tests/workers/command_probe.exe @src/sdk/sdk
+python3 tests/cli/cli.py _build/default/bin/graded_cli.exe _build/default/tests/workers/command_probe.exe CheckTests
+```
 
 ### Checking library contributions
 

@@ -1,8 +1,7 @@
 # Export an annotated OCaml expression
 
 Run these examples from the repository root in an OCaml 5.5.1 switch.
-The exporter requires that exact compiler version and the pinned Stdlib
-interface. Compile the sample expression and the kernel utility module in a
+The exporter requires that exact compiler version. Compile the sample expression and the kernel utility module in a
 temporary directory to keep the annotations out of the source tree.
 
 ```sh
@@ -30,8 +29,9 @@ and the theories `Flags`, `Literals`, `Names`,
 start of the compiler’s pattern location. This records the filename bytes,
 the line number after line directives and the zero-based byte column. The
 exporter checks the supplied source bytes against the annotation's BLAKE128
-digest and checks the pinned compiler version and Stdlib interface CRC. The result depends on the compiler, the annotation
-and the translation from Typedtree.
+digest and checks the pinned compiler version. Primitives are identified by the compiler's own description of
+them in the annotation, so no digest of the installed Stdlib is involved. The result depends on the compiler, the
+annotation and the translation from Typedtree.
 
 The supported fragment includes local and recursive functions, labelled and
 unlabelled parameters and applications, variable bindings, sequences,

@@ -41,6 +41,13 @@
     statement bounded at [C] whose proof needs no classical rule is
     recorded at the grade it needs.
 
+    A goal left as a proposition variable, free in no rule and in no
+    assumption but the clauses [∀xs. a₁ ⇒ … ⇒ aₙ ⇒ thesis] that conclude
+    it, as the thesis of an [obtain] is, is denied as the disjunction of
+    the clauses' existentials [∃xs. a₁ ∧ … ∧ aₙ], and with no clause it is
+    [⊥] ({!Thesis}); the clauses leave the branch.  A fact concluding such
+    an existential then closes its denial at the instance it makes.
+
     A denied conjunction or equivalence that a single universal concludes
     whole, with its antecedents settled by the branch, closes the branch at
     once ({!Instances.close_whole}); split first, it would leave a branch
@@ -50,8 +57,13 @@
 
     An implication on the branch splits into the branch that
     concludes its consequent and the branch that denies its antecedent, and
-    the consequent's is refuted first when the goal's denial meets it, so
-    that the variables it fixes are not guessed from the antecedent.  An instance carried through its antecedents
+    the consequent's is refuted first when the goal's denial meets it, an
+    atom or a quantified formula, so that the variables it fixes are not
+    guessed from the antecedent.  An equivalence splits into the branch
+    where both sides hold and the branch where both are denied, and the
+    latter is refuted first when a formula on the branch states a side, an
+    atom, and no denial meets either, so that the instance is the one
+    stated.  An instance carried through its antecedents
     passes over those that nothing matches yet, as {!Iprover.iprover} does,
     and matches the others together.
 

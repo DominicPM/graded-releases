@@ -112,7 +112,7 @@ let specialise catalog ?eta constant =
         ~equations:(List.map (fun branch -> branch.equation) branches) ~origin:original.origin in
     Ok (Some {original; eta = bridge; cases = datatype.cases; branches; entry})
   with Unsupported -> Ok None
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.ConstructorProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.ConstructorProof message]
 let validate catalog receipt =
   let* () = Source_selection.validate catalog.source receipt.original in
   let* current = specialise catalog ?eta:receipt.eta receipt.original.constant in
@@ -130,10 +130,10 @@ let json ?control receipt =
   let visit depth =
     Search_control.step control; incr nodes;
     if depth > 128 || !nodes > 100_000 then
-      raise (Search_control.Resource_limit "constructor diagnostic exceeds 100000 visits or depth 128") in
+      Search_control.exceeded "constructor diagnostic exceeds 100000 visits or depth 128" in
   let string text =
     bytes := !bytes + String.length text;
-    if !bytes > 1_048_576 then raise (Search_control.Resource_limit "constructor diagnostic string data exceeds 1 MiB");
+    if !bytes > 1_048_576 then Search_control.exceeded "constructor diagnostic string data exceeds 1 MiB";
     J.String text in
   let rec checked depth value =
     visit depth;

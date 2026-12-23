@@ -26,20 +26,19 @@ type t = private {
   semantic_model : string option;
   edition : string option;
   minimum : version;
-  tested : version list;
   capabilities : string list;
 }
 
 val make : id:string -> backend:string -> semantic_model:string option ->
-  edition:string option -> minimum:string -> tested:string list -> capabilities:string list -> t
+  edition:string option -> minimum:string -> capabilities:string list -> t
 (** [semantic_model = None] permits planning and unverified native candidates.
     No native source can be certified against such a profile. *)
 
 val require : t -> string list -> (unit, string list) result
-val compiler : t -> version -> (bool, string) result
-(** Reject a compiler below the minimum. Success reports whether that exact
-    release, qualifier included, is in [tested], not merely whether it is
-    compatible. *)
+val compiler : t -> version -> (unit, string) result
+(** Reject a compiler below the minimum. A compiler that meets it is
+    compatible, which is not a claim that anything was built or tested with
+    it. *)
 
 val ocaml : t
 val rust : t

@@ -134,7 +134,7 @@ let () =
       check "all ten thousand discarded additions are genuine checked RUP inferences" (full_work > 100 * slice_work);
       check "the final refutation and exact original dependencies agree" (same_theorem original compact);
       check "only the empty-clause addition remains" (statistics.retained_additions = 1 && statistics.scanned_additions = count + 1);
-      Printf.printf "LRAT slice: %d -> %d additions; kernel replay %d -> %d steps; slicing %d steps\n%!"
+      measure "LRAT slice: %d -> %d additions; kernel replay %d -> %d steps; slicing %d steps"
         statistics.scanned_additions statistics.retained_additions full_work slice_work (Search_control.used scan));
   run "last-use retirement bounds a long retained proof chain" (fun () ->
       let bootstrap = Bootstrap.create () in
@@ -154,7 +154,7 @@ let () =
         (statistics.retained_additions = count + 1 && statistics.retired_additions = count - 1);
       check "headless replay retains at most two learned chain entries" (original_peak = count && retired_peak = 2);
       check "last-use deletion preserves the exact checked proof" (same_theorem original retired);
-      Printf.printf "Retained RUP chain: peak learned entries %d -> %d\n%!" original_peak retired_peak);
+      measure "Retained RUP chain: peak learned entries %d -> %d" original_peak retired_peak);
   run "an actual native refutation keeps its exact kernel proof through slicing and retirement" (fun () ->
       let bootstrap = Bootstrap.create () in
       let theory = Theory.create ~datatype:bootstrap.datatype ~type_class:bootstrap.type_class
@@ -187,8 +187,8 @@ let () =
       check "actual native and sliced kernel proofs agree" (same_theorem original compact);
       check "last-use retirement preserves the sliced proof and lowers actual live learned entries"
         (same_theorem baseline compact && retired_peak < sliced_peak);
-      Printf.printf "Native pigeonhole LRAT: %d -> %d additions; kernel replay %d -> %d steps; slicing %d steps\n%!"
+      measure "Native pigeonhole LRAT: %d -> %d additions; kernel replay %d -> %d steps; slicing %d steps"
         statistics.scanned_additions statistics.retained_additions full_work sliced_work (Search_control.used scan);
-      Printf.printf "Native LRAT peak learned entries: original %d, sliced %d, last-use retired %d\n%!"
+      measure "Native LRAT peak learned entries: original %d, sliced %d, last-use retired %d"
         full_peak sliced_peak retired_peak);
   finish ()

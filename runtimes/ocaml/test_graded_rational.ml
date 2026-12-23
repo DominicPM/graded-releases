@@ -155,12 +155,41 @@ let () =
   scope ~bits:1 (fun () ->
       assert (equal_natural (natural_literal "00001") (natural 1));
       assert (natural_of_decimal "" = None && natural_of_decimal "0x1" = None));
-  let calls = ref 0 in
+  let calls = ref 0 and inner_calls = ref 0 in
   scope ~bits:64 ~step:(fun () -> incr calls) (fun () ->
-      expect_limit (fun () -> scope ~bits:8 ~step:(fun () -> failwith "inner hook replaced outer hook")
+      let before = !calls in
+      expect_limit (fun () -> scope ~bits:8 ~step:(fun () -> incr inner_calls)
           (fun () -> from_integer (Z.of_int 256)));
+      (* A nested scope polls its caller's hook as well as its own. *)
+      assert (!inner_calls > 0 && !calls > before);
       assert (Z.equal (numerator (from_integer (Z.of_int 256))) (Z.of_int 256)));
   assert (!calls > 0);
+  (* An inner scope's own hook can stop what its caller's allows, with the
+     fault's own backtrace, and the caller's scope is in force afterwards. *)
+  let inner_fault = Failure "inner hook" in
+  scope ~bits:64 ~step:(fun () -> ()) (fun () ->
+      (match scope ~bits:8 ~step:(fun () -> raise inner_fault) (fun () -> from_integer (Z.of_int 3)) with
+       | _ -> assert false
+       | exception actual -> assert (actual == inner_fault));
+      assert (Z.equal (numerator (from_integer (Z.of_int 256))) (Z.of_int 256)));
+  let outer_fault = Failure "outer hook" in
+  (match scope ~bits:64 ~step:(fun () -> raise outer_fault) (fun () ->
+       scope ~bits:8 ~step:(fun () -> failwith "an inner hook runs after its caller's")
+         (fun () -> from_integer (Z.of_int 3))) with
+   | _ -> assert false
+   | exception actual -> assert (actual == outer_fault));
+  (let marker = Failure "backtrace" in
+   let[@inline never] raiser () = raise marker in
+   Printexc.record_backtrace true;
+   match scope ~step:(fun () -> ()) (fun () -> raiser ()) with
+   | _ -> assert false
+   | exception actual ->
+       assert (actual == marker);
+       (* The frame that raised it survives the scope's cleanup. *)
+       let trace = Printexc.raw_backtrace_to_string (Printexc.get_raw_backtrace ()) in
+       let rec contains from = from + 6 <= String.length trace
+                               && (String.sub trace from 6 = "raiser" || contains (from + 1)) in
+       assert (contains 0));
   (* Caps are validated before either installing a scope or invoking work. *)
   List.iter (fun (bits, intermediate) ->
       match with_limits ~max_bits:bits ~max_intermediate_bits:intermediate
@@ -310,6 +339,12 @@ let () =
   let naturals = List.filter_map natural_of_integer edges in
   let z = integer_of_natural in
   let natural name actual expected = agree name (z actual) expected in
+  (* A natural is reported small exactly when it fits an [int], and then reads back as that [int]. *)
+  List.iter (fun n ->
+      if natural_is_small n <> Z.fits_int (z n) || U.natural_is_small n <> natural_is_small n then
+        failwith ("natural_is_small: " ^ Z.to_string (z n));
+      if natural_is_small n && (natural_to_small n <> Z.to_int (z n) || not (Z.equal (z (U.natural_of_small (natural_to_small n))) (z n))) then
+        failwith ("natural_to_small: " ^ Z.to_string (z n))) naturals;
   List.iter (fun n ->
       natural "successor_natural" (U.successor_natural n) (Z.succ (z n));
       natural "predecessor_natural" (U.predecessor_natural n) (if Z.equal (z n) Z.zero then Z.zero else Z.pred (z n));

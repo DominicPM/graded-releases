@@ -61,6 +61,11 @@ let resealed text =
   let payload = String.sub text 0 (String.length text - 16) in
   payload ^ Digest.string payload
 
+(* A publication refusal with exactly [expected] as its message. *)
+let refuses_with name expected action = match action () with
+  | _ -> check (name ^ " (accepted)") false
+  | exception Publication_error.Failed actual -> check_eq name ~show:Fun.id expected actual
+
 (* A codec refusal, pinned to its message like [fails_with]. *)
 let codec_fails name expected action = match action () with
   | _ -> check (name ^ " (accepted)") false
@@ -77,7 +82,7 @@ let read_whole ?limits path = Snapshot.Reader.with_file ?limits path (fun (snaps
 
 let failure action = match action () with
   | _ -> None
-  | exception Failure message -> Some message
+  | exception Publication_error.Failed message -> Some message
 
 let contains text fragment =
   let size = String.length fragment in
@@ -93,13 +98,13 @@ let () =
         "a<b>three</b>bx:1:-->c<!-- kept -->"
         (Snapshot.Inserts.fill encoded
            ("a" ^ marker 3 ^ "b" ^ marker 12 ^ marker 0 ^ "c" ^ marker 5 ^ "<!-- kept -->"));
-      fails_with "a malformed encoding is refused"
+      refuses_with "a malformed encoding is refused"
         "documentation snapshot: malformed page inserts"
         (fun () -> Snapshot.Inserts.fill "1:9:short" "");
-      fails_with "a repeated insert is refused"
+      refuses_with "a repeated insert is refused"
         "documentation snapshot: malformed page inserts"
         (fun () -> Snapshot.Inserts.fill "1:1:a1:1:b" "");
-      fails_with "a malformed marker is refused"
+      refuses_with "a malformed marker is refused"
         "documentation snapshot: a malformed insert marker"
         (fun () -> Snapshot.Inserts.fill "" "<!--graded-insert:x-->"));
   run "search rows go to the store and are read back exactly" (fun () ->

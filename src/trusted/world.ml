@@ -60,13 +60,15 @@ let leq a b =
   | Below (l, c), Below (l', c') ->
       level_rank l <= level_rank l' && choice_rank c <= choice_rank c'
 
+(* [Ch] is above every world, so a join with it is the [Ch] itself. *)
 let join a b =
-  if leq b a then a
-  else if leq a b then b
-  else
-    match (a, b) with
-    | Ch, _ | _, Ch -> Ch
-    | Below (l, c), Below (l', c') -> Below (max_level l l', max_choice c c')
+  match (a, b) with
+  | Ch, _ -> a
+  | _, Ch -> b
+  | Below (l, c), Below (l', c') ->
+      if leq b a then a
+      else if leq a b then b
+      else Below (max_level l l', max_choice c c')
 
 let intuitionistic = Below (I, Plain)
 

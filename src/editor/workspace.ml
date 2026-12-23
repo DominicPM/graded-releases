@@ -104,7 +104,7 @@ let name_of_uri workspace uri =
     refuse workspace "Theory files use the .grd extension.";
   let relative = String.sub path (String.length prefix) (String.length path - String.length prefix - 4) in
   let components = String.split_on_char '/' relative in
-  let valid component = try ignore (Theory_name.namespace (Theory_name.make [component])); true with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false in
+  let valid component = try ignore (Theory_name.namespace (Theory_name.make [component])); true with Refusal.Refused _ -> false in
   match List.find_opt (fun component -> not (valid component)) components with
   | Some component ->
       refuse workspace (Printf.sprintf "\"%s\" cannot be part of a theory name: each directory and file name must \
@@ -146,7 +146,7 @@ let read_path path =
         let rec read () =
           let count = input channel chunk 0 (Bytes.length chunk) in
           if count > 0 then (
-            if Buffer.length buffer > limit - count then failwith "the theory source is larger than the document byte limit";
+            if Buffer.length buffer > limit - count then Refusal.refuse "the theory source is larger than the document byte limit";
             Buffer.add_subbytes buffer chunk 0 count;
             read ()) in
         read ();
@@ -154,7 +154,7 @@ let read_path path =
     Ok (disk_source path text)
   with
   | Sys_error message -> Error message
-  | Failure message | Kernel.Refused message | Refusal.Refused message | Invalid_argument message -> Error (path ^ ": " ^ message)
+  | Refusal.Refused message | Invalid_argument message -> Error (path ^ ": " ^ message)
 
 let read workspace name =
   read_path (Filename.concat workspace.root (String.concat Filename.dir_sep (Theory_name.components name) ^ ".grd"))
@@ -169,14 +169,14 @@ let state_directory workspace name =
     (try Unix.mkdir path 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
     let stat = Unix.lstat path in
     if stat.st_kind <> Unix.S_DIR || stat.st_uid <> Unix.getuid () then
-      failwith (path ^ " must be a directory owned by the current user, not a symlink");
+      Refusal.refuse (path ^ " must be a directory owned by the current user, not a symlink");
     path in
   directory (directory workspace.physical ".graded") name
 
 let create_parents workspace path =
   let prefix = if workspace.physical = "/" then "/" else workspace.physical ^ "/" in
   let inside physical = physical = workspace.physical || String.starts_with ~prefix physical in
-  let outside () = failwith (path ^ ": the destination is outside the theory root") in
+  let outside () = Refusal.refuse (path ^ ": the destination is outside the theory root") in
   (* The nearest existing ancestor must resolve beneath the root; only the
      components below it, which the path spells out, are created. *)
   let rec split directory missing =

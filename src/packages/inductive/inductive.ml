@@ -170,7 +170,7 @@ let operator law =
           Some { head = fst (destruct_constant head); arity = List.length sources; position;
                  binders = List.length binders; law }
       | _ -> None
-  with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Refusal.Refused _ -> None
 
 (** The monotone operators registered by container interfaces. *)
 let operators environment =

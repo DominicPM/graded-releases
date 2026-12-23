@@ -19,7 +19,7 @@ let leaves = 200 * scale
 let time label f =
   let start = Unix.gettimeofday () and processor = Sys.time () in
   let result = f () in
-  Printf.printf "  %s: %.3f s (processor %.3f s)\n%!" label (Unix.gettimeofday () -. start) (Sys.time () -. processor);
+  measure "  %s: %.3f s (processor %.3f s)" label (Unix.gettimeofday () -. start) (Sys.time () -. processor);
   result
 
 let checked ?(imports = []) base text = (success (check_document ~imports base text)).Theory_document.theory

@@ -111,6 +111,19 @@ val unify : ?patterns:bool -> env -> term -> term -> env option
     [e1] and failed goes on from [e2] and fails in the same way. *)
 val same_effect : env -> env -> env -> bool
 
+(** What an environment does to the metavariables of an earlier one. *)
+type imprint
+
+(** [imprint env reached] is what [reached], extending [env], does to the
+    metavariables and flexible type variables of [env], or [None] when it
+    binds one to a term that mentions a newer metavariable.  A caller that
+    compares one environment with many computes its imprint once:
+    [same_effect env e1 e2] holds exactly when both have an imprint and the
+    two are {!equal_imprint}. *)
+val imprint : env -> env -> imprint option
+
+val equal_imprint : imprint -> imprint -> bool
+
 (** A search that reaches a proof its caller then refuses — for a witness it
     left unfixed, which the theorem's hypotheses show — says so by {!refuse}.
     Such a failure is of the way the proof was found and not of what it was
@@ -330,9 +343,17 @@ val note_instance : progress -> unit
     invocation, once, reports a warning to the trace of [control]. *)
 val tick : Search_control.t -> progress -> unit
 
-(** [exhausted control p message] raises {!Search_control.Resource_limit}
-    with [message] and a description of what the search had done. *)
-val exhausted : Search_control.t -> progress -> string -> 'a
+(** [exhausted control p limit] raises {!Search_control.Resource_limit} with
+    the cause of [limit], its message, a description of what the search had
+    done, and what to try: name the facts the proof needs, or give a smaller
+    depth. *)
+val exhausted : Search_control.t -> progress -> Control_exception.limit -> 'a
+
+(** [long_search control p reason] is [reason], the refusal of a search that
+    found no proof, with, after about 20,000 steps in the invocation, what
+    the search had done and what to try added to it.  The warning {!tick}
+    gives the trace is thereby seen where no trace is taken. *)
+val long_search : Search_control.t -> progress -> string -> string
 
 (** {1 Search control} *)
 

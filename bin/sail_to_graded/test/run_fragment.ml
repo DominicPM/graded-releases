@@ -58,7 +58,7 @@ let run ?budget ?shards ?decoder_parts ?groups ?(state_wiring = false) ?(lem_dia
       @ (match external_events with Some names -> [ "--graded-external-events"; names ] | None -> [])
       @ (match external_queries with Some names -> [ "--graded-external-queries"; names ] | None -> [])
       @ (match finite_widths with Some names -> [ "--graded-finite-widths"; names ] | None -> [])
-      @ (if require_complete then [ "--graded-require-complete" ] else [])
+      @ (if require_complete then [] else [ "--graded-allow-partial" ])
       @ (if register_initializers then [ "--graded-register-initializers" ] else [])
       @ (if print_effects then [ "-D"; "PRINT_EFFECTS" ] else [])
       @ (if symbolic then [ "-D"; "SYMBOLIC" ] else [])

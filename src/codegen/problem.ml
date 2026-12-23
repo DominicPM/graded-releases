@@ -105,6 +105,7 @@ type code =
   | FunctionalVisibility
   | Grade
   | Implementation
+  | Internal
   | IrBinding
   | IrCase
   | IrCodata
@@ -153,6 +154,7 @@ type code =
   | NativeBlocked
   | NaturalLaw
   | NaturalLiteral
+  | NonuniformDatatype
   | NormalisationBinding
   | NormalisationGrade
   | NormalisationProof
@@ -215,6 +217,7 @@ type code =
   | Root
   | RootInstance
   | Roots
+  | RustForm
   | RustWordBackend
   | RustWordExpressionLimit
   | RustWordInput
@@ -344,6 +347,7 @@ let code_name = function
   | FunctionalVisibility -> "export.functional.visibility"
   | Grade -> "export.grade"
   | Implementation -> "export.implementation"
+  | Internal -> "export.internal"
   | IrBinding -> "export.ir.binding"
   | IrCase -> "export.ir.case"
   | IrCodata -> "export.ir.codata"
@@ -392,6 +396,7 @@ let code_name = function
   | NativeBlocked -> "export.native.blocked"
   | NaturalLaw -> "export.natural.law"
   | NaturalLiteral -> "export.natural.literal"
+  | NonuniformDatatype -> "export.type.nonuniform"
   | NormalisationBinding -> "export.normalisation.binding"
   | NormalisationGrade -> "export.normalisation.grade"
   | NormalisationProof -> "export.normalisation.proof"
@@ -454,6 +459,7 @@ let code_name = function
   | Root -> "export.root"
   | RootInstance -> "export.root.instance"
   | Roots -> "export.roots"
+  | RustForm -> "export.rust.form"
   | RustWordBackend -> "export.rust.word.backend"
   | RustWordExpressionLimit -> "export.rust.word.expression_limit"
   | RustWordInput -> "export.rust.word.input"
@@ -482,6 +488,8 @@ let code_name = function
 
 type t = {code : code; message : string; primary : Source.range option; related : (Source.range * string) list}
 let make ?primary ?(related = []) code message = {code; message; primary; related}
+let internal ~target ~phase exn =
+  make Internal (Printf.sprintf "internal error while %s for target %s: %s" phase target (Internal_error.describe exn))
 let resource_limit ~roots exn = match Control_exception.exhaustion exn with
   | Some exhaustion -> make ResourceLimit
       (Printf.sprintf "%s while exporting %s" exhaustion.message (String.concat ", " roots))

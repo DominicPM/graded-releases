@@ -340,14 +340,18 @@ class IsolationTests(unittest.TestCase):
         (self.root / "release").touch()
         self.client.next(lambda message: message.get("id") == holder)
 
-    def test_unsendable_results_fail_only_their_call(self):
-        for method in ("deep", "huge"):
-            with self.subTest(method=method):
-                result = self.client.request("tools/call", {"name": "graded_experiment", "arguments": {
-                    "branch": self.goal, "method": method}})
-                self.assertTrue(result["isError"])
-                self.assertEqual(result["structuredContent"]["code"], "response.unencodable")
-                self.assert_reusable()
+    def test_a_result_nested_too_deep_to_send_fails_only_its_call(self):
+        result = self.client.request("tools/call", {"name": "graded_experiment", "arguments": {
+            "branch": self.goal, "method": "deep"}})
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["code"], "response.unencodable")
+        self.assert_reusable()
+
+    def test_a_result_too_long_to_send_is_cut_short_and_says_so(self):
+        result = self.client.call("graded_experiment", branch=self.goal, method="huge")
+        self.assertIn("truncated", result)
+        self.assertLess(len(result["huge"]), 12 * 1024 * 1024)
+        self.assert_reusable()
 
     def test_an_internal_fault_is_a_failed_tool_result(self):
         # A fault is the tool's, not the request's: it is a failed result with
@@ -463,10 +467,10 @@ class PublicationCrashTests(unittest.TestCase):
             self.client.process.stderr.close()
             (self.root / ("pause-" + phase)).unlink()
             self.client = Client(self.root)
-            replay = self.client.call("graded_apply", token=prepared["token"], idempotencyKey=name)
-            self.assertTrue(replay["replayed"])
-            self.assertEqual(replay["status"], "in_progress")
-            self.assertEqual(replay["edits"], [{"uri": path.as_uri(), "status": "in_progress"}])
+            replay = self.client.failure("graded_apply", token=prepared["token"], idempotencyKey=name)
+            self.assertEqual(replay["code"], "commit.indeterminate")
+            self.assertTrue(replay["retryable"])
+            self.assertEqual(replay["errors"], [{"uri": path.as_uri(), "status": "in_progress"}])
             self.assertEqual(path.exists(), phase == "installed")
             failure = self.client.failure("graded_apply", token=prepared["token"] + "other", idempotencyKey=name)
             self.assertEqual(failure["code"], "commit.key_conflict")
@@ -489,9 +493,9 @@ class PublicationCrashTests(unittest.TestCase):
         self.client.process.stderr.close()
         (self.root / "pause-installed").unlink()
         self.client = Client(self.root)
-        replay = self.client.call("graded_apply", token=prepared["token"], idempotencyKey="batch-crash")
-        self.assertEqual(replay["status"], "in_progress")
-        self.assertEqual(replay["edits"], [{"uri": path.as_uri(), "status": "in_progress"} for path in paths])
+        replay = self.client.failure("graded_apply", token=prepared["token"], idempotencyKey="batch-crash")
+        self.assertEqual(replay["code"], "commit.indeterminate")
+        self.assertEqual(replay["errors"], [{"uri": path.as_uri(), "status": "in_progress"} for path in paths])
         self.assertEqual([path.exists() for path in paths], [True, False])
 
 def without_measures(failure):

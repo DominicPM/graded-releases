@@ -176,6 +176,16 @@ val backtick_precedence : int
     parentheses it is refused rather than read as a section. A notation may
     declare another precedence for one name ({!Notation_syntax.parse}). *)
 
+type tables
+(** What reading prepares of a notation state: its grammar and lexicon. *)
+
+val compiled : Notation.t -> tables
+(** The prepared tables of a notation state, those {!parse} reads with: built
+    once per state, and kept for the states used last. The grammar extends
+    the one built before it, by whichever domain ({!Earley.extend}), so that
+    theories that share an ancestor's notation share its grammar, and one
+    that adds a notation takes storage for what that notation adds. *)
+
 type lexicon
 (** How a notation's spellings are lexed: built once per notation state and
     shared by every reader of it. *)
@@ -195,7 +205,8 @@ val marking_literals : lexicon -> string list
 val lexes_apart : Notation.t -> string -> string -> bool
 (** [lexes_apart notation left right]: whether [left] written against
     [right], with no space between, is still read as those two tokens under
-    [notation]'s spellings, rather than merged into another. *)
+    [notation]'s spellings, rather than merged into another. Text that is
+    not valid UTF-8 is never read as two tokens. *)
 
 val begins_apart : Notation.t -> string -> string -> bool
 (** [begins_apart notation left right]: whether [left] written against the
@@ -203,7 +214,8 @@ val begins_apart : Notation.t -> string -> string -> bool
     ends, so that [right] is read as written, as [#] before [m] is in
     [e#m]. Only that first token is read, so [right] may be the beginning
     of a longer text: what does not lex after the first token, as a literal
-    cut short, does not bear on it. *)
+    cut short, does not bear on it. Text that is not valid UTF-8 is not
+    read apart. *)
 
 val token_spelling : lexicon -> string -> string option
 (** The token a core spelling is read as: [\\] for [λ]. *)

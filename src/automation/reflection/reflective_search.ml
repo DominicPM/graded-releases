@@ -117,7 +117,7 @@ let claimed (environment : Computation.environment) reification procedure role r
              let readable p =
                match Reification.solve r environment goal ~variables:own premise (make_conjunctions [ p; truth_term ]) with
                | Some _ -> true
-               | None | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+               | None | exception Refusal.Refused _ -> false in
              premised ~readable goal
          | _ -> goal.w, Fun.id)
     | None, _ -> goal.w, Fun.id in
@@ -172,7 +172,7 @@ let normal_form ?limit environment (goal : Tactics.goal) problem =
   let evaluator = Computation.evaluator ?limit environment frame [] in
   match Computation.evaluate ~allow_unchanged:true evaluator problem with
   | equation -> equation
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> Conversion.reflexive problem
+  | exception Refusal.Refused _ -> Conversion.reflexive problem
 
 let search_name search = match fst (strip_applications search) with
   | Constant (symbol, _) -> symbol.name
@@ -189,10 +189,11 @@ let certificate ?limit ~why environment (goal : Tactics.goal) search problem =
   let candidate = make_application (search, problem) in
   match Computation.evaluate ~allow_unchanged:true evaluator candidate with
   | equation -> right_side (conclusion equation)
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> refuse ("the registered search computes no certificate: " ^ message)
-  | exception Search_control.Resource_limit message when Computation.exhausted evaluator ->
+  | exception Refusal.Refused message -> refuse ("the registered search computes no certificate: " ^ message)
+  | exception Search_control.Resource_limit limit when Computation.exhausted evaluator ->
       let backtrace = Printexc.get_raw_backtrace () in
-      Printexc.raise_with_backtrace (Search_control.Resource_limit (message ^ "; the kernel computed the search " ^ why)) backtrace
+      Printexc.raise_with_backtrace
+        (Search_control.Resource_limit (Control_exception.extend limit ("; the kernel computed the search " ^ why))) backtrace
 
 (* Check a certificate proposed by the native providers of the search, and,
    when none is accepted, one the kernel's search computes. The kernel's
@@ -206,19 +207,25 @@ let certificate ?limit ~why environment (goal : Tactics.goal) search problem =
    provider was generated for other equations, the build is out of date:
    the claim fails at once, naming the export and the theories whose
    equations changed, rather than running a kernel search whose length
-   would decide the outcome. A provider that ran and spent its allowance
+   would decide the outcome. With the environment variable [GRADED_NATIVE]
+   set to [strict], the two silent routes to a slow kernel search, a search
+   without a registered provider and one whose providers could not run, are
+   refused instead of warned, so that a check run cannot quietly take the
+   kernel's hour-long path. A provider that ran and spent its allowance
    has no fallback: the kernel's evaluation of the same search on the same
    problem would take longer still. Nor has one generated for the search's
    own equations whose certificate the checker refuses: the kernel would
    compute the same certificate, only slower, so the claim fails at once
    with what the search computed. *)
+let strict_native () = Sys.getenv_opt "GRADED_NATIVE" = Some "strict"
+
 let checked ?limit ~work ~route environment goal search problem check =
   let kernel ~why note =
     let certificate = certificate ?limit ~why environment goal search problem in
     Proof_trace.event Proof_trace.Engine "kernel search computed" (fun () ->
         Proof_trace.summary (Trace_printing.term certificate));
     try check certificate with
-    | Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the checker refuses the certificate the search proposed: " ^ message ^ note) in
+    | Refusal.Refused message -> refuse ("the checker refuses the certificate the search proposed: " ^ message ^ note) in
   Native_providers.install ();
   match Native_search.propose ~allowance:work ~accept:check environment goal ~search problem with
   | Proposed (theorem, _) -> theorem
@@ -232,11 +239,15 @@ let checked ?limit ~work ~route environment goal search problem check =
       | In_kernel -> kernel ~why:(search_name search ^ ", which its registration computes in the kernel") ""
       | Native ->
           let why = search_name search ^ " since no native provider of it is registered" in
+          if strict_native () then
+            refuse ("certify: GRADED_NATIVE=strict forbids the kernel computing the search " ^ why);
           Proof_trace.warn Proof_trace.Fallback ("certify: the kernel is computing the search " ^ why
                                                  ^ ", which can take far longer than a native search; export the search and rebuild the prover, or declare it by the role kernel_search where the kernel's computation is its route");
           kernel ~why "")
   | Unavailable reason ->
       let why = search_name search ^ " since no native certificate was accepted: " ^ reason in
+      if strict_native () then
+        refuse ("certify: GRADED_NATIVE=strict forbids the kernel computing the search " ^ why);
       Proof_trace.warn Proof_trace.Fallback ("certify: the kernel is computing the search " ^ why
                                              ^ ", which can take far longer than the native search");
       kernel ~why ("; no native certificate was accepted, since " ^ reason)
@@ -298,6 +309,6 @@ let tactic ?limit ?work ?(options = []) environment entries goal =
         match prove ?limit ~work ~options environment entry instance goal with
         | theorem -> Tactics.accept_as handler theorem goal
         | exception Search_exhausted reason -> refuse reason
-        | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+        | exception Refusal.Refused message ->
             attempt (match first with None -> Some message | Some _ -> first) rest in
   attempt None (List.concat_map (fun entry -> List.map (fun instance -> entry, instance) (instances environment entry goal)) entries)

@@ -50,6 +50,11 @@
       limits, an application whose receipt would exceed its record's limit,
       and the theories beneath the root that could not be indexed for their
       imports (retryable when a file changed or vanished while it was read);
+    - [commit.indeterminate]: an application replayed from the record of one
+      that was interrupted before its end was recorded, as when the server
+      ended during it: which of its files were replaced is unknown, with the
+      files as [errors], and the caller prepares the edit again against their
+      current content (retryable);
     - [checkpoint.source_changed], [checkpoint.format],
       [checkpoint.unresumable]: a checkpoint's source changed since it was
       saved, a recipe of another format, and a resumed checkpoint whose
@@ -74,8 +79,84 @@
       memory the call needed (retryable once other work has finished);
     - [operation.failed]: a refusal that no other code describes. *)
 
+module Code : sig
+  type t =
+    | Argument_invalid  (** [argument.invalid] *)
+    | Branch_claim_limit  (** [branch.claim_limit] *)
+    | Branch_foreign  (** [branch.foreign] *)
+    | Branch_open  (** [branch.open] *)
+    | Branch_proved  (** [branch.proved] *)
+    | Capacity  (** [capacity] *)
+    | Capacity_saturated  (** [capacity.saturated] *)
+    | Checkpoint_format  (** [checkpoint.format] *)
+    | Checkpoint_source_changed  (** [checkpoint.source_changed] *)
+    | Checkpoint_unresumable  (** [checkpoint.unresumable] *)
+    | Commit_applied  (** [commit.applied] *)
+    | Commit_batch  (** [commit.batch] *)
+    | Commit_breaks  (** [commit.breaks] *)
+    | Commit_dependency_changed  (** [commit.dependency_changed] *)
+    | Commit_destination_changed  (** [commit.destination_changed] *)
+    | Commit_documentation  (** [commit.documentation] *)
+    | Commit_editor  (** [commit.editor] *)
+    | Commit_embedded_ml  (** [commit.embedded_ml] *)
+    | Commit_errors  (** [commit.errors] *)
+    | Commit_import_index  (** [commit.import_index] *)
+    | Commit_importers  (** [commit.importers] *)
+    | Commit_indeterminate  (** [commit.indeterminate] *)
+    | Commit_key_conflict  (** [commit.key_conflict] *)
+    | Commit_links  (** [commit.links] *)
+    | Commit_record_too_large  (** [commit.record_too_large] *)
+    | Commit_refused  (** [commit.refused] *)
+    | Commit_replacement  (** [commit.replacement] *)
+    | Commit_source_changed  (** [commit.source_changed] *)
+    | Commit_source_encoding  (** [commit.source_encoding] *)
+    | Commit_source_limit  (** [commit.source_limit] *)
+    | Commit_structure  (** [commit.structure] *)
+    | Commit_style  (** [commit.style] *)
+    | Commit_text_file  (** [commit.text_file] *)
+    | Commit_text_file_changed  (** [commit.text_file_changed] *)
+    | Commit_unsaved  (** [commit.unsaved] *)
+    | Context_stale  (** [context.stale] *)
+    | Handle_in_use  (** [handle.in_use] *)
+    | Handle_kind  (** [handle.kind] *)
+    | Handle_limit  (** [handle.limit] *)
+    | Handle_memory_limit  (** [handle.memory_limit] *)
+    | Handle_shared  (** [handle.shared] *)
+    | Handle_unknown  (** [handle.unknown] *)
+    | Internal_exception  (** [internal.exception] *)
+    | Job_limit  (** [job.limit] *)
+    | Job_no_profile  (** [job.no_profile] *)
+    | Job_running  (** [job.running] *)
+    | Operation_failed  (** [operation.failed] *)
+    | Request_resource_limit  (** [request.resource_limit] *)
+    | Research_aborted  (** [research.aborted] *)
+    | Research_cancelled  (** [research.cancelled] *)
+    | Research_timeout  (** [research.timeout] *)
+    | Research_unavailable  (** [research.unavailable] *)
+    | Resource_memory_exhausted  (** [resource.memory_exhausted] *)
+    | Resource_memory_pressure  (** [resource.memory_pressure] *)
+    | Resource_stack_exhausted  (** [resource.stack_exhausted] *)
+    | Response_unencodable  (** [response.unencodable] *)
+    | Source_context_unavailable  (** [source.context_unavailable] *)
+    | Source_unavailable  (** [source.unavailable] *)
+    | Source_version  (** [source.version] *)
+    | Workspace_io  (** [workspace.io] *)
+    | Diagnostic of string
+        (** The code of a source diagnostic, such as [parse.input], that a failure carries, or one a lower
+            layer reports that no constructor names. *)
+  (** What failed, by the stable code a client branches on. Each constructor is
+      the code its comment spells; {!to_string} is that wire text, and {!of_string}
+      reads it back, any other text being a {!Diagnostic}. The codes are described below. *)
+
+  val to_string : t -> string
+  (** The code as it appears in a failed call's result. *)
+
+  val of_string : string -> t
+  (** The code a wire text names; total. *)
+end
+
 type t = {
-  code : string;
+  code : Code.t;
   error : string;
   diagnostic : Graded_wire.Json.t option;
   errors : Graded_wire.Json.t list;
@@ -90,7 +171,7 @@ type t = {
 }
 
 val make : ?diagnostic:Graded_wire.Json.t -> ?errors:Graded_wire.Json.t list -> ?retryable:bool -> ?retry_after:int ->
-  string -> string -> t
+  Code.t -> string -> t
 (** [make code error], with no usage or load; [errors] defaults to none and [retryable] to
     [false], except that a failure with [retry_after] is retryable. *)
 
@@ -98,7 +179,7 @@ exception Failed of t
 (** A tool call's failure, raised by the tool and answered at the call's
     boundary as a failed tool result. *)
 
-val fail : ?diagnostic:Graded_wire.Json.t -> ?retryable:bool -> ?retry_after:int -> string -> string -> 'a
+val fail : ?diagnostic:Graded_wire.Json.t -> ?retryable:bool -> ?retry_after:int -> Code.t -> string -> 'a
 (** [fail code error] raises {!Failed} with [make]'s failure. *)
 
 val invalid_argument : string -> 'a
@@ -107,9 +188,8 @@ val invalid_argument : string -> 'a
 val of_exception : exn -> t option
 (** The failure an exception stands for at a tool call's boundary: {!Failed}
     as it is; {!Graded_wire.Json.Schema} as [argument.invalid], its text
-    naming the argument at fault; the kernel's and the input's typed
-    refusals, and [Failure], with which the theory and proof layers still
-    refuse some input, as [operation.failed]; [Sys_error] and
+    naming the argument at fault; the typed refusals of the kernel and the input,
+    {!Graded.Refusal.Refused}, as [operation.failed]; [Sys_error] and
     [Unix.Unix_error] as [workspace.io]; an exhausted resource under its own
     code, retryable when it is {!Graded.Control_exception.exhaustion}'s
     [transient]; and any other exception that a call's boundary confines

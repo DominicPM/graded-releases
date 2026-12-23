@@ -19,14 +19,15 @@ const term = text => ({ text, spans: [] });
 
 /** A copy of a value the extension made in its own context, which compares by content with one made here. */
 const plain = value => structuredClone(value);
-const { protocolVersion } = require('../session');
+const { protocolVersion } = require('../server-protocol');
 
 /**
  * Run the real extension against a deterministic VSCode API boundary, as
  * tests run it unless [extensionMode] says otherwise, with the theory
- * [files] the workspace holds.
+ * [files] the workspace holds. Commands the extension runs are only recorded,
+ * unless [dispatch] has them run its own handlers, as VS Code does.
  */
-function harness(settings = {}, { extensionMode = 3, files = [], storage, workspaceMemory = new Map() } = {}) {
+function harness(settings = {}, { extensionMode = 3, files = [], storage, workspaceMemory = new Map(), dispatch = false } = {}) {
   const handlers = {};
   const clients = [];
   const watchers = [];
@@ -126,7 +127,7 @@ function harness(settings = {}, { extensionMode = 3, files = [], storage, worksp
       onDidChangeTextDocument: event('change'), onDidCloseTextDocument: event('close'), onDidOpenTextDocument: event('opened'),
       onDidChangeWorkspaceFolders: event('folders'), onDidChangeConfiguration: event('configuration')
     },
-    commands: { executeCommand: async (...args) => { executed.push(args); }, registerCommand: (name, callback) => {
+    commands: { executeCommand: async (...args) => { executed.push(args); if (dispatch && handlers[args[0]]) return handlers[args[0]](...args.slice(1)); return undefined; }, registerCommand: (name, callback) => {
       handlers[name] = callback;
       if (name === 'graded.showGoals') handlers.show = callback;
       if (name === 'graded.restartServer') handlers.restart = callback;
@@ -221,12 +222,12 @@ test('startup failures are actionable and do not retry until requested', async (
   h.clients[0].starting.reject(new Error('spawn graded_lsp ENOENT'));
   await h.tick();
   assert.match(h.text(), /Could not start Graded server "graded_lsp"/);
-  assert.match(h.text(), /dune build @all/);
-  assert.equal(h.status.text, '$(warning) Graded: server unavailable');
+  assert.match(h.text(), /opam exec -- make build/);
+  assert.equal(h.status.text, '$(error) Graded: server unavailable');
   assert.equal(h.status.command, 'graded.restartServer');
   // One notification, the extension's, which says what to do; the client's own message is only logged.
   assert.equal(h.errors.length, 1);
-  assert.match(h.errors[0], /^Graded: Could not start Graded server "graded_lsp"[\s\S]*dune build @all/);
+  assert.match(h.errors[0], /^Graded: Could not start Graded server "graded_lsp"[\s\S]*opam exec -- make build/);
   assert.ok(h.output.lines.some(line => line.includes("couldn't create connection")));
   assert.equal(h.clients[0].options.initializationFailedHandler(new Error('refused')), false);
   const notifications = h.output.lines.length;
@@ -274,7 +275,7 @@ test('an invalid worker count is reported once as a setup failure, not thrown on
   await h.tick();
   const message = 'The setting graded.jobs is -1, but it must be a nonnegative integer (0 uses the available CPU domains). Correct it, then run Graded: Restart Server.';
   assert.equal(h.text(), message);
-  assert.equal(h.status.text, '$(warning) Graded: invalid settings');
+  assert.equal(h.status.text, '$(error) Graded: invalid settings');
   assert.equal(h.status.tooltip, message);
   const reported = h.errors.filter(line => line === `Graded: ${message}`).length;
   assert.equal(reported, 1);
@@ -779,6 +780,25 @@ test('the extension, the server and the protocol reference name one proof protoc
   assert.deepEqual([...documented.matchAll(/`experimental\.gradedProofProtocol: (\d+)`/g)].map(match => Number(match[1])), [protocolVersion]);
 });
 
+test('the notifications and requests the extension names are exactly those the server answers and the reference documents', () => {
+  const { notifications, requests } = require('../server-protocol');
+  const repository = path.resolve(__dirname, '../../..');
+  const documented = new Set([...fs.readFileSync(path.join(repository, 'docs/editor-protocol.md'), 'utf8').matchAll(/`(graded\/[a-zA-Z]+)`/g)].map(match => match[1]));
+  const served = new Set([...fs.readFileSync(path.join(repository, 'src/editor/lsp_request.ml'), 'utf8').matchAll(/"(graded\/[a-zA-Z]+)" -> Some/g)].map(match => match[1]));
+  const sent = fs.readFileSync(path.join(repository, 'src/editor/lsp_session.ml'), 'utf8') + fs.readFileSync(path.join(repository, 'bin/graded_lsp.ml'), 'utf8');
+  for (const name of Object.values(requests)) {
+    assert.ok(documented.has(name), `${name} is documented`);
+    assert.ok(served.has(name), `${name} is a request the server answers`);
+  }
+  for (const name of Object.values(notifications)) {
+    assert.ok(documented.has(name), `${name} is documented`);
+    assert.ok(sent.includes(`"${name}"`), `${name} is a notification the server sends`);
+  }
+  // Nothing the server answers or documents is missing from the extension's table.
+  const named = new Set([...Object.values(requests), ...Object.values(notifications)]);
+  for (const name of [...served, ...documented]) assert.ok(named.has(name), `${name} has a name in server-protocol.js`);
+});
+
 test('hover documentation typesets mathematics and trusts only its declaration links', async () => {
   const h = harness();
   await h.ready(); await h.tick();
@@ -789,7 +809,7 @@ test('hover documentation typesets mathematics and trusts only its declaration l
     range: 'range' }));
   const [content] = hover.contents;
   assert.ok(content instanceof h.vscode.MarkdownString);
-  assert.match(content.value, /!\[inline mathematics\]\(data:image\/svg\+xml;base64,/);
+  assert.match(content.value, /!\[inline mathematics: a k \+ a l = a \(k \+ l\)\]\(data:image\/svg\+xml;base64,/);
   assert.doesNotMatch(content.value, /`a k \+ a l = a \(k \+ l\)`/);
   const link = content.value.match(/\]\(command:graded\.openEntity\?([^)]*)\)/);
   assert.deepEqual(JSON.parse(decodeURIComponent(link[1])),
@@ -902,7 +922,7 @@ test('a server given up on after repeated crashes shows a stopped state and how 
   assert.doesNotMatch(h.text(), /is restarting/);
   assert.match(h.text(), /crashed 5 times/);
   assert.match(h.text(), /Run Graded: Restart Server/);
-  assert.equal(h.status.text, '$(warning) Graded: server stopped');
+  assert.equal(h.status.text, '$(error) Graded: server stopped');
   const sent = client.requests.length;
   h.handlers.selection({ textEditor: h.editor }); await h.tick();
   assert.equal(client.requests.length, sent);
@@ -923,7 +943,7 @@ test('a restart that fails to start leaves the server stopped', async () => {
   assert.match(h.text(), /could not be restarted/);
   assert.equal(h.errors.length, 1);
   assert.match(h.errors[0], /could not be restarted\. Run Graded: Restart Server/);
-  assert.equal(h.status.text, '$(warning) Graded: server stopped');
+  assert.equal(h.status.text, '$(error) Graded: server stopped');
   await h.stop();
 });
 
@@ -1019,7 +1039,7 @@ test('setup diagnostics say whether the server is running, starting, stopped or 
   client.initializeResult = {
     serverInfo: { version: 'b'.repeat(64) },
     capabilities: { experimental: {
-      gradedProofProtocol: require('../session').protocolVersion,
+      gradedProofProtocol: protocolVersion,
       gradedRuntime: { frontendIdentity: digest, proofCache: '/actual/cache' }
     } }
   };
@@ -1082,10 +1102,10 @@ test('a server that crashes while coming back is still restarting, and one that 
   client.changeState({ oldState: h.State.Running, newState: h.State.Starting });
   assert.equal(client.options.errorHandler.closed().action, 2);
   client.changeState({ oldState: h.State.Starting, newState: h.State.Stopped });
-  assert.notEqual(h.status.text, '$(warning) Graded: server stopped');
+  assert.notEqual(h.status.text, '$(error) Graded: server stopped');
   client.changeState({ oldState: h.State.Stopped, newState: h.State.Starting });
   client.changeState({ oldState: h.State.Starting, newState: h.State.Stopped });
-  assert.equal(h.status.text, '$(warning) Graded: server stopped');
+  assert.equal(h.status.text, '$(error) Graded: server stopped');
   await h.stop();
 });
 
@@ -1108,7 +1128,7 @@ test('a crashed server that comes back speaking another protocol is stopped and 
   client.changeState({ oldState: h.State.Starting, newState: h.State.Running });
   await h.tick();
   assert.equal(client.stopped, true);
-  assert.equal(h.status.text, '$(warning) Graded: server unavailable');
+  assert.equal(h.status.text, '$(error) Graded: server unavailable');
   assert.ok(h.text().includes(`speaks proof protocol 3, but this extension requires proof protocol ${protocolVersion}`));
   assert.equal(h.errors.filter(line => /speaks proof protocol 3/.test(line)).length, 1);
   await h.stop();
@@ -1206,6 +1226,175 @@ test('Check Theories in Folder asks the server to check every theory beneath the
   await several;
   await h.handlers['graded.checkFolder'](h.vscode.Uri.parse('file:///work/elsewhere'));
   assert.ok(h.previews.some(message => /holds no theories beneath the theory root/.test(message)));
+  await h.stop();
+});
+
+test('a folder of very many theories is checked only once confirmed', async () => {
+  const files = Array.from({ length: 501 }, (_, index) => `file:///work/theories/Lib/T${index}.grd`);
+  const h = harness({ theoryRoot: 'theories' }, { files });
+  await h.ready(); await h.tick();
+  const asked = [];
+  h.vscode.window.showWarningMessage = async (message, options, ...items) => { asked.push({ message, options, items }); return undefined; };
+  const requests = () => h.clients[0].requests.filter(({ name }) => name === 'graded/check');
+  await h.handlers['graded.checkFolder'](h.vscode.Uri.parse('file:///work/theories/Lib'));
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].message, /holds 501 theories/);
+  assert.deepEqual(plain(asked[0].options), { modal: true });
+  assert.equal(requests().length, 0, 'declining asks the server for nothing');
+  h.vscode.window.showWarningMessage = async () => 'Check Theories';
+  const confirmed = h.handlers['graded.checkFolder'](h.vscode.Uri.parse('file:///work/theories/Lib'));
+  await h.tick();
+  assert.equal(requests().length, 1);
+  assert.equal(requests()[0].params.names.length, 501);
+  requests()[0].resolve({ refused: [] });
+  await confirmed;
+  await h.stop();
+});
+
+test('the extension activates for a workspace holding theories, so that its commands and explorer marks exist before one is opened', () => {
+  const { activationEvents, contributes } = require('../package.json');
+  assert.deepEqual(activationEvents, ['workspaceContains:**/*.grd']);
+  // The contexts that show the folder commands are set at activation, from the workspace's theories.
+  const gated = contributes.menus.commandPalette.concat(contributes.menus['explorer/context']).map(({ when }) => when).join(' ');
+  assert.match(gated, /graded\.hasTheories/);
+  assert.match(gated, /graded\.theoryFolders/);
+});
+
+test('a server that is gone is shown in red in the status bar, and a rebuilt or silent one in yellow', async () => {
+  const h = harness({}, {});
+  h.clients[0].starting.reject(new Error('spawn graded_lsp ENOENT'));
+  await h.tick();
+  assert.equal(h.status.backgroundColor.id, 'statusBarItem.errorBackground');
+  await h.handlers.restart(); await h.ready(); await h.tick();
+  assert.equal(h.status.backgroundColor, undefined);
+  await h.stop();
+});
+
+test('a server that does not answer in time is shown as not responding until it does', async () => {
+  const h = harness(); await h.ready(); await h.tick();
+  const client = h.clients[0];
+  client.changeState({ oldState: h.State.Starting, newState: h.State.Running });
+  const symbols = () => client.requests.filter(({ name }) => name === 'workspace/symbol');
+  await h.tick(30000);
+  assert.equal(symbols().length, 1, 'a cheap request is sent every half minute');
+  assert.equal(h.status.backgroundColor, undefined);
+  await h.tick(30000);
+  assert.equal(h.status.text, '$(warning) Graded: server not responding');
+  assert.equal(h.status.backgroundColor.id, 'statusBarItem.warningBackground');
+  assert.equal(h.status.command, 'graded.restartServer');
+  assert.ok(h.warnings.some(message => /has not answered for 30 seconds/.test(message)));
+  const before = h.warnings.length;
+  await h.tick(30000);
+  assert.equal(symbols().length, 1, 'no further request while one waits');
+  assert.equal(h.warnings.length, before, 'the silence is reported once');
+  symbols()[0].resolve([]);
+  await h.tick();
+  assert.notEqual(h.status.text, '$(warning) Graded: server not responding');
+  assert.equal(h.status.backgroundColor, undefined);
+  await h.tick(30000);
+  assert.equal(symbols().length, 2, 'the beats go on');
+  await h.stop();
+});
+
+test('a server that answers a beat with an error is alive, and one that stops is no longer asked', async () => {
+  const h = harness(); await h.ready(); await h.tick();
+  const client = h.clients[0];
+  client.changeState({ oldState: h.State.Starting, newState: h.State.Running });
+  await h.tick(30000);
+  client.requests.find(({ name }) => name === 'workspace/symbol').reject(new Error('busy'));
+  await h.tick();
+  await h.tick(30000);
+  assert.equal(h.status.backgroundColor, undefined);
+  assert.equal(client.requests.filter(({ name }) => name === 'workspace/symbol').length, 2);
+  await h.stop();
+  await h.tick(30000);
+  assert.equal(client.requests.filter(({ name }) => name === 'workspace/symbol').length, 2);
+});
+
+/** A server executable that reports [build] for --version, as graded_lsp does. */
+function executable(directory, build) {
+  const file = path.join(directory, 'graded_lsp.exe');
+  fs.writeFileSync(file, `#!/bin/sh\necho "graded_lsp.exe, build ${build}"\n# ${build}\n`, { mode: 0o755 });
+  return file;
+}
+
+const buildA = 'a'.repeat(64);
+const buildB = 'b'.repeat(64);
+
+/** Wait, in real time, for [condition] to hold: building an executable is the real world's. */
+async function eventually(h, condition) {
+  for (let attempt = 0; attempt < 100 && !condition(); ++attempt) { await h.tick(); await new Promise(resolve => setTimeout(resolve, 20)); }
+  assert.ok(condition(), 'the condition never held');
+}
+
+/** A running server of [build], whose executable is replaced as [replace] says. */
+async function rebuildable(settings, directory) {
+  const server = executable(directory, buildA);
+  const h = harness({ serverPath: server, ...settings }, { dispatch: true });
+  h.clients[0].initializeResult = { serverInfo: { version: buildA }, capabilities: { experimental: { gradedProofProtocol: protocolVersion, gradedRuntime: {} } } };
+  await h.ready(); await h.tick();
+  h.clients[0].changeState({ oldState: h.State.Starting, newState: h.State.Running });
+  await h.tick();
+  return { h, server };
+}
+
+test('a rebuilt server executable is noticed, offered as a restart, and shown in the status bar until then', async t => {
+  const directory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'graded-rebuild-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const { h, server } = await rebuildable({}, directory);
+  const offered = [];
+  h.vscode.window.showInformationMessage = async (message, ...items) => { offered.push([message, ...items]); return undefined; };
+  // Touching the file, or writing the same build, is nothing to restart for.
+  fs.writeFileSync(server, fs.readFileSync(server), { mode: 0o755 });
+  await h.tick(); await h.tick(); await h.tick();
+  await new Promise(resolve => setTimeout(resolve, 300)); await h.tick();
+  assert.deepEqual(offered, []);
+  assert.equal(h.status.backgroundColor, undefined);
+  executable(directory, buildB);
+  await eventually(h, () => offered.length > 0);
+  assert.deepEqual(offered, [['Graded: The Graded server was rebuilt. Restart it to check with the new build.', 'Restart Server']]);
+  assert.match(h.status.text, /rebuilt/);
+  assert.equal(h.status.backgroundColor.id, 'statusBarItem.warningBackground');
+  assert.ok(h.output.lines.some(line => line.includes(buildB) && line.includes(buildA)));
+  // Once told, it is not told again for the same build.
+  await h.tick(); await h.tick(); await new Promise(resolve => setTimeout(resolve, 100)); await h.tick();
+  assert.equal(offered.length, 1);
+  // Restarting starts the new executable and clears the warning.
+  h.vscode.window.showInformationMessage = async () => undefined;
+  await h.handlers.restart(); await h.ready(); await h.tick();
+  assert.equal(h.clients.length, 2);
+  assert.equal(h.status.backgroundColor, undefined);
+  assert.doesNotMatch(h.status.text, /rebuilt/);
+  await h.stop();
+});
+
+test('graded.autoRestartOnRebuild restarts a rebuilt server by itself, saying so', async t => {
+  const directory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'graded-rebuild-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const { h } = await rebuildable({ autoRestartOnRebuild: true }, directory);
+  const told = [];
+  h.vscode.window.showInformationMessage = async (message, ...items) => { told.push([message, ...items]); return undefined; };
+  executable(directory, buildB);
+  await eventually(h, () => h.clients.length === 2);
+  assert.deepEqual(told, [['Graded: The Graded server was rebuilt. Restarting it to use the new build.']]);
+  await h.ready();
+  await h.stop();
+});
+
+test('a server executable that appears after a failed start starts the server by itself', async t => {
+  const directory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'graded-built-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const server = path.join(directory, 'graded_lsp.exe');
+  const h = harness({ serverPath: server }, { dispatch: true });
+  h.clients[0].starting.reject(new Error('spawn ENOENT'));
+  await h.tick(); await h.tick();
+  assert.equal(h.status.text, '$(error) Graded: server unavailable');
+  const told = [];
+  h.vscode.window.showInformationMessage = async (message, ...items) => { told.push([message, ...items]); return undefined; };
+  executable(directory, buildA);
+  await eventually(h, () => h.clients.length === 2);
+  assert.deepEqual(told, [['Graded: The Graded server was built. Starting it again.']]);
+  await h.ready();
   await h.stop();
 });
 
@@ -1363,6 +1552,60 @@ test('an untitled theory explains that it is checked once saved beneath the theo
   assert.equal(h.status.command, 'workbench.action.files.save');
   assert.equal(h.clients.length, 1);
   await h.stop();
+});
+
+test('one key pauses or resumes checking, whichever applies, and a pause of a checked theory is shown', async () => {
+  const h = harness(); await h.ready(); await h.tick();
+  const { keybindings, menus } = require('../package.json').contributes;
+  const [pause, resume] = ['graded.pauseChecking', 'graded.resumeChecking'].map(command => keybindings.find(binding => binding.command === command));
+  for (const field of ['key', 'win', 'mac']) assert.equal(pause[field], resume[field]);
+  // The two never apply at once, in the keys or in the editor's title menu.
+  for (const { when } of [pause, menus['editor/title'].find(({ command }) => command === 'graded.pauseChecking')]) assert.match(when, /!graded\.checkingPaused/);
+  const context = () => h.executed.filter(([command, name]) => command === 'setContext' && name === 'graded.checkingPaused').at(-1)?.[2];
+  const uri = h.document.uri.toString();
+  const client = h.clients[0];
+  const ask = async command => { const asked = h.handlers[command](); await h.tick(); client.requests.findLast(({ name }) => name === 'graded/checking').resolve(null); await asked; };
+  client.notify({ uri, version: 1, generation: 1, state: 'checked' });
+  assert.equal(context(), false);
+  await ask('graded.pauseChecking');
+  assert.equal(context(), true);
+  assert.equal(h.status.text, '$(check) Graded $(debug-pause)');
+  assert.deepEqual(h.status.accessibilityInformation, { label: 'Graded: checked; checking is paused' });
+  // The verdict sent again says nothing of the pause.
+  client.notify({ uri, version: 1, generation: 1, state: 'checked' });
+  assert.equal(context(), true);
+  await ask('graded.resumeChecking');
+  client.notify({ uri, version: 1, generation: 2, state: 'pending' });
+  assert.equal(context(), false);
+  // The server's own word for a document it holds back counts too.
+  client.notify({ uri, version: 1, generation: 2, state: 'paused' });
+  assert.equal(context(), true);
+  await h.stop();
+});
+
+test('stopping a long queue of theories asks first', async () => {
+  const h = harness(); await h.ready(); await h.tick();
+  const client = h.clients[0];
+  const cancelled = () => client.requests.filter(({ name }) => name === 'graded/checkCancel').length;
+  client.notifications['graded/checks']({ done: 10, total: 2000 });
+  await h.handlers['graded.stopCheckingTheories']();
+  assert.equal(cancelled(), 0);
+  h.vscode.window.showWarningMessage = async message => { assert.match(message, /1990 theories/); return 'Stop Checking'; };
+  const stopping = h.handlers['graded.stopCheckingTheories'](); await h.tick();
+  assert.equal(cancelled(), 1);
+  client.requests.at(-1).resolve(null);
+  await stopping; await h.stop();
+});
+
+test('correcting a setting the server could not start with offers to start it', async () => {
+  const settings = { jobs: -1 };
+  const h = harness(settings); await h.tick();
+  assert.equal(h.clients.length, 0);
+  settings.jobs = 2;
+  h.vscode.window.showInformationMessage = async (_message, ...items) => items[0];
+  h.handlers.configuration({ affectsConfiguration: name => name === 'graded.jobs' });
+  await eventually(h, () => h.clients.length === 1);
+  await h.ready(); await h.stop();
 });
 
 test('server and checking commands say what they need when no theory is open', async () => {
@@ -1667,7 +1910,7 @@ test('checking states last across a window in the storage directory, and the old
   first.clients[0].notifications['graded/theories']({ generation: 1, theories: [{ uri, state: 'checked', imports: [] }] });
   await first.stop();
   assert.ok(fs.existsSync(path.join(storage, 'checking.json')));
-  const second = harness({ serverPath: server }, { storage }); await second.ready(); await second.tick();
+  const second = harness({ serverPath: server }, { storage }); await second.ready(); await second.tick(); await second.api.restored;
   assert.equal(second.api.checking().fileState(uri), 'checked');
   await second.stop();
   fs.rmSync(storage, { recursive: true });

@@ -57,15 +57,17 @@ test('a protocol mismatch names both versions and the remedy for the older side'
   const older = protocolMismatch('/work/server', 3, 4);
   assert.match(older, /speaks proof protocol 3, but this extension requires proof protocol 4/);
   assert.doesNotMatch(older, /Could not start/);
-  assert.match(older, /server is older than the extension: rebuild it with dune build @all/);
+  assert.match(older, /server is older than the extension: rebuild it with opam exec -- make build/);
   assert.doesNotMatch(older, /editor-package/);
   const newer = protocolMismatch('/work/server', 5, 4);
   assert.match(newer, /extension is older than the server: build it with make editor-package/);
   assert.match(newer, /reload the window/);
-  assert.doesNotMatch(newer, /dune build|Restart Server/);
+  assert.doesNotMatch(newer, /make build|Restart Server/);
   const silent = protocolMismatch('/work/server', undefined, 4);
   assert.match(silent, /speaks no proof protocol/);
-  assert.match(silent, /dune build @all/);
+  assert.match(silent, /opam exec -- make build/);
+  // The project rejects a bare build of every target, so no message recommends it.
+  for (const message of [older, newer, silent]) assert.doesNotMatch(message, /@all/);
 });
 
 test('server discovery explains where it looked only when it finds nothing', t => {

@@ -84,7 +84,7 @@ let () =
           check "Rust and OCaml are the targets"
             (List.map (fun (target : P.target) -> target.backend) entry.targets = ["rust"; "ocaml"]);
           check "the package revalidates in its signature"
-            (try P.validate (Theory.signature checked.theory) entry; true with Failure _ -> false)
+            (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false)
       | _ -> failwith "the library declares one array presentation");
   run "a presentation binds only the laws it lists" (fun () ->
       let checked = chosen (load (header ^ "native_mapping array : arr α where\n  array Arr\n"

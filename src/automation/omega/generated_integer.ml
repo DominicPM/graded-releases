@@ -13,7 +13,7 @@ exception Invalid_certificate of string
 
 type result =
   | Refuted of C.refutation
-  | Gave_up
+  | Gave_up of string
 
 let invalid message = raise (Invalid_certificate message)
 
@@ -174,7 +174,7 @@ let translate poll inputs tree =
 
 let beyond control reason =
   Search_control.report control ~engine:"omega generated" reason;
-  Gave_up
+  Gave_up reason
 
 let refute ~control ~variables inputs =
   if variables < 0 then invalid_arg "Generated_integer.refute: negative variable count";
@@ -188,13 +188,13 @@ let refute ~control ~variables inputs =
     let answer = Native.search_natural limits variables rows in
     match answer with
     | Search.Result.GaveUp ->
-        Search_control.report control ~engine:"omega generated"
-          "the checked integer driver did not refute within its supported bounded search";
-        Gave_up
+        let reason = "the checked integer driver did not refute within its supported bounded search" in
+        Search_control.report control ~engine:"omega generated" reason;
+        Gave_up reason
     | Search.Result.Satisfiable _ ->
-        Search_control.report control ~engine:"omega generated"
-          "the checked integer driver found a satisfying assignment, which proof search does not accept";
-        Gave_up
+        let reason = "the checked integer driver found a satisfying assignment, which proof search does not accept" in
+        Search_control.report control ~engine:"omega generated" reason;
+        Gave_up reason
     | Search.Result.Refuted tree ->
         if not (Native.check_tree_natural rows tree) then
           invalid "the generated integer tree failed its exact native checker";
@@ -207,7 +207,8 @@ let refute ~control ~variables inputs =
               Big_natural.with_limits ~max_bits:8193 ~step run)))
   with
   | Some result -> result
-  | None -> Gave_up
+  | None ->
+      beyond control (Printf.sprintf "the generated integer search spent its allowance of %d steps" maximum_generated_work)
   | exception Beyond_allowance reason -> beyond control reason
   | exception Graded_rational.Limit_exceeded | exception Big_natural.Limit_exceeded ->
       beyond control "generated integer search exceeds its exact scalar allowance"

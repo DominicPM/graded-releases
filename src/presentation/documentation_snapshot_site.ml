@@ -41,16 +41,20 @@ let verify_fingerprints ~root sources (snapshot : S.Reader.t) =
   let source = Graded.Library_validation.fingerprint sources in
   let documentation = Library_documentation.fingerprint (Library_documentation.capture root) in
   if source <> snapshot.source_fingerprint then
-    failwith (snapshot.diagnostic_source ^ ": theory sources changed during checking or publication");
+    Publication_error.fail (snapshot.diagnostic_source ^ ": theory sources changed during checking or publication");
   if documentation <> snapshot.documentation_fingerprint then
-    failwith (snapshot.diagnostic_source ^ ": documentation inputs changed during checking or publication")
+    Publication_error.fail (snapshot.diagnostic_source ^ ": documentation inputs changed during checking or publication")
 
+(* The library's theories and their result counts, in as many parts as they
+   take, as every large script is written. *)
 let tree_file output theories =
   let open Graded_wire.Json in
-  let rows = List.map (fun (theory : S.theory) -> Array [String theory.name; integer theory.results]) theories in
+  let rows = List.map (fun (theory : S.theory) ->
+      encode ~max_bytes:part_bytes (Array [String theory.name; integer theory.results])) theories in
   let path = "assets/library-tree.js" in
-  write_file (Filename.concat output path)
-    ("window.gradedTree=" ^ encode ~max_bytes:(64 * 1024 * 1024) (Array rows) ^ ";\n");
+  List.iter (fun (path, contents) -> write_file (Filename.concat output path) contents)
+    (script_asset ~path ~before:"window.gradedTree=(" ~continued:"window.gradedTree=window.gradedTree.concat("
+       ~after:");\n" rows);
   path
 
 (* The occurrence a page's placeholder must match, by page and ordinal. *)

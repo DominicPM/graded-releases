@@ -57,7 +57,10 @@ let () =
               check ("the join of " ^ name ^ " is an upper bound") (order a j && order b j);
               List.iter (fun c ->
                   if order a c && order b c then
-                    check ("the join of " ^ name ^ " is below " ^ World_name.name c) (order j c)) World.all)
+                    check ("the join of " ^ name ^ " is below " ^ World_name.name c) (order j c)) World.all;
+              check ("the join of " ^ name ^ " commutes, is idempotent and is one of its arguments where they are comparable")
+                (World.equal j (World.join b a) && World.equal (World.join a a) a
+                 && (not (order a b) || World.equal j b) && (not (order b a) || World.equal j a)))
             World.all)
         World.all);
   finish ()

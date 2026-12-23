@@ -37,5 +37,12 @@ val header : world:Graded.World.t -> digest:string option -> string list
 (** The lines of the comment that opens each generated source file: the
     world of its checked source, the digest of the checked definitions and
     laws it implements (see {!Source_semantics.digest}), and that the file is
-    generated, uncertified and not to be edited. Lines are short enough for
+    generated, uncertified and not to be edited, with where its assumptions are
+    recorded: the [externalAssumptions] of its target in the package's
+    manifest, or a [NAME.assumptions] file beside a committed export. Lines are short enough for
     both formatters' default width once commented. *)
+
+val header_digest : string -> string option
+(** [header_digest source] is the digest that the {!header} of a generated
+    source file [source] records, the first lines of the file being read;
+    [None] when the file records none. *)

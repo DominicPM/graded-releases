@@ -10,9 +10,16 @@ type checking_action = Pause | Resume | Recheck
 type checking = { uri : string; action : checking_action }
 type goals = { location : position; observation : int option; expected_generation : int option; background : bool }
 
+type references = { location : position; include_declaration : bool }
+type rename = { location : position; new_name : string }
+
 type (_, _) t =
   | Hover : (position, Query_result.hover option) t
   | Definition : (position, Source.range list) t
+  | References : (references, Source.range list) t
+  | DocumentHighlight : (position, References.site list) t
+  | PrepareRename : (position, Source.range * string) t
+  | Rename : (rename, Json.t) t
   | Completion : (position, Query_result.completion) t
   | ResolveCompletion : (Json.t, Json.t) t
   | DocumentSymbols : (string, Query_result.symbol list) t
@@ -34,6 +41,10 @@ type request = Request : ('parameters, 'reply) t -> request
 let of_method = function
   | "textDocument/hover" -> Some (Request Hover)
   | "textDocument/definition" -> Some (Request Definition)
+  | "textDocument/references" -> Some (Request References)
+  | "textDocument/documentHighlight" -> Some (Request DocumentHighlight)
+  | "textDocument/prepareRename" -> Some (Request PrepareRename)
+  | "textDocument/rename" -> Some (Request Rename)
   | "textDocument/completion" -> Some (Request Completion)
   | "completionItem/resolve" -> Some (Request ResolveCompletion)
   | "textDocument/documentSymbol" -> Some (Request DocumentSymbols)
@@ -62,6 +73,12 @@ let uri_of = Codec.member "textDocument" document_uri
 
 let position_of json : position =
   {uri = uri_of json; position = Codec.member "position" position_codec json}
+
+let references_of json : references =
+  {location = position_of json;
+   include_declaration = Codec.member "includeDeclaration" Codec.boolean (Codec.member "context" Codec.json json)}
+
+let rename_of json : rename = {location = position_of json; new_name = Codec.member "newName" Codec.string json}
 
 let entity_of json : entity =
   {uri = uri_of json; kind = Codec.member "kind" Codec.string json; name = Codec.member "name" Codec.string json}
@@ -94,6 +111,10 @@ let checking_action = {
 let decode : type parameters reply. (parameters, reply) t -> Json.t -> parameters = function
   | Hover -> position_of
   | Definition -> position_of
+  | References -> references_of
+  | DocumentHighlight -> position_of
+  | PrepareRename -> position_of
+  | Rename -> rename_of
   | Completion -> position_of
   | Syntax -> position_of
   | ResolveCompletion -> Fun.id
@@ -117,6 +138,10 @@ let refused_json refused =
 let encode : type parameters reply. (parameters, reply) t -> reply -> Json.t = function
   | Hover -> Query_result.hover_json
   | Definition -> Query_result.locations_json
+  | References -> Query_result.locations_json
+  | DocumentHighlight -> Query_result.highlights_json
+  | PrepareRename -> Query_result.renamed_range_json
+  | Rename -> Fun.id
   | EntityDefinition -> Query_result.locations_json
   | Completion -> Query_result.completion_json
   | DocumentSymbols -> Query_result.symbols_json

@@ -114,7 +114,10 @@ let run ?control ?compiler ?(seconds = 30.) ?(includes = []) ?sdk ~registry ~(ta
                         (match after with Error problems -> problems | Ok _ -> [])))
                     else if process_status <> Some (Unix.WEXITED 0) || process_problems <> [] then
                       failed_command (if process_problems <> [] then process_problems else
-                      [Problem.make Problem.CompilerBuild (command.description ^ " failed" ^
+                      [Problem.make Problem.CompilerBuild (command.description ^
+                         (match process_status with
+                          | Some (Unix.WSIGNALED signal | Unix.WSTOPPED signal) -> " was ended by " ^ Sys.signal_to_string signal
+                          | Some (Unix.WEXITED _) | None -> " failed") ^
                          (match opening output with "" -> "; the compiler wrote nothing" | text -> ": " ^ text))])
                     else run rest in
               run commands
@@ -133,9 +136,14 @@ let json validation = J.Object ["validated", J.Bool validation.validated; "certi
     "arguments", J.Array (List.map (fun text -> J.String text) execution.arguments);
     "succeeded", J.Bool execution.succeeded;
     "processStatus", Option.fold ~none:J.Null ~some:(fun status ->
-      let kind, value = match status with Unix.WEXITED value -> "exit", value
-        | WSIGNALED value -> "signal", value | WSTOPPED value -> "stopped", value in
-      J.Object ["kind", J.String kind; "value", J.integer value]) execution.process_status;
+      (* OCaml numbers the signals it knows negatively; the report gives the
+         operating system's number and the signal's name. *)
+      let signal kind value = J.Object ["kind", J.String kind; "value", J.integer (Sys.signal_to_int value);
+                                        "signal", J.String (Sys.signal_to_string value)] in
+      match status with
+      | Unix.WEXITED value -> J.Object ["kind", J.String "exit"; "value", J.integer value]
+      | WSIGNALED value -> signal "signal" value
+      | WSTOPPED value -> signal "stopped" value) execution.process_status;
     "refusalReason", Option.fold ~none:J.Null ~some:(function Graded_host.Process_run.Timeout -> J.String "timeout"
       | Output_limit -> J.String "output-limit") execution.refusal;
     "outputComplete", J.Bool (execution.attempted && Option.is_some execution.process_status && Option.is_none execution.refusal);

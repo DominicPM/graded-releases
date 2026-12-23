@@ -43,3 +43,9 @@ val install : unit -> unit
 (** Register the roots of every export the prover links, once. Proofs on
     several domains may call it at once: one registers while the others
     wait for it. *)
+
+val stale : Algebra_laws.environment -> exports:string list -> string option
+(** Why the first stale one of the named exports is stale in the
+    environment's theory ({!Native_search.export_staleness}), after
+    {!install}. Every method that calls generated code directly asks this
+    before its first call, and refuses with the answer. *)

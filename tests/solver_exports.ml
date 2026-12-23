@@ -257,7 +257,7 @@ contract = "Exact unbounded naturals under the documented runtime contract"
    the shared exact runtime and the rationals described by [tables]; the
    Rust target forbids copies when [forbid_clones] holds, and [step] is the
    OCaml export's work hook. *)
-let smt_from client name ?inputs ?(backend = "rust") ?(forbid_clones = true) ?step ?(tables = "") roots =
+let smt_from client name ?inputs ?(backend = "rust") ?(forbid_clones = true) ?step ?(equation_table = false) ?(tables = "") roots =
   if backend <> "ocaml" && Option.is_some step then
     invalid_arg "SMT work hooks are supported only by the OCaml export";
   let theory, contexts = Lazy.force client in
@@ -266,7 +266,8 @@ let smt_from client name ?inputs ?(backend = "rust") ?(forbid_clones = true) ?st
   let operations = Printf.sprintf "%S" runtime in
   let options = if backend = "rust" then Printf.sprintf "[targets.test.options]\nforbid_clones = %B\n" forbid_clones else
       Option.fold ~none:"" ~some:(fun path -> "[targets.test.options]\nstep = ["
-          ^ String.concat ", " (List.map (Printf.sprintf "%S") path) ^ "]\n") step in
+          ^ String.concat ", " (List.map (Printf.sprintf "%S") path) ^ "]\n"
+          ^ (if equation_table then "equation_table = true\n" else "")) step in
   let text = Printf.sprintf {|version = 1
 max_steps = 40000000
 theories = [%S]
@@ -311,7 +312,7 @@ let smt ?backend ?forbid_clones ?tables roots =
 let integers () =
   let theory, contexts, inputs = Lazy.force integer_search_client in
   smt_from (lazy (theory, contexts)) "IntegerSearchClient" ~inputs ~backend:"ocaml"
-    ~step:["Solver_control"; "step"]
+    ~step:["Solver_control"; "step"] ~equation_table:true
     ~tables:(integer_tables ~constants:true ~euclidean:false
       "Graded_rational" "integer")
     ["IntegerSearchClient.search_natural";
@@ -324,9 +325,11 @@ let compare_candidate ~test role (candidate : Native.candidate) =
   let header = Printf.sprintf "(* Generated; regenerate with GRADED_UPDATE_EXPECTED=1 \
     ../_build/default/tests/%s.exe, run from tests. *)\n" test in
   let artifact kind = (List.find (fun (artifact : Native.artifact) -> artifact.role = kind) candidate.artifacts).contents in
-  Solver_profile.compare ~regenerate:(Printf.sprintf "GRADED_UPDATE_EXPECTED=1 %s regenerates it" test) role
+  Solver_profile.compare role
     [".ml", header ^ artifact Source; ".mli", header ^ artifact Interface;
-     ".assumptions", Solver_profile.assumptions candidate.assumptions]
+     ".assumptions", Solver_profile.assumptions candidate.assumptions;
+     ".equations", (List.find (fun (artifact : Native.artifact) ->
+         Filename.check_suffix artifact.path ".equations") candidate.artifacts).contents]
 
 let compare_checked_in ~test role candidate =
   compare_candidate ~test role candidate

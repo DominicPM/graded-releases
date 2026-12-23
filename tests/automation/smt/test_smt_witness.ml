@@ -78,7 +78,7 @@ let () =
       | _, None -> check "the searches spend the request's allowance" false);
   run "a body with no model sends the goal itself to the attempt" (fun () ->
       let attempted = ref [] in
-      let attempt (goal : Tactics.goal) = attempted := goal.w :: !attempted; failwith "attempt refused" in
+      let attempt (goal : Tactics.goal) = attempted := goal.w :: !attempted; Refusal.refuse "attempt refused" in
       let target = goal "∃a : ℕ. a + 1 = 0" in
       (match Smt_witness.existential ~find attempt target with
        | _ -> check "the attempt fails" false

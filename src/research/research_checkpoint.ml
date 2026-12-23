@@ -43,8 +43,8 @@ let read path =
     with exn -> Unix.close descriptor; raise exn in
   Fun.protect ~finally:(fun () -> close_in_noerr channel) (fun () ->
       let text = try really_input_string channel stat.st_size with End_of_file ->
-        failwith "checkpoint changed while reading" in
-      (try ignore (input_char channel); failwith "checkpoint changed while reading" with End_of_file -> ());
+        Graded.Refusal.refuse "checkpoint changed while reading" in
+      (try ignore (input_char channel); Graded.Refusal.refuse "checkpoint changed while reading" with End_of_file -> ());
       try J.parse ~max_bytes:limit ~max_nodes:node_limit text with J.Error {offset; message} ->
         Tool_failure.invalid_argument (Printf.sprintf "invalid checkpoint JSON at byte %d: %s" offset message))
 

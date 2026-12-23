@@ -144,7 +144,7 @@ let conform s target theorem =
   else
     let normalise term =
       try Conversion.beta_normalise_within s.config.control term
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Conversion.reflexive term in
+      with Refusal.Refused _ -> Conversion.reflexive term in
     let theorem = equality_modus_ponens (normalise (conclusion theorem)) theorem in
     equality_modus_ponens (Conversion.sym (normalise target)) theorem
 
@@ -162,7 +162,7 @@ let rec instantiate theorem images supply =
 
 let matching fixed pattern target =
   match Matching.first_order fixed pattern target with
-  | exception (Matching.Match_miss _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception (Matching.Match_miss _ | Refusal.Refused _) -> None
   | substitution -> Some substitution
 
 (* One substitution matching each pattern to its target. *)
@@ -225,7 +225,7 @@ let discharge s term =
               Proof_trace.event Proof_trace.Event "discharged" (fun () -> name ^ ": " ^ show s term);
               Some (justify [])
           | _ :: _, _ -> None
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) s.config.dischargers
+          | exception Refusal.Refused _ -> None) s.config.dischargers
 
 (* A condition the discharger proves, or else assumed and left as a subgoal. *)
 let established s term =
@@ -426,7 +426,7 @@ let attempts s depth candidates attempt =
         match attempt candidate with
         | result -> Some result
         | exception Dead_end -> s.left <- left; go rest
-        | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+        | exception Refusal.Refused reason ->
             s.left <- left;
             (try fail s depth reason with Dead_end -> ());
             go rest in
@@ -911,7 +911,7 @@ let tactic ?(wp = fun _ -> None) ?(defer_wp = fun _ -> false) config syntax (goa
             Ok (prove s lhs rhs)
           with
           | Dead_end -> Error (report s)
-          | Failure reason | Kernel.Refused reason | Refusal.Refused reason -> Error ("sep: " ^ reason) in
+          | Refusal.Refused reason -> Error ("sep: " ^ reason) in
         s, proof in
       let s, proof = match attempt false with
         | _, Ok _ as found -> found

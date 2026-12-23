@@ -1,18 +1,16 @@
-let annotation ~allow_no_stdlib cmt source =
+(* The annotation is trusted for the exact compiler release that produced it
+   and for the source bytes it was produced from.  Primitives are identified
+   by the compiler's own description of them in the annotation, so nothing
+   here depends on the installed Stdlib interface. *)
+let annotation cmt source =
   if Sys.ocaml_version <> "5.5.1" then failwith "requires OCaml 5.5.1";
   let info = Cmt_format.read_cmt cmt in
   let digest = Digest.BLAKE128.file source in
   if info.cmt_source_digest <> Some digest then failwith "source digest mismatch";
-  let stdlib = Digest.BLAKE128.of_hex "5debf066d2f080eabc33d8b71099252f" in
-  begin match List.assoc_opt "Stdlib" info.cmt_imports with
-  | Some (Some crc) when crc = stdlib -> ()
-  | None when allow_no_stdlib -> ()
-  | _ -> failwith "requires the pinned Stdlib interface"
-  end;
   info, digest
 
 let export binding cmt source =
-  let info, digest = annotation ~allow_no_stdlib:false cmt source in
+  let info, digest = annotation cmt source in
   match info.cmt_annots with
   | Cmt_format.Implementation structure ->
       let term = Translation.structure ~binding structure in
@@ -21,7 +19,7 @@ let export binding cmt source =
   | _ -> failwith "expected an implementation annotation"
 
 let rec annotations = function
-  | cmt :: source :: rest -> annotation ~allow_no_stdlib:true cmt source :: annotations rest
+  | cmt :: source :: rest -> annotation cmt source :: annotations rest
   | [] -> []
   | _ -> failwith "expected annotation/source pairs"
 

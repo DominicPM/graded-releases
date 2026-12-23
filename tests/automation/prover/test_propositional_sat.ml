@@ -9,8 +9,7 @@ module Answer = Engine.Logic.Propositional.SAT.Certify
 module Step = Engine.Logic.Propositional.CNF.Proof.LRAT
 
 let bootstrap = Bootstrap.create ()
-let theory = Theory.create ~datatype:bootstrap.datatype ~type_class:bootstrap.type_class
-    ~tuple:bootstrap.tuple bootstrap.state ~name:(Theory_name.of_string "SatGoals")
+let theory = Theory.import ~name:(Theory_name.of_string "SatGoals") (Foundation.create bootstrap) []
 let signature = Theory.signature theory
 (* The goals' theory with the synthetic prelude, whose natural numerals
    number an enumeration's constructors. *)
@@ -416,7 +415,7 @@ by (cases x; cases y; simp add: test.def hidden.spec)
              (Tactics.mk_goal ~bound:World.intuitionistic (arbiter [0; 1])) (script "sat") with
          | Error diagnostic ->
              if Sys.getenv_opt "GRADED_TEST_SAT_TRACE" = Some "1" then
-               Printf.printf "arbiter mutation refused: %s\n%!" diagnostic.Diagnostic.message;
+               measure "arbiter mutation refused: %s" diagnostic.Diagnostic.message;
              String.starts_with ~prefix:"sat: the propositional abstraction has a candidate model" diagnostic.Diagnostic.message
          | Ok _ -> false));
 

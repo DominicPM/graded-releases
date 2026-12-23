@@ -70,7 +70,7 @@ let read_bounded ~limit path =
       let contents = Buffer.create 4096 and bytes = Bytes.create 8192 in
       let rec copy () =
         let count = input channel bytes 0 (Bytes.length bytes) in
-        if count > limit - Buffer.length contents then failwith "TikZ drawing exceeds its file size limit";
+        if count > limit - Buffer.length contents then Publication_error.fail "TikZ drawing exceeds its file size limit";
         if count > 0 then (Buffer.add_subbytes contents bytes 0 count; copy ()) in
       copy ();
       Buffer.contents contents)
@@ -165,8 +165,10 @@ let packages = ["pgf.revision.tex"; "tikz-cd.sty"; "amsmath.sty"; "amssymb.sty";
 type toolchain = {key : string; installation : string list}
 
 (* Asked once a process, when first needed, within a bound of their own, so
-   that a drawing's time is its own. *)
-let versions = Atomic.make None
+   that a drawing's time is its own. A toolchain that could not be asked is
+   remembered as the reason it could not, so that each later drawing fails at
+   once rather than asking again of a half-installed TeX. *)
+let versions : (toolchain, string) result option Atomic.t = Atomic.make None
 
 let version_timeout = 30.
 
@@ -184,33 +186,39 @@ let directories listing =
   |> List.filter (fun directory -> directory <> "/")
   |> List.sort_uniq String.compare
 
+let ask () =
+  let limit = Graded_host.Process_run.elapsed (Deadline.after version_timeout) in
+  let run program arguments = Graded_host.Process_run.run ~max_output ~limit
+      ~description:program ~program ~arguments () in
+  let version program argument =
+    let (answer : Graded_host.Process_run.result) = run program [argument] in
+    if answer.status <> Unix.WEXITED 0 then
+      Publication_error.fail (Printf.sprintf "%s %s failed: %s" program argument (String.trim answer.output))
+    else String.trim answer.output in
+  let found = run "kpsewhich" packages in
+  let files = List.filter (( <> ) "") (String.split_on_char '\n' found.output) in
+  if found.status <> Unix.WEXITED 0 || List.length files <> List.length packages then
+    Publication_error.fail ("kpsewhich could not find every package TikZ pictures use: " ^ String.concat ", " packages);
+  let digests = List.map2 (fun name file ->
+      name ^ " " ^ Digest.to_hex (Digest.string (read_bounded ~limit:max_svg (String.trim file)))) packages files in
+  let key = String.concat "\n" (version "pdflatex" "--version" :: version "pdftocairo" "-v" :: digests) in
+  (* Every tree TeX reads inputs, fonts and formats from, and the
+     directories its configuration files may lie in. *)
+  let trees = run "kpsewhich" ["-expand-path=$TEXMF:$TEXMFCNF"] in
+  if trees.status <> Unix.WEXITED 0 then
+    Publication_error.fail ("kpsewhich could not name TeX's trees: " ^ String.trim trees.output);
+  {key; installation = directories trees.output}
+
 let toolchain () =
   match Atomic.get versions with
-  | Some answer -> answer
+  | Some (Ok answer) -> answer
+  | Some (Error reason) -> Publication_error.fail reason
   | None ->
-      let limit = Graded_host.Process_run.elapsed (Deadline.after version_timeout) in
-      let run program arguments = Graded_host.Process_run.run ~max_output ~limit
-          ~description:program ~program ~arguments () in
-      let version program argument =
-        let (answer : Graded_host.Process_run.result) = run program [argument] in
-        if answer.status <> Unix.WEXITED 0 then
-          failwith (Printf.sprintf "%s %s failed: %s" program argument (String.trim answer.output))
-        else String.trim answer.output in
-      let found = run "kpsewhich" packages in
-      let files = List.filter (( <> ) "") (String.split_on_char '\n' found.output) in
-      if found.status <> Unix.WEXITED 0 || List.length files <> List.length packages then
-        failwith ("kpsewhich could not find every package TikZ pictures use: " ^ String.concat ", " packages);
-      let digests = List.map2 (fun name file ->
-          name ^ " " ^ Digest.to_hex (Digest.string (read_bounded ~limit:max_svg (String.trim file)))) packages files in
-      let key = String.concat "\n" (version "pdflatex" "--version" :: version "pdftocairo" "-v" :: digests) in
-      (* Every tree TeX reads inputs, fonts and formats from, and the
-         directories its configuration files may lie in. *)
-      let trees = run "kpsewhich" ["-expand-path=$TEXMF:$TEXMFCNF"] in
-      if trees.status <> Unix.WEXITED 0 then
-        failwith ("kpsewhich could not name TeX's trees: " ^ String.trim trees.output);
-      let answer = {key; installation = directories trees.output} in
+      let answer = match ask () with
+        | answer -> Ok answer
+        | exception (Publication_error.Failed reason | Graded_host.Process_run.Error reason) -> Error reason in
       Atomic.set versions (Some answer);
-      answer
+      match answer with Ok answer -> answer | Error reason -> Publication_error.fail reason
 
 (* A Seatbelt string literal. *)
 let quoted path =
@@ -283,8 +291,8 @@ let draw ?(timeout = 30.) ~cache picture =
             ~description:(if description = "" then program else description) ~program ~arguments () in
         let engine, confinement = match find_on_path "pdflatex", confinement () with
           | Some engine, Some confinement -> engine, confinement
-          | None, _ -> failwith "pdflatex is not on the PATH"
-          | _, None -> failwith unconfined in
+          | None, _ -> Publication_error.fail "pdflatex is not on the PATH"
+          | _, None -> Publication_error.fail unconfined in
         (* Its own directory too, where a TeX installation keeps the
            engine beside the programs it may call. *)
         let readable = List.sort_uniq String.compare
@@ -310,7 +318,7 @@ let draw ?(timeout = 30.) ~cache picture =
         end)
   end
   with
-  | Graded_host.Process_run.Error message | Failure message | Sys_error message -> Error (failure message)
+  | Graded_host.Process_run.Error message | Publication_error.Failed message | Sys_error message -> Error (failure message)
   | Unix.Unix_error (error, operation, _) -> Error (failure (operation ^ ": " ^ Unix.error_message error))
 
 let drawer ?jobs () =

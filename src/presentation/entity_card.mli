@@ -16,19 +16,21 @@ type site
     from, the tags, and the declarations pages cite that no theory owns.
     Safe to use from several domains at once. *)
 
-val site : Entity_index.t -> base:Graded.Theory.t -> tags:Tag_index.t -> store:Documentation_snapshot.Bodies.writer -> site
+val site : Entity_index.t -> base:Graded.Theory.t -> tags:Tag_index.t -> store:Documentation_snapshot.Bodies.writer ->
+  scopes:Entity_scope.t -> site
 (** [base] is the theory {!Graded.Foundation.create} made, over which the
     theories were checked. Each notation declaration as its cards wrote it
-    is kept in [store], for {!cited}, rather than in memory. *)
+    is kept in [store], for {!cited}, rather than in memory. [scopes] holds
+    the theories a card may be displayed in. *)
 
-val cite : site -> fallback:Graded.Theory_name.t -> Graded.Documentation.entity -> unit
+val cite : site -> fallback:Graded.Theory.Presentation.t -> Graded.Documentation.entity -> unit
 (** Note that a page links the declaration, if no theory owns it
     ({!Entity_index.owner}), so that {!cited} writes its card. [fallback] is
-    a theory of the citing page, in whose scope a declaration that can be
-    displayed in no other is displayed; of several, the first by name is
+    the scope of a theory of the citing page, in which a declaration that can
+    be displayed in no other is displayed; of several, the first by name is
     kept. *)
 
-val cited : site -> scopes:Entity_scope.t -> (string * string) list * Graded.Documentation.entity list
+val cited : site -> (string * string) list * Graded.Documentation.entity list
 (** The card assets of the cited declarations no theory owns, by site path,
     and those of them, other than theories, whose cards could name no origin:
     neither an indexed theory's command nor the logic nor the bootstrap. Each
@@ -80,7 +82,7 @@ type contribution = {
 val contribution : t -> contribution
 (** What these cards have added to their site so far. *)
 
-val contribute : site -> Graded.Theory_name.t -> contribution -> unit
+val contribute : site -> Graded.Theory.Presentation.t -> contribution -> unit
 (** Add to the site what the theory's cards added to another site of the
     same theory and imports, as though they had been written here: a
     theory whose pages an earlier run wrote ({!Fragment_cache}) leaves the

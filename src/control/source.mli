@@ -9,8 +9,12 @@ type range = private { source : t; start : int; stop : int }
 (** Half-open byte interval in one particular source snapshot. *)
 
 val make : uri:string -> version:int -> string -> t
-(** Reject invalid UTF-8. Snapshots with the same URI remain distinct values;
-    callers must compare versions before displaying results. *)
+(** Reject invalid UTF-8 with {!Refusal.Refused}, naming the byte, line and
+    column of the first invalid sequence: a corrupt file is the reader's
+    input, not a defect, and a caller that reads files or editor buffers
+    reports the refusal against the file. Snapshots with the same URI remain
+    distinct values; callers must compare versions before displaying
+    results. *)
 
 val identity : t -> int
 (** An in-process identity for this exact immutable snapshot, for resource
@@ -74,8 +78,10 @@ type change =
 
 val change : ?max_bytes:int -> t -> version:int -> change list -> t
 (** Apply editor changes in order: each range addresses the result of the
-    preceding change. Require a strictly newer version. Invalid UTF-8, reversed
-    ranges and positions inside surrogate pairs are rejected atomically.
+    preceding change. Require a strictly newer version. Inserted text that is
+    not valid UTF-8 is refused with {!Refusal.Refused}, and reversed ranges
+    and positions inside surrogate pairs with [Invalid_argument]; each is
+    rejected atomically.
     [max_bytes] bounds intermediate buffers as well as the result. Ranged
     edits are applied to one editing buffer: each costs its own size, the
     distance from the previous edit and the lines it replaces, and only

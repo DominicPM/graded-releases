@@ -189,6 +189,8 @@ module Form = struct
       elements, one element, and an element before more. *)
   type sequence = Empty | Many | One | Cons
 
+  let same_notation left right = left.declaration == right.declaration
+
   type t =
     | Fixed  (** the grammar's own productions, told apart by name *)
     | Notation of notation  (** a term notation, at either edge *)
@@ -199,6 +201,14 @@ module Form = struct
     | Pattern of notation  (** a pattern production *)
     | Production of notation  (** a production of a syntax category *)
     | Type_notation of notation  (** a type notation *)
+
+  (** Whether two forms read one declaration alike. *)
+  let same left right = match left, right with
+    | Fixed, Fixed | Placeholder_section, Placeholder_section -> true
+    | Sequence sequence, Sequence other -> sequence = other
+    | Notation notation, Notation other | Section notation, Section other | Pattern notation, Pattern other
+    | Production notation, Production other | Type_notation notation, Type_notation other -> same_notation notation other
+    | (Fixed | Notation _ | Section _ | Placeholder_section | Sequence _ | Pattern _ | Production _ | Type_notation _), _ -> false
 end
 
 (** The nonterminals reading what an infix operator of the given precedence
@@ -207,26 +217,67 @@ let operand_section_left precedence = "section_left:" ^ string_of_int precedence
 
 let operand_section_right precedence = "section_right:" ^ string_of_int precedence
 
-(** The grammar of a notation state. The sections of its infix operators,
-    which make every parenthesis begin several more parses, are included
-    only by the grammar [~sections] asks for, which {!forest} uses for input
-    that has a placeholder and no other. *)
-let grammar ~sections notation =
-  let open Earley in
-  let n category = Nonterminal category in
-  let s spelling = Terminal (Literal spelling) in
-  let rule ?(label = Form.Fixed) name category symbols = {name; label; category; symbols} in
-  let form (declaration : Mixfix.t) = {Form.id = Ident.to_string declaration.name; declaration} in
-  (* A category slot reads syntax only where its category has productions in
-     scope; declarations whose categories have none are left out. *)
+(** The declarations a notation state reads input with: those not for
+    output only, less those with a category slot whose category has no
+    productions in scope. *)
+let read_declarations notation =
   let categories declaration = List.filter_map Mixfix.slot_category declaration.Mixfix.pattern in
   let rec available declarations =
     let inhabited = List.filter_map Mixfix.syntax_category declarations in
     let kept = List.filter (fun declaration -> List.for_all (fun category -> List.mem category inhabited)
                                (categories declaration)) declarations in
     if List.length kept = List.length declarations then kept else available kept in
-  let declarations = available (List.filter (fun declaration -> declaration.Mixfix.mode <> Output)
-                                   (Notation.mixfixes notation)) in
+  available (List.filter (fun declaration -> declaration.Mixfix.mode <> Output) (Notation.mixfixes notation))
+
+(** The name of the production by which {!grammar} reads an opening word
+    ({!opening_words}) as a name. *)
+let word_name = "word_name"
+
+(** The words that open a term notation directly before another of its
+    literals, as the [max] of [max(a; i ∈ S. f i)] does, and are spelled as
+    names, that no notation in scope spells otherwise: these stay names,
+    read as the notation only where its shape follows. A word that opens a
+    notation before an operand, as a prefix operator's word does, or before
+    a literal glued to it, is reserved, since any operand or the glued
+    literal begins that notation; so is a word written after the start of a
+    notation, as [then] is, or by a syntax category's production or a
+    pattern, and so are [where] and, where case analysis is in scope, [of]. *)
+let opening_words declarations =
+  let spellings item = Option.value ~default:[] (Mixfix.spelled_item item) in
+  let productions = List.filter (fun declaration -> Option.is_some (Mixfix.production_category declaration)) declarations in
+  let patterns = List.filter Mixfix.is_pattern declarations in
+  let mixfixes = List.filter Mixfix.is_term_or_translation declarations in
+  let opening (declaration : Mixfix.t) = match declaration.pattern with
+    | first :: second :: _ when Option.is_some (Mixfix.literal_spellings second) && not (List.mem 1 declaration.glued) ->
+        Option.value ~default:[] (Mixfix.literal_spellings first)
+    | _ -> [] in
+  let opened = List.concat_map opening mixfixes in
+  let otherwise = List.concat_map (fun (declaration : Mixfix.t) ->
+      if opening declaration <> [] then (match declaration.pattern with _ :: rest -> List.concat_map spellings rest | [] -> [])
+      else List.concat_map spellings declaration.pattern) (mixfixes @ productions @ patterns) in
+  let cases = if List.exists Mixfix.is_cases declarations then ["of"] else [] in
+  let reserved = "where" :: cases @ otherwise in
+  List.filter (fun word -> Lexer.name word && not (List.mem word reserved)) opened |> List.sort_uniq String.compare
+
+(** The words a notation's literals reserve, which are no names of terms and
+    no names of types. *)
+type excluded = { words : Earley.words; type_words : Earley.words }
+
+type grammar = { productions : Form.t Earley.grammar; excluded : excluded }
+
+(** The grammar of a notation state. The sections of its infix operators,
+    which make every parenthesis begin several more parses, are included
+    only by the grammar [~sections] asks for, which {!forest} uses for input
+    that has a placeholder and no other. What the grammar has in common with
+    [earlier], if one is given, it shares, whichever notation that reads
+    ({!Earley.extend}). *)
+let grammar ~sections ~earlier notation =
+  let open Earley in
+  let n category = Nonterminal category in
+  let s spelling = Terminal (Literal spelling) in
+  let rule ?(label = Form.Fixed) name category symbols = {name; label; category; symbols} in
+  let form (declaration : Mixfix.t) = {Form.id = Ident.to_string declaration.name; declaration} in
+  let declarations = read_declarations notation in
   let productions = List.filter (fun declaration -> Option.is_some (Mixfix.production_category declaration)) declarations in
   let mixfixes = List.filter Mixfix.is_term_or_translation declarations in
   let type_mixfixes = List.filter Mixfix.is_type_notation declarations in
@@ -260,9 +311,22 @@ let grammar ~sections notation =
   let patterns = List.filter Mixfix.is_pattern declarations in
   let has_cases = List.exists Mixfix.is_cases declarations in
   let case_words = if has_cases then ["of"] else [] in
-  let names = Terminal (Name_except ("where" :: case_words @ literals (mixfixes @ productions @ patterns))) in
-  let type_names = Terminal (Name_except ("where" :: literals type_mixfixes)) in
-  let rules = [
+  let near = Option.map (fun grammar -> grammar.excluded) earlier in
+  let excluded = {
+    words = Earley.words ?near:(Option.map (fun near -> near.words) near)
+        ("where" :: case_words @ literals (mixfixes @ productions @ patterns));
+    type_words = Earley.words ?near:(Option.map (fun near -> near.type_words) near) ("where" :: literals type_mixfixes)} in
+  let names = Terminal (Name_except excluded.words) in
+  let type_names = Terminal (Name_except excluded.type_words) in
+  (* An opening word ({!opening_words}) is a name too, as [max] is in
+     [max a b] beside the finite maximum [max(a; i ∈ S. f i)]: the parse
+     takes it as the notation only where the notation's shape follows, and
+     {!fewest_word_names} settles input that reads both ways for the
+     notation. *)
+  let opening_names = match opening_words declarations with
+    | [] -> []
+    | words -> [rule word_name "name" [literal words]] in
+  let rules = opening_names @ [
     rule "name" "name" [names];
     rule "qualified" "name" [n "name"; s "."; Terminal (Class Name)];
     rule "type_path" "type_path" [type_names];
@@ -517,9 +581,13 @@ let grammar ~sections notation =
         let atom nonterminal = rule ~label:Form.Placeholder_section ("placeholder_" ^ nonterminal) "atom"
             [s "("; n nonterminal; s ")"] in
         [atom (operand_section_left precedence); atom (operand_section_right precedence)]) in
-  grammar (rules @ backtick_rules @ case_rules @ pattern_rules @ mixfix_rules @ section_atoms @ production_rules @ type_mixfix_rules @ term_levels levels @ type_levels type_precedences
+  let productions = rules @ backtick_rules @ case_rules @ pattern_rules @ mixfix_rules @ section_atoms @ production_rules @ type_mixfix_rules @ term_levels levels @ type_levels type_precedences
     @ [rule "term" "term" [n "general:0"];
-       rule "type" "type" [n "type:0"]])
+       rule "type" "type" [n "type:0"]] in
+  let productions = match earlier with
+    | None -> Earley.grammar productions
+    | Some earlier -> Earley.extend ~same_label:Form.same earlier.productions productions in
+  {productions; excluded}
 
 let malformed () = Internal_error.violated "the mathematical grammar produced an invalid syntax tree"
 
@@ -689,7 +757,7 @@ let max_translation_depth = 512
     canonical name, which a translation calls by, a poll for cancellation
     and the work budget, and each forest node's term once decoded. *)
 type decoder = {
-  declarations : (string, Mixfix.t) Hashtbl.t;
+  declarations : string -> Mixfix.t option;
   poll : unit -> unit;
   expansion_limit : int;
   mutable translation_work : int;
@@ -742,7 +810,7 @@ let rec combinations = function
       [(slot, reading) :: others]
 
 let rec name node = node |> readings (fun _ derivation -> match derivation.Earley.production.name, derivation.children with
-    | ("name" | "type_path" | "raw_path"), [token] -> [Ident.of_string (name_token token)]
+    | ("name" | "word_name" | "type_path" | "raw_path"), [token] -> [Ident.of_string (name_token token)]
     | ("qualified" | "type_qualified" | "raw_qualified"), [parent; _; last] ->
         let* parent = name parent in
         [Ident.make (Ident.components parent @ [name_token last])]
@@ -1347,7 +1415,7 @@ and translate decoder range located declaration values =
             make (Abstraction ([variable], expand ((bound, variable.name) :: scope) inner))
         | Local bound -> (match List.assoc_opt bound scope with Some bound -> make (Bound bound) | None -> malformed ())
         | Call (callee, arguments) ->
-            let callee = match Hashtbl.find_opt decoder.declarations callee with
+            let callee = match decoder.declarations callee with
               | Some callee -> callee
               | None -> fail ("the notation " ^ callee ^ " that " ^ name ^ " translates through is not in scope") in
             translate decoder range located callee (List.map (fun argument -> match Mixfix.parameter_name argument with
@@ -1402,18 +1470,35 @@ let lexicon notation = Identity_cache.find_or_compute lexicons notation (fun () 
 (** What reading needs of a notation, built once per notation state: the
     grammar, the declarations by canonical name, and the lexicon. *)
 type tables = {
-  grammar : Form.t Earley.grammar;
-  sectioned : Form.t Earley.grammar Lazy.t;  (** The grammar with the operators' placeholder sections. *)
-  declarations : (string, Mixfix.t) Hashtbl.t;
+  grammar : grammar;
+  sectioned : grammar Lazy.t;  (** The grammar with the operators' placeholder sections. *)
+  declarations : string -> Mixfix.t option;
   lexicon : lexicon;
+  words : (string, unit) Hashtbl.t;  (** The opening words, which are names too ({!opening_words}). *)
 }
 
+(** The grammars built last, by any domain, plain and with sections. The next
+    one built extends it: the notations of a library's theories overlap
+    almost entirely, so that a grammar is mostly what the last one was. What
+    a grammar reads does not depend on the one it extends. *)
+let latest = Atomic.make None
+
+let latest_sectioned = Atomic.make None
+
+let () = Domain_cache.register (fun () -> Atomic.set latest None; Atomic.set latest_sectioned None)
+
+let extending latest ~sections ~otherwise notation =
+  let earlier = match Atomic.get latest with Some _ as earlier -> earlier | None -> otherwise in
+  let built = grammar ~sections ~earlier notation in
+  Atomic.set latest (Some built);
+  built
+
 let build notation =
-  let declarations = Hashtbl.create 16 in
-  List.iter (fun declaration -> Hashtbl.replace declarations (Ident.to_string declaration.Mixfix.name) declaration)
-    (Notation.mixfixes notation);
-  { grammar = grammar ~sections:false notation; sectioned = lazy (grammar ~sections:true notation); declarations;
-    lexicon = lexicon notation }
+  let plain = extending latest ~sections:false ~otherwise:None notation in
+  { grammar = plain;
+    sectioned = lazy (extending latest_sectioned ~sections:true ~otherwise:(Some plain) notation);
+    declarations = Notation.find notation; lexicon = lexicon notation;
+    words = Hashtbl.of_seq (Seq.map (fun word -> word, ()) (List.to_seq (opening_words (read_declarations notation)))) }
 
 (** Tables depend only on immutable notation. Keep a small domain-local
     cache keyed by the notation's identity; no parser state or source is
@@ -1428,7 +1513,10 @@ let lexicon_symbols lexicon = lexicon.symbols
 
 let marking_literals lexicon = lexicon.marking
 
+(* Spelling texts are valid UTF-8 where a notation gives them, but these are
+   asked of whatever a caller composes, so invalid text is no token. *)
 let lexes_apart notation left right =
+  Option.is_none (Text.invalid_offset (left ^ right)) &&
   let source = Source.make ~uri:"memory:///spacing" ~version:0 (left ^ right) in
   match Lexer.scan ~symbols:(lexicon notation).symbols (Source.whole source) with
   | [| first; second |] -> Lexer.spelled first left && Lexer.spelled second right
@@ -1436,6 +1524,7 @@ let lexes_apart notation left right =
   | exception Lexer.Error _ -> false
 
 let begins_apart notation left right =
+  Option.is_none (Text.invalid_offset (left ^ right)) &&
   let source = Source.make ~uri:"memory:///spacing" ~version:0 (left ^ right) in
   (* Only the first token is asked about: where [right] is the beginning of
      a longer text, cut in a literal, what fails after that token does not
@@ -1704,28 +1793,14 @@ let greek_term_variable tokens ({diagnostic; expected_classes} : Earley.failure)
 
 (** The forest of [input] read from the grammar category [start], or why
     it does not read, with the most nodes a tree read from it may expand
-    to and the most derivations its packing may visit. *)
+    to, the most derivations its packing may visit, and whether the input
+    has an opening word ({!opening_words}), which may read as a name. *)
 let forest ~cancelled notation start input =
   (* Lexing needs only the lexicon, cached apart from the grammar, so a
      cancelled parse stops before building a grammar it would not use. *)
   let tokens = tokens ~cancelled (lexicon notation) input in
   let tables = compiled notation in
-  (* The base chart allowance protects short, ambiguous inputs. Long generated
-     equation bundles also need room for their linear parsing work: allow a
-     bounded amount per token, with an absolute ceiling. Explicit Earley
-     callers retain their chosen limits. The ceiling is the most tokens a
-     command may have ({!Lexer.command_tokens}), so that whatever the lexer
-     reads can be parsed. Right-recursive chains are read in
-     linear work, and no input of more than a few hundred tokens has been
-     seen to need more than 33 states, 46 nodes or 48 edges a token, the most
-     for deeply nested parentheses; the allowance is about twice that. *)
   let tokens_for_budget = min Lexer.command_tokens (Array.length tokens) in
-  let base = Earley.default_limits in
-  let limits = Earley.{
-    max_states = max base.max_states (64 * tokens_for_budget);
-    max_nodes = max base.max_nodes (96 * tokens_for_budget);
-    max_edges = max base.max_edges (96 * tokens_for_budget);
-  } in
   (* A long equation bundle read where another declaration overloads its
      connective, as a first-order syntax's [∧] does, has two readings of
      each connective, each with the rest of the bundle as its operand, and
@@ -1749,13 +1824,16 @@ let forest ~cancelled notation start input =
   (* Only input with a placeholder reads with the sections' productions. *)
   let grammar = if Array.exists (fun (token : Lexer.token) -> Lexer.spelled token placeholder) tokens
     then Lazy.force tables.sectioned else tables.grammar in
-  let parse tokens = Earley.parse ~limits ~cancelled ~unlisted:explicit_forms grammar ~start input tokens in
+  let parse allowance tokens = Earley.parse ~allowance ~cancelled ~unlisted:explicit_forms grammar.productions ~start input tokens in
   (* A reading that fails is read again with one symbol before the failure
      split as {!shorter} splits it, the latest first, keeping the first that
      parses; one that fails later still is split further. So [2⁻¹[] closes
      an open interval when the preimage's [⁻¹[] cannot. Each retry is a
-     whole parse, and there are at most eight. *)
+     whole parse, and there are at most eight, which share the allowance of
+     one: a retry that spends the last of it refuses the input. *)
   let retries = ref 8 in
+  let retrying = lazy (Parse_allowance.for_tokens (Array.length tokens)) in
+  let spent = ref None in
   let rec resplit tokens (failure : Earley.failure) =
     let reached = failure.diagnostic.primary.start in
     let candidates = ref [] in
@@ -1767,16 +1845,23 @@ let forest ~cancelled notation start input =
           decr retries;
           let tokens = Array.concat [Array.sub tokens 0 index; split;
                                      Array.sub tokens (index + 1) (Array.length tokens - index - 1)] in
-          match parse tokens with
+          match parse (Lazy.force retrying) tokens with
           | Ok forest -> Some forest
+          | Error later when later.diagnostic.exhausted -> retries := 0; spent := Some later.diagnostic; None
           | Error later when later.diagnostic.primary.start > reached -> resplit tokens later
           | Error _ -> None)) !candidates in
-  match parse tokens with
-  | Ok forest -> Ok (tables, forest, expansion, derivations)
+  let worded = Hashtbl.length tables.words > 0 && Array.exists (fun (token : Lexer.token) -> match token.kind with
+      | Lexer.Name name -> Hashtbl.mem tables.words name
+      | Type_variable _ | Numeral _ | Symbol _ | String _ | Character _ | Heading_title _ | ML_block _ | Documentation _ -> false)
+      tokens in
+  match parse (Parse_allowance.for_tokens (Array.length tokens)) tokens with
+  | Ok forest -> Ok (tables, forest, expansion, derivations, worded)
+  | Error {diagnostic; _} when diagnostic.exhausted -> Error diagnostic
   | Error failure ->
-      match resplit tokens failure with
-      | Some forest -> Ok (tables, forest, expansion, derivations)
-      | None ->
+      match resplit tokens failure, !spent with
+      | Some forest, _ -> Ok (tables, forest, expansion, derivations, worded)
+      | None, Some exhausted -> Error exhausted
+      | None, None ->
           let diagnostic = failure.diagnostic in
           Error (match unassociated notation tokens diagnostic with
               | Some explained -> explained
@@ -1794,6 +1879,54 @@ let forest ~cancelled notation start input =
                       | Some explained -> explained
                       | None -> Option.value ~default:diagnostic (leading_zeros tokens diagnostic))
 
+(** How many opening words ({!opening_words}) a derivation reads as names. *)
+let reads_word_name (production : Form.t Earley.production) = if String.equal production.name word_name then 1 else 0
+
+(** The forest with only the derivations of each node that read the fewest
+    opening words as names: where a word reads both as the notation it
+    opens and as a name, as [max (a)] would beside a notation
+    [max(a)], the notation's reading is taken, deterministically, and a
+    reader means the name by writing it in parentheses, [(max) (a)], or
+    qualified. Every node keeps a derivation, and sharing is kept. *)
+let fewest_word_names root =
+  let costs = Hashtbl.create 64 and kept = Hashtbl.create 64 in
+  let rec cost = function
+    | Earley.Lexeme _ -> 0
+    | Packed {identity; derivations; _} ->
+        (match Hashtbl.find_opt costs identity with
+         | Some cost -> cost
+         | None ->
+             let least = List.fold_left (fun least derivation -> min least (derivation_cost derivation)) max_int derivations in
+             Hashtbl.add costs identity least;
+             least)
+  and derivation_cost (derivation : Form.t Earley.derivation) =
+    List.fold_left (fun total child -> total + cost child) (reads_word_name derivation.production) derivation.children in
+  let rec prune node = match node with
+    | Earley.Lexeme _ -> node
+    | Packed {identity; range; derivations} ->
+        match Hashtbl.find_opt kept identity with
+        | Some pruned -> pruned
+        | None ->
+            let least = cost node in
+            let derivations = List.filter_map (fun (derivation : Form.t Earley.derivation) ->
+                if derivation_cost derivation = least then Some {derivation with children = List.map prune derivation.children}
+                else None) derivations in
+            let pruned = Earley.Packed {identity; range; derivations} in
+            Hashtbl.add kept identity pruned;
+            pruned in
+  prune root
+
+(** The trees that read the fewest opening words as names, as
+    {!fewest_word_names} keeps their derivations. *)
+let fewest_word_name_trees trees =
+  let rec count = function
+    | Earley.Leaf _ -> 0
+    | Branch {production; children; _} ->
+        List.fold_left (fun total child -> total + count child) (reads_word_name production) children in
+  let counted = List.map (fun tree -> count tree, tree) trees in
+  let least = List.fold_left (fun least (count, _) -> min least count) max_int counted in
+  List.filter_map (fun (count, tree) -> if count = least then Some tree else None) counted
+
 let decoder ?(grouped = fun ~opening:_ ~closing:_ -> ()) tables cancelled expansion_limit = {
   declarations = tables.declarations; translation_work = 0; translation_depth = 0; terms = Hashtbl.create 64;
   expansion_limit; grouped;
@@ -1810,10 +1943,11 @@ let parse_term ?(cancelled = fun () -> false) ?grouped notation input =
   try
     match forest ~cancelled notation "term" input with
     | Error diagnostic -> Error diagnostic
-    | Ok (tables, forest, expansion, derivations) ->
+    | Ok (tables, forest, expansion, derivations, worded) ->
         match Earley.derivations ~max_work:derivations forest with
         | Error diagnostic -> Error diagnostic
         | Ok root ->
+            let root = if worded then fewest_word_names root else root in
             let term = term (decoder ?grouped tables cancelled expansion) root in
             bounded expansion term.range (Term_tree term);
             Ok (term, expansion)
@@ -1835,10 +1969,11 @@ let parse ?(cancelled = fun () -> false) ?grouped notation category input =
     let start = match category with Term -> "term" | Match_pattern -> "match_pattern" | Type -> "type" | Type_atom -> "type_atom" in
     match forest ~cancelled notation start input with
     | Error diagnostic -> Error diagnostic
-    | Ok (tables, forest, expansion, _) ->
+    | Ok (tables, forest, expansion, _, worded) ->
         match Earley.trees ~max_depth:4096 forest with
         | Error diagnostic -> Error diagnostic
         | Ok trees ->
+            let trees = if worded then fewest_word_name_trees trees else trees in
             (* A tree has one derivation at every node, so it decodes to one
                reading, without choices. *)
             let decode tree =

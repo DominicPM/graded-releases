@@ -61,7 +61,7 @@ let rec valid_path = function
 (* Whether a generated unit or module takes the first name of an external
    path. *)
 let shadows program path =
-  let first = List.hd path in
+  let first = Internal_error.head path in
   List.exists (fun (destination : Layout.destination) ->
       String.equal first (unit_name destination.file) || List.mem first destination.modules) program.destinations
 
@@ -73,7 +73,7 @@ let check_operation program (operation : Mapping.operation) =
        String.concat "." operation.target ^ " (" ^ operation.contract.label ^ "): " ^ message)]) in
   if List.length operation.target < 2 || not (valid_path operation.target) then
     fail Problem.MappingPath "OCaml functional operations require a qualified external module/value path";
-  let first = List.hd operation.target in
+  let first = Internal_error.head operation.target in
   let rec contains (expression : Functional_ir.expression) =
     Search_control.step control;
     (match expression.node with

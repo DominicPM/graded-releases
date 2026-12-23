@@ -26,6 +26,7 @@ type context = {
   register_container : (name:Ident.t -> Container_interface_spec.t -> facts:thm list -> unit) option;
   container_operations : (Container_interface_registry.kind * term) list;
   container : container option;
+  containers : (name:Ident.t -> hole:simple_type -> simple_type -> Datatype_registry.nesting) option;
 }
 
 type product = {
@@ -50,5 +51,5 @@ let rule facts ~left ~right =
   List.find_opt (fun rule ->
       match Rewrite.top_rewrite_conversion rule left with
       | rewritten -> Kernel.alpha_equal (Syntax.right_side (conclusion rewritten)) right
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false)
+      | exception Refusal.Refused _ -> false)
     (List.concat_map Rewrite.make_rewrites facts)

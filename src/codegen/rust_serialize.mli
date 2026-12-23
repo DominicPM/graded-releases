@@ -10,4 +10,5 @@
 val serialize : ?control:Graded.Search_control.t -> Rust_backend.settings -> linker:Doc_ir.linker -> Rust_ir.program ->
   (Native.candidate, Problem.t list) result
 (** The candidate's source files, its companion document, its notices and its
-    external assumptions, in the order of the program's declarations. *)
+    external assumptions, in the order of the program's declarations. A program
+    that {!Rust_check} finds malformed is refused instead. *)

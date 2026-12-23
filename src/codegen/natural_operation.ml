@@ -54,7 +54,7 @@ let decimal control (one, bit0, bit1) digits =
     go carry number in
   let rec bits count term =
     Search_control.step control;
-    if count > 4096 then raise (Search_control.Resource_limit "natural literal exceeds 4096 binary digits");
+    if count > 4096 then Search_control.exceeded "natural literal exceeds 4096 binary digits";
     if term_equal term one then Some [1]
     (* Only binary digits are read. *)
     else match[@warning "-4"] term with
@@ -150,7 +150,7 @@ let create ?control ?(world = World.intuitionistic) ?(contexts = []) theory mapp
                 let digit equation = snd (destruct_application (left_side (snd (strip_forall equation)))) in
                 let head equation = fst (strip_applications (digit equation)) in
                 digit one, head zero, head one_more
-              with Kernel.Refused _ | Refusal.Refused _ -> refuse "the natural numeral law does not interpret binary digits" in
+              with Refusal.Refused _ -> refuse "the natural numeral law does not interpret binary digits" in
             {prefix; digits; numeral_law = law; numeral_evidence = evidence @ addition.evidence}
         | _ -> refuse "the natural numeral law has two operands") in
     (* The source's own literals 0 and 1 at ℕ, the values its zero and one
@@ -194,7 +194,7 @@ let create ?control ?(world = World.intuitionistic) ?(contexts = []) theory mapp
       | _ -> None in
     Ok {binary = List.filter_map Fun.id [addition; subtraction; multiplication; equality; comparison; division]; numeral;
         predecessor; literals}
-  with Refused message | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make ?primary:package.origin Problem.NaturalLaw message]
+  with Refused message | Refusal.Refused message -> Error [Problem.make ?primary:package.origin Problem.NaturalLaw message]
      | Problems problems -> Error problems
 
 let predecessor catalogue = match catalogue.predecessor with

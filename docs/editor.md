@@ -7,12 +7,11 @@ through a proof, look up a lemma and insert its name without leaving the editor.
 
 [Build Graded](installation.md) first. You need VS Code 1.100 or later,
 the `code` command on your `PATH` and Node.js 22.
-Packaging runs the extension tests, including layout checks in Chromium.
+Packaging runs the extension's unit tests.
 From the repository root, run
 
 ```sh
 npm ci --prefix editors/vscode
-editors/vscode/node_modules/.bin/playwright install chromium
 npm --prefix editors/vscode run package
 code --install-extension editors/vscode/graded-theories.vsix
 ```
@@ -27,12 +26,16 @@ add the following setting to the workspace configuration.
 Theory names are relative to this root. For example, `Order/Bounds.grd`
 declares `Order.Bounds`. Files outside the root have no theory name in this workspace.
 
-The extension starts `graded_lsp` when you open a `.grd` file. It looks for
+The extension activates when the workspace holds a `.grd` file and starts
+`graded_lsp` for a folder when you open one of its theories. It looks for
 a build in the workspace or its nearest enclosing Dune project before looking
 for an installed command on `PATH`. **Graded: Show Setup Diagnostics** shows
 the launch settings and, when available, the running server's build identifier,
-front-end identity and active proof cache. Use **Graded: Restart Server** after
-rebuilding or changing server settings. Trust the workspace only if you trust
+front-end identity and active proof cache. The extension notices when the
+server executable is rebuilt and offers **Graded: Restart Server**, or does it
+for you with `graded.autoRestartOnRebuild`; the status bar turns yellow while
+the running server is out of date, and red when it has stopped. Use the command
+after changing server settings. Trust the workspace only if you trust
 its source, since checking existing `ML` declarations can run code with your
 privileges.
 
@@ -68,8 +71,11 @@ and press Enter on a report to open the method.
 | **Symbols** | Find a mathematical character by name, abbreviation or code point, including notation active at the cursor |
 | Hover | Read a variable's type or a declaration's signature and documentation |
 | Go to Definition (Ctrl+click or Cmd+click) | Reach the canonical declaration behind a constant, type or notation |
+| Find All References (Shift+F12) | List the uses of a declaration in the theories you have open |
+| Rename Symbol (F2) | Rename a constant, type or fact, its derived facts and the documentation links to it |
 | Completion | Discover facts, methods, bundles and local abbreviations |
 | Quick fixes | Correct unknown names and insert missing `qed`/`end` where offered |
+| Fix all | Apply the fix of every warning and hint in the file at once (`source.fixAll`, which can run on save) |
 
 The server reads a conclusion pattern as a proposition in scope at the
 cursor. Free names outside the goal's variables match any term, so `r ⇒ r`
@@ -78,6 +84,12 @@ stand for their terms. If the pattern leaves a name's type undetermined,
 annotate it as in `(x : nat) + 0 = x`.
 
 Before using a match, check its variables, hypotheses and grade.
+
+References and highlighting follow the declaration that checking resolved, so
+a variable of the same name is not a use. Closed theories are not searched.
+A rename needs every theory it could affect to be open and checked. If one is
+closed, or a name cannot be changed safely, the editor explains why and
+changes nothing.
 
 You can navigate goal and fact rows, linked names and collapsed sections
 with the keyboard. Press Enter to insert a focused fact's name or follow
@@ -92,16 +104,21 @@ commands. Use the tooltip to distinguish an earlier result from the current
 server’s verdict.
 
 **Pause Checking**, **Resume Checking** and **Recheck Theory** control the
-active document. **Check Theories in Folder** queues closed theories. The
+active document, from the keyboard, the editor's title menu or the command
+palette. One key pauses and resumes (see the [key table](../editors/vscode/README.md#commands)).
+A pause mark in the status bar shows that edits to a theory already checked
+will wait. **Check Theories in Folder** queues closed theories. The
 server starts them when no open document is waiting. **Stop Checking Theories**
-cancels the queue. The server can reuse imports that checked successfully
-before cancellation.
+cancels the queue, after asking if more than 500 theories remain. The server can reuse imports that checked successfully
+before cancellation. A folder of more than 500 theories asks for confirmation
+before it is queued.
 
 ## Configure the language server and editor
 
 | Setting | When to change it |
 | --- | --- |
 | `graded.serverPath` | Select a local build or an installed language server |
+| `graded.autoRestartOnRebuild` | Restart a server by itself when its executable is rebuilt |
 | `graded.theoryRoot` | Align theory names with source paths |
 | `graded.jobs` | Limit the number of theories checked at once |
 | `graded.memoryLimit` | Limit live data in the major heap (MiB). A value of `null` uses `GRADED_MEMORY_LIMIT_MB` if set. Use `0` for no limit. |

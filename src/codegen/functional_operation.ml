@@ -324,7 +324,7 @@ let discover control selection term head arguments =
       let count = List.length arguments in
       if not discovery.additions || count < 2 then Ok None else
       let prefix = List.filteri (fun index _ -> index < count - 2) arguments in
-      let left = List.nth arguments (count - 2) and right = List.nth arguments (count - 1) in
+      let left = Internal_error.nth arguments (count - 2) and right = Internal_error.nth arguments (count - 1) in
       let ty = type_of term in
       if not (scalar ty && type_equal (type_of left) ty && type_equal (type_of right) ty) then Ok None else
       Result.bind (discovery.resolve ty) (function
@@ -355,7 +355,7 @@ let match_unsigned control ~allow_partial selection term =
   let[@warning "-4"] rec spine count arguments = function
     | Application (operator, argument, _) ->
         Search_control.step control;
-        if count >= 128 then raise (Search_control.Resource_limit "selected source call exceeds 128 spine arguments");
+        if count >= 128 then Search_control.exceeded "selected source call exceeds 128 spine arguments";
         spine (count + 1) (argument :: arguments) operator
     | head -> head, arguments in
   let head, arguments = spine 0 [] term in

@@ -152,7 +152,7 @@ let () =
         else begin
           incr completed;
           if !completed = 200 then cancelled := true;
-          failwith "leaf"
+          Refusal.refuse "leaf"
         end in
       check "cancellation after the last child interrupts assembly"
         (match Work_budget.with_limit ~steps:10_000 ~poll:(fun () ->
@@ -169,7 +169,7 @@ let () =
       let p = make_variable ("p", prop_type) and q = make_variable ("q", prop_type) in
       let root = mk_goal ~bound:constructive_goal truth_term in
       let split goal =
-        if goal != root then failwith "leaf";
+        if goal != root then Refusal.refuse "leaf";
         [{goal with w = p}; {goal with w = q}], (function
             | [a; b] when alpha_equal (conclusion a) p && alpha_equal (conclusion b) q -> Logic.truth
             | _ -> failwith "wrong order") in
@@ -275,7 +275,7 @@ let () =
   run "long repetitions and their justifications are stack safe" (fun () ->
       let remaining = ref 50_000 in
       let next goal =
-        if !remaining = 0 then failwith "finished";
+        if !remaining = 0 then Refusal.refuse "finished";
         decr remaining;
         [goal], one_just in
       let goal = mk_goal ~bound:constructive_goal truth_term in
@@ -325,19 +325,19 @@ let () =
       let calls = ref 0 in
       let choose th =
         incr calls;
-        if !calls = 1 then failwith "constructor rejects this assumption";
+        if !calls = 1 then Refusal.refuse "constructor rejects this assumption";
         accept_tac th in
       check "first_assum skips constructor failures before trying the next fact"
         (match first_assum choose {stripped with w = conclusion (snd (List.nth stripped.asl 1))} with
          | [], _ -> !calls = 2
-         | exception Failure _ -> false
+         | exception Refusal.Refused _ -> false
          | _ -> false);
       calls := 0;
       check "first_assum does not construct tactics after the first success"
         (match first_assum (fun th -> incr calls; if !calls > 1 then failwith "unneeded"; accept_tac th)
                  {stripped with w = conclusion (snd (List.hd stripped.asl))} with
          | [], _ -> !calls = 1
-         | exception Failure _ -> false
+         | exception Refusal.Refused _ -> false
          | _ -> false);
       check "first_assum preserves cancellation from the constructor"
         (match first_assum (fun _ -> raise Control_exception.Cancelled) stripped with

@@ -183,7 +183,9 @@ A well-founded construction supplies its equations and uniqueness theorem,
 `f.equations` and `f.unique`, as well as the normal function interface. A
 termination clause for a definition already accepted by automatic subterm
 search is unnecessary and produces `recursion.unnecessary_termination`.
-Polymorphic recursion is not supported.
+Polymorphic recursion is not supported in functions. A
+[nonuniform datatype](types-and-data.md#nonuniform-datatypes) offers case
+analysis and its case principle, which do not recurse across its instances.
 
 ### Functions defined together
 
@@ -211,14 +213,54 @@ number of written clauses.
 
 `f.induct` follows the computation: each recursive call contributes an
 induction hypothesis under the guards that reach it. Invoke a multi-argument
-rule with `induct xs ys rule: f.induct`. Its cases are `eq1`, `eq2`, …;
-multiple completed instances of a clause use names such as `eq2_1`.
+rule with `induct xs ys rule: f.induct`. Its cases are `eq1`, `eq2`, …, named
+after the clauses. Every completed instance of a clause has the clause's
+name, and the instances of one clause are adjacent, so they form one group.
+Each `case eq2` enters the next unfinished instance of the second clause, so
+a proof writes one `case eq2` block for each instance, in order, without
+counting the completion:
+
+```text
+fun zip2 : list α → list β → list (α × β) where
+  zip2 (x # xs) (y # ys) = (x, y) # zip2 xs ys |
+  zip2 _ _ = []
+
+lemma zip2_shorter:
+  shows length (zip2 xs ys) ≤ length xs
+proof (induct xs ys rule: zip2.induct)
+  case (eq1 x xs y ys)
+  show ?case
+    using eq1.IH
+    by simp
+next
+  case (eq2 ys)
+  show ?case
+    by simp
+next
+  case (eq2 x xs)
+  show ?case
+    by simp
+qed
+```
+
+The second clause is completed into `zip2 [] l` and `zip2 (x # xs) []`,
+so `eq2` is entered twice, once for each instance, in that order. The
+[function tests](../../tests/mathematics/test_function.ml) check this proof.
+
+A completed instance names a variable its clause wrote by the
+clause's name. A variable the completion introduced, a field of a variable
+the clause matched as a whole, is named after the field: by the name its
+datatype declares, or else by the name another clause gives that field. If
+another variable of the instance already has that name, the field is
+numbered with the next free subscript, as `t₃` beside `t₁` and `t₂`; the
+clause's own names are never primed.
+
 `f.cases` describes which argument shapes and tests reach the clauses without
 adding recursive hypotheses.
 
 The first function in a mutual group also publishes `f.mutual_induct`, with
 one predicate per function. Branch names identify the function and equation,
-as in `mirror_forest_eq2`. Use `taking` to supply those predicates explicitly
+as in `mirror_forest_eq2`, and are shared by the instances of one equation. Use `taking` to supply those predicates explicitly
 when inference cannot determine the intended simultaneous properties.
 
 ## Compute by proved code equations

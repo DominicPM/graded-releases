@@ -206,3 +206,16 @@ val compact : unit -> bool
     back for twenty times its own duration. Returns [false]
     immediately when another caller owns collection, otherwise [true] after
     compaction. It never waits for another collector's lock. *)
+
+val register_relief : 'a -> ('a -> unit) -> unit
+(** [register_relief owner relieve] lets {!relieve} call [relieve owner] to
+    drop the disposable state [owner] holds, such as a cache of checked
+    theories that can be loaded again. The registration holds [owner]
+    weakly, and ends when it is collected. *)
+
+val relieve : unit -> unit
+(** Under confirmed live-data pressure or footprint pressure
+    ({!confirmed_pressure}, {!footprint_pressured}), ask each registered
+    owner to drop its disposable state, at most once a second. Pressure
+    that retained caches cause is not relieved by running fewer tasks, so
+    a scheduler that holds work back for memory calls this first. *)

@@ -42,12 +42,12 @@ let bounded_syntax ?(initial = {nodes = 0; labels = 0}) values =
     Work_budget.step ();
     incr count;
     if depth > 128 || !count > 100_000 then
-      raise (Search_control.Resource_limit "reflection equations exceed 100000 syntax nodes or depth 128");
+      Search_control.exceeded "reflection equations exceed 100000 syntax nodes or depth 128";
     pending := (depth, node) :: !pending in
   let label value =
     let size = String.length value in
     if size > 16 * 1024 * 1024 - !labels then
-      raise (Search_control.Resource_limit "reflection equation labels exceed 16 MiB");
+      Search_control.exceeded "reflection equation labels exceed 16 MiB";
     labels := !labels + size in
   List.iter (fun value -> add 0 (Term value)) values;
   while !pending <> [] do
@@ -227,7 +227,7 @@ let of_soundness ?equations ~signature soundness =
            require (alpha_equal p problem && alpha_equal c certificate && alpha_equal p' problem)
              "expected forall p c. checker p c ==> interpretation p";
            checker, interpretation
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> fail "expected forall p c. checker p c ==> interpretation p")
+         with Refusal.Refused _ -> fail "expected forall p c. checker p c ==> interpretation p")
     | _ -> fail "expected forall p c. checker p c ==> interpretation p" in
   create ?equations ~signature ~checker ~interpretation ~soundness ()
 

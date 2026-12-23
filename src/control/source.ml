@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Source snapshots carry their identity and never consult mutable buffers. *)
 type t = { identity : int; uri : string; version : int; text : string; lines : int array }
 
@@ -27,8 +29,8 @@ let scan text =
    | Some i ->
        let line = ref 1 and start = ref 0 in
        line_starts text (fun first -> if first <= i then (incr line; start := first));
-       invalid_arg (Printf.sprintf "invalid UTF-8 at byte %d (line %d, byte column %d)"
-                      i !line (i - !start + 1)));
+       Refusal.refuse (Printf.sprintf "invalid UTF-8 at byte %d (line %d, byte column %d)"
+                         i !line (i - !start + 1)));
   let count = ref 1 in
   line_starts text (fun _ -> incr count);
   let lines = Array.make !count 0 in
@@ -204,10 +206,20 @@ let offset source (position : position) =
     else checkpoint_by source (checkpoints source position.line stop) ~by_byte:false position.character in
   view_offset ~from:(byte, column) view position
 
+(* The text is compared last, and not at all for one snapshot, so a range
+   is ordered in time independent of the length of its text unless two
+   different snapshots of one URI and version agree on its extent. *)
 let compare_range left right =
-  compare
-    (left.source.uri, left.source.version, left.start, left.stop, left.source.text)
-    (right.source.uri, right.source.version, right.start, right.stop, right.source.text)
+  let order = String.compare left.source.uri right.source.uri in
+  if order <> 0 then order else
+  let order = Int.compare left.source.version right.source.version in
+  if order <> 0 then order else
+  let order = Int.compare left.start right.start in
+  if order <> 0 then order else
+  let order = Int.compare left.stop right.stop in
+  if order <> 0 then order
+  else if left.source == right.source then 0
+  else String.compare left.source.text right.source.text
 
 let equal_range left right =
   left.start = right.start && left.stop = right.stop

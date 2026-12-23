@@ -16,6 +16,8 @@ and nesting = {
   contents_map : thm;
   injective : thm;
   lift : thm;
+  injective_on : thm;
+  lift_on : thm;
   related_map : thm;
   map : term;
   map_law : thm;
@@ -106,7 +108,7 @@ let relation_laws relation =
   [ relation.related_law; relation.related_equality; relation.related_converse; relation.related_compose;
     relation.related_member; relation.related_mono_member; relation.related_map_left; relation.related_map_right ]
 
-let nesting ~equal_by ~compare_by ~total ~relation ~container ~mapping ~target ~contents_map ~injective ~lift ~related_map ~map
+let nesting ~equal_by ~compare_by ~total ~relation ~container ~mapping ~target ~contents_map ~injective ~lift ~injective_on ~lift_on ~related_map ~map
     ~map_law ~every ~every_law ~member ~member_law ~composition ~identity ~congruence ~member_map ~every_member
     ~member_equations ~paths =
   let presentation = container.Container_certificate.presentation in
@@ -138,7 +140,7 @@ let nesting ~equal_by ~compare_by ~total ~relation ~container ~mapping ~target ~
                  (Some operation.constant) in
           if not typed then internal ("the " ^ Container_interface_registry.kind_name kind ^ " of a nested argument has the wrong type"))
     [ Container_interface_registry.Equal_by, equal_by; Compare_by, compare_by; Total, total ];
-  { body; hole; container; mapping; target; contents_map; injective; lift; related_map; map; map_law; every;
+  { body; hole; container; mapping; target; contents_map; injective; lift; injective_on; lift_on; related_map; map; map_law; every;
     every_law; member; member_law; composition; identity; congruence; member_map; every_member; member_equations;
     paths; equal_by; compare_by; total; relation }
 
@@ -213,7 +215,8 @@ let substitute ~general substitution nesting =
       Container_interface_registry.with_constant operation (tm operation.constant)) in
   { body = ty nesting.body; hole = ty nesting.hole; container = Container_certificate.instantiate substitution nesting.container;
     mapping = tm nesting.mapping; target = ty nesting.target; contents_map = th nesting.contents_map;
-    injective = th nesting.injective; lift = th nesting.lift; related_map = th nesting.related_map;
+    injective = th nesting.injective; lift = th nesting.lift; injective_on = th nesting.injective_on;
+    lift_on = th nesting.lift_on; related_map = th nesting.related_map;
     map = tm nesting.map; map_law = th nesting.map_law; every = tm nesting.every; every_law = th nesting.every_law;
     member = tm nesting.member; member_law = th nesting.member_law;
     composition = th (general nesting.composition); identity = th nesting.identity;

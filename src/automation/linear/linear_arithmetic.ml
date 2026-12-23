@@ -15,10 +15,10 @@ type environment = Algebra_laws.environment
 
 let fail fmt = Printf.ksprintf (fun message -> Refusal.refuse ("arith: " ^ message)) fmt
 
-let ordinary_refusal message =
-  String.starts_with ~prefix:"arith:" message &&
-  not (String.starts_with ~prefix:"arith: internal" message) &&
-  not (String.starts_with ~prefix:"arith: ring: internal" message)
+(** A rejection of the procedure's own certificate or replay, which no other
+    method stands in for ({!Replay_fault}). It is refused under [arith]'s name
+    where an entry point is left. *)
+let internal fmt = Replay_fault.fault ~source:"arith" ("internal: " ^^ fmt)
 
 (** {1 Carriers and their laws} *)
 
@@ -122,20 +122,41 @@ let refused_proposal control ~engine reason =
   if Search_control.has_trace control then
     Search_control.report control ~engine ("the generated proposal is malformed: " ^ reason)
 
-let native_fallback ?(engine = "arith") control (variables, inputs) =
+(* A limit of a generated search that the problem reached, which a refusal
+   names whether or not the request is traced: the search is skipped, not
+   failed, so that no other message says it was not tried. Each is said
+   once. *)
+type cliffs = string list ref
+
+let reached (cliffs : cliffs) reason =
+  if not (List.mem reason !cliffs) then cliffs := !cliffs @ [reason]
+
+(* Generated code is called only where it was generated for the library's
+   own equations. A stale build is not a search that failed, for which an
+   exact and perhaps far slower one could stand in: it ends the method,
+   naming the command that repairs it. *)
+let require_current env export =
+  Option.iter (Replay_fault.fault ~source:"arith" "%s") (Native_providers.stale env ~exports:[export])
+
+let native_fallback ?(engine = "arith") ~cliffs env (variables, inputs) =
+  let control = env.Algebra_laws.control in
   let propose () =
-    if not (Linear_simplex.admissible ~control ~limits:simplex_limits ~variables ~inputs) then None
-    else begin
-      if Search_control.has_trace control then
-        Search_control.report control ~engine "trying bounded generated LRA proposal";
-      Simplex.proposal ~control ~limits:simplex_limits ~variables ~inputs
-    end in
+    match Linear_simplex.admissible ~control ~limits:simplex_limits ~variables ~inputs with
+    | Error reason ->
+        reached cliffs ("the generated simplex was not tried: " ^ reason);
+        None
+    | Ok () ->
+        if Search_control.has_trace control then
+          Search_control.report control ~engine "trying bounded generated LRA proposal";
+        require_current env "lra";
+        Simplex.proposal ~control ~limits:simplex_limits ~variables ~inputs in
   match propose () with
   | proposal -> proposal
   | exception Linear_weights.Invalid_certificate reason ->
       refused_proposal control ~engine reason;
       None
   | exception Linear_weights.Beyond_allowance reason ->
+      reached cliffs ("the generated simplex proposal is beyond its allowance: " ^ reason);
       if Search_control.has_trace control then
         Search_control.report control ~engine ("the generated LRA proposal is beyond its allowance: " ^ reason);
       None
@@ -191,17 +212,40 @@ let prefer_simplex control ~variables constraints =
     !projected > cap
   end
 
+(** How the generated simplex joins the search for a rational refutation. *)
+type rational_search =
+  | Elimination_first
+      (** Exact Fourier–Motzkin elimination first; the generated simplex serves
+          a system it gives up on or one large enough to prefer it. *)
+  | Simplex_first
+      (** At a carrier that is not discrete, the generated simplex is tried
+          before the exact elimination. *)
+
+(** How the generated integer driver joins the omega test. *)
+type integer_search =
+  | Exact_only  (** The exact omega test alone. *)
+  | Generated_fallback
+      (** Where the exact test gives up on a refutation of falsity, the
+          generated driver is tried. *)
+  | Generated_first
+      (** A refutation of falsity tries the generated driver before the exact
+          test. *)
+  | Generated_decisions
+      (** As {!Generated_fallback}, and the generated driver also serves the
+          refutation branches of a top-level comparison or equation that the
+          proof decides by cases. *)
+
+type policy = {rationals : rational_search; integers : integer_search}
+
 type state = {
   mode : mode;
-  generated_integer : bool;
-  generated_positive : bool;
-  generated_first : bool;
-  generated_lra_first : bool;
+  policy : policy;
   mutable generated_target_decision : bool;
   mutable generated_refutation_branch : bool;
   proposal : (int * Linear_form.constraint_ array -> Linear_certificate.cert option) option;
   fallback_proposal : (int * Linear_form.constraint_ array -> Linear_certificate.cert option) option;
   mutable native_used : bool;
+  cliffs : cliffs;  (** the limits of the generated searches that this problem reached *)
   env : environment;
   goal : Tactics.goal;
   statement : term;
@@ -292,7 +336,7 @@ let least_graded_route routes =
           match route () with
           | Some th when Option.fold ~none:true ~some:(below th) best -> Some th
           | Some _ | None -> best
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Unavailable) -> best) None routes
+          | exception (Refusal.Refused _ | Unavailable) -> best) None routes
 
 let rec law st c key =
   match Hashtbl.find_opt c.laws key with
@@ -301,7 +345,7 @@ let rec law st c key =
   | None ->
       let vars, statement, proof = statement st c key in
       let proved = match proof with
-        | Facts names -> (try establish st c names statement with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+        | Facts names -> (try establish st c names statement with Refusal.Refused _ -> None)
         | Derived derive ->
             (* A derived law is proved once in the environment and recalled
                by every later problem, as an established one is. A
@@ -312,7 +356,7 @@ let rec law st c key =
               | th when alpha_equal (conclusion th) statement && World.leq (Tactics.support th) st.goal.bound
                         && Signature.admits st.env.signature th -> Some th
               | th -> beyond := Some th; None
-              | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Unavailable) -> None in
+              | exception (Refusal.Refused _ | Unavailable) -> None in
             (match Algebra_laws.recall st.env ~bound:st.goal.bound statement derived with
              | Some _ as recalled -> recalled
              | None -> !beyond) in
@@ -556,7 +600,7 @@ let atom_rules registered =
               let rec conclusion t = if is_implication t then conclusion (snd (destruct_implication t)) else t in
               List.map (fun trigger -> { trigger; law = conjunct }) (triggers (conclusion (Kernel.conclusion conjunct))))
             (split_conjuncts th)
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> []) registered
+      | exception Refusal.Refused _ -> []) registered
 
 (** The sides of a non-strict comparison [a ≤ b]. *)
 let at_most_sides t =
@@ -576,7 +620,7 @@ let specified statement =
       let premise, equation = destruct_implication t in
       match at_most_sides premise, destruct_equation equation with
       | Some sides, (left, right) -> Some (sides, left, right)
-      | None, _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+      | None, _ | exception Refusal.Refused _ -> None in
   if not (is_conjunction statement) then None
   else
     let first, second = destruct_conjunction statement in
@@ -598,7 +642,7 @@ let specified statement =
     statement. *)
 let specification is_class law =
   match Logic.specialise_all law with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
   | cases ->
       Option.bind (specified (conclusion cases)) (fun applied ->
           let ordinary = List.filter (fun t -> not (is_class (type_of t))) in
@@ -625,7 +669,7 @@ let complement_relation c =
     let vars, body = strip_forall (conclusion th) in
     let bound v = is_variable v && List.exists (alpha_equal v) vars in
     match[@warning "-4"] destruct_equation body with
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception Refusal.Refused _ -> None
     | Application (Application (le, a, _), b, _), negated
       when Option.is_some le_name && constant_name le = le_name && is_negation negated ->
         (match[@warning "-4"] destruct_negation negated with
@@ -667,11 +711,11 @@ let make_carrier st ty =
   let reading () =
     match Ring.normaliser st.env st.goal ty with
     | n -> Ok n
-    | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+    | exception Refusal.Refused reason ->
         let said = Printf.sprintf "%s is read without its products: %s" (st.env.show_type ty) reason in
         match Ring.additive_normaliser st.env st.goal ty with
         | n -> note_lazily st said (lazy (said ^ Ring.lacking st.env st.goal ty)); Ok n
-        | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Error reason in
+        | exception Refusal.Refused reason -> Error reason in
   match op (order ^ "le") 1, op (order ^ "less") 1, op (operations ^ "add") 1 with
   | Some le_f, Some less_f, Some add_f ->
       (match reading () with
@@ -794,7 +838,7 @@ let excluded st t =
           (right_disjunction t (modus_ponens (inst st c Less_ne [ a; b ]) (assumption (less c a b)))) in
       disj_cases (inst st c Split [ a; b ]) below
         (right_disjunction t (neq_sym (modus_ponens (inst st c Less_ne [ b; a ]) (assumption (less c b a)))))
-  | None -> fail "internal: %s is not a comparison" (st.env.show t)
+  | None -> internal "%s is not a comparison" (st.env.show t)
 
 (** {1 Linear facts}
 
@@ -818,7 +862,7 @@ let rewrite_sides th el er = equality_modus_ponens (application_congruence (appl
 (** From [⊢ t = R(p)], [⊢ t = target] where [target] normalises to [p]. *)
 let towards c (th, p) target =
   let th', p' = Ring.normalise c.n target in
-  if p <> p' then fail "internal: a rearranged side does not normalise as expected";
+  if p <> p' then internal "a rearranged side does not normalise as expected";
   transitivity th (sym th')
 
 let cancel rel = match rel with Le -> Cancel | Lt -> Cancel_strict
@@ -826,7 +870,7 @@ let cancel rel = match rel with Le -> Cancel | Lt -> Cancel_strict
 (** [⊢ l ⋈ r] as a fact: both sides are normalised, their common part [z]
     written out as [z + p] and [z + q], and cancelled. *)
 let normalise st c rel th =
-  let l, r = match conclusion th with Application (Application (_, l, _), r, _) -> (l, r) | Variable _ | Constant _ | Application _ | Abstraction _ -> fail "internal: not a comparison" in
+  let l, r = match conclusion th with Application (Application (_, l, _), r, _) -> (l, r) | Variable _ | Constant _ | Application _ | Abstraction _ -> internal "not a comparison" in
   let (tl, pl) as nl = Ring.normalise c.n l and ((tr, _) as nr) = Ring.normalise c.n r in
   let d = Ring.difference_of pl (snd nr) in
   let p = positive d and q = negative d in
@@ -842,7 +886,7 @@ let normalise st c rel th =
 
 (** [⊢ z + x ⋈ z + y] from [⊢ x ⋈ y]. *)
 let mono st c rel z th =
-  let x, y = match conclusion th with Application (Application (_, x, _), y, _) -> (x, y) | Variable _ | Constant _ | Application _ | Abstraction _ -> fail "internal: not a comparison" in
+  let x, y = match conclusion th with Application (Application (_, x, _), y, _) -> (x, y) | Variable _ | Constant _ | Application _ | Abstraction _ -> internal "not a comparison" in
   equality_modus_ponens (sym (inst st c (cancel rel) [ x; y; z ])) th
 
 (** The sum of two facts: [p₁ + p₂ ⋈ p₁ + q₂ = q₂ + p₁ ⋈ q₂ + q₁], by
@@ -871,7 +915,7 @@ let rec scale st c k f =
 let absurd st c f =
   let constant p = List.for_all (fun (t : Ring.mterm) -> List.is_empty t.m) p in
   if not (constant f.p && constant f.q) || not (List.is_empty f.q) || (f.rel = Le && List.is_empty f.p) then
-    fail "internal: the certificate does not end in a false comparison";
+    internal "the certificate does not end in a false comparison";
   if List.is_empty f.p then modus_ponens (not_elim (inst st c Less_irrefl [ Ring.render c.n [] ])) f.th
   else if Ring.natural c.n && available st c Discrete && available st c Zero_le && available st c Le_not_less
           && (f.rel = Le || available st c Less_le) then
@@ -895,7 +939,7 @@ let absurd st c f =
     let one = if f.rel = Le then normalise st c Lt (inst st c Zero_less_one [])
       else normalise st c Le (inst st c Zero_le_one []) in
     let sum = add st c f (scale st c k one) in
-    if not (List.is_empty sum.p) || not (List.is_empty sum.q) || sum.rel <> Lt then fail "internal: a positive constant is not cancelled";
+    if not (List.is_empty sum.p) || not (List.is_empty sum.q) || sum.rel <> Lt then internal "a positive constant is not cancelled";
     modus_ponens (not_elim (inst st c Less_irrefl [ Ring.render c.n [] ])) sum.th
   else
     (* Where neither the order laws nor evaluation refute it, the law the
@@ -903,9 +947,9 @@ let absurd st c f =
        complaint. *)
     match Evaluation.decide_conversion st.env st.goal (conclusion f.th) with
     | th ->
-        if not (alpha_equal (right_side (conclusion th)) falsity_term) then fail "internal: evaluate does not refute %s" (st.env.show (conclusion f.th));
+        if not (alpha_equal (right_side (conclusion th)) falsity_term) then internal "evaluate does not refute %s" (st.env.show (conclusion f.th));
         equality_modus_ponens th f.th
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+    | exception Refusal.Refused _ ->
         fail "the facts reduce to %s, which is false, but %s" (st.env.show (conclusion f.th))
           (if List.is_empty st.notes then "neither the laws visible here nor evaluation refute it"
            else String.concat "; " (rendered st))
@@ -938,7 +982,7 @@ let tighten_by ?integral st c g f =
   let k = constant_of d in
   let quotient a = Z.quotient_exact a g in
   if Z.compare g Z.one <= 0 || List.exists (fun (t : Ring.mterm) -> not (List.is_empty t.m) && quotient t.c = None) d then
-    fail "internal: %s does not divide the coefficients of a tightened fact" (Z.to_string g);
+    internal "%s does not divide the coefficients of a tightened fact" (Z.to_string g);
   let d' = Ring.sum (constant_polynomial (Z.ceil_div k g))
       (List.filter_map (fun (t : Ring.mterm) -> if List.is_empty t.m then None else Some { t with c = Internal_error.expected "an exact quotient" (quotient t.c) }) d) in
   let p' = positive d' and q' = negative d' in
@@ -1019,7 +1063,7 @@ let replay_refutation ?integral st c inputs ~expand (tree : Linear_certificate.r
         Search_control.step st.env.control;
         let monomial = match Hashtbl.find_opt monomial_of (Linear_form.Variable.to_int v) with
           | Some monomial -> monomial
-          | None -> fail "internal: a refutation uses an unknown variable" in
+          | None -> internal "a refutation uses an unknown variable" in
         Ring.sum acc [ { Ring.c = a; m = monomial } ])
       (constant_polynomial f.constant) f.terms in
   let hypotheses = Hashtbl.create 16 and memo = Certificate_nodes.create 64 in
@@ -1034,16 +1078,16 @@ let replay_refutation ?integral st c inputs ~expand (tree : Linear_certificate.r
               if i >= 0 && i < Array.length inputs then input_fact st c inputs.(i)
               else (match Hashtbl.find_opt hypotheses i with
                 | Some fact -> fact
-                | None -> fail "internal: a refutation uses an unknown hypothesis")
+                | None -> internal "a refutation uses an unknown hypothesis")
           | Combination (parts, slack) ->
               let scaled = List.map (fun (k, part) -> scale st c k (replay part)) parts in
               let sum = match scaled with
                 | first :: rest -> List.fold_left (add st c) first rest
-                | [] -> fail "internal: an empty combination" in
+                | [] -> internal "an empty combination" in
               if Z.is_zero slack then sum else add st c sum (scale st c slack (Lazy.force unit))
           | Tightened (g, part) -> tighten_by ~integral st c g (replay part) in
         if polynomial (expand cert.fact.form) <> Ring.difference_of f.q f.p || (f.rel = Lt) <> cert.fact.strict then
-          fail "internal: a step of the refutation is not the fact it derives";
+          internal "a step of the refutation is not the fact it derives";
         Certificate_nodes.add memo cert f;
         f in
   let rec replay_tree : Linear_certificate.refutation -> thm = function
@@ -1105,7 +1149,7 @@ let refute_fourier st c facts =
       receive ~native:false certificate
   | None ->
       let early = if Option.is_some st.fallback_proposal &&
-          ((st.generated_lra_first && not (integer st c)) ||
+          ((st.policy.rationals = Simplex_first && not (integer st c)) ||
            prefer_simplex st.env.control
              ~variables:(Algebra_terms.Monomials.length c.unknowns) constraints)
         then native_candidate () else None in
@@ -1129,6 +1173,7 @@ let refute_fourier st c facts =
 (** [⊢ ⊥] from the inputs by the generated checked integer driver, when it
     refutes them within its bounded search. *)
 let refute_generated st c ~variables inputs constraints =
+  require_current st.env "integers";
   if Search_control.has_trace st.env.control then
     Search_control.report st.env.control ~engine:"omega generated"
       (Printf.sprintf "searching %d normalized integer constraints over %d variables"
@@ -1146,10 +1191,8 @@ let refute_generated st c ~variables inputs constraints =
           "kernel-replaying a generated integer refutation tree";
       Some (Proof_trace.span Proof_trace.Engine "integer generated kernel replay"
         (fun () -> replay_refutation st c inputs ~expand:Fun.id tree))
-  | Generated_integer.Gave_up ->
-      if Search_control.has_trace st.env.control then
-        Search_control.report st.env.control ~engine:"omega generated"
-          "generated integer search exhausted its supported bounded theory";
+  | Generated_integer.Gave_up reason ->
+      reached st.cliffs ("the generated integer search gave up: " ^ reason);
       None
 
 (** [⊢ ⊥] from the facts at one carrier, when integer search refutes them.
@@ -1167,16 +1210,18 @@ let refute_omega st c facts =
   let variables = Algebra_terms.Monomials.length c.unknowns in
   let try_generated () = refute_generated st c ~variables inputs constraints in
   let generated_positive =
-    st.generated_positive && st.generated_refutation_branch in
-  let generated = st.generated_integer &&
+    st.policy.integers = Generated_decisions && st.generated_refutation_branch in
+  let generated = st.policy.integers <> Exact_only &&
     (alpha_equal st.goal.w falsity_term || generated_positive) in
-  let generated_first = st.generated_integer && st.generated_first &&
+  let generated_first = st.policy.integers = Generated_first &&
       alpha_equal st.goal.w falsity_term in
   let exact ~fallback =
     if Search_control.has_trace st.env.control then
       Search_control.report st.env.control ~engine:"omega exact"
         "running integer elimination with a bounded rational relaxation";
     let forms = Array.map (fun (row : Linear_form.constraint_) -> row.form) constraints in
+    (* The omega test first tries the generated search for a model. *)
+    require_current st.env "integers";
     let result = exact_arithmetic st.env.control (fun () ->
         Omega_search.refute ?relaxation:st.fallback_proposal
           ~step:(fun () -> Search_control.step st.env.control) forms) in
@@ -1251,7 +1296,7 @@ let close_dictionaries st th atom =
     else
       match Conversion.instantiate_theorem replacements th with
       | th -> Some th
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+      | exception Refusal.Refused _ -> None
 
 (** Whether a term has a closed atom the ring normaliser cannot read: a
     subterm without variables, apart from those of the classes' dictionaries,
@@ -1262,7 +1307,7 @@ let has_closed_atom st t =
   let numeral t = match strip_applications t with
     | (Constant _ as f), _ :: _ -> fst (destruct_constant f) = operations ^ "numeral"
     | (Variable _ | Application _ | Abstraction _), _ | Constant _, [] -> false in
-  let is_function ty = match destruct_function_type ty with _ -> true | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+  let is_function ty = match destruct_function_type ty with _ -> true | exception Refusal.Refused _ -> false in
   let rec walk t =
     not (numeral t)
     && ((opaque t && closed t
@@ -1286,7 +1331,7 @@ let folded st th =
     | equation ->
         let folded = equality_modus_ponens equation th in
         if World.leq (grade folded) st.goal.bound then folded else th
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> th
+    | exception Refusal.Refused _ -> th
 
 (** A branch whose hypotheses give [⊥] without arithmetic. *)
 exception Closed of thm
@@ -1348,7 +1393,7 @@ let rec remove_one i = function
 let numeral_inverse ?(evaluate = false) st c mul_f d =
   let mul a b = make_applications (mul_f, [ a; b ]) in
   match Ring.normalise c.n d with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
   | _, [ { Ring.c = k; m = [] } ] ->
       (* d ≠ 0 for a nonzero numeral: the other side of the comparison
          that would make it zero is a positive constant against zero. *)
@@ -1377,7 +1422,7 @@ let numeral_inverse ?(evaluate = false) st c mul_f d =
                     | decided when alpha_equal (right_side (conclusion decided)) truth_term ->
                         Some (equality_modus_ponens (sym decided) truth)
                     | _ -> None
-                    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+                    | exception Refusal.Refused _ -> None in
                   st.inverses <- (d, found) :: st.inverses;
                   found in
             (match evaluated with Some inverse -> inverse | None -> raise Unavailable) in
@@ -1590,7 +1635,7 @@ and expand_atoms st br c f =
                        Some (folded st th)
                    | _ -> None)
               | None -> None
-              | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) rules in
+              | exception Refusal.Refused _ -> None) rules in
           List.fold_left (add_hyp st) br instances) br atoms
 
 (** For each [n div d] or [n mod d] among the unknowns of a fact whose divisor
@@ -1617,7 +1662,7 @@ and define_quotients st br c f =
 
 and quotient_facts st br c q n d =
   match Ring.normalise c.n d with
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+  | exception Refusal.Refused message ->
       note st ("a divisor is not read: " ^ message);
       drop st br "its divisor is not read" q
   | _, [ { Ring.c = k; m = [] } ] when Z.sign k <> 0 ->
@@ -1643,7 +1688,7 @@ and quotient_facts st br c q n d =
        with
        | facts -> List.fold_left (add_hyp st) br facts
        | exception Unavailable -> drop st br "the laws of quotient and remainder are not had" q
-       | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+       | exception Refusal.Refused message ->
            note st ("a quotient by a numeral is not defined: " ^ message);
            drop st br "its laws do not apply" q)
   | _ -> drop st br "its divisor is not a nonzero numeral" q
@@ -1673,7 +1718,7 @@ and clear_denominators st br c f =
                      | Some equation -> add_hyp st br equation
                      | None -> br
                      | exception Unavailable -> br
-                     | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+                     | exception Refusal.Refused message ->
                          note st ("a numeral denominator is not scaled out: " ^ message);
                          br)) br (List.sort_uniq Int.compare m)) br monomials
   | _ -> br
@@ -1697,6 +1742,9 @@ let differences br =
 
 let carriers_of br =
   List.fold_left (fun found (c, _) -> if List.memq c found then found else found @ [ c ]) [] br.facts
+
+(* The facts a refusal lists, before it says how many more there are. *)
+let facts_listed = 6
 
 (** [⊢ ⊥] from the branch: from its linear facts at some carrier, or else by
     a case split on its first item, or on a truncated difference, and
@@ -1795,17 +1843,34 @@ let rec refute ?searched st br =
     answer; otherwise the refusal says what was given up on. *)
 and unrefuted st br gave_up =
   let count = List.length br.facts in
-  let facts = Printf.sprintf "%d linear fact%s" count (if count = 1 then "" else "s") in
+  let listing =
+    let shown = List.map (fun (_, f) -> st.env.show (conclusion f.th)) br.facts in
+    let first = List.filteri (fun position _ -> position < facts_listed) shown in
+    if List.is_empty first then ""
+    else Printf.sprintf " (%s%s)" (String.concat "; " first)
+        (if count > facts_listed then Printf.sprintf "; and %d more" (count - facts_listed) else "") in
+  let facts = Printf.sprintf "%d linear fact%s%s" count (if count = 1 then "" else "s") listing in
+  (* A product of unknowns is an unknown of its own in the facts, so that
+     what is found of them is found of their linear abstraction. *)
+  let abstracted = List.exists (fun c ->
+      Algebra_terms.Monomials.fold (fun monomial _ found -> found || List.compare_length_with monomial 1 > 0)
+        c.unknowns false) (carriers_of br) in
+  let abstraction = if abstracted then ", whose products of unknowns are unknowns of their own," else "" in
+  let limits = match !(st.cliffs) with
+    | [] -> "" | reached -> "; limits reached: " ^ String.concat "; " reached in
   let dropped = List.rev br.dropped
                 @ List.map (fun p -> Printf.sprintf "%s (it waits for %s)" (st.env.show p.shown) (st.env.show p.antecedent))
                   (sources br.pending) in
   let dropped_text = if List.is_empty dropped then "" else ", and gave up on what the reading dropped: " ^ String.concat "; " dropped in
   let notes = if List.is_empty st.notes then "" else "; " ^ String.concat "; " (rendered st) in
   if count = 0 then fail "found no linear arithmetic among the goal and the chained facts%s%s" dropped_text notes
-  else if not (List.is_empty gave_up) then fail "found no contradiction among %s: %s%s%s" facts (String.concat "; " gave_up) dropped_text notes
+  else if not (List.is_empty gave_up) then
+    fail "found no contradiction among %s%s: %s%s%s%s" facts abstraction (String.concat "; " gave_up) dropped_text notes limits
   else if st.mode = Omega && List.is_empty dropped then
-    raise (Solvable (Printf.sprintf "found no contradiction among %s: they have an integer solution%s" facts notes))
-  else fail "found no contradiction among %s%s%s" facts dropped_text notes
+    raise (Solvable (Printf.sprintf "found no contradiction among %s: %s an integer solution%s"
+                       facts (if abstracted then "their linear abstraction, in which each product of unknowns is an unknown of its own, has"
+                              else "they have") notes))
+  else fail "found no contradiction among %s%s%s%s%s" facts abstraction dropped_text notes limits
 
 let refute_with st br hyps = match with_hyps st br hyps with
   | br' -> refute st br'
@@ -1832,7 +1897,7 @@ let with_generated_target_decision st action =
     action
 
 let generated_positive_decision st goal =
-  st.generated_integer && st.generated_positive &&
+  st.policy.integers = Generated_decisions &&
   (alpha_equal goal st.statement || st.generated_target_decision)
 
 (** {1 Direct proofs}
@@ -1908,7 +1973,7 @@ let sum_towards st c rel a b taken =
       modus_ponens (inst st c Less_le [ Ring.render c.n pg; Ring.render c.n qg ]) sum.th else sum.th in
   let common = Ring.difference_of pa pg in
   let th = if List.is_empty common then th else mono st c rel (Ring.render c.n common) th in
-  let l, r = match conclusion th with Application (Application (_, l, _), r, _) -> (l, r) | Variable _ | Constant _ | Application _ | Abstraction _ -> fail "internal: not a comparison" in
+  let l, r = match conclusion th with Application (Application (_, l, _), r, _) -> (l, r) | Variable _ | Constant _ | Application _ | Abstraction _ -> internal "not a comparison" in
   rewrite_sides th (towards c (Ring.normalise c.n l) a) (towards c (Ring.normalise c.n r) b)
 
 (** [⊢ a ⋈ b] as a sum of the branch's facts at the carrier. *)
@@ -1945,15 +2010,54 @@ let direct st br c rel a b =
       | Some k when Z.sign k > 0 -> Some (k, f)
       | _ -> None) (List.mapi (fun i f -> (i, f)) facts))
 
-(** [⊢ a ⋈ b] as a sum of the branch's facts at the carrier, where deciding
-    it by cases would rest it on a split above their grade, as a classical
-    totality law is above an ordered ring's own laws; [None] where the split
-    adds nothing to their grade, or the comparison is no such sum. *)
+(** The first disjunctive hypothesis of a branch, and the branch without it. *)
+let next_disjunction br =
+  let rec find before = function
+    | [] -> None
+    | Disjunction th :: after -> Some (th, { br with items = List.rev_append before after })
+    | (Implication _ | Not_both _ | Distinct _) as item :: after -> find (item :: before) after in
+  find [] br.items
+
+(** [⊢ a ⋈ b] as a sum of the branch's facts, or else, in each case of its
+    disjunctive hypotheses in turn, as a sum of the facts of that case, as
+    [|x| + |y| ≤ w] is from [abs_cases] for [x] and for [y] and bounds on
+    [±x] and [±y]. Cases on a hypothesis need no law of the carrier, so
+    this proves, within intuitionistic logic, comparisons over an order that
+    does not decide them, such as that of an arbitrary linearly ordered
+    ring. A case whose facts contradict themselves is refuted instead. *)
+let direct_by_cases st br c rel a b =
+  let goal = if rel = Le then le c a b else less c a b in
+  let rec within br =
+    try direct st br c rel a b with (Refusal.Refused _ | Unavailable) as failure ->
+      match next_disjunction br with
+      | Some (th, rest) -> split rest th
+      | None ->
+          (try contradiction goal (refute st br)
+           with Refusal.Refused _ | Unavailable | Solvable _ -> raise failure)
+  and split rest th =
+    if rest.depth >= maximum_depth then fail "gave up after %d nested case splits" maximum_depth;
+    let left, right = destruct_disjunction (conclusion th) in
+    let case hypothesis = match with_hyps st { rest with depth = rest.depth + 1 } [ assumption hypothesis ] with
+      | br -> within br
+      | exception Closed refutation -> contradiction goal refutation in
+    disj_cases th (case left) (case right) in
+  try direct st br c rel a b with (Refusal.Refused _ | Unavailable) as failure ->
+    match next_disjunction br with
+    | None -> raise failure
+    | Some (th, rest) ->
+        (try split rest th with Refusal.Refused _ | Unavailable | Solvable _ -> raise failure)
+
+(** [⊢ a ⋈ b] as a sum of the branch's facts at the carrier, case by case
+    ({!direct_by_cases}), where deciding it by cases would rest it on a
+    split above their grade, as a classical totality law is above an ordered
+    ring's own laws; [None] where the split adds nothing to their grade, or
+    the comparison is no such sum. *)
 let sum_below_split st br c rel a b =
   let held = List.fold_left (fun world (c', f) -> if c' == c then World.join world (Tactics.support f.th) else world)
       World.intuitionistic br.facts in
   if World.leq (Tactics.support (snd (law st c Split))) held then None
-  else try Some (direct st br c rel a b) with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Unavailable -> None
+  else try Some (direct_by_cases st br c rel a b)
+    with Refusal.Refused _ | Unavailable | Solvable _ -> None
 
 (** Prove the goal under the branch's hypotheses: its connectives are
     introduced, and a comparison, equation or disjunction is decided by
@@ -1972,8 +2076,17 @@ let rec prove st br goal =
     let a = destruct_negation goal in
     not_intro (discharge a (refute_with st br [ assumption a ]))
   else if is_forall goal then
+    (* The bound variable is introduced fresh for everything the proof of
+       the body may rest on, so that it can be generalised: the branch's
+       held propositions and linear facts, and the hypotheses of each, as
+       a chained fact derived under an assumption carries that assumption,
+       and the variables the goal's context fixes. A variable of the same
+       name free there is another variable, and capturing it would identify
+       the two. *)
     let v, body = destruct_forall goal in
-    let avoid = free_variables goal @ List.concat_map (fun (_, f) -> free_variables (conclusion f.th)) br.facts in
+    let avoid = st.goal.ctx @ free_variables_of_list (goal
+        :: List.concat_map (fun (t, th) -> t :: hypotheses th) br.held
+        @ List.concat_map (fun (_, f) -> conclusion f.th :: hypotheses f.th) br.facts) in
     let v' = variant avoid v in
     generalise v' (prove st br (substitute [ (v', to_variable v) ] body))
   else if is_disjunction goal then
@@ -1986,7 +2099,7 @@ let rec prove st br goal =
       (* Neither disjunct is decided by cases: each is tried alone, and the
          second without the first, which its reading has dropped. *)
       (try left_disjunction (prove st br a) b with
-       | Failure _ | Kernel.Refused _ | Refusal.Refused _ | Solvable _ | Unavailable ->
+       | Refusal.Refused _ | Solvable _ | Unavailable ->
            right_disjunction a (prove st (drop st br "a disjunct of the goal not decided by cases" a) b))
   else
     match as_equation goal with
@@ -2003,7 +2116,7 @@ let rec prove st br goal =
                 (modus_ponens (inst st c Antisym [ x; y ])
                   (prove st br (le c x y)))
                 (prove st br (le c y x)) in
-            if st.generated_integer && st.generated_positive &&
+            if st.policy.integers = Generated_decisions &&
                 alpha_equal goal st.statement
             then with_generated_target_decision st decide
             else decide ()
@@ -2033,13 +2146,13 @@ let rec prove st br goal =
         | Some (c, Less_eq, x, y) when complemented st c ->
             (* x ≤ y is ¬y ≺ x, proved by refuting y ≺ x where it is not a
                sum of the hypotheses. *)
-            (try direct st br c Le x y with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Unavailable ->
+            (try direct st br c Le x y with Refusal.Refused _ | Unavailable ->
                let reverse = less c y x in
                equality_modus_ponens (sym (inst st c Le_not_less_iff [ x; y ]))
                  (not_intro (discharge reverse (refute_with st br [ assumption reverse ]))))
         | Some (c, ((Less_eq | Less_than) as kind), x, y) ->
-            (try direct st br c (if kind = Less_eq then Le else Lt) x y
-             with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Unavailable ->
+            (try direct_by_cases st br c (if kind = Less_eq then Le else Lt) x y
+             with Refusal.Refused _ | Unavailable | Solvable _ ->
                let reason =
                  if kind = Less_than && Option.is_some c.order_less then
                    "the goal, a strict comparison of a pseudo-order, which is proved only as a sum of the hypotheses: \
@@ -2108,8 +2221,7 @@ let at_carriers st targets th =
     remain tied to this exact environment, grade and variable scope. *)
 type prepared = { state : state; statement : thm; hypotheses : thm list }
 
-let prepare ?proposal ?fallback_proposal ?(generated_integer = false)
-    ?(generated_positive = false) ?(generated_lra_first = false) ~mode
+let prepare ?proposal ?fallback_proposal ?(cliffs = ref []) ?(rational = Elimination_first) ~mode
     (env : environment) chained (goal : Tactics.goal) =
   let name = match mode with Fourier -> "arith" | Omega -> "omega" in
   List.iter (Tactics.admit name goal) chained;
@@ -2118,11 +2230,10 @@ let prepare ?proposal ?fallback_proposal ?(generated_integer = false)
   let canonical = Rewrite.ground_dictionaries_conversion env.dictionaries in
   let statement = canonical goal.w in
   let scope = Tactics.goal_scope goal in
-  let state = { mode; generated_integer; generated_positive; generated_first = false;
-                generated_lra_first;
+  let state = { mode; policy = {rationals = rational; integers = Exact_only};
                 generated_target_decision = false;
                 generated_refutation_branch = false;
-                proposal; fallback_proposal; native_used = false;
+                proposal; fallback_proposal; native_used = false; cliffs;
                 env; goal; statement = right_side (conclusion statement); scope;
                 simp = Simp.with_control env.simplifier env.control; carriers = []; notes = [];
                 refused = []; sources = 0; inverses = []; fold = Evaluation.fold_conversion env goal } in
@@ -2204,7 +2315,7 @@ let prepare_atoms environment ~context ~bound atoms =
   with
   | Atom_preparation_refused message -> Error (Unsupported ("arith: " ^ message))
   | Unavailable -> Error (Lacking_laws "arith: the carrier lacks a law needed to quote its atoms")
-  | Failure message | Kernel.Refused message | Refusal.Refused message ->
+  | Refusal.Refused message ->
       Error (Unsupported (if String.starts_with ~prefix:"arith: " message then message else "arith: " ^ message))
 
 let refusal_reason = function Unsupported reason | Lacking_laws reason -> reason
@@ -2221,13 +2332,13 @@ let divisibility c ~bound =
       let zero z = match Ring.normalise c.n z with
         | _, [] -> true
         | _, _ :: _ -> false
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+        | exception Refusal.Refused _ -> false in
       let index v vars = List.find_index (alpha_equal v) vars in
       (* The relation of a law of the shape, and the positions of [d] and
          [n] among its universals, read without opening it. *)
       let shape vars body =
         match[@warning "-4"] destruct_equation body with
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+        | exception Refusal.Refused _ -> None
         | Application (Application (r, d, _), n, _), test when type_equal (type_of test) prop_type ->
             (match[@warning "-4"] as_equation test, index d vars, index n vars with
              | Some (Application (Application (m, n', _), d', _), z), Some i, Some j
@@ -2241,7 +2352,7 @@ let divisibility c ~bound =
           let vars, body = strip_forall (conclusion th) in
           Option.bind (shape vars body) (fun (r, i, j) ->
               match Logic.specialise_all_variables [] th with
-              | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+              | exception Refusal.Refused _ -> None
               | opened_vars, opened -> Some (r, (opened, List.nth opened_vars i, List.nth opened_vars j))) in
       List.find_map divides (Lazy.force c.registered)
 
@@ -2270,7 +2381,7 @@ let floor_reading st c =
   let unit c' t = match Ring.normalise c'.n t with
     | _, [ { Ring.c = k; m = [] } ] -> Z.equal k Z.one
     | _, _ -> false
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+    | exception Refusal.Refused _ -> false in
   let shape x body =
     let below, above = destruct_conjunction body in
     match[@warning "-4"] below, above with
@@ -2290,7 +2401,7 @@ let floor_reading st c =
               match Logic.specialise_all_variables [] th with
               | [ x ], opened -> Some (cast, floor, (opened, x))
               | _ -> None
-              | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+              | exception Refusal.Refused _ -> None)
       | _ -> None in
   List.find_map read (Lazy.force c.registered)
 
@@ -2314,7 +2425,7 @@ let floor_instance st part =
 let integral_reading st c (cast, floor) =
   let shape x body =
     match[@warning "-4"] destruct_equation body with
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception Refusal.Refused _ -> None
     | Application (test, x', _), equation when type_equal (type_of equation) prop_type ->
         (match[@warning "-4"] as_equation equation with
          | Some (Application (cast', Application (floor', x'', _), _), x''')
@@ -2330,7 +2441,7 @@ let integral_reading st c (cast, floor) =
               match Logic.specialise_all_variables [] th with
               | [ x ], opened -> Some (test, (opened, x))
               | _ -> None
-              | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+              | exception Refusal.Refused _ -> None)
       | _ -> None in
   List.find_map read (Lazy.force c.registered)
 
@@ -2365,7 +2476,7 @@ let distribute_cast st c cast s =
   let law vars statement arguments =
     match establish st c [] statement with
     | Some th -> instantiate_theorem (List.combine arguments (List.map to_variable vars)) th
-    | None | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+    | None | exception Refusal.Refused _ ->
         note st (Printf.sprintf "%s has no law %s from the [algebra] laws visible here"
                    (st.env.show_type c.ty) (st.env.show statement));
         raise Unavailable in
@@ -2502,7 +2613,7 @@ let quotient_laws environment ~context ~bound terms =
   let st = (prepare ~mode:Fourier env [] goal).state in
   let law prove = match prove () with
     | th -> [ th ]
-    | exception (Unavailable | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> [] in
+    | exception (Unavailable | Refusal.Refused _) -> [] in
   List.concat_map (fun term ->
       Search_control.step env.control;
       match carrier st (type_of term) with
@@ -2547,10 +2658,10 @@ let division_laws environment ~context ~bound terms =
           let shown key = match statement st c key with
             | vars, statement, _ ->
                 st.env.show (substitute (List.combine [ n; d ] (List.map to_variable vars)) statement)
-            | exception (Unavailable | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> "a law of division at " ^ st.env.show term in
+            | exception (Unavailable | Refusal.Refused _) -> "a law of division at " ^ st.env.show term in
           let law key = match inst st c key [ n; d ] with
             | th -> Either.Left th
-            | exception (Unavailable | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> Either.Right (shown key) in
+            | exception (Unavailable | Refusal.Refused _) -> Either.Right (shown key) in
           let negative = if Ring.natural c.n then [] else [ Mod_nonneg_negative; Mod_less_negative ] in
           List.map law ([ Div_mod; Mod_nonneg; Mod_less ] @ negative)
       | _, (Variable _ | Constant _ | Application _ | Abstraction _) -> []) terms
@@ -2564,7 +2675,7 @@ let division_laws environment ~context ~bound terms =
 let absolute_value c negate =
   let polynomial t = match Ring.normalise c.n t with
     | _, p -> Some p
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | exception Refusal.Refused _ -> None in
   let same x y = match polynomial x, polynomial y with
     | Some p, Some q -> p = q
     | _ -> false in
@@ -2723,7 +2834,7 @@ let cast_reflects st c cast c' relation a b =
   let statement = make_iff (compare (at x) (at y), make_applications (relation, [ x; y ])) in
   match establish st c [] statement with
   | Some th -> instantiate_theorem [ (a, to_variable x); (b, to_variable y) ] th
-  | None | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> raise Unavailable
+  | None | exception Refusal.Refused _ -> raise Unavailable
 
 let transported_atoms environment ~context ~bound reals atoms =
   Algebra_laws.protect_callbacks environment @@ fun env ->
@@ -2845,7 +2956,7 @@ let specification_instances ?(admits = fun _ -> false) environment ~context ~bou
       Option.iter (fun stamp -> Hashtbl.replace operations stamp ()) (specified_operation law)) env.laws;
   (* The applications of those operations outside every binder, each once,
      in the order they are met. *)
-  let is_function ty = match destruct_function_type ty with _ -> true | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+  let is_function ty = match destruct_function_type ty with _ -> true | exception Refusal.Refused _ -> false in
   let seen = Term_nodes.create 32 and applications = ref [] in
   let rec walk = function
     | [] -> ()
@@ -2894,7 +3005,7 @@ let specification_instances ?(admits = fun _ -> false) environment ~context ~bou
              | Some th when World.leq (grade th) bound && List.for_all of_application (free_variables (conclusion th)) ->
                  Some (written t th)
              | Some _ | None -> None)
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+        | exception Refusal.Refused _ -> None in
       (* The specifications among every registered law, for a type that is
          no ordered carrier but that the caller admits. *)
       let registered = lazy (List.filter_map (specification env.is_class) env.laws) in
@@ -2929,7 +3040,7 @@ let certificate_quotation action =
       invalid_certificate ("the arithmetic preparation cannot be quoted for replay: " ^ message)
   | Unavailable ->
       invalid_certificate "the arithmetic carrier no longer supplies a law required for replay"
-  | Failure message | Kernel.Refused message | Refusal.Refused message ->
+  | Refusal.Refused message ->
       invalid_certificate ("the arithmetic preparation cannot be quoted for replay: " ^ message)
 
 let find_prepared preparation index =
@@ -3060,7 +3171,7 @@ let affirmed ~control ~limits st c weight atom weighted =
   else match literal st atom, taken weighted with
     | Some (_, ((Less_eq | Less_than) as kind), a, b), Some taken ->
         (try Some (sum_towards st c (if kind = Less_eq then Le else Lt) a b taken)
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Unavailable -> None)
+         with Refusal.Refused _ | Unavailable -> None)
     | Some (_, (Less_eq | Less_than | Equal), _, _), _ | None, _ -> None
 
 let reconstruct_weights ~limits ?target preparation ~clause weights =
@@ -3215,7 +3326,7 @@ let multiply c a b = match c.mul_f with
 let difference st c f =
   let l, r = match conclusion f.th with
     | Application (Application (_, l, _), r, _) -> l, r
-    | Variable _ | Constant _ | Application _ | Abstraction _ -> fail "internal: not a comparison" in
+    | Variable _ | Constant _ | Application _ | Abstraction _ -> internal "not a comparison" in
   let zero = Ring.render c.n [] in
   let d = Ring.render c.n (Ring.difference_of f.q f.p) in
   let left = towards c (Ring.normalise c.n l) (plus c l zero)
@@ -3267,7 +3378,7 @@ let restate st c f l r =
   let nl = Ring.normalise c.n l and nr = Ring.normalise c.n r in
   let common = Ring.difference_of (snd nl) f.p in
   if Ring.difference_of (snd nr) f.q <> common || List.exists (fun (t : Ring.mterm) -> Z.sign t.c < 0) common then
-    fail "internal: a restated fact does not have the sides given";
+    internal "a restated fact does not have the sides given";
   let z = Ring.render c.n common in
   let raised = mono st c f.rel z f.th in
   rewrite_sides raised (towards c (Ring.normalise c.n (plus c z (Ring.render c.n f.p))) l)
@@ -3496,26 +3607,15 @@ let reconstruct_integer_refutation preparation ~clause certificate =
   Proof_state.certify env.signature goal
     ~operation:"arith generated integer certificate" proof
 
-let solve ?(generated_integer = false) ?(generated_positive = false)
-    ?(generated_first = false) ~mode prepared =
+let solve ?(integer = Exact_only) ~mode prepared =
   (* Reuse only goal-local carrier and conversion caches. Each attempt has
      its own branch state and hypothesis numbering. Retain missing-law
      diagnostics alongside negative law-cache entries. *)
-  let st = if prepared.state.mode = mode &&
-      prepared.state.generated_integer = generated_integer &&
-      prepared.state.generated_positive = generated_positive &&
-      prepared.state.generated_first = generated_first
+  let st = if prepared.state.mode = mode && prepared.state.policy.integers = integer
     then prepared.state
-    else {prepared.state with mode; generated_integer; generated_positive;
-            generated_first; sources = 0} in
+    else {prepared.state with mode; policy = {prepared.state.policy with integers = integer}; sources = 0} in
   let th = try prove_under st empty prepared.hypotheses (right_side (conclusion prepared.statement)) with
-    | Unavailable -> fail "%s" (String.concat "; " (rendered st))
-    | Failure message | Kernel.Refused message | Refusal.Refused message when String.starts_with ~prefix:"ring: " message ->
-        (* The normaliser refuses what it cannot read, such as a numeral
-           beyond its coefficients. *)
-        fail "%s" message
-    | Failure message | Kernel.Refused message | Refusal.Refused message when not (String.starts_with ~prefix:"arith: " message) ->
-        fail "internal inference failed: %s" message in
+    | Unavailable -> fail "%s" (String.concat "; " (rendered st)) in
   equality_modus_ponens (sym prepared.statement) th
 
 let fourier_tactic prepared (goal : Tactics.goal) =
@@ -3527,11 +3627,14 @@ let fourier_tactic prepared (goal : Tactics.goal) =
   Tactics.accept_as "arith" theorem goal
 
 let arithmetic_tactic env chained goal =
+  Replay_fault.confine ~procedure:"arith" @@ fun () ->
   Algebra_laws.protect_callbacks env @@ fun env ->
-  Callback_guard.protect (native_fallback env.control) @@ fun fallback_proposal ->
-  fourier_tactic (lazy (prepare ~fallback_proposal ~mode:Fourier env chained goal)) goal
+  let cliffs = ref [] in
+  Callback_guard.protect (native_fallback ~cliffs env) @@ fun fallback_proposal ->
+  fourier_tactic (lazy (prepare ~fallback_proposal ~cliffs ~mode:Fourier env chained goal)) goal
 
 let arithmetic_proposal_tactic (propose : proposal) (env : environment) chained goal =
+  Replay_fault.confine ~procedure:"arith" @@ fun () ->
   Algebra_laws.protect_callbacks env @@ fun env ->
   Callback_guard.protect (fun (variables, inputs) -> propose ~variables ~inputs) @@ fun proposal ->
   let state = Proof_state.start env.signature goal in
@@ -3543,54 +3646,59 @@ let arithmetic_proposal_tactic (propose : proposal) (env : environment) chained 
   let theorem = state |> Proof_state.apply (fourier_tactic prepared) |> Proof_state.theorem in
   Tactics.accept_as "arith" theorem goal
 
-let omega_solve ?(generated_integer = false) ?(generated_positive = false)
-    ?(generated_first = false)
-    prepared (goal : Tactics.goal) =
+let omega_solve ?integer prepared (goal : Tactics.goal) =
   Proof_trace.span Proof_trace.Engine "omega" ~detail:(fun () -> Trace_printing.summary goal.w) @@ fun () ->
   let as_omega message =
     let prefix = "arith: " in
     "omega: " ^ (if String.starts_with ~prefix message
                  then String.sub message (String.length prefix) (String.length message - String.length prefix) else message) in
-  match solve ~generated_integer ~generated_positive ~generated_first
-      ~mode:Omega (Lazy.force prepared) with
+  match solve ?integer ~mode:Omega (Lazy.force prepared) with
   | th -> Ok th
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) when ordinary_refusal message -> Error (`Refused (as_omega message))
+  | exception Refusal.Refused message -> Error (`Refused (as_omega message))
   | exception Solvable message -> Error (`Solvable message)
 
-let omega_prove_with ~generated_first env chained goal =
+let omega_prove_with ~integer env chained goal =
+  Replay_fault.confine ~procedure:"arith" @@ fun () ->
   Algebra_laws.protect_callbacks env @@ fun env ->
-  Callback_guard.protect (native_fallback ~engine:"omega" env.control) @@ fun fallback_proposal ->
+  let cliffs = ref [] in
+  Callback_guard.protect (native_fallback ~engine:"omega" ~cliffs env) @@ fun fallback_proposal ->
   Result.map_error (function `Refused message -> message | `Solvable message -> "omega: " ^ message)
-    (omega_solve ~generated_integer:true ~generated_first
-       (lazy (prepare ~fallback_proposal ~mode:Omega env chained goal)) goal)
+    (omega_solve ~integer
+       (lazy (prepare ~fallback_proposal ~cliffs ~mode:Omega env chained goal)) goal)
 
 let omega_prove env chained goal =
-  omega_prove_with ~generated_first:false env chained goal
+  omega_prove_with ~integer:Generated_fallback env chained goal
 
-let arithmetic_method_tactic_with_policy ~generated_lra_first ~generated_positive env chained
+let arithmetic_method_tactic_with_policy {rationals = rational; integers = integer} env chained
     (goal : Tactics.goal) =
+  Replay_fault.confine ~procedure:"arith" @@ fun () ->
   Algebra_laws.protect_callbacks env @@ fun env ->
-  Callback_guard.protect (native_fallback env.control) @@ fun fallback_proposal ->
-  let prepared = lazy (prepare ~fallback_proposal ~generated_lra_first
-      ~mode:Fourier env chained goal) in
+  let cliffs = ref [] in
+  Callback_guard.protect (native_fallback ~cliffs env) @@ fun fallback_proposal ->
+  let prepared = lazy (prepare ~fallback_proposal ~cliffs ~rational ~mode:Fourier env chained goal) in
   match fourier_tactic prepared goal with
   | result -> result
-  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) when ordinary_refusal reason ->
+  | exception Refusal.Refused reason ->
       (* The omega test decides the integers, so where it finds that the
          facts have an integer solution that is the answer; where it refuses
-         otherwise, arith's reason stands. Resource controls escape both
-         methods so that exhaustion cannot select a tactic alternative. *)
-      match omega_solve ~generated_integer:true ~generated_positive prepared goal with
+         otherwise, the refusal gives both reasons. Resource controls escape
+         both methods so that exhaustion cannot select a tactic alternative. *)
+      match omega_solve ~integer prepared goal with
       | Ok th -> Tactics.accept_as "omega" th goal
       | Error (`Solvable message) -> fail "%s, by the omega test" message
-      | Error (`Refused _) -> Refusal.refuse reason
+      | Error (`Refused omega) ->
+          let without prefix text =
+            if String.starts_with ~prefix text then String.sub text (String.length prefix) (String.length text - String.length prefix)
+            else text in
+          let omega = without "omega: " omega in
+          if String.equal omega (without "arith: " reason) then Refusal.refuse reason
+          else Refusal.refuse (Printf.sprintf "%s; the omega test, tried next, refused: %s" reason omega)
 
 let arithmetic_method_tactic env chained goal =
-  arithmetic_method_tactic_with_policy ~generated_lra_first:true
-    ~generated_positive:true
-    env chained goal
+  arithmetic_method_tactic_with_policy
+    {rationals = Simplex_first; integers = Generated_decisions} env chained goal
 
 let omega_tactic env chained (goal : Tactics.goal) =
-  match omega_prove_with ~generated_first:true env chained goal with
+  match omega_prove_with ~integer:Generated_first env chained goal with
   | Ok th -> Tactics.accept_as "omega" th goal
   | Error message -> Refusal.refuse message

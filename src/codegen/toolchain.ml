@@ -24,7 +24,7 @@ type observation = {configured_command : string; invocation : string; executable
                     entrypoint_before : Compiler_identity.t; entrypoint_after : Compiler_identity.t option;
                     entrypoint_unchanged : bool; arguments : string list; output : string;
                     version : Compatibility.version; profile : Compatibility.t;
-                    version_compatible : bool; compatible : bool; tested : bool; problems : Problem.t list}
+                    version_compatible : bool; compatible : bool; problems : Problem.t list}
 
 let resolve program =
   let usable path = try (Unix.stat path).st_kind = Unix.S_REG && (Unix.access path [Unix.X_OK]; true)
@@ -43,7 +43,7 @@ let probe ?control ?program ?(seconds = 5.) driver profile =
   let control = Search_control.resolve control in
   let error code message = Error [Problem.make code message] in
   let status_text = function Unix.WEXITED n -> "exit " ^ string_of_int n
-    | WSIGNALED n -> "signal " ^ string_of_int n | WSTOPPED n -> "stopped " ^ string_of_int n in
+    | WSIGNALED n -> "signal " ^ Sys.signal_to_string n | WSTOPPED n -> "stopped by " ^ Sys.signal_to_string n in
   let configured_command = Option.value ~default:driver.program program in
   try
   match resolve configured_command with
@@ -80,13 +80,13 @@ let probe ?control ?program ?(seconds = 5.) driver profile =
              | Error message -> Error (Problem.make Problem.CompilerVersion
                  (Text.repair message ^ "; output: " ^ Compiler_output.diagnostic result.output) :: changes)
              | Ok version ->
-                 let version_compatible, tested, problems = match Compatibility.compiler profile version with
-                   | Ok tested -> true, tested, []
-                   | Error message -> false, false, [Problem.make Problem.CompilerMinimum message] in
+                 let version_compatible, problems = match Compatibility.compiler profile version with
+                   | Ok () -> true, []
+                   | Error message -> false, [Problem.make Problem.CompilerMinimum message] in
                  Ok {configured_command; invocation; executable = entrypoint_before.path;
                      entrypoint_before; entrypoint_after; entrypoint_unchanged; arguments = driver.arguments;
                      output = result.output; version; profile; version_compatible;
-                     compatible = version_compatible && entrypoint_unchanged; tested; problems = problems @ changes})
+                     compatible = version_compatible && entrypoint_unchanged; problems = problems @ changes})
         | status ->
             Error (Problem.make Problem.CompilerProcess
               (invocation ^ ": " ^ status_text status ^ "; " ^ Compiler_output.diagnostic result.output) :: changes))
@@ -107,14 +107,13 @@ let json observation = J.Object (Compiler_output.fields observation.output @ [
     "version", J.String (Compatibility.version_string observation.version);
     "edition", Option.fold ~none:J.Null ~some:(fun s -> J.String s) observation.profile.edition;
     "minimumCompiler", J.String (Compatibility.version_string observation.profile.minimum);
-    "versionCompatible", J.Bool observation.version_compatible; "exactVersionTested", J.Bool observation.tested;
+    "versionCompatible", J.Bool observation.version_compatible;
     "editionChecked", J.Bool false; "buildValidated", J.Bool false; "certified", J.Bool false;
     "problems", J.Array (List.map Problem.json observation.problems)])
-let text observation = Printf.sprintf "%s: %s %s; %s; %s\nConfigured command: %S\nInvocation: %S\nObserved entrypoint snapshot: %s\nSelected edition: %s\n%s" observation.profile.id
+let text observation = Printf.sprintf "%s: %s %s; %s\nConfigured command: %S\nInvocation: %S\nObserved entrypoint snapshot: %s\nSelected edition: %s\n%s" observation.profile.id
     observation.profile.backend (Compatibility.version_string observation.version)
     (if not observation.entrypoint_unchanged then "observed entrypoint changed"
      else if observation.version_compatible then "version compatible" else "below minimum")
-    (if observation.tested then "exact version in tested list" else "exact version not in tested list")
     observation.configured_command observation.invocation (Compiler_identity.describe observation.entrypoint_before)
     (Option.value ~default:"none" observation.profile.edition)
     (String.concat "\n" (List.map Problem.text observation.problems))

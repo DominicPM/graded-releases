@@ -63,6 +63,10 @@ val register :
     a later registration for the same constant and digest replaces the
     earlier one. *)
 
+val record : export:string -> (string * string) list -> unit
+(** Record the table of {!equation_digests} that an export was generated
+    with, replacing the one it had; {!register} records its export's. *)
+
 val unregister : string -> unit
 (** Remove the provider of a search constant, if any. *)
 
@@ -90,14 +94,36 @@ val equation_digests : (string -> Kernel.thm list) -> Kernel.term -> (string * s
     hexadecimal, of its own equations as {!digest} writes them: what an
     export records, so that a provider generated for other equations can
     say whose changed. A constant without equations, such as a primitive,
-    is left out. *)
+    is left out. A constant with code equations has a second entry, its name
+    followed by a remark in parentheses, for its declaration's equations
+    alone, which are all that a theory before the code equations has. *)
+
+val export_staleness : Algebra_laws.environment -> export:string -> string option
+(** Why the export of that name was generated for other equations than the
+    environment's theory gives the constants it records, if so: its
+    constants whose equations changed, the theories declaring them, and the
+    command that regenerates the export. The export's table is the one
+    checked in beside the generated module ([NAME.equations]), or the one its
+    registered providers carry; an export without either cannot be compared
+    and says [None], as does one whose constants the theory has none of.
+    Each declaration of a constant is compared once, whichever proof asks,
+    so that a theory checked again after an edit is compared afresh. Charges
+    no work budget. Prefer {!Native_providers.stale}, which installs the
+    providers first. *)
+
+val tolerate_stale_exports : unit -> unit
+(** Make {!export_staleness} say [None] from now on in this process, which
+    is about to regenerate or compare the exports: loading the library they
+    are generated from may need proofs that call the stale ones, whose
+    answers the kernel checks as ever. *)
 
 val stale : Computation.environment -> search:Kernel.term -> string option
 (** Why no provider registered for a search constant, specialised at any
     type, was generated for the equations the environment gives it, if one
     is registered and none was: the export, the constants whose equations
     changed and the theories declaring them, and that the export is to be
-    regenerated and the prover rebuilt. Such a provider is still consulted
+    regenerated, by [make regenerate-exports EXPORT=export], and the prover
+    rebuilt. Such a provider is still consulted
     ({!propose}). [None] when a provider is current or none is
     registered. *)
 
@@ -123,7 +149,8 @@ type 'a outcome =
       (** No proposal was accepted, and every provider was generated for
           other equations: the build is out of date. Says which export, whose
           equations changed in which theories, that the export is to be
-          regenerated and the prover rebuilt, and why each provider's
+          regenerated, by [make regenerate-exports EXPORT=export], and the
+          prover rebuilt, and why each provider's
           proposal was not accepted. *)
 
 val propose :

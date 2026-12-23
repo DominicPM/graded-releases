@@ -166,5 +166,5 @@ interpretation True: Holds (⊤) by truth
       check "the headless result retains only a pending exact obligation"
         (Theory_document.pending (List.nth lean.results 1).proof);
       check "omitting editor state materially reduces the retained package graph" (deferred < observed / 2);
-      Printf.printf "package retained graph: observed=%d deferred=%d bytes\n%!" observed deferred);
+      Check.measure "package retained graph: observed=%d deferred=%d bytes" observed deferred);
   finish ()

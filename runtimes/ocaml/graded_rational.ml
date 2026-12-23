@@ -4,9 +4,24 @@ type rational = Q.t
 
 exception Limit_exceeded
 
-type work = { step : unit -> unit; mutable polling : bool }
+(* The hooks of the scopes in force, caller's first, as one step, and the
+   guard that keeps arithmetic inside any of them from running them again,
+   which every scope of a nest shares. *)
+type work = { step : unit -> unit; polling : bool ref }
 type limits = { bits : int; intermediate_bits : int; work : work }
 let active = Domain.DLS.new_key (fun () -> None)
+
+let poll limits =
+  let work = limits.work in
+  if not !(work.polling) then begin
+    work.polling := true;
+    match work.step () with
+    | () -> work.polling := false
+    | exception error ->
+        work.polling := false;
+        let backtrace = Printexc.get_raw_backtrace () in
+        Printexc.raise_with_backtrace error backtrace
+  end
 
 let with_limits ~max_bits ~max_intermediate_bits ~step action =
   if max_bits <= 0 || max_intermediate_bits < max_bits then
@@ -14,24 +29,17 @@ let with_limits ~max_bits ~max_intermediate_bits ~step action =
   let previous = Domain.DLS.get active in
   let limits = match previous with
     | None -> { bits = max_bits; intermediate_bits = max_intermediate_bits;
-        work = { step; polling = false } }
+        work = { step; polling = ref false } }
     | Some outer -> { bits = min max_bits outer.bits;
         intermediate_bits = min max_intermediate_bits outer.intermediate_bits;
-        work = outer.work } in
+        work = { step = (fun () -> outer.work.step (); step ()); polling = outer.work.polling } } in
   let scope = Some limits in
-  let restore () = Domain.DLS.set active previous in
   match (Domain.DLS.set active scope; action ()) with
-  | value -> restore (); value
-  | exception error -> restore (); raise error
-
-let poll limits =
-  let work = limits.work in
-  if not work.polling then begin
-    work.polling <- true;
-    match work.step () with
-    | () -> work.polling <- false
-    | exception error -> work.polling <- false; raise error
-  end
+  | value -> Domain.DLS.set active previous; value
+  | exception error ->
+      Domain.DLS.set active previous;
+      let backtrace = Printexc.get_raw_backtrace () in
+      Printexc.raise_with_backtrace error backtrace
 
 let check bits value = if Z.numbits value > bits then raise Limit_exceeded
 let input limits value = poll limits; check limits.bits value
@@ -205,6 +213,8 @@ let natural_literal text =
   match natural_of_decimal text with Some value -> value | None -> invalid_arg "invalid generated natural literal"
 let natural_of_small value =
   if value < 0 then invalid_arg "negative generated natural literal" else unary free Fun.id (Z.of_int value)
+let[@inline] natural_is_small (value : natural) = unboxed value
+let[@inline] natural_to_small (value : natural) : int = Obj.obj (Obj.repr value)
 let natural_low_bits value =
   observe_integer value;
   Z.to_int64 (Z.signed_extract value 0 64)
@@ -339,8 +349,10 @@ let in_lowest_terms value =
    to Zarith with the conventions of the monitored operations above. The
    operations of a generated program's inner loops are inlined into it. *)
 module Unlimited = struct
-  let[@inline] small (value : natural) = Obj.is_int (Obj.repr value)
-  let[@inline] small_value (value : natural) : int = Obj.obj (Obj.repr value)
+  let[@inline] small (value : natural) = natural_is_small value
+  let[@inline] small_value (value : natural) : int = natural_to_small value
+  let natural_is_small = natural_is_small
+  let natural_to_small = natural_to_small
 
   (* Factors below this bound have a product that fits in an [int]. *)
   let multiply_bound = 1 lsl ((Sys.int_size - 1) / 2)

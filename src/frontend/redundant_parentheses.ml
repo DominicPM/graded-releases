@@ -21,9 +21,8 @@ let hint (redundant : Parentheses.redundant) =
   let message = match enclosed redundant with
     | Some text -> Printf.sprintf "the parentheses around %s can be removed: it reads the same without them" (Syntax_error.quoted text)
     | None -> "these parentheses can be removed: what they enclose reads the same without them" in
-  {(Diagnostic.warning ~code:Diagnostic.Syntax_redundant_parentheses ~phase:Diagnostic.Parsing place message)
-   with severity = Diagnostic.Information;
-        suggestions = [{title = "Remove the parentheses"; edits = redundant.removal}]}
+  {(Diagnostic.information ~code:Diagnostic.Syntax_redundant_parentheses ~phase:Diagnostic.Parsing place message)
+   with suggestions = [{title = "Remove the parentheses"; edits = redundant.removal}]}
 
 let hints occurrences =
   let seen = Hashtbl.create 16 in

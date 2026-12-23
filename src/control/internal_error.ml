@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Faults of Graded itself; see the interface. *)
 
 exception Violated of string

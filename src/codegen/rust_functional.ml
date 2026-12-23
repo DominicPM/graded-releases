@@ -119,7 +119,7 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
           signature ~private_item:false ("external operation " ^ Symbol_reference.name operation.source) operation.source;
           let arguments, result = function_type (type_of operation.source) in
           if not (List.for_all scalar (result :: arguments)) then
-            fail (List.hd mapped_representations)
+            fail (Internal_error.head mapped_representations)
               ("external operation " ^ Symbol_reference.name operation.source ^
                " has a composite signature; external operations with composite signatures need an explicit conversion model")
         end) (Mapping.operations input.mappings);
@@ -232,13 +232,13 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
     Types.iter (fun source (_, entry) ->
         Search_control.step control;
         if not (Rust_program.used_unsigned program source || Mapping.instance input.mappings source) then
-          let view = Option.get (Mapping_unsigned.project entry) in
+          let view = Internal_error.expected "Mapping_unsigned.project" (Mapping_unsigned.project entry) in
           unsigned_problem source ("selected unsigned view " ^ Ident.to_string (Mapping_unsigned.entry view).name ^
             " for Rust is not used by a recovered scalar boundary; remove the unused selection or select a declaration with that exact source type")) unsigned;
     let unsigned_documents = Types.bindings unsigned |> List.filter (fun (source, _) -> Rust_program.used_unsigned program source)
       |> List.concat_map (fun (source, (_, packed)) ->
         Search_control.step control;
-        let package = Mapping_unsigned.entry (Option.get (Mapping_unsigned.project packed)) in
+        let package = Mapping_unsigned.entry (Internal_error.expected "Mapping_unsigned.project" (Mapping_unsigned.project packed)) in
         let contexts = input.source.theory :: input.source.contexts in
         let document admits entity = List.find_map (fun context ->
             Search_control.step control;

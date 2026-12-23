@@ -303,8 +303,13 @@ let report ss fmt =
     job; so, as the reasoner's rule lookup does, every rule, congruence and
     split rule is weighed before it is tried, and the result of a procedure
     or the solver before it is used.  Instantiating a theorem can only raise
-    its grade, so a rule passed over could never have been used.  What is
-    passed over is reported to the trace as skipped for grade, and
+    its grade, so a rule passed over could never have been used; but a
+    rule within the bound may have an instance beyond it, as a
+    class-polymorphic rule matched at a type whose instance is stronger
+    takes that instance's grade through the dictionaries the match chooses
+    and the equations that normalise them.  So a rule's instance is weighed
+    again once matching has made it, before its conditions are discharged.
+    What is passed over is reported to the trace as skipped for grade, and
     remembered: where the simplification then comes to nothing, the tactics
     say it was for grade, as they did when such a rule was used and the
     result refused. *)
@@ -319,6 +324,16 @@ let skipped_for_grade ss what gr =
         report ss "skipped for grade %s, beyond the bound %s: %s" (World_name.name gr)
           (World_name.name bound.limit) (what ())
   | None -> ()
+
+(** Whether the theorems an instance is made of are within the bound,
+    reporting the instance as skipped for grade where they are not.
+    Without a bound nothing is weighed. *)
+let instance_within ss what ths =
+  match ss.ss_bound with
+  | None -> true
+  | Some _ ->
+      let gr = List.fold_left (fun gr th -> World.join gr (Tactics.support th)) World.intuitionistic ths in
+      within ss gr || (skipped_for_grade ss what gr; false)
 
 (** Whether the goal's bound, which the simplification tactics set, admits
     [grade]. Without a bound nothing is admitted: the packages and
@@ -498,13 +513,14 @@ module Variable_set = Stdlib.Set.Make (struct type t = term let compare = term_c
 (** Why a rule cannot be used for rewriting, if it cannot, and whether the
     same equation read the other way might be: a rule that would loop, or
     rewrite a closed term to a variable, or a constant to a term on one, is
-    an equation the wrong way round, where one that leaves a variable
-    undetermined is not. A dictionary the left side does not determine
-    is determined all the same once its type is: class inference settles
-    it at each instance ({!settled_dictionaries}). The reason is written
-    only when a trace or a refusal reads it: most rules judged unusable
-    are dropped unseen, and writing one prints a term. *)
-let unusable ~settled protected variables conds l r =
+    an equation the wrong way round, as is an [assumed] one from a constant
+    to any compound term, where one that leaves a variable undetermined is
+    not. A dictionary the left side does not determine is determined all
+    the same once its type is: class inference settles it at each instance
+    ({!settled_dictionaries}). The reason is written only when a trace or a
+    refusal reads it: most rules judged unusable are dropped unseen, and
+    writing one prints a term. *)
+let unusable ~settled ~assumed protected variables conds l r =
   let protected_set = Variable_set.of_list protected in
   let instantiable v = not (Variable_set.mem v protected_set) in
   let pattern_vars = Variable_set.of_list (List.filter instantiable (free_set l)) in
@@ -580,10 +596,17 @@ let unusable ~settled protected variables conds l r =
      goal meant the constant: the equation says that [b] is [Zero].  A
      constant is not rewritten to any term on local variables either: it
      occurs inside every numeral, and [Zero = u ⋅ v] would put [u ⋅ v] there,
-     for the rules about [u] and [v] to rewrite again.  A closed compound
+     for the rules about [u] and [v] to rewrite again.  Nor does an
+     assumption rewrite a constant to a closed compound term: the simpset's
+     own rules make the constant, as they make [Zero] of every numeral, and
+     may make it of that very term, so [Zero = height Leaf] would rewrite
+     [Zero] to [height Leaf], which [height Leaf = 0] and [0 = Zero]
+     rewrite back to [Zero], for ever; read the other way, it rewrites the
+     term to the constant, as those rules do.  A declared rule from a
+     constant, such as a definition, was chosen as one.  A closed compound
      term occurs only where it is meant, and [∏[] = ∏qs] may still rewrite
      it. *)
-  let unground = List.is_empty (free_set l) && (is_variable r || (is_constant l && not (List.is_empty (free_set r)))) in
+  let unground = List.is_empty (free_set l) && (is_variable r || (is_constant l && (not (List.is_empty (free_set r)) || (assumed && not (is_constant r))))) in
   if is_variable l && instantiable l then Some (lazy "its left side is a variable", true)
   else match loose with
   | variable :: _ -> Some (lazy (Printf.sprintf "%s is not determined by its left side" (show variable)), false)
@@ -592,7 +615,7 @@ let unusable ~settled protected variables conds l r =
   else if occurs_in l r then Some (lazy "it is looping: its left side occurs in its right side", true)
   else if self_instance () then Some (lazy "it is looping: an instance of its left side occurs in its right side", true)
   else if bound_self_condition then Some (lazy "its quantified condition recursively matches its left side", false)
-  else if unground then Some (lazy "it rewrites a closed term to a local variable, or a constant to a term on one", true)
+  else if unground then Some (lazy "it rewrites a closed term to a local variable, or a constant to a term on one, or an assumed constant to a compound term", true)
   else None
 
 (** Maps keyed by terms, in {!Kernel.term_compare} order. *)
@@ -648,7 +671,8 @@ let mk_rule ?(dictionary = fun _ -> false) (protected, conds, th) =
            | Application (f, x, _) -> contains_closed_numeral f || contains_closed_numeral x
            | Abstraction (_, b, _) -> contains_closed_numeral b
            | Variable _ | Constant _ -> false) in
-  match unusable ~settled:(fun v -> List.exists (alpha_equal v) settled) protected (context th) conds l r with
+  let assumed = not (List.is_empty (hypotheses th)) in
+  match unusable ~settled:(fun v -> List.exists (alpha_equal v) settled) ~assumed protected (context th) conds l r with
   | Some (why, reversible) -> Error (why, reversible)
   | None -> Ok { rule_thm = th; rule_conds = conds; rule_lhs = l; protected; permutative; settled;
                  fixed_types = hypothesis_types th;
@@ -1044,7 +1068,7 @@ let read_through ss th =
                 Option.map (fun bridge -> beta_rule (equality_modus_ponens law (equality_modus_ponens bridge conjunct)))
                   (dictionaries_equal ss.ss_dictionaries statement (left_side (conclusion law)))
             | None -> None
-            | exception (Kernel.Refused _ | Refusal.Refused _) -> None) ss.ss_readings)
+            | exception Refusal.Refused _ -> None) ss.ss_readings)
       (Logic.conjuncts th)
 
 (** Add a theorem's rules, ignoring those that cannot rewrite; with
@@ -1279,7 +1303,9 @@ let charge ss =
   | Some control, Some remaining ->
       if !remaining = 0 then (
         Search_control.poll control;
-        raise (Search_control.Resource_limit "simplifier work budget exhausted"));
+        Search_control.exceeded (Printf.sprintf
+          "simplifier work budget exhausted: one simplification may take %d steps, and the request has taken %d of its %d"
+          ss.ss_control.max_steps (Search_control.used control) (Search_control.maximum_steps control)));
       Search_control.step control;
       decr remaining
   | _ -> invalid_arg "simp: no work counter is active"
@@ -1306,7 +1332,7 @@ let addsplits ss ths =
       | ss ->
           if tracing ss then report ss "split rule: %s" (show (conclusion th));
           ss
-      | exception (Failure why | Kernel.Refused why | Refusal.Refused why) ->
+      | exception Refusal.Refused why ->
           if tracing ss then report ss "ignoring %s: %s" (show (conclusion th)) why;
           ss)
     ss ths
@@ -1350,7 +1376,7 @@ let widen_split_scope ss scope ~fresh facts =
         type_equal (type_of term) (type_of v)
         && List.exists (fun sp ->
             List.mem (head_name term) sp.split_heads
-            && (try ignore (type_match (split_type sp) (type_of v) []); true with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false)) sps in
+            && (try ignore (type_match (split_type sp) (type_of v) []); true with Refusal.Refused _ -> false)) sps in
   let rec subterms acc t =
     let acc = t :: acc in
     match t with
@@ -1506,7 +1532,7 @@ let stuck ss seen tm =
               (* Rules for one type constructor share a bucket, and a rule
                  stated at one instance, as for [maybe ℕ], cannot split a
                  scrutinee of another, as of [maybe bool]. *)
-              let fits = try ignore (type_match (split_type sp) (type_of a) []); true with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false in
+              let fits = try ignore (type_match (split_type sp) (type_of a) []); true with Refusal.Refused _ -> false in
               if not fits || List.mem (head_name a) sp.split_heads || (outside_scope && not sp.split_shrinking) then None
               else if waiting ss sp.split_heads f i then (
                 let gr = Tactics.support sp.split_thm in
@@ -1545,7 +1571,7 @@ let split_step ss tm =
         match stuck ss !done_ tm with
         | None -> None
         | Some (s, sp) -> (
-            match (try Some (apply_split sp s tm) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) with
+            match (try Some (apply_split sp s tm) with Refusal.Refused _ -> None) with
             | None -> None
             | Some th ->
                 done_ := s :: !done_;
@@ -1566,7 +1592,7 @@ let asm_split_step ss tm =
     match stuck ss [] tm with
     | None -> None
     | Some (s, sp) -> (
-        match (try Some (instantiate_split (asm_split_spec sp) sp s tm) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) with
+        match (try Some (instantiate_split (asm_split_spec sp) sp s tm) with Refusal.Refused _ -> None) with
         | None -> None
         | Some th ->
             if tracing ss then report ss "split assumption on %s" (show s);
@@ -2064,11 +2090,11 @@ and try_rule_pattern ?(prepare = true) ss rule tm =
       let same_head = match[@warning "-4"] head, target with
         | Constant (a, ty), Constant (b, target_ty) ->
             symbol_equal a b && List.length arguments = List.length operands
-            && (try ignore (type_match ty target_ty []); true with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false)
+            && (try ignore (type_match ty target_ty []); true with Refusal.Refused _ -> false)
         | Variable _, _ when term_member head rule.protected -> alpha_equal head target && List.length arguments = List.length operands
         | Variable _, _ -> true
         | _ -> false in
-      let same_type = try ignore (type_match (type_of rule.rule_lhs) (type_of tm) []); true with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false in
+      let same_type = try ignore (type_match (type_of rule.rule_lhs) (type_of tm) []); true with Refusal.Refused _ -> false in
       (* Preparing cannot repair a symbolic mismatch: the changed parts must
          be closed on both sides. In particular a rule at a fixed control
          never needs preparing against an arbitrary control variable. *)
@@ -2108,7 +2134,7 @@ and try_rule_pattern ?(prepare = true) ss rule tm =
       let rec compatible ~inside pattern target =
         if alpha_equal pattern target then Some ([], target)
         else if is_variable pattern then if term_member pattern rule.protected then None else Some ([], target)
-        else if not (try ignore (type_match (type_of pattern) (type_of target) []); true with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false)
+        else if not (try ignore (type_match (type_of pattern) (type_of target) []); true with Refusal.Refused _ -> false)
         then None
         else
           let closed = closed_natural pattern && List.is_empty (free_variables target) in
@@ -2150,7 +2176,13 @@ and try_rule_pattern ?(prepare = true) ss rule tm =
              let tm' = make_applications (target, written) in
              match dictionaries_equal ss.ss_dictionaries tm tm' with
              | None -> None
-             | Some bridge -> Option.map (transitivity bridge) (try_rule_pattern ~prepare ss rule tm')
+             | Some bridge -> (
+                 (* The bridge is weighed as the instance is, once the rule
+                    is known to fire through it. *)
+                 match try_rule_pattern ~prepare ss rule tm' with
+                 | Some th when instance_within ss (fun () -> show (conclusion th) ^ " through " ^ show (conclusion bridge)) [ bridge ] ->
+                     Some (transitivity bridge th)
+                 | Some _ | None -> None)
            else
              match match parts with _ :: _ -> prepare_rule ss rule parts | [] -> None with
              | None -> None
@@ -2192,7 +2224,7 @@ and try_rule_pattern ?(prepare = true) ss rule tm =
               let th = instantiate_theorem terms th in
               let th = if rule.higher then beta_rule th else th in
               if names_term th then Some th else None
-            with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+            with Refusal.Refused _ -> None in
           match own with
           | Some th -> th
           | None -> conversion_rule (ground_dictionaries_conversion ss.ss_dictionaries) th in
@@ -2208,6 +2240,12 @@ and try_rule_pattern ?(prepare = true) ss rule tm =
       | Some bridge ->
       if eta_equal l r then None
       else if rule.permutative && term_ord r l >= 0 then None
+      (* The rule was weighed before matching; its instance, with the
+         dictionaries the match chose and the equations that normalised
+         them, may be beyond the bound, and is then passed over for the
+         rules after it. *)
+      else if not (instance_within ss (fun () -> show (conclusion th) ^ ", an instance of " ^ show (conclusion rule.rule_thm))
+                     (th :: Option.to_list bridge)) then None
       else
         let rec discharge th = function
           | [] -> Some th
@@ -2485,7 +2523,7 @@ let basic_ss =
      its [ex_simps] and [all_simps] and its one-point simprocs, so that
      [simp only:] leaves them out as it leaves out those rules. *)
   let fitting prefix conv tm =
-    try conv tm with Failure message | Kernel.Refused message | Refusal.Refused message when String.starts_with ~prefix message -> raise Not_applicable in
+    try conv tm with Refusal.Refused message when String.starts_with ~prefix message -> raise Not_applicable in
   (* A vacuous quantifier goes where its type has an element over the goal's
      variables: types may be empty, so [∃x. ⊤] says that one exists. *)
   let vacuous prefix conv ss tm =
@@ -2555,10 +2593,10 @@ let basic_ss =
       if applicable then exists_equation_conversion tm else raise Not_applicable) in
   let ss = add_proc ss "exists_disjunct_one_point" (Some "?") (fun _ tm ->
       try exists_disjunction_conversion tm
-      with Failure message | Kernel.Refused message | Refusal.Refused message when String.starts_with ~prefix:"exists_disjunction_conversion:" message -> raise Not_applicable) in
+      with Refusal.Refused message when String.starts_with ~prefix:"exists_disjunction_conversion:" message -> raise Not_applicable) in
   let ss = add_proc ss "forall_one_point" (Some "!") (fun _ tm ->
       try forall_equation_conversion tm
-      with Failure message | Kernel.Refused message | Refusal.Refused message when String.starts_with ~prefix:"forall_equation_conversion:" message -> raise Not_applicable) in
+      with Refusal.Refused message when String.starts_with ~prefix:"forall_equation_conversion:" message -> raise Not_applicable) in
   (* A double negation goes where it is assumed and the goal's bound
      admits the excluded middle.  Where it is to be proved, or read both
      ways, it stays: [¬¬p] is proved by refuting [¬p], which the

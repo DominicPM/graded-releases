@@ -12,7 +12,7 @@ let matches ?control source_type constructors theorem =
   let value, body = destruct_forall statement in
   let rec disjuncts depth term tail =
     Search_control.step control;
-    if depth > 128 then raise (Search_control.Resource_limit "constructor coverage exceeds depth 128");
+    if depth > 128 then Search_control.exceeded "constructor coverage exceeds depth 128";
     if is_disjunction term then let left, right = destruct_disjunction term in
       disjuncts (depth + 1) left (disjuncts (depth + 1) right tail) else term :: tail in
   let shape disjunct =

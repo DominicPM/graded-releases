@@ -18,7 +18,7 @@ let declare ?control theory (spec : Reflection_spec.t) =
   let term (value, range) = located range; value in
   let evidence role (name, range) =
     located range;
-    let facts = try (Theory.fact theory name).theorems with Failure message | Kernel.Refused message | Refusal.Refused message ->
+    let facts = try (Theory.fact theory name).theorems with Refusal.Refused message ->
       reject range Diagnostic.Reflection_fact message in
     match facts with
     | [theorem] -> theorem
@@ -33,7 +33,7 @@ let declare ?control theory (spec : Reflection_spec.t) =
   let count = ref 0 and equations = ref [] in
   List.iter (fun (name, range) ->
       located range;
-      let collection = try (Theory.fact theory name).theorems with Failure message | Kernel.Refused message | Refusal.Refused message ->
+      let collection = try (Theory.fact theory name).theorems with Refusal.Refused message ->
         reject range Diagnostic.Reflection_fact message in
       if collection = [] then reject range Diagnostic.Reflection_equations "an equation reference must name a nonempty fact collection";
       List.iter (fun theorem -> Search_control.step control; incr count;
@@ -66,4 +66,4 @@ let declare ?control theory (spec : Reflection_spec.t) =
       ["checker", checker; "interpretation", interpretation; "soundness theorem", Kernel.conclusion soundness];
     Reflection_registry.entry ~control ~equations ~definitions (Theory.signature theory) ~name:spec.name ~handler:spec.handler
       ~carrier:spec.carrier ~checker ~interpretation ~soundness ~terms ~facts ~origin:spec.origin ()
-  with Failure message | Kernel.Refused message | Refusal.Refused message -> reject spec.origin Diagnostic.Reflection_interface message
+  with Refusal.Refused message -> reject spec.origin Diagnostic.Reflection_interface message

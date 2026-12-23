@@ -228,7 +228,11 @@ infer the mathematical induction principle from its name.
 
 Each `case` names the rule's parameters. Its facts have names such as `C`,
 `C.hyps`, `C.IH` and, where introduced, `C.prems`. The case facts become current. Write `case (Suc n) then show ?case …`
-to chain them into the next step.
+to chain them into the next step. A rule may give one name to adjacent
+branches, as a function's induction names every completed instance of a
+clause after the clause. `case C` then enters the first unfinished branch of
+that group, so successive `case C` blocks take its branches in order, each
+with its own parameters and facts.
 
 There are two blocks in an induction case:
 
@@ -354,13 +358,22 @@ Two further attributes serve specific methods.
   remaining block. Use `sep:`, `sep del:` or `sep only:` to adjust a call.
 
 A rule set groups facts that serve one purpose. Declare it in the theory
-that defines the property.
+that defines the property. The declaration is the word `ruleset` and a simple
+name, alone on one line, with the `///` documentation that explains what its
+members have in common. `ruleset` is a command only in that form, so the
+word remains available as a variable name.
 
 ```text
 /// Introduction rules for continuity: each concludes that a function is
 /// continuous from the continuity of its parts.
 ruleset continuity
 ```
+
+The library's `Logic.Propositional.SAT.Examples.Protocols` declares
+`ruleset peterson_preservation`, registers each transition's preservation law
+with `lemma raise_left_preserves [peterson_preservation]: …`, and then cites
+the whole set in the step lemma's proof, `by (auto simp: peterson_step.def
+intro: peterson_preservation)`.
 
 Attach `[continuity]` to a fact or write `declare f [continuity]` later.
 As with `[simp]`, import the theory that registered the fact. A citation
@@ -417,6 +430,14 @@ In `auto` and `force` a depth limit applies to every search. With a `steps`
 or `nodes` limit these methods run only searches that count a requested
 quantity. This excludes intuitionistic and tableau search. Preliminary safe
 simplification and the linear arithmetic procedure still run.
+
+Within `auto` and `force`, the intuitionistic search is one attempt among
+several, with a small allowance of search steps of its own (2,000 at each
+node of the simplifying search, 20,000 together, and 20,000 as the last
+resort): a spent allowance refuses that attempt and the other searches go on,
+where the same search run alone as `iprover` may use all the steps the theory
+has. A search that runs long without a proof says so in its refusal; name the
+facts it needs, or give a smaller `depth`.
 
 | Method | Bounds | Searches run under a stated `steps` or `nodes` |
 | --- | --- | --- |

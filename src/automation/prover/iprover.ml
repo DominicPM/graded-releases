@@ -26,6 +26,12 @@
     and a term without it is used up by substituting for the variable.  Since a type may be empty, a proof whose witness
     the search never fixed is no proof, and is refused.
 
+    A goal that is a proposition variable concluded only by assumed
+    clauses [∀xs. a₁ ⇒ … ⇒ aₙ ⇒ thesis], the thesis of an [obtain], is
+    the disjunction of the clauses' existentials, and is proved as that
+    ({!thesis_goal}), as an assumed elimination scheme is used as the
+    disjunction it states ({!elimination_cases}).
+
     Rules that cannot lose a proof are applied at once and never retracted.
     What is left — which disjunct to prove, which witness to look for, which
     universal to instantiate, and which implication with a universal
@@ -88,6 +94,17 @@ type sequent = {
           search, each time with a new parameter and a new case split
           for the same facts, and a goal it cannot help with takes time
           exponential in the depth to refuse. *)
+  wholes : term list;
+      (** The assumptions the invertible left rules have taken apart along
+          this branch, as they stood before: an equivalence assumed whole
+          is two implications by the time the goal is met, a conjunction
+          its two conjuncts, an implication from a conjunction a curried
+          one.  What a goal restates of an assumption, as the conditions of
+          an [obtain] restate those of the fact it uses, is matched against
+          the assumption as it was stated as well as against what became
+          of it ({!witnesses_matched_at_once}): a proof of it is the
+          assumption itself, which the rule that took it apart already
+          cuts from the proof of what it left. *)
 }
 
 (** A step that cannot lose a proof: the sequents it leaves, and how this
@@ -124,11 +141,32 @@ let as_imp env a =
   | Neg b -> Some (b, falsity_term, fun e -> not_elim (assumption (instantiate e a)))
   | _ -> None
 
+(** The step [step], which took the assumption [a] apart, remembering [a]
+    as the sequents it leaves stood before ({!sequent.wholes}). *)
+let consuming a ((env, step) : env * step) : env * step =
+  (env, { step with premises = List.map (fun sq -> { sq with wholes = a :: sq.wholes }) step.premises })
+
 (** {2 The rules that cannot lose a proof}
 
     Each returns the sequents to be proved instead, and never needs to be
     reconsidered, so the search applies them before anything else. *)
 
+(** The equation [p = q] between propositions, proved as the implications
+    [p ⇒ q] and [q ⇒ p]. *)
+let equivalence_goal env sq p q : env * step =
+  ( env,
+    { premises = [ { sq with goal = make_implication (p, q) }; { sq with goal = make_implication (q, p) } ];
+      build = fun _ ths ->
+        let a, b = two ths in
+        implication_antisymmetry_rule a b } )
+
+(** The invertible rules for a goal.  An equation between propositions is
+    taken apart into its two implications here only where its sides do not
+    unify.  The sides of [?x = ⊤], for a witness [?x] still to be found,
+    do: reflexivity proves it at the witness, which the implications cannot
+    find, since [⊤ ⇒ ?x] is proved from nothing.  Such an equation is left
+    to {!solve}, which tries reflexivity first and the implications after
+    it. *)
 let safe_goal env sq : (env * step) option =
   let existential_antecedent =
     match as_imp env sq.goal with
@@ -176,13 +214,7 @@ let safe_goal env sq : (env * step) option =
         ( env,
           { premises = [ { sq with asms = p :: sq.asms; goal = falsity_term } ];
             build = fun e ths -> not_intro (discharge (instantiate e p) (one ths)) } )
-  | Eq (p, q) when type_equal (type_of p) prop_type ->
-      Some
-        ( env,
-          { premises = [ { sq with goal = make_implication (p, q) }; { sq with goal = make_implication (q, p) } ];
-            build = fun _ ths ->
-              let a, b = two ths in
-              implication_antisymmetry_rule a b } )
+  | Eq (p, q) when type_equal (type_of p) prop_type && Option.is_none (unify env p q) -> Some (equivalence_goal env sq p q)
   | Forall (v, b) ->
       let env, c = new_param env (type_of v) in
       Some (env, { premises = [ { sq with goal = substitute [ (c, to_variable v) ] b } ]; build = fun e ths -> generalise (instantiate e c) (one ths) })
@@ -315,15 +347,9 @@ let elimination_cases env a =
   | Forall (thesis, body) when type_equal (type_of thesis) prop_type ->
       let rec spine cases tm =
         match as_implication tm with Some (case, rest) -> (
-            let vars, case_body = strip_forall case in
-            let rec antecedents acc tm =
-              match as_implication tm with Some (p, q) -> antecedents (p :: acc) q
-              | None -> (List.rev acc, tm)
-            in
-            let ants, conclusion = antecedents [] case_body in
-            if alpha_equal conclusion thesis && not (List.exists (is_free_in thesis) ants) then
-              spine ((vars, ants) :: cases) rest
-            else None)
+            match Thesis.case thesis case with
+            | Some case -> spine (case :: cases) rest
+            | None -> None)
         | None -> if alpha_equal tm thesis then Some (thesis, List.rev cases) else None
       in
       spine [] body
@@ -355,6 +381,32 @@ let use_elimination env sq a rest (_, cases) : env * step =
                generalise_list (List.map (instantiate e) params) th)
              opened ths) } )
 
+(** A goal that is a proposition variable [thesis], occurring in no rule and
+    in no assumption but the clauses [∀xs. a₁ ⇒ … ⇒ aₙ ⇒ thesis] that
+    conclude it, is the disjunction of the clauses' cases, each the
+    existential of its antecedents, and with no such clause it is [⊥]
+    ({!Thesis}).  It is the goal of an [obtain], whose continuation is that
+    clause: the right rule dual to {!use_elimination}.
+
+    Nothing is lost, so the rule is applied at once, and only while no
+    assumption has a metavariable that a choice might yet bind to a term
+    mentioning [thesis].  Left as it was, the clause concluded the goal
+    whatever its variables, which only the parameters of an existential the
+    other assumptions give can supply; its instance was taken towards the
+    goal at every level, and a universal giving that existential was carried
+    through its antecedents before the clause's antecedent could say at
+    which instance, where the existential goal takes it at once at the
+    instance the goal makes of its conclusion. *)
+let thesis_goal env sq : (env * step) option =
+  let thesis = head env sq.goal in
+  match Thesis.clauses env thesis ~rules:(List.map (fun (rule, _, _) -> rule) sq.rules) sq.asms with
+  | None -> None
+  | Some (clauses, others) ->
+      Some
+        ( env,
+          { premises = [ { sq with asms = others; goal = Thesis.disjunction thesis clauses } ];
+            build = fun e ths -> Thesis.prove thesis (List.map (instantiate e) clauses) (one ths) } )
+
 let concat_map_splits control f values =
   let rec walk prefix choices = function
     | [] -> List.rev choices
@@ -376,11 +428,12 @@ let safe_asm ~splitting control env sq : (env * step) option =
       | Disj (p, q) when splitting ->
           let rest = rest () in
           Some
-            ( env,
-              { premises = [ { sq with asms = p :: rest }; { sq with asms = q :: rest } ];
-                build = fun e ths ->
-                  let x, y = two ths in
-                  disj_cases (use a e) x y } )
+            (consuming a
+               ( env,
+                 { premises = [ { sq with asms = p :: rest }; { sq with asms = q :: rest } ];
+                   build = fun e ths ->
+                     let x, y = two ths in
+                     disj_cases (use a e) x y } ))
       | Forall _ when splitting -> (
           match elimination_cases env a with
           | Some ((_, _ :: _ :: _) as cases) -> Some (use_elimination env sq a (rest ()) cases)
@@ -396,27 +449,30 @@ let safe_asm ~splitting control env sq : (env * step) option =
       | Truth -> Some (env, { premises = [ { sq with asms = rest () } ]; build = fun _ ths -> one ths })
       | Conj (p, q) ->
           Some
-            ( env,
-              { premises = [ { sq with asms = p :: q :: rest () } ];
-                build = fun e ths ->
-                  let th = use a e in
-                  cut_hypothesis (left_conjunct th) (cut_hypothesis (right_conjunct th) (one ths)) } )
+            (consuming a
+               ( env,
+                 { premises = [ { sq with asms = p :: q :: rest () } ];
+                   build = fun e ths ->
+                     let th = use a e in
+                     cut_hypothesis (left_conjunct th) (cut_hypothesis (right_conjunct th) (one ths)) } ))
       | Exists (v, b) ->
           let env, c = new_param env (type_of v) in
           Some
-            ( env,
-              { premises = [ { sq with asms = substitute [ (c, to_variable v) ] b :: rest () } ];
-                build = fun e ths -> choose (instantiate e c) (use a e) (one ths) } )
+            (consuming a
+               ( env,
+                 { premises = [ { sq with asms = substitute [ (c, to_variable v) ] b :: rest () } ];
+                   build = fun e ths -> choose (instantiate e c) (use a e) (one ths) } ))
       | Eq (p, q) when type_equal (type_of p) prop_type ->
           Some
-            ( env,
-              { premises = [ { sq with asms = make_implication (p, q) :: make_implication (q, p) :: rest () } ];
-                build = fun e ths ->
-                  let f, b = equality_implication_rule (use a e) in
-                  cut_hypothesis f (cut_hypothesis b (one ths)) } )
+            (consuming a
+               ( env,
+                 { premises = [ { sq with asms = make_implication (p, q) :: make_implication (q, p) :: rest () } ];
+                   build = fun e ths ->
+                     let f, b = equality_implication_rule (use a e) in
+                     cut_hypothesis f (cut_hypothesis b (one ths)) } ))
       | _ -> (
           match as_imp env a with
-          | Some (ant, c, imply) -> imp_left env sq imply (rest ()) ant c
+          | Some (ant, c, imply) -> Option.map (consuming a) (imp_left env sq imply (rest ()) ant c)
           | None -> None))
     sq.asms
 
@@ -445,6 +501,7 @@ let safe control env sq =
   assumed control env sq
   <|> (fun () -> safe_asm ~splitting:false control env sq)
   <|> (fun () -> settled control env sq)
+  <|> (fun () -> thesis_goal env sq)
   <|> (fun () -> safe_goal env sq)
   <|> fun () -> safe_asm ~splitting:true control env sq
 
@@ -454,6 +511,11 @@ let safe control env sq =
     conjunct of it, and failing those as the assumptions alone instantiate
     it; or only as the assumptions instantiate it. *)
 type direction = Settled | Directed | Undirected
+
+(** How {!witnesses_matched_at_once} took an existential goal apart: a
+    part the assumptions are to match, a conjunction of two, or an
+    existential, as it was, opened at the metavariable for its witness. *)
+type opened = Part | Both of opened * opened | Witness of term * term * opened
 
 (** {2 The search}
 
@@ -479,13 +541,14 @@ and solve_all control lim env sqs sk =
          as it did. *)
       let failed = ref [] in
       solve control lim env sq (fun env' mk ->
-          if List.exists (same_effect env env') !failed then None
+          let reached = imprint env env' in
+          if (match reached with Some imprint -> List.exists (equal_imprint imprint) !failed | None -> false) then None
           else
             let before = refused () in
             match solve_all control lim env' rest (fun env mks -> sk env (mk :: mks)) with
             | Some th -> Some th
             | None ->
-                if refused () = before then failed := env' :: !failed;
+                if refused () = before then Option.iter (fun imprint -> failed := imprint :: !failed) reached;
                 None)
 
 and unsafe control lim env sq sk =
@@ -516,18 +579,136 @@ and unsafe control lim env sq sk =
         | None -> None)
     | None -> None
   in
+  (* An equation between propositions whose sides unify, left whole by the
+     safe rules for its reflexivity to be tried, falls back to its two
+     implications once reflexivity leads to no proof. *)
+  let equivalence () =
+    match[@warning "-4"] connective (head env sq.goal) with
+    | Eq (p, q) when type_equal (type_of p) prop_type ->
+        let env, step = equivalence_goal env sq p q in
+        solve_all control lim env step.premises (fun env proofs -> sk env (assembled step proofs))
+    | _ -> None
+  in
   match close with
   | Some th -> Some th
   | None -> (
       match reflexive () with
       | Some th -> Some th
-      | None -> if lim <= 0 then None else choose_rule control (lim - 1) env sq sk)
+      | None -> (
+          match equivalence () with
+          | Some th -> Some th
+          | None -> if lim <= 0 then None else choose_rule control (lim - 1) env sq sk))
+
+(** An existential goal [∃xs. a₁ ∧ … ∧ aₙ] whose conjuncts the assumptions
+    match all at once, as {!Search.simultaneous} finds them, at
+    metavariables for all of [xs]: closed in one choice, as an instance of
+    a universal at the goal is closed whose antecedents the assumptions
+    match together.  The goal {!thesis_goal} makes of an [obtain] is such
+    an existential, of the conditions the obtained facts already state.
+    Left to the witness rule, each existential took a choice, and a
+    conjunct that is itself a universal or an implication was taken apart
+    before it could meet the assumption it is, leaving an instance of that
+    assumption to be chosen.
+
+    A conjunct that is itself an existential, or a conjunction, is taken
+    apart the same way, at metavariables for its own witnesses, and its
+    parts matched with the rest: the assumption it restates was an
+    existential too, which the left rules have already opened into its
+    parts, so nothing matches it whole.  Matched whole, the condition
+    [∃x ∈ S. P x] of an [obtain] beside the opened [x₀ ∈ S] and [P x₀]
+    failed the whole goal, which was left to the witness rule, one
+    witness a choice, with every universal in scope tried at each.
+
+    A part that is a disjunction is matched whole, or by either disjunct:
+    the assumption it restates was a disjunction too, which the left rules
+    split into a case for each disjunct before the goal was met, so in
+    each case only the disjunct that case assumes is there to match.
+    Matched whole only, the condition [d = 1 ∨ d = -1] of an [obtain]
+    beside the case [d₀ = 1] failed the whole goal in every case, and each
+    was left to the witness rule.
+
+    The left rules rewrite what they take apart in other ways too, and a
+    condition that restates the assumption it came from meets only the
+    pieces of it: an equivalence is two implications, an implication from
+    a conjunction a curried one, [⊤] is gone.  So a part is matched against
+    the assumptions the left rules took apart as they stood before
+    ({!sequent.wholes}) as well as those that are left; an equivalence
+    also by an assumption for each of its two implications; and [⊤] needs
+    no match. *)
+and witnesses_matched_at_once control env sq sk =
+  let scope = params env (sq.goal :: sq.asms) in
+  (* The goal taken apart at its existentials and conjunctions, and the
+     parts left, in order. *)
+  let rec open_goal env tm =
+    match as_exists (head env tm) with
+    | Some (v, b) ->
+        let env, y = new_meta env scope (type_of v) in
+        let env, shape, parts = open_goal env (substitute [ (y, to_variable v) ] b) in
+        (env, Witness (head env tm, y, shape), parts)
+    | None -> (
+        match as_conjunction (head env tm) with
+        | Some (p, q) ->
+            let env, left, ps = open_goal env p in
+            let env, right, qs = open_goal env q in
+            (env, Both (left, right), ps @ qs)
+        | None -> (env, Part, [ tm ]))
+  in
+  (* The proof of the goal, rebuilt along the existentials and the
+     conjunctions taken apart, from the proofs of the parts in order. *)
+  let rec rebuild shape proofs =
+    match shape with
+    | Part -> (
+        match proofs with
+        | proof :: proofs -> (proof, proofs)
+        | [] -> Internal_error.violated "a conjunct of an existential lost its proof")
+    | Both (left, right) ->
+        let left, proofs = rebuild left proofs in
+        let right, proofs = rebuild right proofs in
+        ((fun e -> conj (left e) (right e)), proofs)
+    | Witness (goal, y, body) ->
+        let body, proofs = rebuild body proofs in
+        ((fun e -> witnessed (instantiate e goal) (instantiate e y) (body e)), proofs)
+  in
+  (* What a part is matched against: the assumptions, and the assumptions
+     the left rules took apart as they were stated. *)
+  let candidates = sq.asms @ sq.wholes in
+  (* The ways a part is matched: whole; a disjunction, by either disjunct,
+     the proof weakened to the disjunction; an equivalence, by assumptions
+     for each of its two implications, which the left rules may have left
+     where they split an assumed equivalence; and [⊤] by nothing. *)
+  let rec part_matchers env part =
+    let whole = matchers env part candidates in
+    (* Any other part is matched whole. *)
+    match[@warning "-4"] connective (head env part) with
+    | Truth -> [ (fun env -> Some (env, fun _ -> truth)) ]
+    | Disj (p, q) ->
+        let weakened weaken = List.map (fun matcher env -> Option.map (fun (env, proof) -> (env, weaken proof)) (matcher env)) in
+        whole
+        @ weakened (fun proof e -> left_disjunction (proof e) (instantiate e q)) (part_matchers env p)
+        @ weakened (fun proof e -> right_disjunction (instantiate e p) (proof e)) (part_matchers env q)
+    | Eq (p, q) when type_equal (type_of p) prop_type ->
+        let first env implication =
+          List.find_map (fun matcher -> scan control; matcher env) (matchers env implication candidates) in
+        let halves env =
+          Option.bind (first env (make_implication (p, q))) (fun (env, forward) ->
+              Option.map (fun (env, backward) -> (env, fun e -> implication_antisymmetry_rule (forward e) (backward e)))
+                (first env (make_implication (q, p)))) in
+        whole @ [ halves ]
+    | _ -> whole
+  in
+  let env, shape, parts = open_goal env sq.goal in
+  Search.simultaneous control env (List.map (part_matchers env) parts) (fun matched proofs ->
+      if Search_control.tracing control then report control "witnesses for %s, its conjuncts matched together" (show sq.goal);
+      let proof, _ = rebuild shape proofs in
+      sk matched proof)
 
 (** The rules that choose: a disjunct, a witness, an instance of a
     universal, or an implication to apply whose antecedent is one of the two
     shapes the left rules cannot take apart.  Each costs one of the steps
     the search is allowed. *)
 and choose_rule control lim env sq sk =
+  (* Taken once here, for every chain below, rather than at each. *)
+  let distinct_asms = distinct env sq.asms in
   let goal_rules =
     (* Only a disjunction or an existential offers a choice of right rule. *)
     match[@warning "-4"] connective (head env sq.goal) with
@@ -539,12 +720,25 @@ and choose_rule control lim env sq sk =
             if Search_control.tracing control then report control "right disjunct of %s" (show sq.goal);
             solve control lim env { sq with goal = q } (fun e mk -> sk e (fun e -> right_disjunction (instantiate e p) (mk e))))
         ]
-    | Exists (v, b) ->
-        [ (fun () ->
-            let env, y = new_meta env (params env (sq.goal :: sq.asms)) (type_of v) in
-            if Search_control.tracing control then report control "witness for %s" (show sq.goal);
-            solve control lim env { sq with goal = substitute [ (y, to_variable v) ] b } (fun e mk ->
-                sk e (fun e -> witnessed (instantiate e sq.goal) (instantiate e y) (mk e))))
+    | Exists _ ->
+        [ (fun () -> witnesses_matched_at_once control env sq sk);
+          (fun () ->
+            (* The whole existential prefix is opened at once, for one
+               step, as a universal's is: a witness a binder at a time took
+               one of the steps the bound allows for each, with every rule in
+               scope tried behind each. *)
+            let scope = params env (sq.goal :: sq.asms) in
+            let rec open_prefix env goal =
+              match as_exists (head env goal) with
+              | None -> (env, goal, fun _ proof -> proof)
+              | Some (v, b) ->
+                  let env, y = new_meta env scope (type_of v) in
+                  let env, body, wrap = open_prefix env (substitute [ (y, to_variable v) ] b) in
+                  (env, body, fun e proof -> witnessed (instantiate e goal) (instantiate e y) (wrap e proof))
+            in
+            let env, body, wrap = open_prefix env sq.goal in
+            if Search_control.tracing control then report control "witnesses for %s" (show sq.goal);
+            solve control lim env { sq with goal = body } (fun e mk -> sk e (fun e -> wrap e (mk e))))
         ]
     | _ -> []
   in
@@ -567,14 +761,11 @@ and choose_rule control lim env sq sk =
            used or not, and its major premise matched for another step. *)
         try_each
           (List.map
-             (fun matched () ->
-               match matched () with
-               | None -> None
-               | Some (env, proof) ->
-                   if Search_control.tracing control then report control "instance of %s" (show a);
-                   solve control lim env { sq with asms = c :: sq.asms } (fun e mk ->
-                       sk e (fun e -> cut_hypothesis (modus_ponens (specialised e) (proof e)) (mk e))))
-             (matches env ant sq.asms))
+             (fun (env, proof) () ->
+               if Search_control.tracing control then report control "instance of %s" (show a);
+               solve control lim env { sq with asms = c :: sq.asms } (fun e mk ->
+                   sk e (fun e -> cut_hypothesis (modus_ponens (specialised e) (proof e)) (mk e))))
+             (ways control env ant sq.asms))
     | _ ->
         (* A universal that could conclude the goal is first taken at the
            instance the goal makes of its conclusion: what that fixes may
@@ -638,7 +829,7 @@ and choose_rule control lim env sq sk =
           match unify env (consequent env body) sq.goal with
           | None -> None
           | Some env ->
-              let env, formula, proof = chain control env ps sq.asms body specialised in
+              let env, formula, proof = chain control env ps distinct_asms body specialised in
               match unify env formula sq.goal with
               | Some env ->
                   if Search_control.tracing control then report control "instance of %s at the goal" (show a);
@@ -656,7 +847,7 @@ and choose_rule control lim env sq sk =
           match unify env candidate sq.goal with
           | None -> None
           | Some env ->
-              let env, formula, proof = chain control env ps sq.asms body specialised in
+              let env, formula, proof = chain control env ps distinct_asms body specialised in
               let settles = is_conjunction (head env formula) in
               if settles <> settled then None
               else
@@ -672,6 +863,51 @@ and choose_rule control lim env sq sk =
         let candidates =
           if is_conjunction (consequent env body) then List.mapi (fun index route -> (index, route)) (routes env ps body)
           else [] in
+        (* An instance whose next antecedent is an atom {!chain} could not
+           discharge, matching no assumption or several, is first taken at
+           each assumption it does match, what is left of it chained again,
+           within the one step that took the instance.  Assumed as an
+           implication, its antecedent's match was a second choice, made at
+           the next level: two steps for one, behind every rule in scope at
+           each.  Two instances of [∀k f. f ∈ E k ⇒ index f = k] beside [x ∈
+           E i] and [x ∈ E j] show [i = j]: four levels that way, with the
+           theory of sets in scope at each, against two.
+
+           Those matches come before the implication and do not replace it,
+           which is still assumed once none of them leads to a proof, so
+           nothing the implication gave is lost.  Only as an assumption is
+           it rewritten by an assumed equation: the instance of [∀p. A # m =
+           p ++ [x] ⇒ e = (B, A)] matches nothing in the case [y = A], whose
+           substitution has made [A # m = p₀ ++ [x]] into [y # m = p₀ ++
+           [x]], until it is assumed and rewritten in the same way.  And an
+           antecedent nothing matches yet, as [u ∈ W] of [∀u v. u ∈ W ⇒ v ∈
+           W ⇒ u - v ∈ W] before the instances that show it, is matched by
+           what a later step assumes. *)
+        let rec matched_instance env formula proof k =
+          let implication =
+            (* Only an implication or a negation has an antecedent. *)
+            match[@warning "-4"] connective (head env formula) with
+            | Imp (ant, c) -> Some (ant, c, proof)
+            | Neg b -> Some (b, falsity_term, fun e -> not_elim (proof e))
+            | _ -> None in
+          match implication with
+          | Some (ant, c, imply) when atomic env ant && not (flexible env ant) -> (
+              (* A way that leaves the metavariables as another does is not
+                 taken again: the matches of one antecedent each start
+                 another chain, which matches the antecedents after it, so
+                 that [n] antecedents of [k] matches each made [kⁿ] searches
+                 for one step, whatever the duplicate assumptions among
+                 them.  Each search so started is charged as any other. *)
+              let matched =
+                try_each
+                  (List.map
+                     (fun (env, discharged) () ->
+                       let env, formula, proof =
+                         chain control env ps distinct_asms c (fun e -> modus_ponens (imply e) (discharged e)) in
+                       matched_instance env formula proof k)
+                     (ways control env ant sq.asms)) in
+              match matched with Some th -> Some th | None -> k env formula proof)
+          | _ -> k env formula proof in
         (* A direction of an equivalence is taken this way only where the
            assumptions discharge every antecedent and leave a fact.  An
            instance left an implication or a denial is what the
@@ -682,13 +918,16 @@ and choose_rule control lim env sq sk =
            no proof, over an equivalence specialised at two carriers, went
            past its step budget that way. *)
         let undirected () =
-          let env, formula, proof = chain control env ps sq.asms body specialised in
+          let env, formula, proof = chain control env ps distinct_asms body specialised in
           let consumed = let shape = head env formula in is_implication shape || is_negation shape in
           if (half && consumed) || assumed_instance env sq formula then None
-          else (
-            if Search_control.tracing control then report control "instance of %s" (show a);
-            solve control lim env (assume_instance env sq formula) (fun e mk ->
-                sk e (fun e -> cut_hypothesis (proof e) (mk e)))) in
+          else
+            matched_instance env formula proof (fun env formula proof ->
+                if assumed_instance env sq formula then None
+                else (
+                  if Search_control.tracing control then report control "instance of %s" (show a);
+                  solve control lim env (assume_instance env sq formula) (fun e mk ->
+                      sk e (fun e -> cut_hypothesis (proof e) (mk e))))) in
         match direction with
         | Settled -> try_each (List.map (conjunct ~settled:true) candidates)
         | Directed -> try_each ((whole :: List.map (conjunct ~settled:false) candidates) @ [ undirected ])
@@ -786,15 +1025,19 @@ and choose_rule control lim env sq sk =
                         in
                         [ (fun () -> apply (not (flexible env c))) ]
                     else
-                        List.map
-                          (fun matched () ->
-                            match matched () with
-                            | None -> None
-                            | Some (env, proof) ->
-                                if Search_control.tracing control then report control "apply %s" (show a);
-                                solve control lim env { sq with asms = c :: rest } (fun e mk ->
-                                    sk e (fun e -> cut_hypothesis (modus_ponens (imply e) (proof e)) (mk e))))
-                          (matches env ant rest)))))
+                        (* Matched when tried, not when the rules are listed:
+                           every implication among the assumptions is listed
+                           at every node, and most nodes close before one is
+                           reached. *)
+                        [ (fun () ->
+                            try_each
+                              (List.map
+                                 (fun (env, proof) () ->
+                                   if Search_control.tracing control then report control "apply %s" (show a);
+                                   solve control lim env { sq with asms = c :: rest } (fun e mk ->
+                                       sk e (fun e -> cut_hypothesis (modus_ponens (imply e) (proof e)) (mk e))))
+                                 (ways control env ant rest)))
+                        ]))))
       sq.asms
   in
   try_each (goal_rules @ asm_rules @ rule_instances)
@@ -887,7 +1130,7 @@ let iprover ?(depth = 8) ?control ?(dictionaries = Dictionary_matching.no_dictio
       (env, []) rules
   in
   let watch = progress control ~engine:"iprover" in
-  let sq = { asms = List.map (fun f -> f.formula) (own @ others); goal = gl.w; rules = List.rev rules; halves; watch; taken = [] } in
+  let sq = { asms = List.map (fun f -> f.formula) (own @ others); goal = gl.w; rules = List.rev rules; halves; watch; taken = []; wholes = [] } in
   (* A fact is discharged only where the proof really rests on it, so an
      unused premise does not raise the grade of the result. *)
   let discharge _ th = Search.discharge_by_facts facts th in
@@ -909,12 +1152,13 @@ let iprover ?(depth = 8) ?control ?(dictionaries = Dictionary_matching.no_dictio
       None)
   in
   let round d = begin_round watch ~round:d ~bound:depth; solve control d env sq finish in
-  match (try deepen ~depth round with Search_control.Resource_limit message -> exhausted control watch message) with
+  match (try deepen ~depth round with Search_control.Resource_limit limit -> exhausted control watch limit) with
   | None ->
       no_proof "iprover" gl ~beyond
-        (if !undetermined then
-           "iprover: no proof found; an existential goal was left without a witness, which an empty type cannot supply"
-         else "iprover: no proof found")
+        (long_search control watch
+           (if !undetermined then
+              "iprover: no proof found; an existential goal was left without a witness, which an empty type cannot supply"
+            else "iprover: no proof found"))
   | Some th -> conclude "iprover" original (restore th)
 
 let lowering_steps = 2_000
@@ -931,6 +1175,6 @@ let lower ?depth ?control ?dictionaries ?inhabitant ths (original : goal) th =
       end
       else th
   | Some (_ :: _, _) | None -> th
-  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+  | exception Refusal.Refused reason ->
       if Search_control.tracing control then report control "no intuitionistic proof lowers the grade of the classical one: %s" reason;
       th

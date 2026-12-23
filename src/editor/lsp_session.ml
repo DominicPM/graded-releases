@@ -119,6 +119,8 @@ type closed = {
   read : (Theory_name.t -> (Source.t, string) result) option;
   (** The workspace's files, to tell whether a closed buffer's outcome also
       describes its file. *)
+  dependants : poll:(unit -> unit) -> Theory_name.t -> Theory_name.t list;
+  (** The workspace's theories a rename in one could reach. *)
   queued : queue;
   (** Closed theories a client asked to be checked ([graded/check]). *)
   background : request list;
@@ -218,7 +220,7 @@ let is_queued queue name = Uris.mem (Theory_name.to_string name) queue.names
 
 let empty_queue = {front = []; back = []; names = Uris.empty}
 
-let create ?authority ?read ?(search_work = Proof_tools.default_work) ~name_of_uri base =
+let create ?authority ?read ?(dependants = fun ~poll:_ _ -> []) ?(search_work = Proof_tools.default_work) ~name_of_uri base =
   {engine = Document_engine.create ?authority base;
    name_of_uri;
    lifecycle = Starting;
@@ -229,7 +231,7 @@ let create ?authority ?read ?(search_work = Proof_tools.default_work) ~name_of_u
    client = {related = false; semantic_refresh = false; refresh_serial = 0; refresh_pending = None};
    views = {crashed = By_uri.empty; last_checked = By_uri.empty; imported = By_uri.empty; held = By_uri.empty; features = Hashtbl.create 16};
    search = {renderings = Proof_tools.renderings (); search_work};
-   closed = {authority; read; queued = empty_queue; background = []; withdrawn = false; asked = 0; finished = 0};
+   closed = {authority; read; dependants; queued = empty_queue; background = []; withdrawn = false; asked = 0; finished = 0};
    reports = {stale = By_name.empty; reported = By_uri.empty; library = None; documented = Uris.empty};
    files = {disk = By_uri.empty; disk_revision = 0}}
 
@@ -634,6 +636,8 @@ let held_answer : type parameters reply. t -> held -> (parameters, reply) Lsp_re
               "goals", Array []; "observations", Array []]
   | Lsp_request.Hover -> None
   | Lsp_request.Definition -> []
+  | Lsp_request.References -> []
+  | Lsp_request.DocumentHighlight -> []
   | Lsp_request.DocumentSymbols -> []
   | Lsp_request.CodeAction -> Array []
   | Lsp_request.Completion -> {Query_result.incomplete = false; items = []}
@@ -641,7 +645,7 @@ let held_answer : type parameters reply. t -> held -> (parameters, reply) Lsp_re
   | Lsp_request.SemanticTokens ->
       if held.synced then Source_features.semantic_tokens (text state source) else Object ["data", Array []]
   | Lsp_request.ResolveCompletion | Lsp_request.WorkspaceSymbols | Lsp_request.Syntax | Lsp_request.EntityDefinition
-  | Lsp_request.EntityDocumentation | Lsp_request.Search | Lsp_request.Checking | Lsp_request.Check
+  | Lsp_request.PrepareRename | Lsp_request.Rename | Lsp_request.EntityDocumentation | Lsp_request.Search | Lsp_request.Checking | Lsp_request.Check
   | Lsp_request.CheckCancel -> raise (Request_error (-32602, diagnostic.message))
 
 let held_document state params =
@@ -729,10 +733,12 @@ let initialize state params =
         "positionEncoding", String "utf-16";
         "textDocumentSync", Object ["openClose", Bool true; "change", integer 2];
         "hoverProvider", Bool true; "definitionProvider", Bool true;
+        "referencesProvider", Bool true; "documentHighlightProvider", Bool true;
+        "renameProvider", Object ["prepareProvider", Bool true];
         "documentSymbolProvider", Bool true; "workspaceSymbolProvider", Bool true;
         "foldingRangeProvider", Bool true;
         "semanticTokensProvider", Object ["legend", Source_features.legend; "full", Bool true];
-        "codeActionProvider", Bool true;
+        "codeActionProvider", Object ["codeActionKinds", Array [String "quickfix"; String "source.fixAll"]];
         "completionProvider", Object ["resolveProvider", Bool true; "triggerCharacters", Array [String "."]];
         "experimental", Object ["gradedProofProtocol", integer 13]];
       "serverInfo", Object ["name", String "graded"]] in
@@ -752,10 +758,73 @@ let published state (document : Document_engine.document) = match document.statu
 let view_of state source = List.find_map (fun (document : Document_engine.document) ->
     if document.source == source then current_view document else None) (Document_engine.documents state.engine)
 
-(* The quick fixes of the diagnostics a range of a document meets: its
-   failure, as published, and the warnings and hints of its checked view,
-   among them those whose suggestions remove redundant parentheses or lower
-   a grade bound, and those resembling a known name. *)
+(* The workspace edit applying [suggestions]: each edit addresses the
+   source it lies in, which for an import failure is the imported theory,
+   and an open document's edit names the editor's version of its text. *)
+let suggestion_edit state suggestions =
+  let versioned source =
+    match List.find_opt (fun (open_document : Document_engine.document) -> open_document.source == source)
+            (Document_engine.documents state.engine) with
+    | Some open_document -> integer (Source.version open_document.buffer)
+    | None -> Null in
+  let edits = List.concat_map (fun (suggestion : Diagnostic.suggestion) -> suggestion.edits) suggestions in
+  let sources = List.sort_uniq Source.compare_range (List.map (fun (edit : Diagnostic.edit) ->
+      Source.whole edit.range.source) edits) |> List.map (fun (whole : Source.range) -> whole.source) in
+  let changes = List.map (fun source -> Object [
+      "textDocument", Object ["uri", String (Source.uri source); "version", versioned source];
+      "edits", Array (List.filter_map (fun (edit : Diagnostic.edit) ->
+          if edit.range.source == source then
+            Some (Object ["range", Lsp_json.range edit.range; "newText", String edit.replacement])
+          else None) edits)]) sources in
+  Object ["documentChanges", Array changes]
+
+(* Whether a client asking only for the kinds [only] (all, if absent) wants
+   an action of [kind]: a requested kind covers the kinds beneath it. *)
+let wants_kind params kind =
+  match[@warning "-4"] member_opt "context" params with
+  | Some context ->
+      (match[@warning "-4"] member_opt "only" context with
+       | Some (Array only) ->
+           List.exists (function[@warning "-4"]
+             | String wanted -> kind = wanted || String.starts_with ~prefix:(wanted ^ ".") kind
+             | _ -> false) only
+       | _ -> true)
+  | None -> true
+
+(* The single action applying the first suggestion of every warning and hint
+   of the open document's checked view, which is every fix that edits only
+   this document. A fix whose edits overlap those already chosen is left
+   out, so that the action never yields an ambiguous edit; the rest are
+   offered individually as quick fixes. *)
+let fix_all ~control state (document : Document_engine.document) view =
+  let in_document (suggestion : Diagnostic.suggestion) =
+    suggestion.edits <> [] && List.for_all (fun (edit : Diagnostic.edit) -> edit.range.source == document.source) suggestion.edits in
+  let first_fix (warning : Diagnostic.t) =
+    if warning.primary.source != document.source then None
+    else match Quick_fixes.suggestions ~control (Some view) warning with
+      | suggestion :: _ when in_document suggestion -> Some (warning, suggestion)
+      | _ -> None in
+  let touches (a : Diagnostic.edit) (b : Diagnostic.edit) =
+    if a.range.start = a.range.stop || b.range.start = b.range.stop
+    then a.range.start <= b.range.stop && b.range.start <= a.range.stop
+    else a.range.start < b.range.stop && b.range.start < a.range.stop in
+  let compatible chosen ((_, (suggestion : Diagnostic.suggestion)) : Diagnostic.t * Diagnostic.suggestion) =
+    not (List.exists (fun ((_, earlier) : Diagnostic.t * Diagnostic.suggestion) ->
+        List.exists (fun edit -> List.exists (touches edit) earlier.edits) suggestion.edits) chosen) in
+  let chosen = List.fold_left (fun chosen fix -> if compatible chosen fix then fix :: chosen else chosen) []
+      (List.filter_map first_fix (Queries.warnings view)) in
+  if chosen = [] then []
+  else
+    [Object ["title", String "Apply all fixes in this file"; "kind", String "source.fixAll";
+             "diagnostics", Array (List.rev_map (fun ((warning : Diagnostic.t), _) ->
+                 Lsp_json.diagnostic ~related:state.client.related warning) chosen);
+             "edit", suggestion_edit state (List.rev_map snd chosen)]]
+
+(* The code actions of a document: the quick fixes of the diagnostics a range
+   of it meets, namely its failure, as published, and the warnings and hints
+   of its checked view, among them those whose suggestions remove redundant
+   parentheses or lower a grade bound, and those resembling a known name; and
+   the source action that applies every such warning's and hint's fix at once. *)
 let code_actions ~control state params =
   let document = document state (uri params) in
   let range = member "range" params in
@@ -770,29 +839,79 @@ let code_actions ~control state params =
         if warning.primary.source == document.source && meets warning then Some (warning, warning) else None)
         (Queries.warnings view)
     | None -> [] in
-  (* An open document's edit names the editor's version of its text. *)
-  let versioned source =
-    match List.find_opt (fun (open_document : Document_engine.document) -> open_document.source == source)
-            (Document_engine.documents state.engine) with
-    | Some open_document -> integer (Source.version open_document.buffer)
-    | None -> Null in
-  Array (List.concat_map (fun ((shown : Diagnostic.t), (original : Diagnostic.t)) ->
-      let json = Lsp_json.diagnostic ~related:state.client.related shown in
-      Quick_fixes.suggestions ~control (view_of state original.primary.source) original
-      |> List.mapi (fun index (suggestion : Diagnostic.suggestion) ->
-          (* An edit applies to the source it addresses, which for an
-             import failure is the imported theory. *)
-          let sources = List.sort_uniq Source.compare_range (List.map (fun (edit : Diagnostic.edit) ->
-              Source.whole edit.range.source) suggestion.edits) |> List.map (fun (whole : Source.range) -> whole.source) in
-          let changes = List.map (fun source -> Object [
-              "textDocument", Object ["uri", String (Source.uri source); "version", versioned source];
-              "edits", Array (List.filter_map (fun (edit : Diagnostic.edit) ->
-                  if edit.range.source == source then
-                    Some (Object ["range", Lsp_json.range edit.range; "newText", String edit.replacement])
-                  else None) suggestion.edits)]) sources in
-          Object ["title", String suggestion.title; "kind", String "quickfix"; "diagnostics", Array [json];
-                  "isPreferred", Bool (index = 0); "edit", Object ["documentChanges", Array changes]]))
-      (failure @ warnings))
+  let quick_fixes = if not (wants_kind params "quickfix") then [] else
+      List.concat_map (fun ((shown : Diagnostic.t), (original : Diagnostic.t)) ->
+          let json = Lsp_json.diagnostic ~related:state.client.related shown in
+          Quick_fixes.suggestions ~control (view_of state original.primary.source) original
+          |> List.mapi (fun index (suggestion : Diagnostic.suggestion) ->
+              Object ["title", String suggestion.title; "kind", String "quickfix"; "diagnostics", Array [json];
+                      "isPreferred", Bool (index = 0); "edit", suggestion_edit state [suggestion]]))
+          (failure @ warnings) in
+  let source_fixes = match current_view document with
+    | Some view when wants_kind params "source.fixAll" -> fix_all ~control state document view
+    | Some _ | None -> [] in
+  Array (quick_fixes @ source_fixes)
+
+(* The declaration under the cursor in each open document that has been
+   checked, with the document's sites naming it. *)
+let references state ({location; include_declaration} : Lsp_request.references) =
+  let document, view = query_view ~recent:true state location.uri in
+  match References.target view (cursor state document location.position) with
+  | None -> []
+  | Some entity ->
+      let sites = List.concat_map (fun (other : Document_engine.document) ->
+          match query_view ~recent:true state (Source.uri other.source) with
+          | _, view -> References.sites view other.source entity
+          | exception Request_error _ -> []) (Document_engine.documents state.engine) in
+      let used = List.filter_map (fun (site : References.site) ->
+          if site.introduces && not include_declaration then None else Some site.range) sites in
+      if include_declaration && not (List.exists (fun (site : References.site) -> site.introduces) sites)
+      then References.definition view entity @ used else used
+
+(* A rename the client cannot be given: the request is well formed, so the
+   protocol's code for one that failed carries the reason to its user. *)
+let rename_failed message = raise (Request_error (-32803, message))
+
+(* A rename reads every theory that could name the declaration: an open one
+   from its check, which must be of its current text, and a closed one's
+   file, which only shows whether it might. *)
+let rename ~cancelled state ({location; new_name} : Lsp_request.rename) =
+  let document, view = query_view state location.uri in
+  let entity = match References.renamed_at {source = document.source; view} (cursor state document location.position) with
+    | Ok (entity, _) -> entity
+    | Error message -> rename_failed message in
+  let documents = Document_engine.documents state.engine in
+  let checked (other : Document_engine.document) = match other.status with
+    | Checked _ -> Option.map (fun view -> {References.source = other.source; view}) (current_view other)
+    | Failed _ | Pending | Checking -> None in
+  let declares other = Option.fold ~none:false ~some:(fun document -> References.declares document entity) (checked other) in
+  match List.find_opt declares documents with
+  | None -> rename_failed (Printf.sprintf "Open the theory that declares %s, and wait for its check, to rename it." (Ident.to_string entity.name))
+  | Some declaring ->
+      let poll () = if cancelled () then raise (Request_error (-32800, "The request was cancelled.")) in
+      let affected = declaring.name :: state.closed.dependants ~poll declaring.name |> List.sort_uniq Theory_name.compare in
+      let names = Uris.of_list (List.map Theory_name.to_string affected) in
+      (* A buffer may import what its file does not yet. *)
+      let opened = List.filter (fun (other : Document_engine.document) ->
+          Uris.mem (Theory_name.to_string other.name) names || Theory_name.equal other.name document.name
+          || not (Uris.disjoint (Lazy.force (features state other.source).header) names)) documents in
+      let ready = List.map (fun (other : Document_engine.document) -> match checked other with
+          | Some ready -> ready
+          | None -> rename_failed (Printf.sprintf "%s may name %s but has not been checked without errors, so it cannot be renamed yet."
+                                     (Theory_name.to_string other.name) (Ident.to_string entity.name))) opened in
+      let closed = List.filter_map (fun name ->
+          if Option.is_some (Document_engine.find state.engine name) then None
+          else (
+            poll ();
+            match state.closed.read with
+            | None -> None
+            | Some read -> match read name with
+              | Ok source -> Some (name, source)
+              | Error message -> rename_failed (Printf.sprintf "%s may name %s but cannot be read: %s"
+                                                  (Theory_name.to_string name) (Ident.to_string entity.name) message))) affected in
+      match References.rename ~documents:ready ~closed entity new_name with
+      | Ok edits -> suggestion_edit state [{title = "Rename"; edits}]
+      | Error message -> rename_failed message
 
 let answer : type parameters reply.
   cancelled:(unit -> bool) -> t -> (parameters, reply) Lsp_request.t -> parameters -> t * reply =
@@ -800,6 +919,17 @@ let answer : type parameters reply.
   match request with
   | Lsp_request.Hover -> state, replaying cancelled (fun control -> at state parameters (Queries.hover ~control))
   | Lsp_request.Definition -> state, replaying cancelled (fun control -> at state parameters (Queries.definition ~control))
+  | Lsp_request.References -> state, references state parameters
+  | Lsp_request.DocumentHighlight ->
+      let document, view = query_view ~recent:true state parameters.uri in
+      state, Option.fold ~none:[] ~some:(References.sites view document.source)
+        (References.target view (cursor state document parameters.position))
+  | Lsp_request.PrepareRename ->
+      let document, view = query_view state parameters.uri in
+      (match References.renamed_at {source = document.source; view} (cursor state document parameters.position) with
+       | Ok (_, range) -> state, (range, Source.slice range)
+       | Error message -> rename_failed message)
+  | Lsp_request.Rename -> state, rename ~cancelled state parameters
   | Lsp_request.Completion -> state, replaying cancelled (fun control -> at state parameters (Queries.completion ~control))
   | Lsp_request.DocumentSymbols ->
       let document, entry = query_view ~recent:true state parameters in
@@ -868,7 +998,7 @@ let answer : type parameters reply.
       let ask (state, refused) written =
         let refuse message = state, (written, message) :: refused in
         match Theory_name.of_string written with
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> refuse "Expected a theory name."
+        | exception Refusal.Refused _ -> refuse "Expected a theory name."
         | name ->
             let waiting = is_queued state.closed.queued name
                           || (not state.closed.withdrawn && List.exists (fun {theory; _} ->
@@ -1034,7 +1164,7 @@ let notify state method_ params =
         invalid_arg "This document is already open.";
       (match Source.make ~uri ~version (member "text" item |> as_string) with
        | source -> admit state source
-       | exception Invalid_argument message ->
+       | exception Refusal.Refused message ->
            hold state ~code:Diagnostic.Document_encoding ~synced:false (Source.make ~uri ~version "")
              ("This document's text cannot be read (" ^ reason message ^ "), so it is not checked. \
                Reopen it once it is valid UTF-8."))
@@ -1052,7 +1182,7 @@ let notify state method_ params =
        with
        | Some source -> admit state source
        | None -> state, []
-       | exception (Invalid_argument message | Graded_wire.Json.Schema {message; _}) ->
+       | exception (Invalid_argument message | Refusal.Refused message | Graded_wire.Json.Schema {message; _}) ->
            hold state ~code:Diagnostic.Document_sync ~synced:false current
              ("An edit could not be applied (" ^ reason message ^ "), so the server no longer has this document's \
                text and does not check it. Close and reopen the document to check it again."))
@@ -1199,9 +1329,10 @@ let receive_message ~cancelled state message =
 
 let receive ?(cancelled = fun _ -> false) state message = report_theories ~follow:false (receive_message ~cancelled state message)
 
-(* The requests that replay proofs, and whose answers change nothing in the
+(* The requests that replay proofs or read many documents, and whose answers change nothing in the
    session but, for the proof state, the document in view. *)
 let replays = ["textDocument/hover"; "textDocument/definition"; "textDocument/completion"; "textDocument/codeAction";
+               "textDocument/references"; "textDocument/documentHighlight"; "textDocument/prepareRename"; "textDocument/rename";
                "graded/syntax"; "graded/search"; "graded/goals"]
 
 let deferred state message =

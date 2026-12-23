@@ -107,4 +107,4 @@ let instantiate ~engine (vars, th) args =
   if List.length vars <> List.length args then invalid_arg (engine ^ ": a law instantiated at the wrong arity");
   Conversion.instantiate_theorem (List.combine args (List.map to_variable vars)) th
 
-let available law key = match law key with _ -> true | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false
+let available law key = match law key with _ -> true | exception Refusal.Refused _ -> false

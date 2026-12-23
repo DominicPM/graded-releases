@@ -166,7 +166,8 @@ let () =
           rollback ~partial:true service before (marker service))
         [Exit, "internal.exception", "Stdlib.Exit";
          Internal_error.Violated "an injected fault", "internal.exception", "internal invariant violated: an injected fault";
-         Failure "an ordinary refusal", "kernel.rejected", "an ordinary refusal";
+         Refusal.Refused "an ordinary refusal", "kernel.rejected", "an ordinary refusal";
+         Failure "a stray failure", "internal.exception", "Failure(\"a stray failure\")";
          Invalid_argument "an invalid operation", "request.invalid", "an invalid operation"];
       List.iter (fun fault ->
           let before = marker service in
@@ -175,7 +176,7 @@ let () =
               Kernel_service.For_test.batch ~before_operation service operations with
             | _ -> false | exception actual -> actual == fault);
           rollback ~partial:true service before (marker service))
-        [Control_exception.Cancelled; Control_exception.Resource_limit "a service limit";
+        [Control_exception.Cancelled; Control_exception.limit "a service limit";
          Out_of_memory; Stack_overflow; Sys.Break];
       check "the service remains usable after ordinary and control faults"
         (Json.member "result" (Kernel_rpc.handle service (Kernel_rpc.encode_request ~id:54 (Batch operations))) <> Json.Null));
@@ -195,7 +196,7 @@ let () =
           rollback ~partial:true service before (marker service))
         [Exit, true; Internal_error.Violated "commit preparation failed", true;
          Out_of_memory, false; Stack_overflow, false; Control_exception.Cancelled, false;
-         Control_exception.Resource_limit "commit preparation limit", false; Sys.Break, false];
+         Control_exception.limit "commit preparation limit", false; Sys.Break, false];
       check "the service can publish the same batch after failed response preparation"
         (Json.member "result" (Kernel_rpc.handle service (Kernel_rpc.encode_request ~id:55 (Batch operations))) <> Json.Null));
 

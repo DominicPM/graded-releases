@@ -53,15 +53,17 @@ let with_charge ?(note = ignore) ~charge action =
   (* Allocate the scope before installation, then clear it before any
      exception bookkeeping can allocate during resource exhaustion. A
      failed action's exception is never masked by the remainder's charge.
-     The domain's entry leaves [current] with the scope, so that no step
-     after it counts in the scope; the caller's scope is installed again. *)
+     The domain's entry leaves [current] with the scope, on entering and on
+     leaving it, so that no step after it counts in a scope that is not in
+     force; the caller's scope is installed again. *)
   let counter = {pending = 0} in
   let scope = {charge; note; counter} in
   let installed = Some {owner = domain_state (); counter; scope} in
-  let restore () =
-    Domain.DLS.set active enclosing;
-    if (!current).owner == domain_state () then current := nobody in
-  match (Domain.DLS.set active installed; action ()) with
+  let leave_current () = if (!current).owner == domain_state () then current := nobody in
+  let restore () = Domain.DLS.set active enclosing; leave_current () in
+  (* Entering a scope leaves the entry of the caller's, which this domain
+     may have published, so that the scope's own steps are counted in it. *)
+  match (Domain.DLS.set active installed; leave_current (); action ()) with
   | value -> restore (); flush scope; value
   | exception error ->
       restore ();

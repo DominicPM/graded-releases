@@ -230,7 +230,7 @@ let define_resuming ~datatype:(module D : Datatype.Package) ~unit:(module Unit :
     make_applications (constant,[f;value]) in
   let mapped observation f value =
     match List.find_map (fun mapping ->
-      try Some (mapped_with mapping f value) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) (observation_mappings observation) with
+      try Some (mapped_with mapping f value) with Refusal.Refused _ -> None) (observation_mappings observation) with
     | Some mapped -> mapped
     | None -> Refusal.refuse "cofun: an existing sublayer has no certified map" in
   let rec replace_result ty = if type_equal ty result_type then resume_type else match ty with

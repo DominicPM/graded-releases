@@ -297,12 +297,13 @@ let variable_set vs = List.sort_uniq term_compare vs
 let term_member tm l = List.exists (term_equal tm) l
 
 let free_variables_each terms =
-  let _, from_the_right = List.fold_left (fun (covered, acc) tm ->
-      match List.filter (fun v -> not (term_member v covered)) (List.rev (free_variables tm)) with
-      | [] -> covered, acc
-      | extra -> extra @ covered, acc @ extra)
-      ([], []) (List.rev terms) in
-  List.rev from_the_right
+  let covered = Term_table.create 64 in
+  let from_the_right = List.fold_left (fun found tm ->
+      List.fold_left (fun found v ->
+          if Term_table.mem covered v then found else (Term_table.replace covered v (); v :: found))
+        found (List.rev (free_variables tm)))
+      [] (List.rev terms) in
+  from_the_right
 
 let replacement theta tm = List.find_map (fun (t, v) -> if term_equal (var_term v) tm then Some t else None) theta
 
@@ -318,23 +319,42 @@ let type_member ty l = List.exists (type_equal ty) l
 exception Type_clash of simple_type * simple_type
 
 let type_unify flexible substitution pairs =
-  let rec solve substitution = function
-    | [] -> substitution
+  let module Bound = Map.Make (struct type t = simple_type let compare = type_compare end) in
+  (* The substitution is kept triangular while the pairs are solved: a
+     replacement may mention variables bound later.  A variable is resolved
+     through it when it is met, and its binding is then replaced by the
+     resolved type, so that each is resolved once and the work depends on the
+     types met and not on how many variables are bound, where rewriting every
+     replacement at each binding takes time quadratic in their number.  The
+     result is idempotent. *)
+  let bound = ref (List.fold_left (fun bound (value, variable) -> Bound.add (variable : type_variable :> simple_type) value bound)
+                     Bound.empty (List.rev substitution)) in
+  let rec resolve ty = match List.filter (fun variable -> Bound.mem variable !bound) (type_variables ty) with
+    | [] -> ty
+    | variables -> substitute_types (List.map (fun variable -> resolved variable, to_type_variable variable) variables) ty
+  and resolved variable =
+    let value = resolve (Bound.find variable !bound) in
+    bound := Bound.add variable value !bound;
+    value in
+  let rec solve introduced = function
+    | [] -> introduced
     | (left, right) :: rest ->
-        let left = substitute_types substitution left and right = substitute_types substitution right in
-        if type_equal left right then solve substitution rest
+        let left = resolve left and right = resolve right in
+        if type_equal left right then solve introduced rest
         else
           let bind variable value =
             if type_member variable (type_variables value) then raise (Type_clash (left, right));
-            let variable = to_type_variable variable in
-            solve ((value, variable) :: List.map (fun (ty, v) -> substitute_types [value, variable] ty, v) substitution) rest in
+            bound := Bound.add variable value !bound;
+            solve (variable :: introduced) rest in
           match left, right with
           | Type_variable _, _ when type_member left flexible -> bind left right
           | _, Type_variable _ when type_member right flexible -> bind right left
           | Type_application (c, xs, _), Type_application (d, ys, _) when symbol_equal c d && List.length xs = List.length ys ->
-              solve substitution (List.combine xs ys @ rest)
+              solve introduced (List.combine xs ys @ rest)
           | (Type_variable _ | Type_application _), _ -> raise (Type_clash (left, right)) in
-  solve substitution pairs
+  let introduced = solve [] pairs in
+  let settled variable = resolved variable, to_type_variable variable in
+  List.map settled introduced @ List.map (fun (_, variable) -> settled (variable : type_variable :> simple_type)) substitution
 
 let assoc_term tm l = List.find_map (fun (key, value) -> if term_equal key tm then Some value else None) l
 

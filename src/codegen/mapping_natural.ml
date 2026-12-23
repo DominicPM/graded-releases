@@ -19,7 +19,7 @@ let validate (context : Mapping_entry.context) {entry; target; model} =
       Option.fold ~none:(Ok ()) ~some:Natural_model.validate model
     else Error [Problem.make ?primary Problem.MappingNatural
         ("the natural presentation is not declared for backend " ^ target.backend)]
-  with Kernel.Refused message | Refusal.Refused message -> Error [Problem.make ?primary Problem.MappingNatural message]
+  with Refusal.Refused message -> Error [Problem.make ?primary Problem.MappingNatural message]
 let metadata {target; model; _} =
   let module J = Graded_wire.Json in
   let path segments = J.Array (List.map (fun segment -> J.String segment) segments) in

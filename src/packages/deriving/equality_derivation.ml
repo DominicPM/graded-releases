@@ -27,7 +27,7 @@ let shape ~type_class =
       let argument', result = Syntax.destruct_function_type rest in
       if not (Kernel.type_equal argument class_.parameter && Kernel.type_equal argument' class_.parameter) then raise Exit;
       result
-    with Exit | Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+    with Exit | Refusal.Refused _ ->
       fail ("the method of " ^ class_name ^ " must take two arguments of the class's parameter") in
   class_, operation, result
 
@@ -128,7 +128,7 @@ let comparison datatypes simplifier constructors stated =
         | reduced ->
             let evaluated = Kernel.transitivity comparison (Kernel.transitivity in_successors reduced) in
             if Syntax.is_constant (Syntax.right_side (conclusion evaluated)) then Some evaluated else None
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+        | exception Refusal.Refused _ -> None in
   let positions = Hashtbl.create (Array.length constructors) in
   Array.iteri (fun index constructor -> Hashtbl.replace positions (fst (Syntax.destruct_constant constructor)) index) constructors;
   let position term = if Syntax.is_constant term then Hashtbl.find_opt positions (fst (Syntax.destruct_constant term)) else None in
@@ -311,7 +311,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
                     Syntax.make_applications (constant, List.map Definition_spec.pattern_term clause.arguments),
                     clause.body)) in
                 try Tactics.prove ~bound:context.bound statement Tactics.(repeat gen_tac >> Simp.simp_tactic ss [])
-                with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the equations could not be stated through the containers' tests: " ^ message))
+                with Refusal.Refused message -> refuse ("the equations could not be stated through the containers' tests: " ^ message))
                 (spec ~readable:true constant).clauses) in
         equations :: base @ laws, equations, !used, member test_name "simps" in
   check_grade field_dictionaries;
@@ -351,7 +351,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
         >> Datatype.induction_tactic datatype >> repeat conj_tac >> constructor_case
         >> asm_rewrite_tac rewrites >> finish in
   let reflected = try prove ~bound:context.bound reflected tactic
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the law could not be proved: " ^ message) in
+    with Refusal.Refused message -> refuse ("the law could not be proved: " ^ message) in
   let obligation = Type_class.obligation class_ spec in
   let proof = if Kernel.alpha_equal (conclusion reflected) obligation then reflected
     else prove ~bound:context.bound obligation (rewrite_tac [ reflected ]) in
@@ -408,7 +408,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
                  ~field_test container with
          | Some derived -> container.offer Container_interface_registry.Equal_by derived.constant derived.laws; derived.facts
          | None -> []
-         | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> refuse ("the test of its container could not be derived: " ^ message))
+         | exception Refusal.Refused message -> refuse ("the test of its container could not be derived: " ^ message))
     | Some _ | None -> [] in
   { instances = [ class_, instance ]; operations = []; laws = [];
     (* The test's own equations simplify as well as those of the method,

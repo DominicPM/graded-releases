@@ -129,7 +129,7 @@ let make ~cases:lookup_cases ~equality:lookup_equality
         ctx = free_variables term; asl = []} in
     let computed = match Computation.compute_conversion environment local_goal [] term with
       | theorem -> theorem
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> reflexive term in
+      | exception Refusal.Refused _ -> reflexive term in
     let _, rest = destruct_equation (conclusion computed) in
     let simplifier = environment.simplifier |> fun ss -> Simp.with_bound ss World.intuitionistic
         |> fun ss -> Simp.with_scope ss (free_variables term)
@@ -235,7 +235,7 @@ let make ~cases:lookup_cases ~equality:lookup_equality
     match Linear_arithmetic.omega_prove environment.algebra [] local_goal with
     | Ok theorem -> Some theorem
     | Error _ -> None
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception Refusal.Refused _ -> None
   and finish term equations =
     Search_control.step control;
     let equation = excluded_equal (arguments_equal term equations) in

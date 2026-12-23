@@ -33,7 +33,7 @@ module Bodies = struct
   (* One channel for each read: renderers read from several domains at once. *)
   let read path body =
     let corrupt reason =
-      failwith (Printf.sprintf "%s: the documentation body at byte %d %s" path body.offset reason) in
+      Publication_error.fail (Printf.sprintf "%s: the documentation body at byte %d %s" path body.offset reason) in
     let text = In_channel.with_open_bin path (fun channel ->
         In_channel.seek channel (Int64.of_int body.offset);
         try really_input_string channel body.length with End_of_file -> corrupt "is truncated") in
@@ -60,7 +60,7 @@ module Inserts = struct
 
   let decode encoded =
     let table = Hashtbl.create 16 in
-    let malformed () = failwith "documentation snapshot: malformed page inserts" in
+    let malformed () = Publication_error.fail "documentation snapshot: malformed page inserts" in
     let number from =
       match String.index_from_opt encoded from ':' with
       | None -> malformed ()
@@ -93,7 +93,7 @@ module Inserts = struct
             let close = ref digits in
             while !close < length && body.[!close] >= '0' && body.[!close] <= '9' do incr close done;
             if !close = digits || !close + 3 > length || String.sub body !close 3 <> "-->" then
-              failwith "documentation snapshot: a malformed insert marker";
+              Publication_error.fail "documentation snapshot: a malformed insert marker";
             Option.iter (Buffer.add_string buffer)
               (Hashtbl.find_opt inserts (int_of_string (String.sub body digits (!close - digits))));
             scan (!close + 3)
@@ -107,7 +107,7 @@ module Framed = struct
   let add buffer text = Printf.bprintf buffer "%d:%s" (String.length text) text
 
   let read what encoded from =
-    let malformed () = failwith ("documentation snapshot: malformed " ^ what) in
+    let malformed () = Publication_error.fail ("documentation snapshot: malformed " ^ what) in
     match String.index_from_opt encoded from ':' with
     | None -> malformed ()
     | Some colon ->
@@ -124,7 +124,7 @@ module Framed = struct
     let count, from = read what encoded from in
     let count = match int_of_string_opt count with
       | Some count when count >= 0 -> count
-      | Some _ | None -> failwith ("documentation snapshot: malformed " ^ what) in
+      | Some _ | None -> Publication_error.fail ("documentation snapshot: malformed " ^ what) in
     let rec items count from found =
       if count = 0 then List.rev found, from
       else let item, from = read what encoded from in items (count - 1) from (item :: found) in
@@ -192,7 +192,7 @@ let search_of store ~theory rows texts =
 
 let counted bodies what (body : Bodies.body) count items =
   if List.length items <> count then
-    failwith (Printf.sprintf "%s: the search %s at byte %d are not one for each row" bodies what body.offset);
+    Publication_error.fail (Printf.sprintf "%s: the search %s at byte %d are not one for each row" bodies what body.offset);
   items
 
 let search_rows bodies search =

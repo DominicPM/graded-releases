@@ -170,6 +170,33 @@ let () =
         "failed: Invalid_argument" true_holds;
       Native_search.unregister "NativeSearchFixture.mislead");
 
+  run "a provider's refusals and recoverable faults are its reasons, and its other faults escape" (fun () ->
+      List.iter (fun (name, fault, reason) ->
+          register "NativeSearchFixture.mislead" (fun ~allowance:_ _ _ _ -> raise fault);
+          refuses ("a provider's " ^ name ^ " is named as its failure") reason true_holds;
+          Native_search.unregister "NativeSearchFixture.mislead")
+        ["Not_found", Not_found, "failed: Not_found";
+         "Division_by_zero", Division_by_zero, "failed: Division_by_zero"];
+      List.iter (fun (name, fault, report) ->
+          register "NativeSearchFixture.mislead" (fun ~allowance:_ _ _ _ -> raise fault);
+          check ("a provider's " ^ name ^ " is a defect of the checker, not a refusal or a fallback")
+            (match check_text true_holds with
+             | Ok _ -> false
+             | Error diagnostic ->
+                 contains diagnostic.Diagnostic.message "This is a defect of the checker"
+                 && contains diagnostic.Diagnostic.message report
+             | exception _ -> false);
+          Native_search.unregister "NativeSearchFixture.mislead")
+        ["Assert_failure", Assert_failure ("provider.ml", 1, 2), "Assertion failed";
+         "Match_failure", Match_failure ("provider.ml", 3, 4), "Pattern matching failed";
+         "Failure", Failure "the table is empty", "the table is empty"];
+      register "NativeSearchFixture.mislead" (fun ~allowance:_ _ _ _ -> raise Out_of_memory);
+      check "a provider's Out_of_memory is not recovered from"
+        (match check_text true_holds with
+         | _ -> false
+         | exception Out_of_memory -> true);
+      Native_search.unregister "NativeSearchFixture.mislead");
+
   run "a refused certificate from a current provider fails at once, without the kernel's search" (fun () ->
       provide false;
       let early = ref [] in
@@ -204,9 +231,97 @@ by (certify booleans)
                          (contains diagnostic.message expected))
              ["the fixture export was generated for other equations of NativeSearchFixture.propose";
               "the equations of NativeSearchFixture.propose changed, in NativeSearchFixture";
-              "regenerate the fixture export and rebuild the prover"]);
+              "regenerate the fixture export with `make regenerate-exports EXPORT=fixture` and rebuild the prover"]);
       check "the kernel's search is not run in its place" (List.filter fallback !early = []);
       Native_search.unregister "NativeSearchFixture.propose");
+
+  run "an export generated for other equations than the library's is stale for any use of it" (fun () ->
+      let environment theory =
+        let control = Search_control.start Search_control.default in
+        Theory.algebra theory ~control ~show:(Printer.string_of_term (Printer.options (Theory.syntax theory))) in
+      let table = Native_search.equation_digests equations (constant "NativeSearchFixture.propose") in
+      check "the fixture's search reaches constants with equations" (table <> []);
+      let staleness ?(theory = theory) table =
+        Native_search.record ~export:"staleness" table;
+        Native_search.export_staleness (environment theory) ~export:"staleness" in
+      check "an export without a table cannot be compared"
+        (Native_search.export_staleness (environment theory) ~export:"unknown" = None);
+      check "an export generated for the library's equations is current" (staleness table = None);
+      let altered name = List.map (fun (known, digest) -> known, if known = name then String.make 64 '0' else digest) table in
+      let changed = fst (List.hd table) in
+      (match staleness (altered changed) with
+       | None -> check "the changed equations are noticed" false
+       | Some reason ->
+           List.iter (fun expected -> check ("the refusal says " ^ expected ^ ": " ^ reason) (contains reason expected))
+             ["the staleness export was generated for other equations";
+              "the equations of " ^ changed ^ " changed";
+              "make regenerate-exports EXPORT=staleness"]);
+      (* The first theory asked about need not have every constant: one that
+         has them later is still compared. *)
+      let own = "NativeSearchFixture.propose" in
+      let late = altered own in
+      check "a theory without the changed constant finds nothing" (staleness ~theory:Fixture.theory late = None);
+      check "a theory with it does, though another was asked first" (staleness late <> None);
+      (* A theory checked again after an edit declares its constants anew. *)
+      let revised = match check_text "" with
+        | Ok checked -> checked.theory
+        | Error diagnostic -> failwith diagnostic.Diagnostic.message in
+      check "another declaration of the constant is compared afresh"
+        (staleness ~theory:revised late <> None && staleness ~theory:revised table = None));
+
+  run "a constant's code equations are compared only where the theory has them" (fun () ->
+      let text = {|
+/// A Boolean, by its cases.
+def twice : bool → bool where
+  twice b = (if b then True else False)
+|} and code = {|
+/// The same Boolean, without a test.
+lemma twice_code [code]:
+  shows twice b = b
+by (cases b; simp add: twice.def)
+|} in
+      let checked text = match check_text text with
+        | Ok checked -> checked.theory
+        | Error diagnostic -> failwith diagnostic.Diagnostic.message in
+      let before = checked text and after = checked (text ^ code) in
+      let table theory = Native_search.equation_digests (Theory.constant_equations theory)
+          (Kernel.make_constant (Theory.signature theory) ("NativeSearchFixture.twice", [])) in
+      let staleness theory table =
+        Native_search.record ~export:"code" table;
+        let control = Search_control.start Search_control.default in
+        Native_search.export_staleness ~export:"code"
+          (Theory.algebra theory ~control ~show:(Printer.string_of_term (Printer.options (Theory.syntax theory)))) in
+      let recorded = table after in
+      check "the code equations are part of what was exported" (recorded <> table before);
+      check "a theory with them is current" (staleness after recorded = None);
+      check "a theory before them is not stale" (staleness before recorded = None);
+      let name = "NativeSearchFixture.twice" in
+      let other = List.map (fun (known, digest) -> known, if known = name then String.make 64 '0' else digest) recorded in
+      check "changed code equations are noticed" (staleness after other <> None));
+
+  run "sat and smt refuse a stale export they may call, and try no other route" (fun () ->
+      let altered = List.map (fun (name, _) -> name, String.make 64 '0') (Native_search.equation_digests equations mislead) in
+      let recorded export = Option.value ~default:[] (List.assoc_opt export Graded_solvers.Export_equations.tables) in
+      List.iter (fun (method_, export) ->
+          let claim = Printf.sprintf {|
+/// A proposition implies itself.
+lemma reflexive:
+  shows P ⇒ P
+by %s
+|} method_ in
+          Native_search.record ~export (recorded export);
+          unwarned (method_ ^ " proves it with a current export") claim;
+          Fun.protect ~finally:(fun () -> Native_search.record ~export (recorded export)) (fun () ->
+              Native_search.record ~export altered;
+              refuses (method_ ^ " names the command") ("make regenerate-exports EXPORT=" ^ export) claim))
+        ["sat", "bitwise"; "sat", "bitvector_compiler"; "smt", "lra"; "smt", "integers"]);
+
+  run "every export called directly records the equations it was generated for" (fun () ->
+      List.iter (fun export ->
+          check (Printf.sprintf "src/automation/solvers/%s.equations is missing, so a stale %s is not noticed; \
+                                 regenerate it with: make regenerate-exports EXPORT=%s" export export export)
+            (List.mem_assoc export Graded_solvers.Export_equations.tables))
+        ["lra"; "integers"; "bitwise"; "bitvector_compiler"]);
 
   run "a constant the export's table lacks, as a primitive that has since gained equations, is reported as changed" (fun () ->
       (* Generated when propose had no equations, so its table left it out. *)
@@ -257,6 +372,34 @@ lemma true_holds:
   shows lift True
 by (certify (limit 0) expected)
 |});
+
+  run "GRADED_NATIVE=strict refuses the kernel's silent routes to a slow search" (fun () ->
+      let expected = "GRADED_NATIVE=strict forbids the kernel computing the search" in
+      let strict action =
+        Unix.putenv "GRADED_NATIVE" "strict";
+        Fun.protect ~finally:(fun () -> Unix.putenv "GRADED_NATIVE" "") action in
+      strict (fun () ->
+          refuses "a search without a provider is refused" expected {|
+/// The truth of true, by a search whose provider is missing.
+lemma true_holds:
+  shows lift True
+by (certify expected)
+|};
+          register "NativeSearchFixture.mislead" (fun ~allowance:_ _ _ _ -> invalid_arg "index out of bounds");
+          refuses "a provider that could not run is refused" expected true_holds;
+          Native_search.unregister "NativeSearchFixture.mislead";
+          unwarned "a kernel search that is the registration's route is still run" {|
+/// The truth of true, by the kernel's search.
+lemma true_holds:
+  shows lift True
+by (certify booleans)
+|});
+      ignore (proves "without it the kernel's search still proves the claim" {|
+/// The truth of true, by a search whose provider is missing.
+lemma true_holds:
+  shows lift True
+by (certify expected)
+|}));
 
   run "a registration declares one search" (fun () ->
       refuses "a search and a kernel search together are refused" "declares both a search and a kernel search" {|

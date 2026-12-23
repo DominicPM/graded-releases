@@ -1,4 +1,5 @@
 """Exercise the actual MCP and LSP transports without an SDK or mock kernel."""
+import atexit
 import hashlib
 import json
 import os
@@ -21,6 +22,20 @@ LSP = str(pathlib.Path(sys.argv.pop(1)).resolve())
 # delays a correct run this many seconds, so reaching it means the awaited
 # message or state will never come.
 PATIENCE = 600
+
+# The servers' sockets go to a runtime directory of this test's own, never
+# beside those of the user's servers. It is in /tmp because a socket's path is
+# limited to about 100 bytes.
+RUNTIME = tempfile.mkdtemp(prefix="graded-sockets-", dir="/tmp")
+atexit.register(shutil.rmtree, RUNTIME, ignore_errors=True)
+os.environ["XDG_RUNTIME_DIR"] = RUNTIME
+
+
+def socket_path(root, suffix=".sock"):
+    """Where an authority of a library root listens, its directory made."""
+    directory = pathlib.Path(RUNTIME) / f"graded-{os.getuid()}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory / (hashlib.md5(str(root.resolve()).encode()).hexdigest() + suffix)
 
 
 class Client:

@@ -6,7 +6,8 @@ let module_name = "Hybrid_natural"
 
 (* The support module's own helpers: whether one natural is unboxed, the
    [int] an unboxed natural is, whether two naturals are both unboxed, and
-   the natural an [int] is. *)
+   the natural an [int] is. The model's roles answer each of these, so the
+   generated code never reinterprets a value of the model's type. *)
 type helper = Small | Value | Both | Natural
 
 (* An item of the support module's structure: the comment before it, if
@@ -56,7 +57,7 @@ let unary t = [t; t]
 let binary result t = [t; t; result t]
 
 let operation : Natural_model.role -> operation option = function
-  | Literal | Decimal -> None
+  | Literal | Decimal | Is_small | To_small -> None
   | Small_literal -> Some {name = "of_small"; signature = (fun t -> ["int"; t]); helpers = [Natural];
       items = fun own -> [item (definition "of_small" ["value"]
           (conditional "value >= 0" (text "natural value") (call own ["value"])))]}
@@ -123,7 +124,7 @@ let components : Natural_model.role -> operation list = function
       [component "quotient" "natural (value m / value n)" "quotient, _";
        component "remainder" "natural (value m mod value n)" "_, remainder"]
   | Literal | Small_literal | Successor | Add | Subtract | Multiply | Equal | Compare | Predecessor | Low_bits
-  | Index | Of_index | Slot | Decimal -> []
+  | Index | Of_index | Slot | Decimal | Is_small | To_small -> []
 
 let routed (model : Natural_model.t) =
   List.concat_map (fun (role, path) ->
@@ -155,7 +156,7 @@ let documentation =
    comment, are not separated by an empty line; all others are. *)
 let body items =
   let render {comment; definition} = comment, render ~width:78 definition in
-  let kind text = List.hd (String.split_on_char ' ' text) in
+  let kind text = Graded.Internal_error.head (String.split_on_char ' ' text) in
   let single text = not (String.contains text '\n') in
   let rec join = function
     | (_, first) :: ((comment, second) :: _ as rest) ->
@@ -178,13 +179,13 @@ let signature ~spell_type (model : Natural_model.t) =
 let interface ~spell_type model = documentation ^ "\n" ^ signature ~spell_type model
 
 (* A helper's definition, after those it uses. *)
-let helper t = function
-  | Small -> item (definition "small" ["(n : " ^ t ^ ")"] (text "Obj.is_int (Obj.repr n)"))
-  | Value -> item (definition "value" ["(n : " ^ t ^ ")"] ~result:"int" (text "Obj.obj (Obj.repr n)"))
+let helper t path = function
+  | Small -> item (definition "small" ["(n : " ^ t ^ ")"] (call (path Natural_model.Is_small) ["n"]))
+  | Value -> item (definition "value" ["(n : " ^ t ^ ")"] ~result:"int" (call (path Natural_model.To_small) ["n"]))
   (* Each tag test is made on a value of the model's own type, which the
      compiler cannot know to be immediate, so no optimiser may fold it away. *)
   | Both -> item (definition "both" ["(m : " ^ t ^ ")"; "(n : " ^ t ^ ")"] (text "small m && small n"))
-  | Natural -> item (definition "natural" ["(value : int)"] ~result:t (text "Obj.obj (Obj.repr value)"))
+  | Natural -> item (definition "natural" ["(value : int)"] ~result:t (call (path Natural_model.Small_literal) ["value"]))
 
 let implementation ~spell_type ~spell_value (model : Natural_model.t) =
   let t = spell_type model.target_type in
@@ -195,7 +196,8 @@ let implementation ~spell_type ~spell_value (model : Natural_model.t) =
   documentation ^ "\n" ^ signature ~spell_type model ^ " = struct\n" ^
   "  (* Zarith-style naturals: a natural fits in an [int] exactly when it is\n     \
    held unboxed, as that [int]. *)\n" ^
-  body (List.map (helper t) helpers @ List.concat_map (fun ({items; _}, path) -> items (spell_value path)) operations)
+  let path role = spell_value (Graded.Internal_error.expected "a role of a hybrid natural model" (Natural_model.path model role)) in
+  body (List.map (helper t path) helpers @ List.concat_map (fun ({items; _}, path) -> items (spell_value path)) operations)
   ^ "\nend"
 
 let assumption =

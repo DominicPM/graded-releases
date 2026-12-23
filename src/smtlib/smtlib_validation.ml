@@ -21,7 +21,7 @@ let read_vocabulary workspace vocabulary =
               Error ("the vocabulary " ^ vocabulary ^ " does not parse: "
                      ^ one_line (Graded.Diagnostic.to_string diagnostic))
           | Ok document ->
-              let registration (command : Graded.Theory_syntax.command) = match command.node with
+              let registration (command : Graded.Theory_syntax.command) = match[@warning "-4"] command.node with
                 | Declaration (Registration, range) -> Some (Graded.Source.slice range)
                 | _ -> None in
               Ok {imports = List.map (fun (import : Graded.Theory_syntax.import) ->
@@ -75,7 +75,7 @@ let withhold reason = raise (Withheld reason)
 let law_names theory (vocabulary : vocabulary) =
   let handler = Graded.Smtlib_registration.name in
   let syntax = Graded.Theory.syntax theory and scope = Graded.Theory.scope theory in
-  let read text = match Graded.Parser.parse_command syntax ~scope text with
+  let read text = match[@warning "-4"] Graded.Parser.parse_command syntax ~scope text with
     | Graded.Command.Registration spec when spec.handler = handler -> Some spec
     | _ | exception Graded.Diagnostic.Rejected _ -> None in
   match List.filter_map read vocabulary.registrations with
@@ -543,7 +543,7 @@ let satisfiable_reason ~size_limit text (model : Smt_solve.Model.entry list opti
       Some "the engine's model is not checked in full, or gives a value that a certificate does not write"
   | None, Some entries ->
       if List.exists (fun (entry : Smt_solve.Model.entry) ->
-          List.exists (function Smt_solve.Model.Real _ -> true | _ -> false) entry.arguments) entries
+          List.exists (function[@warning "-4"] Smt_solve.Model.Real _ -> true | _ -> false) entry.arguments) entries
       then Some "a function is applied to a real, which a table does not compare by computation"
       else None
 
@@ -574,11 +574,11 @@ let model_source (entries : Smt_solve.Model.entry list) =
                 (String.concat "; " (List.map argument_term entry.arguments)) (result_term entry.result))
       else None) entries in
   let table family = "[" ^ String.concat "; " (rows family) ^ "]" in
-  let truth = function Smt_solve.Model.Truth _ -> true | _ -> false
-  and integer = function Smt_solve.Model.Integer _ -> true | _ -> false
-  and real = function Smt_solve.Model.Real _ -> true | _ -> false
-  and word = function Smt_solve.Model.Word _ -> true | _ -> false
-  and element = function Smt_solve.Model.Element _ -> true | _ -> false in
+  let truth = function[@warning "-4"] Smt_solve.Model.Truth _ -> true | _ -> false
+  and integer = function[@warning "-4"] Smt_solve.Model.Integer _ -> true | _ -> false
+  and real = function[@warning "-4"] Smt_solve.Model.Real _ -> true | _ -> false
+  and word = function[@warning "-4"] Smt_solve.Model.Word _ -> true | _ -> false
+  and element = function[@warning "-4"] Smt_solve.Model.Element _ -> true | _ -> false in
   String.concat "\n" [
     "/// The engine's model of the script, as finite tables.";
     "def script_model : Values.model ℕ where";

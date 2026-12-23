@@ -60,9 +60,16 @@ let map ~jobs ?budget items f =
     try action () with error ->
       if Option.is_none !failure then failure := Some (error, Printexc.get_raw_backtrace ()) in
   capture (fun () ->
-      for _ = 1 to max 0 (jobs - 1) do
-        domains := Graded.Domain_budget.spawn work :: !domains
-      done;
+      (* A domain that cannot be spawned fails the map: those already
+         spawned take no further item. *)
+      (try
+         for _ = 1 to max 0 (jobs - 1) do
+           domains := Graded.Domain_budget.spawn work :: !domains
+         done
+       with error ->
+         let backtrace = Printexc.get_raw_backtrace () in
+         Mutex.protect lock (fun () -> Atomic.set failed true; Condition.broadcast finished);
+         Printexc.raise_with_backtrace error backtrace);
       work ());
   (* A join can raise its child's exception. Still join every other child:
      callers may release resources as soon as [map] returns or raises. *)

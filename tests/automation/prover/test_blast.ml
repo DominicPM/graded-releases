@@ -261,7 +261,7 @@ let () =
          depth seven, four times what it needs. *)
       let goal = prop "(∀a:α. (mm:α → prop) a ⇒ (ff:α → ν) a = (ll:β → ν) (xs:β)) ⇒ mm (z:α) ⇒ (gg:α → ν) z = ll xs" in
       let control = Search_control.start { Search_control.default with max_steps = 50_000 } in
-      refused_with "the search gives up within its budget" "blast: no proof found" (fun () ->
+      refused_reporting "the search gives up within its budget" "blast: no proof found after blast used" (fun () ->
           prove ~bound:classical goal (Blast.blast ~depth:7 ~control [])));
   run "an introduction rule without a universal is used only backwards" (fun () ->
       (* [perm nil nil], one of the reasoner's introduction rules, with a
@@ -427,7 +427,7 @@ let () =
       match prove ~bound:classical
               (prop "(∀x:α. P x ⇒ Q x) ⇒ (∀x. Q x ⇒ P x) ⇒ (∀x. R x ⇒ P x) ⇒ ∀x. R x ⇒ (Tg:prop)")
               (Blast.blast ~control []) with
-      | exception Search_control.Resource_limit message ->
+      | exception Search_control.Resource_limit {message; _} ->
           check "the failure names the search and the work it did"
             (contains message "blast used" && contains message "instances of universal facts")
       | _ -> check "the goal is not proved" false);
@@ -462,4 +462,112 @@ proof -
     by blast
 qed
 |}));
+  run "the thesis of an obtain is denied as the existential of its conditions" (fun () ->
+      (* The continuation concludes the thesis whatever its witness, which
+         only the existential [complete] gives, at an instance nothing but
+         the continuation's own antecedent determines.  With the thesis
+         denied, the continuation was instantiated before anything said at
+         which instance, [complete]'s antecedent was denied before its
+         conclusion could meet anything, and the search ran its full depth,
+         some two hundred thousand steps, without a proof. *)
+      let control = Search_control.start { Search_control.default with max_steps = 5_000 } in
+      check_ok "an obtain from a sampled sequence" (check_document ~control Fixture.theory {|theory BlastObtain where
+lemma sampled_lift:
+    fixes R : β → α → α → prop
+      and a : β → α
+      and s f : β → β
+  assumes complete: ∀b : β → α. (∀n. R n (b (s n)) (b n)) ⇒ (∃x. ∀n. R n x (b n))
+      and sampled: ∀n. R n (a (f (s n))) (a (f n))
+    shows ∃x. ∀n. R n x (a (f n))
+proof -
+  obtain x where ∀n. R n x (a (f n))
+    using complete sampled
+    by blast
+  then show ?thesis
+    by blast
+qed
+|});
+      check (Printf.sprintf "within a small budget: %d search steps" (Search_control.used control))
+        (Search_control.used control <= 200);
+      (* With no clause the thesis is [⊥], and with two it is the
+         disjunction of their cases, each proved back through its clause. *)
+      check "no clause"
+        (is_constructive (prove ~bound:World.intuitionistic (prop "∀(P:α → prop) a thesis. (∀x. ¬P x) ⇒ P a ⇒ thesis")
+                            (Blast.blast [])));
+      check "one clause per case of a disjunction"
+        (World.leq (grade (bl "∀(P:α → prop) (Q:α → prop) a b thesis. P a ∨ Q b ⇒ \
+            (∀x. P x ⇒ thesis) ⇒ (∀y z. Q y ⇒ Q z ⇒ thesis) ⇒ thesis")) classical);
+      (* Its conditions are met by a witness only an equation between
+         propositions gives, which the intuitionistic search proves by
+         reflexivity, so the proof asks for no more than grade I. *)
+      check "a witness given by an equation between propositions, at grade I"
+        (is_constructive (prove ~bound:World.intuitionistic
+           (prop "∀thesis. (∀x:prop. x = ⊤ ⇒ x = ⊤ ⇒ thesis) ⇒ thesis") (Blast.blast [])));
+      check_ok "an obtain of it in a document, at grade I" (check_document Fixture.theory {|theory BlastObtainedWitness where
+lemma witness:
+  obtains x where x = ⊤
+      and x = ⊤
+using that by blast
+|}));
+  run "an obtain passing on the witnesses of an assumed existential" (fun () ->
+      (* One assumed existential, opened, and its six witnesses passed on
+         to the continuation, whose conditions are the existential's own,
+         renamed: one of them an existential, which the opened assumption
+         has already taken apart, and one a universal. *)
+      let control = Search_control.start { Search_control.default with max_steps = 200 } in
+      let goal = prop "∀(layout : β → γ → ρ → prop) (es : σ → β) (ed : δ → γ) (mem : ν → γ → prop) (zero : τ) \
+          (positive : κ → prop) (p : δ → ω → (ν → τ) → π) (placed : β → ρ → μ → ω) (position : ζ → μ) \
+          (price : κ → κ → κ → π) (f : ζ → κ) thesis. \
+          (∃S D R T k h. layout (es S) (ed D) R ∧ (∃x. mem x (ed D) ∧ ¬T x = zero) ∧ positive k ∧ \
+             (∀z. p D (placed (es S) R (position z)) T = price k (f z) h)) ⇒ \
+          (∀E D Q T k h. layout (es E) (ed D) Q ⇒ (∃x. mem x (ed D) ∧ ¬T x = zero) ⇒ positive k ⇒ \
+             (∀z. p D (placed (es E) Q (position z)) T = price k (f z) h) ⇒ thesis) ⇒ thesis" in
+      let proved =
+        try World.leq (grade (prove ~bound:classical goal (Blast.blast ~control []))) classical
+        with Search_control.Resource_limit _ -> false in
+      check (Printf.sprintf "proved within a small budget: %d search steps" (Search_control.used control)) proved);
+  run "an equivalence whose one side a fact states is met there first" (fun () ->
+      (* A traversal of a non-empty list succeeds exactly when its parts
+         do, for every function.  Instantiated and split, the equivalence
+         was followed first where both sides hold: its existential, opened
+         at a function and an entry still unknown, met the denied goal at
+         any function whose application the goal mentions, and the search
+         spent over a hundred thousand steps without a proof, before asking
+         at which instance the assumption states the other side. *)
+      let preamble = {|data optional α = Absent | Present α
+data sequence α = Empty | Entry α (sequence α)
+fun bind : optional α → (α → optional β) → optional β where
+  bind Absent f = Absent |
+  bind (Present x) f = f x
+fun traverse : (α → optional β) → sequence α → optional (sequence β) where
+  traverse f Empty = Present Empty |
+  traverse f (Entry x xs) = bind (f x) (λy. bind (traverse f xs) (λys. Present (Entry y ys)))
+lemma traverse_entry:
+  shows traverse f (Entry x xs) = Present zs ⇔
+    (∃y ys. f x = Present y ∧ traverse f xs = Present ys ∧ zs = Entry y ys)
+by (cases (f x); cases (traverse f xs)) auto
+|} in
+      let entries fact = Printf.sprintf {|lemma entries:
+    fixes g : β → optional γ
+      and h : α → β
+  assumes typed: traverse (λa. g (h a)) nodes = Present widths
+      and split: nodes = Entry k later
+    shows ∃w rest. g (h k) = Present w ∧ traverse (λa. g (h a)) later = Present rest ∧ widths = Entry w rest
+using typed %s split
+by blast
+|} fact in
+      let turned = {|lemma entry_traverse:
+  shows (∃y ys. f x = Present y ∧ traverse f xs = Present ys ∧ zs = Entry y ys) ⇔
+    Present zs = traverse f (Entry x xs)
+by (auto simp: traverse_entry)
+|} in
+      let steps name text =
+        let control = Search_control.start { Search_control.default with max_steps = 20_000 } in
+        check_ok name (check_document ~control Fixture.theory ("theory Entries where\n" ^ preamble ^ text));
+        Search_control.used control in
+      let small name facts fact =
+        let used = steps name (facts ^ entries fact) - steps (name ^ ", its facts") facts in
+        check (Printf.sprintf "%s within a small budget: %d search steps" name used) (used <= 50) in
+      small "a traversal at an abstraction" "" "traverse_entry";
+      small "the equivalence and its equation turned round" turned "entry_traverse");
   finish ()

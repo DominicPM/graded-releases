@@ -252,6 +252,26 @@ let close ?(quantified = false) control env br sk =
     both halves are — so the search takes the first that applies and never
     looks for another, and none of them costs a step. *)
 
+(** Whether [f], a side of a formula about to be split, meets what the
+    branch denies, so that the half where it holds closes at once.  A
+    quantified formula meets a denial as a closure does, binders and all. *)
+let meets_denial env others f =
+  (atomic env f || is_exists f || is_forall f)
+  && List.exists
+       (fun b ->
+         match as_negation (head env b) with Some n ->
+             Option.is_some (unify env f n)
+             || (match reversed env n with Some g -> Option.is_some (unify env f g) | None -> false)
+         | None -> false)
+       others
+
+(** Whether a formula of the branch states the atom [f], so that the half
+    where [f] is denied closes at once. *)
+let stated env others f =
+  atomic env f
+  && (let readings = f :: Option.to_list (reversed env f) in
+      List.exists (fun b -> atomic env b && List.exists (fun f -> Option.is_some (unify env f b)) readings) others)
+
 let split control env br : step option =
   first_split ~step:(fun () -> scan control)
     (fun a rest ->
@@ -271,24 +291,17 @@ let split control env br : step option =
          then it is the one to take first, at
          the terms the proof is about: a denied antecedent such as [¬ o ∈ C],
          taken first, closes against every member of [C] in turn, and each
-         choice multiplies the cost of every branch after it.  Otherwise the
-         antecedent's denial, which a fact of the branch usually settles, is
-         taken first, as it has always been. *)
+         choice multiplies the cost of every branch after it.  A quantified
+         conclusion meets a denial as a closure does, binders and all: the
+         existential a fact concludes closes against the one an [obtain]'s
+         thesis denies ({!Thesis}), at the instance the denial makes, where
+         the fact's antecedent, denied first, had nothing to say which.
+         Otherwise the antecedent's denial, which a fact of the branch
+         usually settles, is taken first, as it has always been. *)
       | Imp (p, q) ->
           let others = rest () in
           let rec conclusion tm = match as_implication (head env tm) with Some (_, c) -> conclusion c | None -> head env tm in
-          let q' = conclusion q in
-          let meets_denial =
-            atomic env q'
-            && List.exists
-                 (fun f ->
-                   match as_negation (head env f) with Some n ->
-                       Option.is_some (unify env q' n)
-                       || (match reversed env n with Some g -> Option.is_some (unify env q' g) | None -> false)
-                   | None -> false)
-                 others
-          in
-          if meets_denial then
+          if meets_denial env others (conclusion q) then
             Some
               { premises = [ q :: others; make_negation p :: others ];
                 build = fun e ths ->
@@ -300,11 +313,27 @@ let split control env br : step option =
                 build = fun e ths ->
                   let x, y = two ths in
                   cut_hypothesis (modus_ponens (use e) (Schemas.reductio (instantiate e p) x)) y }
+      (* Of the two halves of an equivalence, too, the one that closes at
+         once is refuted first.  Where a side meets a denial that is the
+         half where both hold; where the branch states a side instead, it
+         is the half where both are denied, which closes at the instance
+         the statement makes.  [∀f x xs zs. traverse f (x # xs) = Just zs ⇔
+         (∃y ys. f x = Just y ∧ …)] beside [traverse g (k # ks) = Just ws],
+         followed first where both hold, opened the existential at an
+         unknown [f] and [x], whose [f x] matches any application the goal
+         mentions, and searched below each before asking which instance the
+         branch states.  Otherwise the half where both hold comes first. *)
       | Eq (p, q) when type_equal (type_of p) prop_type ->
+          let others = rest () in
+          let p' = head env p and q' = head env q in
+          let holding = p :: q :: others and denying = make_negation p :: make_negation q :: others in
+          let denied_first =
+            not (meets_denial env others p' || meets_denial env others q') && (stated env others p' || stated env others q') in
           Some
-            { premises = [ p :: q :: rest (); make_negation p :: make_negation q :: rest () ];
+            { premises = (if denied_first then [ denying; holding ] else [ holding; denying ]);
               build = fun e ths ->
-                let x, y = two ths in
+                let first, second = two ths in
+                let x, y = if denied_first then (second, first) else (first, second) in
                 let th = use e in
                 let u = instantiate e p and v = instantiate e q in
                 let holds = cut_hypothesis (equality_modus_ponens th (assumption u)) x in
@@ -491,13 +520,14 @@ and refute_all ~parent ~used control rules lim env brs sk =
          way that binds them differently. *)
       let failed = ref [] in
       refute ~parent ~used control rules lim env br (fun env' mk ->
-          if List.exists (same_effect env env') !failed then None
+          let reached = imprint env env' in
+          if (match reached with Some imprint -> List.exists (equal_imprint imprint) !failed | None -> false) then None
           else
             let before = refused () in
             match refute_all ~parent ~used control rules lim env' rest (fun env mks -> sk env (mk :: mks)) with
             | Some th -> Some th
             | None ->
-                if refused () = before then failed := env' :: !failed;
+                if refused () = before then Option.iter (fun imprint -> failed := imprint :: !failed) reached;
                 None)
 
 (** A fresh instance of one universal on the branch or among the [rules],
@@ -865,25 +895,6 @@ let refutation ~depth ~inhabitant control tagged gl =
       (env, []) available
   in
   let facts = List.rev facts in
-  (* The goal's universal, implicational and negative structure is taken
-     apart by the intuitionistic right rules before anything is denied, so a
-     goal that ends in a denial asks for nothing classical and the result
-     stands at [I].  Only what is left over is denied, at [C]. *)
-  let rec strip env w =
-    (* Any other conclusion is proved by refuting its negation. *)
-    match[@warning "-4"] connective w with
-    | Imp (p, q) ->
-        let env, extra, restore = strip env q in
-        (env, p :: extra, fun th -> discharge p (restore th))
-    | Forall (v, b) ->
-        let env, c = new_param env (type_of v) in
-        let env, extra, restore = strip env (substitute [ (c, to_variable v) ] b) in
-        (env, extra, fun th -> generalise c (restore th))
-    | Neg p -> (env, [ p ], fun th -> not_intro (discharge p th))
-    | Falsity -> (env, [], fun th -> th)
-    | _ -> (env, [ make_negation w ], fun th -> Schemas.reductio w th)
-  in
-  let env, denial, restore = strip env gl.w in
   (* The universals among the supplied theorems are the rules, kept off the
      branch; the goal's own assumptions, universal or not, are on it.  So
      are the introduction rules of the reasoner without a universal, such
@@ -898,7 +909,43 @@ let refutation ~depth ~inhabitant control tagged gl =
     List.partition (fun (f, use) ->
         not (List.is_empty f.flexible) || is_forall f.formula || use = Introduction) supplied in
   let others = List.map fst others in
-  let br = List.map (fun f -> f.formula) (own @ others) @ denial in
+  let given = List.map (fun f -> f.formula) (own @ others) in
+  (* The goal's universal, implicational and negative structure is taken
+     apart by the intuitionistic right rules before anything is denied, so a
+     goal that ends in a denial asks for nothing classical and the result
+     stands at [I].  Only what is left over is denied, at [C].  What is
+     left of the goal of an [obtain] is its thesis, which only its
+     continuation concludes: that is denied as the disjunction of the
+     continuation's existentials ({!Thesis}), and the continuation leaves
+     the branch.  Denied as it was, the thesis was met by an instance of
+     the continuation whatever its variables, taken before anything said at
+     which instance, and a fact concluding the existential the
+     continuation's antecedent needed had its own antecedent denied first:
+     the search ran to its full depth without a proof.  A fact concluding
+     the denied existential now closes it at the instance the denial
+     makes.  [above] is what the goal's implications have assumed so far,
+     innermost first. *)
+  let rec strip env above w =
+    (* Any other conclusion is proved by refuting its negation. *)
+    match[@warning "-4"] connective w with
+    | Imp (p, q) ->
+        let env, extra, dropped, restore = strip env (p :: above) q in
+        (env, p :: extra, dropped, fun e th -> discharge p (restore e th))
+    | Forall (v, b) ->
+        let env, c = new_param env (type_of v) in
+        let env, extra, dropped, restore = strip env above (substitute [ (c, to_variable v) ] b) in
+        (env, extra, dropped, fun e th -> generalise c (restore e th))
+    | Neg p -> (env, [ p ], [], fun _ th -> not_intro (discharge p th))
+    | Falsity -> (env, [], [], fun _ th -> th)
+    | _ -> (
+        match Thesis.clauses env w ~rules:(List.map (fun (f, _) -> f.formula) rules) (given @ List.rev above) with
+        | Some (clauses, _) ->
+            let env, extra, dropped, restore = strip env above (Thesis.disjunction w clauses) in
+            (env, extra, clauses @ dropped, fun e th -> Thesis.prove w (List.map (instantiate e) clauses) (restore e th))
+        | None -> (env, [ make_negation w ], [], fun _ th -> Schemas.reductio w th))
+  in
+  let env, denial, dropped, restore = strip env [] gl.w in
+  let br = List.filter (fun f -> not (List.exists (alpha_equal f) dropped)) (given @ denial) in
   (* A rule's atoms are the same at every step, so they are read once, with
      metavariables no step of the search will make again. *)
   let env, universal =
@@ -921,7 +968,7 @@ let refutation ~depth ~inhabitant control tagged gl =
   let undetermined = ref false in
   let ours v = List.exists (fun w -> alpha_equal v w) gl.ctx in
   let finish e mk =
-    let pre = reconstruct "blast" (fun () -> restore (mk e)) in
+    let pre = reconstruct "blast" (fun () -> restore e (mk e)) in
     let th = reconstruct "blast" (fun () -> inhabit e ~inhabitant ~ours (discharge_by_facts facts pre)) in
     if List.for_all ours (context th) then
       let rests (theorem, f) = if rests_on f pre then Some theorem else None in
@@ -939,11 +986,13 @@ let refutation ~depth ~inhabitant control tagged gl =
       None)
   in
   let round d = begin_round watch ~round:d ~bound:depth; refute ~parent:None ~used:[] control rules d env br finish in
-  match (try deepen ~depth round with Search_control.Resource_limit message -> exhausted control watch message) with
+  match (try deepen ~depth round with Search_control.Resource_limit limit -> exhausted control watch limit) with
   | None ->
-      if !undetermined then
-        Error "blast: no proof found; an existential goal was left without a witness, which an empty type cannot supply"
-      else Error "blast: no proof found"
+      Error
+        (long_search control watch
+           (if !undetermined then
+              "blast: no proof found; an existential goal was left without a witness, which an empty type cannot supply"
+            else "blast: no proof found"))
   | Some found -> Ok found
 
 (** A refutation is a classical proof, and it stands under a constructive
@@ -985,7 +1034,7 @@ let blast ?(depth = 8) ?control ?(dictionaries = Dictionary_matching.no_dictiona
       else (
         match Iprover.iprover ~depth ~control ~dictionaries ~inhabitant used original with
         | state -> state
-        | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+        | exception Refusal.Refused reason ->
             (* The refusal is for grade, the classical proof's; why the
                intuitionistic search failed goes to the trace. *)
             if Search_control.tracing control then

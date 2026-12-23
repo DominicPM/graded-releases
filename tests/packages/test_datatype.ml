@@ -386,7 +386,7 @@ by (induct c; simp add: next.simps colour.distinct)
         (Option.is_none (Theory.resolve_fact enumeration (Ident.of_string "colour.distinct"))
          && Theory.resolve_procedure enumeration (Ident.of_string "colour.distinct") = Some "Colours.colour.distinct"
          && Option.is_some (Theory.resolve_fact trees (Ident.of_string "colour.distinct")));
-      fails_with "an enumeration has no injectivity facts" "unknown fact Colours.colour.injective"
+      refused_with "an enumeration has no injectivity facts" "unknown fact Colours.colour.injective"
         (fun () -> Theory.fact enumeration (Ident.of_string "Colours.colour.injective")));
   run "an enumeration's distinctness is a procedure a simplifier section cites" (fun () ->
       (* [colour.distinct] is no list of rules but the procedure that proves

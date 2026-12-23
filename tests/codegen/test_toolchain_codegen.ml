@@ -63,7 +63,7 @@ let changed_between ?(seconds = 30.) ?(verifier = Some rust_edition) ?(commands 
     type settings = Rust_backend.settings
     let id = "entrypoint-test"
     let profiles = [Compatibility.make ~id:"entrypoint-test-v1" ~backend:id ~semantic_model:None
-        ~edition:(Some "2024") ~minimum:"1.92" ~tested:[] ~capabilities:Compatibility.rust.capabilities]
+        ~edition:(Some "2024") ~minimum:"1.92" ~capabilities:Compatibility.rust.capabilities]
     let toolchain = Toolchain.make ~backend:id ~program:compiler ~arguments:["--version"]
         ~parse:(fun _ -> Ok (Compatibility.version "1.92"))
       |> fun driver -> Option.fold ~none:driver ~some:(fun verify -> Toolchain.with_edition_verifier verify driver) verifier
@@ -309,6 +309,25 @@ fi
              && J.member "refusalReason" execution = J.String "timeout"
              && J.member "outputBytesHex" execution = J.String (hex output)
          | _ -> false)));
+  run "a build ended by a signal is reported by the signal's name and the operating system's number" (fun () -> temporary (fun directory ->
+      let compiler = Filename.concat directory "compiler" in
+      script compiler {|if [ "$1" = "--version" ]; then
+  printf 'release: 1.92.0\n'
+else
+  kill -KILL $$
+fi
+|};
+      let result = changed_between ~before_build:(fun () -> ()) compiler directory in
+      check "the execution is unsuccessful"
+        (not result.validated && List.exists (fun (execution : Native_validation.execution) -> not execution.succeeded) result.executions);
+      check "the JSON names SIGKILL and gives number 9, not OCaml's negative encoding"
+        (match J.member "executions" (Native_validation.json result) with
+         | J.Array [execution] ->
+             J.member "processStatus" execution = J.Object ["kind", J.String "signal"; "value", J.integer 9;
+                                                            "signal", J.String "SIGKILL"]
+         | _ -> false);
+      check "a problem names the signal"
+        (List.exists (fun problem -> contains (Problem.text problem) "SIGKILL") result.problems)));
   run "native overflow retains its capped bytes and structured refusal" (fun () -> temporary (fun directory ->
       let compiler = Filename.concat directory "compiler" in
       script compiler {|if [ "$1" = "--version" ]; then

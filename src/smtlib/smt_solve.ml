@@ -166,7 +166,7 @@ type model_check = {
 }
 
 (* Bit-vector words as their width and their value below two to the width. *)
-let word_of (value : Value.value) = match value with
+let word_of (value : Value.value) = match[@warning "-4"] value with
   | Word (width, bits) ->
       Option.map (fun width -> width, Graded_rational.integer_of_natural bits)
         (Graded_rational.natural_index width)
@@ -188,9 +188,9 @@ let bits_value (operator : Generated.Logic.SMT.Terms.Operator.operator) width ar
     | (_, first) :: rest -> Some (List.fold_left (fun acc (_, x) -> f acc x) first rest)
     | [] -> None in
   let amount y f = if Z.geq y (Z.of_int width) then None else Some (f (Z.to_int y)) in
-  let result = match operator with
+  let result = match[@warning "-4"] operator with
     | Bits operator ->
-        (match operator, arguments with
+        (match[@warning "-4"] operator, arguments with
         | Constant (_, bits), [] -> Some (Graded_rational.integer_of_natural bits)
         | Not, [(_, x)] -> Some (Z.logxor all_ones x)
         | And, _ -> fold Z.logand
@@ -245,8 +245,8 @@ let bits_value (operator : Generated.Logic.SMT.Terms.Operator.operator) width ar
 
 (* A bit-vector comparison on two words. *)
 let bits_truth (operator : Generated.Logic.SMT.Terms.Operator.operator) arguments =
-  match operator with
-  | Bits operator -> (match operator, arguments with
+  match[@warning "-4"] operator with
+  | Bits operator -> (match[@warning "-4"] operator, arguments with
       | UnsignedLess, [(_, x); (_, y)] -> Some (Z.lt x y)
       | UnsignedLessEqual, [(_, x); (_, y)] -> Some (Z.leq x y)
       | SignedLess, [(w, x); (_, y)] -> Some (Z.lt (signed w x) (signed w y))
@@ -255,7 +255,7 @@ let bits_truth (operator : Generated.Logic.SMT.Terms.Operator.operator) argument
   | _ -> None
 
 (* Array values are a uniform array updated at indices, newest first. *)
-let rec same_value (left : Value.value) (right : Value.value) = match left, right with
+let rec same_value (left : Value.value) (right : Value.value) = match[@warning "-4"] left, right with
   | Number a, Number b -> Graded_rational.equal a b
   | Word (w, a), Word (w', b) ->
       Graded_rational.equal_natural w w' && Graded_rational.equal_natural a b
@@ -265,7 +265,7 @@ let rec same_value (left : Value.value) (right : Value.value) = match left, righ
       && List.for_all2 same_value xs ys
   | _ -> left = right
 
-and read_array (array : Value.value) index = match array with
+and read_array (array : Value.value) index = match[@warning "-4"] array with
   | Uniform element -> Some element
   | Update (base, at, element) ->
       if same_value at index then Some element else read_array base index
@@ -274,11 +274,11 @@ and read_array (array : Value.value) index = match array with
 (* Two arrays are equal when they agree at every index either updates and
    their defaults agree, or the updated indices cover a finite index sort. *)
 and same_array left right =
-  let rec indices (array : Value.value) found = match array with
+  let rec indices (array : Value.value) found = match[@warning "-4"] array with
     | Update (base, at, _) ->
         indices base (if List.exists (same_value at) found then found else at :: found)
     | _ -> found in
-  let rec default (array : Value.value) = match array with
+  let rec default (array : Value.value) = match[@warning "-4"] array with
     | Update (base, _, _) -> default base
     | Uniform element -> Some element
     | _ -> None in
@@ -286,7 +286,7 @@ and same_array left right =
   let agree index = match read_array left index, read_array right index with
     | Some x, Some y -> same_value x y
     | _ -> false in
-  let covered = match at with
+  let covered = match[@warning "-4"] at with
     | (Word (width, _) : Value.value) :: _ ->
         (match Graded_rational.natural_index width with
          | Some width when width < 30 -> List.length at = 1 lsl width
@@ -299,7 +299,7 @@ and same_array left right =
       | _ -> false)
 
 (* The name of an operator, for the count of terms left without a value. *)
-let operator_name (operator : Generated.Logic.SMT.Terms.Operator.operator) = match operator with
+let operator_name (operator : Generated.Logic.SMT.Terms.Operator.operator) = match[@warning "-4"] operator with
   | Constant _ -> "constant" | Function _ -> "function" | Select -> "select" | Store -> "store"
   | ConstantArray _ -> "const-array" | Bits _ -> "bit-vector operator"
   | Constructor _ -> "constructor" | Selector _ -> "selector" | Tester _ -> "tester"
@@ -332,9 +332,9 @@ let selectors (problem : Elaboration.problem) =
 (* Strings as arrays of character codes, as SMT-LIB 2.6 defines their
    operations, and integers clamped to [int] where they index a string. *)
 module Strings = struct
-  module Regular = Generated.Computability1.FormalLanguage.Regular.Expression.Extended.Basic
+  module Regular = Generated.Computability.FormalLanguage.Regular.Expression.Extended.Basic
 
-  let of_value (value : Value.value) = match value with
+  let of_value (value : Value.value) = match[@warning "-4"] value with
     | Characters codes -> Some (Array.of_list (List.map small codes))
     | _ -> None
 
@@ -476,7 +476,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
   let model k = Core.Solver.model_value outcome (Graded_rational.natural_of_small k) in
   let leaves = ref 0 in
   let selectors = selectors problem in
-  let read k = match (node_of k).operator with
+  let read k = match[@warning "-4"] (node_of k).operator with
     | Constant _ | Function _ -> model k
     | _ -> incr leaves; model k in
   let unvalued = Hashtbl.create 8 in
@@ -493,14 +493,14 @@ let check_model (problem : Elaboration.problem) formulas outcome =
       | _ -> None) (Some []) results |> Option.map List.rev in
   let rec truth k = memo truths compute_truth k
   and value k = memo values compute_value k
-  and leaf k = match read k with Some (Logical b) -> Some b | _ -> missing k; None
+  and leaf k = match[@warning "-4"] read k with Some (Logical b) -> Some b | _ -> missing k; None
   and from_model k = match read k with Some v -> Some v | None -> missing k; None
-  and rational k = match value k with Some (Number q) -> Some q | _ -> None
+  and rational k = match[@warning "-4"] value k with Some (Number q) -> Some q | _ -> None
   and text k = Option.bind (value k) Strings.of_value
   and texts ks = all (List.map text ks)
   (* The factors of a word, at most [Strings.regular_bound] long, that the
      ground regular language at [r] accepts. *)
-  and language w r = match (node_of r).operator with
+  and language w r = match[@warning "-4"] (node_of r).operator with
     | Text (Regex expression) when Array.length w <= Strings.regular_bound ->
         Some (Strings.factors w expression)
     | _ -> None
@@ -515,7 +515,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
     Option.bind (all (List.map value ks)) (fun vs -> all (List.map word_of vs))
   and numbers ks =
     Option.bind (all (List.map value ks)) (fun vs ->
-        all (List.map (fun (v : Value.value) -> match v with Number q -> Some q | _ -> None) vs))
+        all (List.map (fun (v : Value.value) -> match[@warning "-4"] v with Number q -> Some q | _ -> None) vs))
   and compare_chain holds ks =
     Option.map (fun qs ->
         let rec chain = function
@@ -526,7 +526,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
     let ({operator; arguments; _} : Table.node) = node_of k in
     let ks = List.map small arguments in
     let truths () = all (List.map truth ks) in
-    match operator, ks with
+    match[@warning "-4"] operator, ks with
     | Truth, _ -> Some true
     | Falsity, _ -> Some false
     | Not, [a] -> Option.map not (truth a)
@@ -565,7 +565,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
               (Graded_rational.euclidean_remainder_integer (Graded_rational.numerator q)
                  (Graded_rational.integer_of_natural n))) (rational a)
     | Select, _ ->
-        Option.bind (value k) (fun (v : Value.value) -> match v with
+        Option.bind (value k) (fun (v : Value.value) -> match[@warning "-4"] v with
             | Logical b -> Some b
             | _ -> None)
     | Text Contains, [a; b] ->
@@ -589,11 +589,11 @@ let check_model (problem : Elaboration.problem) formulas outcome =
              | None -> leaf k)
          | None -> None)
     | Tester c, [a] ->
-        Option.bind (value a) (fun (v : Value.value) -> match v with
+        Option.bind (value a) (fun (v : Value.value) -> match[@warning "-4"] v with
             | Construction (d, _) -> Some (Graded_rational.equal_natural c d)
             | _ -> None)
     | Selector _, [_] ->
-        Option.bind (value k) (fun (v : Value.value) -> match v with
+        Option.bind (value k) (fun (v : Value.value) -> match[@warning "-4"] v with
             | Logical b -> Some b
             | _ -> None)
     | _ -> leaf k
@@ -601,7 +601,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
     let ({operator; arguments; sort} : Table.node) = node_of k in
     let ks = List.map small arguments in
     let number f = Option.map (fun q -> (Number q : Value.value)) f in
-    match operator, ks, sort with
+    match[@warning "-4"] operator, ks, sort with
     | IfThenElse, [c; a; b], _ ->
         Option.bind (truth c) (fun holds -> value (if holds then a else b))
     | Numeral q, _, _ -> Some (Number q)
@@ -687,7 +687,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
           (all (List.map value ks))
     | Selector s, [a], _ ->
         Option.bind (value a) (fun (v : Value.value) ->
-            match v, Hashtbl.find_opt selectors (small s) with
+            match[@warning "-4"] v, Hashtbl.find_opt selectors (small s) with
             | Construction (c, fields), Some (constructor, position) ->
                 if small c = constructor then List.nth_opt fields position else from_model k
             | _ -> None)
@@ -696,7 +696,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
   let results = List.map truth formulas in
   (* The value of a node at its sort, as the model's entries write it. *)
   let entry_value k =
-    match (node_of k).sort, value k with
+    match[@warning "-4"] (node_of k).sort, value k with
     | Boolean, Some (Logical b) -> Some (Model.Truth b)
     | Integer, Some (Number q) -> Some (Model.Integer (Graded_rational.numerator q))
     | Real, Some (Number q) ->
@@ -724,7 +724,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
                     Some [{Model.symbol; arguments; result}])
           | _ -> None
         else None in
-      match operator with
+      match[@warning "-4"] operator with
       | Constant c -> named constant_names (small c)
       | Function f -> named function_names (small f)
       | _ -> Some [] in
@@ -734,7 +734,7 @@ let check_model (problem : Elaboration.problem) formulas outcome =
   let conflicts = ref 0 in
   let size = small (Table.size table) in
   for k = 0 to size - 1 do
-    match (node_of k).operator with
+    match[@warning "-4"] (node_of k).operator with
     | Function f ->
         (match all (List.map (fun a -> value (small a)) (node_of k).arguments), value k with
          | Some arguments, Some result ->
@@ -770,13 +770,13 @@ let model_fields check =
    string, whose characters outside printable ASCII, and the backslash, are
    written as escapes and whose quote is doubled. Other values have none. *)
 let literal_of (sort : Generated.Logic.SMT.Terms.Sort.sort) (value : Value.value) =
-  match sort, value with
+  match[@warning "-4"] sort, value with
   | Boolean, Logical b -> Some (if b then "true" else "false")
   | (Integer | Real), Number q ->
       let numerator = Graded_rational.numerator q in
       let magnitude = Graded_rational.integer_decimal (Z.abs numerator) in
       let denominator = Graded_rational.natural_decimal (Graded_rational.denominator q) in
-      let body = match sort, denominator with
+      let body = match[@warning "-4"] sort, denominator with
         | Integer, "1" -> magnitude
         | _, "1" -> magnitude ^ ".0"
         | _ -> Printf.sprintf "(/ %s.0 %s.0)" magnitude denominator in
@@ -805,7 +805,7 @@ let constant_values (problem : Elaboration.problem) outcome =
   List.filter_map (fun k ->
       let node = Graded_rational.natural_of_small k in
       let ({operator; sort; _} : Table.node) = Table.node_at table node in
-      match operator with
+      match[@warning "-4"] operator with
       | Constant c when small c < Array.length names ->
           Option.bind (Core.Solver.model_value outcome node)
             (fun value -> Option.map (fun literal -> names.(small c), Json.String literal)
@@ -861,7 +861,7 @@ let independent_limit = 60.
    the checker exported on its own, after solving and outside its deadline,
    within [independent_limit] seconds of the process's processor time: the
    answer, a refused one being an invalid refutation, and the fields of the
-   verdict. *)
+   verdict. Out-of-date exports judge nothing, and say so. *)
 let audit (problem, certificate) =
   let number value = Json.Number (Printf.sprintf "%.6g" value) in
   let judged, _, seconds = monitored ~clock:Sys.time ~deadline:(Sys.time () +. independent_limit)
@@ -869,12 +869,12 @@ let audit (problem, certificate) =
   match judged with
   | None -> "unsat", ["independent", Json.String "timeout"; "independent_seconds", number seconds]
   | Some judged ->
-      (match judged.verdict with Accepted -> "unsat" | Refused | Failed _ -> "invalid-refutation"),
+      (match judged.verdict with Accepted | Stale _ -> "unsat" | Refused | Failed _ -> "invalid-refutation"),
       ["independent", Json.String (Smt_independent.verdict_text judged.verdict);
        "independent_seconds", number seconds;
        "independent_transfer_seconds", number judged.transfer_seconds]
       @ (match judged.verdict with
-          | Failed reason -> ["independent_reason", Json.String reason]
+          | Failed reason | Stale reason -> ["independent_reason", Json.String reason]
           | Accepted | Refused -> [])
 
 let run ?clock ?eager_blasting ?solve_equations ?(models = false) ~steps ~deadline text =

@@ -230,7 +230,7 @@ let operation signature ~resolve ~scope name arity ty =
             match resolve ~scope domain with
             | Some d -> take (n - 1) range (d :: args)
             | None -> None in
-        (try take arity (type_of c) [] with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+        (try take arity (type_of c) [] with Refusal.Refused _ -> None)
     | _ -> None
 
 let operations_in tm =
@@ -290,7 +290,7 @@ let registered ~resolve ~is_class ~dictionaries ~scope ty laws =
       match specialise ~resolve ~is_class ~dictionaries ~scope ty th with
       | Some th -> Some (operations_in (conclusion th), th)
       | None -> None
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) laws
+      | exception Refusal.Refused _ -> None) laws
 
 (** A law with its dictionary variables first among its quantifiers, as
     {!specialise} reads it: the order in which a statement fixes its
@@ -313,7 +313,7 @@ let available ~resolve ~is_class ~dictionaries ~scope ty laws =
       with
       | Some th -> Some (operations_in (conclusion th), th)
       | None -> None
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) laws
+      | exception Refusal.Refused _ -> None) laws
 
 let about ~resolve ~is_class ~dictionaries ~scope ty th =
   let th = dictionaries_first is_class th in
@@ -327,12 +327,12 @@ let about ~resolve ~is_class ~dictionaries ~scope ty th =
     | Variable { var_ty = t; _ } | Constant (_, t) -> parts t found
     | Application (f, x, _) -> mentioned x (mentioned f found)
     | Abstraction (v, body, _) -> mentioned body (mentioned (var_term v) found) in
-  let carrier t = if is_class t then None else match type_match t ty [] with theta -> Some theta | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+  let carrier t = if is_class t then None else match type_match t ty [] with theta -> Some theta | exception Refusal.Refused _ -> None in
   match List.find_map carrier (List.rev (mentioned (snd (strip_forall (conclusion th))) [])) with
   | None -> None
   | Some theta ->
       (try at_dictionaries ~resolve ~is_class ~dictionaries ~scope (instantiate_type_variables theta th)
-       with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+       with Refusal.Refused _ -> None)
 
 let at_term ~resolve ~is_class ~dictionaries ~scope tm th =
   let th = dictionaries_first is_class th in
@@ -341,7 +341,7 @@ let at_term ~resolve ~is_class ~dictionaries ~scope tm th =
       (match Dictionary_matching.term_match_opt ~dictionaries [] l tm with
        | Some (_, theta) ->
            (try at_dictionaries ~resolve ~is_class ~dictionaries ~scope (instantiate_type_variables theta th)
-            with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+            with Refusal.Refused _ -> None)
        | None -> None)
   | None -> None
 
@@ -385,9 +385,9 @@ let establish env simp ~bound laws statement =
     match Simp.simp_conversion (Simp.addsimps cleared rules) statement with
     | th when alpha_equal (right_side (conclusion th)) truth_term -> Some (from_equals_truth th)
     | _ -> None
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | exception Refusal.Refused _ -> None in
   let direct statement laws =
-    List.find_map (fun th -> try instance dictionaries statement th with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) laws in
+    List.find_map (fun th -> try instance dictionaries statement th with Refusal.Refused _ -> None) laws in
   let reduced extra =
     try
       let conversion = Simp.simp_conversion (Simp.addsimps cleared (fixed @ extra)) statement in
@@ -395,7 +395,7 @@ let establish env simp ~bound laws statement =
       if alpha_equal target truth_term then Some (from_equals_truth conversion)
       else if alpha_equal target statement then None
       else Option.map (equality_modus_ponens (sym conversion)) (direct target candidates)
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+    with Refusal.Refused _ -> None in
   let proved = match direct statement (least_graded (candidates @ fixed)) with
     | Some _ as proved -> proved
     | None -> match reduced [] with
@@ -423,7 +423,7 @@ let owners env ~mentions ~prove =
          also hidden still counts; a later refusal names that instance. *)
       let ancestry = with_ancestry env in
       let proves laws =
-        try prove { ancestry with control; laws; established = cache () } with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false in
+        try prove { ancestry with control; laws; established = cache () } with Refusal.Refused _ -> false in
       let mentioned = List.concat_map operations_in mentions in
       (* A theory can serve only if one of its laws mentions no operation
          that the law sought and its facts do not, as {!relevant} asks. *)
@@ -469,5 +469,5 @@ let missing_operation env ~scope name arity ty =
             match env.resolve ~scope domain with
             | Some _ -> first (n - 1) range
             | None -> (match env.explain ~scope domain with Some reason -> "; " ^ reason | None -> "") in
-        (try first arity (substitute_types [ (ty, to_type_variable v) ] generic) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> "")
+        (try first arity (substitute_types [ (ty, to_type_variable v) ] generic) with Refusal.Refused _ -> "")
     | _ -> ""

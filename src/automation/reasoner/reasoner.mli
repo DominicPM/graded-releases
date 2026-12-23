@@ -21,7 +21,12 @@
     forwards, adding an instance whose antecedents are assumed once the
     simplifier has rewritten it, as Isabelle's clasimp does.  {!auto} is the one that need not finish: it takes the safe steps
     and simplifies everywhere, tries a shallow rule and intuitionistic search on each goal that
-    remains, and leaves whatever it could not close.
+    remains, and leaves whatever it could not close.  The intuitionistic
+    search is one attempt among several here, so each attempt has an
+    allowance of search steps of its own, which it spends from the
+    request's: a search that finds nothing within it is refused, and the
+    other searches go on, where {!Iprover.iprover} alone may use the whole
+    budget.
 
     {2 The grade}
 

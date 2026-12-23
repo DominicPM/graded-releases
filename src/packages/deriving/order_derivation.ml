@@ -36,7 +36,7 @@ let shape ~type_class =
       let argument', result = Syntax.destruct_function_type rest in
       if not (Kernel.type_equal argument class_.parameter && Kernel.type_equal argument' class_.parameter) then raise Exit;
       result
-    with Exit | Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+    with Exit | Refusal.Refused _ ->
       fail ("the method of " ^ class_name ^ " must take two arguments of the class's parameter") in
   class_, operation, result
 
@@ -292,7 +292,7 @@ let enumeration (vocabulary : Vocabulary.t) (context : Derivation_handler.contex
     try prove ~bound:context.bound goal
           (rewrite_tac (unfoldings @ definitions)
            >> Reasoner.auto (laws_at_index @ [ enumeration.index_injective ]))
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("a law could not be proved: " ^ message) in
+    with Refusal.Refused message -> refuse ("a law could not be proved: " ^ message) in
   let instances = declare context chain ~dictionaries:[] ~classes:[] ~compare ~le ~prove_obligation in
   let x = make_variable ("x", datatype.ty) and y = make_variable ("y", datatype.ty) in
   let le_by_index = prove ~bound:context.bound
@@ -473,7 +473,7 @@ let structural (vocabulary : Vocabulary.t) (context : Derivation_handler.context
         let compare_by element =
           let elements = Kernel.substitute_types [ (element, hole) ] nesting.body in
           try Syntax.at_type operation.constant (arrows [ arrows [ element; ty; result ] result; elements; stored; result ] result)
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse ("the comparison of the container of " ^ shown ^ " does not settle by " ^ show_type result) in
+          with Refusal.Refused _ -> refuse ("the comparison of the container of " ^ shown ^ " does not settle by " ^ show_type result) in
         let member = Kernel.instantiate [ (ty, hole) ] nesting.member in
         let c = make_variable ("c", arrows [ ty; ty; result ] result) in
         let xs = make_variable ("xs", stored) and x = make_variable ("x", ty) in
@@ -485,8 +485,8 @@ let structural (vocabulary : Vocabulary.t) (context : Derivation_handler.context
           let premise = Syntax.make_forall (x, implies (app member [ x; xs ]) (law by_elements x)) in
           let assumed = Conversion.assumption premise in
           let attempt recorded = match Rewrite.match_mp recorded assumed with
-            | instance -> (try Some (Container_proof.derive [ instance ] (law by_container xs)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
-            | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _) -> None in
+            | instance -> (try Some (Container_proof.derive [ instance ] (law by_container xs)) with Refusal.Refused _ -> None)
+            | exception (Refusal.Refused _ | Invalid_argument _) -> None in
           match List.find_map attempt operation.laws with
           | Some lifted -> Logic.generalise_list [ c; xs ] (Logic.discharge premise lifted)
           | None ->
@@ -582,7 +582,7 @@ let structural (vocabulary : Vocabulary.t) (context : Derivation_handler.context
           let statement = Syntax.make_iterated_forall (variables, Syntax.make_equation (
               app lexicographic_constant (List.map Definition_spec.pattern_term clause.arguments), clause.body)) in
           try Tactics.prove ~bound:context.bound statement Tactics.(repeat gen_tac >> Simp.simp_tactic ss [])
-          with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the equations could not be stated through the containers' comparisons: " ^ message))
+          with Refusal.Refused message -> refuse ("the equations could not be stated through the containers' comparisons: " ^ message))
           (clauses ~readable:true recursive)) in
   let compared a b flag = app recursive [ a; b; flag ] in
   let open Tactics in
@@ -590,7 +590,7 @@ let structural (vocabulary : Vocabulary.t) (context : Derivation_handler.context
     let control = Search_control.start { Search_control.default with max_steps = budget } in
     try prove ~bound:context.bound goal (tactic control) with
     | Search_control.Resource_limit _ -> refuse (what ^ " was not proved within its work budget")
-    | Failure message | Kernel.Refused message | Refusal.Refused message -> refuse (what ^ " could not be proved: " ^ message) in
+    | Refusal.Refused message -> refuse (what ^ " could not be proved: " ^ message) in
   (* Propositional steps over comparison values, each proved once by
      reflecting the values into propositions. *)
   let propositional what goal =

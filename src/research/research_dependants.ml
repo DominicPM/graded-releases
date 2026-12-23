@@ -44,9 +44,10 @@ let read_theory ~poll path =
 (* The theories a file names after [import], joining a dotted path's
    tokens, and those its documentation links to. *)
 let imports_of ~poll path text =
-  let source = Source.make ~uri:(Workspace.uri_of_path path) ~version:0 text in
+  let source = try Source.make ~uri:(Workspace.uri_of_path path) ~version:0 text
+    with Refusal.Refused reason -> Tool_failure.fail Commit_import_index ("cannot index imports in " ^ path ^ ": " ^ reason) in
   let tokens = try Lexer.scan_theory ~cancelled:(fun () -> poll (); false) (Source.whole source)
-    with Lexer.Error _ -> Tool_failure.fail "commit.import_index" ("cannot index imports in malformed theory: " ^ path) in
+    with Lexer.Error _ -> Tool_failure.fail Commit_import_index ("cannot index imports in malformed theory: " ^ path) in
   poll ();
   let count = Array.length tokens in
   let rec path index stop parts =
@@ -87,7 +88,7 @@ let theories ~poll root =
           | Unix.S_REG when Filename.check_suffix entry ".grd" ->
               (match Theory_name.namespace (Theory_name.make (components @ [Filename.chop_suffix entry ".grd"])) with
                | name -> found := (Theory_name.to_string name, path) :: !found
-               | exception (Failure _ | Graded.Kernel.Refused _ | Graded.Refusal.Refused _) -> ())
+               | exception Graded.Refusal.Refused _ -> ())
           | _ -> ()
           | exception error when removed error -> ())) entries in
   walk root [];
@@ -103,9 +104,13 @@ let imports_only cache ~poll path =
   | None ->
       let text = try read_theory ~poll path with error when removed error -> raise (Changed path) in
       let digest = Workspace.digest text in
-      let known = match Theory_syntax.parse ~cancelled:(fun () -> poll (); false)
-          (Source.make ~uri:(Workspace.uri_of_path path) ~version:0 text) with
-        | Ok document -> Theory_syntax.imports_only document | Error _ -> false in
+      (* A file that is not valid UTF-8 imports nothing that can be read. *)
+      let known = match Source.make ~uri:(Workspace.uri_of_path path) ~version:0 text with
+        | exception Refusal.Refused _ -> false
+        | source ->
+            match Theory_syntax.parse ~cancelled:(fun () -> poll (); false) source with
+            | Ok document -> Theory_syntax.imports_only document
+            | Error _ -> false in
       Mutex.protect cache.lock (fun () ->
           match Hashtbl.find_opt cache.files path with
           | Some entry when entry.digest = digest -> entry.imports_only <- Some known
@@ -159,7 +164,7 @@ let scan cache ~poll root =
   {paths = present; importers; linkers}
 
 let protect_read action =
-  let fail ?retryable message = Tool_failure.fail ?retryable "commit.import_index" ("cannot index theory imports: " ^ message) in
+  let fail ?retryable message = Tool_failure.fail ?retryable Commit_import_index ("cannot index theory imports: " ^ message) in
   try action () with
   | Changed path -> fail ~retryable:true (path ^ " changed while it was read; retry")
   | Sys_error message -> fail message

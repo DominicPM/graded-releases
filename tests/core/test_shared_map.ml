@@ -76,4 +76,20 @@ let () =
       let extended = Actual.union keep_left large (Actual.add 5000 "extra" small) in
       check "a union adding an entry still builds the joined map"
         (Actual.bindings extended = List.init 4096 (fun key -> key, values.(key)) @ [5000, "extra"]));
+  run "a conflict that combine refuses is the union's to raise, and control exceptions propagate from the lookups" (fun () ->
+      let module Actual = Shared_map.Make (Int) in
+      let large = Actual.add 1 "one" (Actual.add 2 "two" Actual.empty) and small = Actual.add 2 "deux" Actual.empty in
+      let conflicting _ left right = if String.equal left right then Some left else Refusal.refuse "the two values conflict" in
+      check "the union raises the refusal as splitting would, and not as a Failure"
+        (match Actual.union conflicting large small with
+         | _ -> false
+         | exception Refusal.Refused "the two values conflict" -> true);
+      check "the same in the other order"
+        (match Actual.union conflicting small large with
+         | _ -> false
+         | exception Refusal.Refused "the two values conflict" -> true);
+      check "cancellation raised while deciding whether one map holds the other propagates"
+        (match Actual.union (fun _ _ _ -> raise Control_exception.Cancelled) large small with
+         | _ -> false
+         | exception Control_exception.Cancelled -> true));
   finish ()

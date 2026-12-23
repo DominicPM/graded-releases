@@ -72,7 +72,7 @@ let operation ~finite ~elements rule =
                | [ value ] when not (finite_set value) -> Some (Singleton, operator)
                | [ _; first; second ] when finite_set first && finite_set second -> Some (Union, operator)
                | [ _; mapped; source ] when finite_set source && (try ignore (Syntax.destruct_function_type mapped); true
-                                                                 with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false) -> Some (Image, operator)
+                                                                 with Refusal.Refused _ -> false) -> Some (Image, operator)
                | _ -> None)
        | _ -> None)
   | _ -> None
@@ -368,7 +368,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
          >> (Datatype.induction_tactic datatype >> repeat conj_tac) >>> List.mapi case datatype.constructors)
     with
     | Search_control.Resource_limit _ -> refuse "the indices were not shown to cover the datatype within the work budget"
-    | Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the indices could not be shown to cover the datatype: " ^ message) in
+    | Refusal.Refused message -> refuse ("the indices could not be shown to cover the datatype: " ^ message) in
   let instance = context.define_instance class_ spec proof in
   { instances = [ class_, instance ]; operations = []; laws = [];
     facts = [ member indices_name "def", [ definition ], [] ] }

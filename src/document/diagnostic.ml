@@ -29,6 +29,7 @@ type detail =
     gives the name; a code added here breaks every exhaustive consumer. *)
 type code =
   | Check_timeout
+  | Datatype_non_regular
   | Declaration_failed
   | Declaration_resource
   | Declaration_unavailable
@@ -101,6 +102,8 @@ type code =
   | Parse_resource
   | Parse_section
   | Parse_translation
+  | Performance_slow_proof
+  | Performance_slow_theory
   | Pragma_member
   | Pragma_syntax
   | Pragma_unknown
@@ -156,15 +159,17 @@ type code =
       (** A code supplied at run time: a resource exhaustion, or an extension's
           own error code. *)
 
-type presentation = Advice | Unnecessary | Plain
+type presentation = Advice | Unnecessary | Performance | Plain
 
 let presentation = function[@warning "-4"]
   | Name_shorter | Notation_available | Style_advice | Syntax_redundant_parentheses -> Advice
   | Proof_unreached_method | Statement_unused_premise -> Unnecessary
+  | Performance_slow_proof | Performance_slow_theory -> Performance
   | _ -> Plain
 
 let code_name = function
   | Check_timeout -> "check.timeout"
+  | Datatype_non_regular -> "datatype.non_regular"
   | Declaration_failed -> "declaration.failed"
   | Declaration_resource -> "declaration.resource"
   | Declaration_unavailable -> "declaration.unavailable"
@@ -237,6 +242,8 @@ let code_name = function
   | Parse_resource -> "parse.resource"
   | Parse_section -> "parse.section"
   | Parse_translation -> "parse.translation"
+  | Performance_slow_proof -> "performance.slow_proof"
+  | Performance_slow_theory -> "performance.slow_theory"
   | Pragma_member -> "pragma.member"
   | Pragma_syntax -> "pragma.syntax"
   | Pragma_unknown -> "pragma.unknown"
@@ -294,6 +301,7 @@ let code_name = function
     these remains {!Named}. *)
 let named_codes = [
   Check_timeout;
+  Datatype_non_regular;
   Declaration_failed;
   Declaration_resource;
   Declaration_unavailable;
@@ -366,6 +374,8 @@ let named_codes = [
   Parse_resource;
   Parse_section;
   Parse_translation;
+  Performance_slow_proof;
+  Performance_slow_theory;
   Pragma_member;
   Pragma_syntax;
   Pragma_unknown;
@@ -451,6 +461,8 @@ let exhaustion ~code ~phase primary message = {(error ~code ~phase primary messa
 
 let warning ~code ~phase primary message = {(error ~code ~phase primary message) with severity = Warning}
 
+let information ~code ~phase primary message = {(error ~code ~phase primary message) with severity = Information}
+
 let internal_exception primary exn =
   error ~code:Internal_exception ~phase:Internal primary
     ("Graded failed internally while checking this: " ^ Internal_error.describe exn
@@ -494,7 +506,7 @@ exception Rejected of t
 let protect ~code ~phase range f =
   try Ok (f ()) with
   | Rejected diagnostic -> Error diagnostic
-  | Failure message | Kernel.Refused message | Refusal.Refused message -> Error (error ~code ~phase range message)
+  | Refusal.Refused message -> Error (error ~code ~phase range message)
 
 (** The zero-based line and column of a byte offset as a terminal shows
     them: the column counts code points, where an editor's counts UTF-16

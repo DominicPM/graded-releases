@@ -6,6 +6,7 @@
  */
 const { cite } = require('./proof-model');
 const { errorCodes } = require('./session');
+const { requests } = require('./server-protocol');
 
 function createNotation({ sessions, symbols, goals, editor, output, isDisposed, token }) {
   let notationAt;
@@ -47,7 +48,7 @@ function createNotation({ sessions, symbols, goals, editor, output, isDisposed, 
       if (key === notationAt || key === notationPending?.key) return;
       pending = { key };
       notationPending = pending;
-      const entries = await session.client.sendRequest('graded/syntax', {
+      const entries = await session.client.sendRequest(requests.syntax, {
         textDocument: { uri }, position }, token());
       const now = positionAt();
       if (notationPending === pending && session.isCurrent() && session.id === id

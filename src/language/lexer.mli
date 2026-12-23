@@ -80,6 +80,13 @@ val command_tokens : int
     allowances grow with an input's tokens up to this many, so an
     unambiguous term the lexer reads is parsed. *)
 
+val radix_numeral_digits : int
+(** The most significant digits, after any leading zeros, of a [0x], [0b]
+    or [0o] literal: 4096, enough for 16384 bits. A literal is converted to decimal digit by digit, in time
+    quadratic in its length, which {!command_tokens} does not bound, as it
+    counts a literal once; a longer one is refused as [lex.numeral] where it
+    is read. *)
+
 type symbols
 (** Symbol spellings prepared for longest-match lexing. Preparing them sorts
     every spelling, so a notation prepares its spellings once and keeps them
@@ -163,10 +170,15 @@ val scan_theory : ?cancelled:(unit -> bool) -> ?on_comment:(Source.range -> unit
     into commands is linear: the bound applies instead to each command or
     term read from it with {!scan}, as the parser reads them. *)
 
+val name : string -> bool
+(** Whether a text is exactly one name token, as [max] is: a notation
+    literal so spelled lexes as a name wherever it is written. *)
+
 val backticked : string -> string option
 (** [backticked text]: the name an operator spelled with backticks
     encloses, as [Divisibility.coprime] in [`Divisibility.coprime`], when
-    [text] is exactly one such operator; otherwise [None]. *)
+    [text] is exactly one such operator; otherwise [None], as for text that
+    is not valid UTF-8. *)
 
 val type_variable : string -> bool
 (** Whether a text is exactly one type variable token, as [α] and [β₁₂]

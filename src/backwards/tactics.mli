@@ -90,7 +90,7 @@ val then_ : tactic -> tactic -> tactic
 val thenl : tactic -> tactic list -> tactic
 
 (** Apply the first tactic, or the second if it refuses the goal, raising
-    {!Refusal.Refused}, {!Kernel.Refused} or [Failure] (see {!Refusal}).
+    {!Refusal.Refused} (see {!Refusal}).
     Cancellation, resource exhaustion and other exceptions propagate; an
     alternative cannot turn them into an ordinary proof failure. *)
 val orelse : tactic -> tactic -> tactic

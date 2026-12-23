@@ -226,7 +226,7 @@ let assigned_redex lconsts env pat (tmi, tyi) =
               let binders = List.map (fun (v, v') -> (v', to_variable (instantiate tyi v))) env in
               let assigned = instantiate_variables_of tyi tmi in
               Some (beta_norm (make_applications (value, List.map (fun a -> substitute binders (substitute assigned a)) args)))
-            with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+            with Refusal.Refused _ -> None)
       | Some (Variable _ | Constant _ | Application _) | None -> None)
   | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> None
 
@@ -259,7 +259,7 @@ let reduced_application lconsts env pat (tmi, tyi) =
               let constants =
                 List.filter (fun v -> not (bound_in v originals || bound_in v binders)) (free_variables redex) in
               Some (binders @ env, redex, constants, originals)
-            with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+            with Refusal.Refused _ -> None)
       | Some (Variable _ | Constant _ | Application _) | None -> None)
   | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> None
 

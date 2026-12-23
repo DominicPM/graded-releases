@@ -53,10 +53,10 @@ class CheckingStore {
     this.writing = Promise.resolve();
   }
 
-  /** What was last saved, if it can be read. */
-  load() {
+  /** What was last saved, if it can be read; reading is asynchronous, so as not to hold up the extension host as it starts. */
+  async load() {
     let text;
-    try { text = fs.readFileSync(this.file, 'utf8'); } catch (error) {
+    try { text = await fs.promises.readFile(this.file, 'utf8'); } catch (error) {
       if (error.code !== 'ENOENT') this.warn(`Checking states: ${error.message}`);
       return undefined;
     }

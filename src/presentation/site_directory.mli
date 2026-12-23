@@ -31,7 +31,7 @@ val stage : prefix:string -> string -> string
 
 val validate_output : string -> unit
 (** Require an absent path, an empty real directory, or a real directory
-    bearing the {!marker}; raise [Failure] saying which it is not. Symbolic
+    bearing the {!marker}; raise {!Publication_error.Failed} saying which it is not. Symbolic
     links at the output are refused. *)
 
 val publish : ?rename:(string -> string -> unit) -> stage:string -> output:string -> unit -> unit
@@ -41,7 +41,7 @@ val publish : ?rename:(string -> string -> unit) -> stage:string -> output:strin
     nothing it names has moved: the previous site is restored, or the new
     one kept and the backup deleted. If installation fails, the previous
     site is renamed back, and if that fails too, the backup and the receipt
-    are kept for the next publication to recover. Raise [Failure] for an
+    are kept for the next publication to recover. Raise {!Publication_error.Failed} for an
     unsafe or unknown receipt, another publication in progress, a stage that
     is not a sibling site, an output that is not a site, and an unrecorded
     backup, before moving anything. [rename] renames a directory; tests

@@ -49,7 +49,7 @@ let output_directory = ref "graded"
 let library_aliases = ref []
 let state_shards = ref false
 
-let require_complete = ref false
+let require_complete = ref true
 let register_initializers = ref false
 
 (* No default: the translator must not name a library theory itself. *)
@@ -109,12 +109,12 @@ let plan_file : string ref = ref ""
 let notice_lines : string list ref = ref []
 let model_subject = ref "the specification"
 let recognised_measures : (string * string) list ref = ref []
-let translation_tables : (string * Digest.t) list ref = ref []
+let translation_tables : (string * Digest.BLAKE256.t) list ref = ref []
 
 let load_translation_table role load path =
-  let digest = Digest.file path in
+  let digest = Digest.BLAKE256.file path in
   load path;
-  if not (Digest.equal digest (Digest.file path)) then failwith ("translation table changed while loading: " ^ path);
+  if not (Digest.BLAKE256.equal digest (Digest.BLAKE256.file path)) then failwith ("translation table changed while loading: " ^ path);
   translation_tables := (role, digest) :: !translation_tables
 
 let load_model_profile path =
@@ -135,12 +135,10 @@ let notice () = String.concat "" (List.map (fun line -> line ^ "\n") !notice_lin
 let names_of text = List.filter (fun name -> name <> "") (List.map String.trim (String.split_on_char ',' text))
 
 let options =
-  [ ( Flag.create ~prefix:["graded"] "require_complete",
-      Arg.Set require_complete,
-      "refuse incomplete translation before writing theories (coverage reports are retained)" );
-    ( Flag.create ~prefix:["graded"] "allow_partial",
+  [ ( Flag.create ~prefix:["graded"] "allow_partial",
       Arg.Clear require_complete,
-      "allow partial translation for surveying" );
+      "write the theories of a partial translation, leaving out what cannot be translated, for surveying \
+       (without it an incomplete translation is refused before any theory is written; coverage reports are retained)" );
     ( Flag.create ~prefix:["graded"] "register_initializers",
       Arg.Set register_initializers,
       "generate a computation for the explicit Sail register initializers" );
@@ -320,9 +318,14 @@ let theory_text ?wrap_finite_widths ~doc name imports body =
   translation_notice ?wrap_finite_widths () ^ "\n" ^ doc ^ "theory " ^ !theory_prefix ^ "." ^ name ^ " where\n"
   ^ String.concat "" (List.map (fun part -> "\n" ^ part ^ "\n") (List.filter (( <> ) "") [imports; body]))
 
+(* Written beside the destination and renamed over it, so that an
+   interrupted translation leaves each theory whole or untouched. *)
 let write path text =
-  let channel = open_out_bin path in
-  Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text)
+  let temporary = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
+  Fun.protect ~finally:(fun () -> try Sys.remove temporary with Sys_error _ -> ()) (fun () ->
+    let channel = open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] 0o644 temporary in
+    Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text);
+    Sys.rename temporary path)
 
 (* Keep the include path as tracked by Sail. Two links to the same file
    can resolve that file's relative includes in different directories. *)
@@ -330,20 +333,23 @@ let source_inventory sail_directory manifest =
   let sail_root = directory_prefix (absolute sail_directory) in
   let model_roots = Option.to_list !source_root_argument @ Option.to_list !Terms.source_root in
   let roots = ("sail", sail_root) :: List.map (fun root -> "model", root) model_roots in
-  let rows = List.map (fun (path, digest) ->
+  let rows = List.map (fun (original, digest) ->
+    let path = original in
     let scope, path =
       match List.find_opt (fun (_, root) -> String.starts_with ~prefix:root path) roots with
       | Some (scope, root) -> scope, String.sub path (String.length root) (String.length path - String.length root)
       | None -> "absolute", path in
-    let digest = Option.fold ~none:"absent" ~some:Digest.to_hex digest in
+    (* Sail records each tracked file by its MD5 digest; the inventory
+       names the bytes by BLAKE2b-256, as the rest of Graded does. *)
+    let digest = Option.fold ~none:"absent" ~some:(fun _ -> Digest.BLAKE256.to_hex (Digest.BLAKE256.file original)) digest in
     String.concat "\t" [scope; String.escaped path; digest]) manifest.files in
-  String.concat "\n" ("# scope\tpath\tmd5" :: List.sort String.compare rows) ^ "\n"
+  String.concat "\n" ("# scope\tpath\tblake2b256" :: List.sort String.compare rows) ^ "\n"
 
 let translation_inventory shards =
   let row kind name value = String.concat "\t" [kind; name; String.escaped value] in
   let tables = List.rev !translation_tables @
     List.map (fun (_, digest) -> "shards", digest) (Option.to_list shards) in
-  let tables = List.map (fun (kind, digest) -> row "table" kind (Digest.to_hex digest)) tables in
+  let tables = List.map (fun (kind, digest) -> row "table" kind (Digest.BLAKE256.to_hex digest)) tables in
   let bool = string_of_bool and names = String.concat "," in
   let options = [
     "theory_prefix", !theory_prefix;
@@ -701,7 +707,7 @@ let read_shards file =
       failwith (Printf.sprintf "%s: %s names both a theory and a subject directory" file subject)) subjects;
   let subjects = List.map (fun subject ->
     subject, List.filter_map (fun (s, root) -> if s = subject then Some root else None) rows) subjects in
-  subjects, Digest.string text
+  subjects, Digest.BLAKE256.string text
 
 let existing_shard_files ?(description = "/// The functions of ") ?(unmarked_root = true) root =
   let generated path =

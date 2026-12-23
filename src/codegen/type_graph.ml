@@ -31,8 +31,8 @@ let build ?control vertices =
     let pending = ref [false, root] in
     while not (List.is_empty !pending) do
       Search_control.step control;
-      let leaving, node = List.hd !pending in
-      pending := List.tl !pending;
+      let leaving, node = Internal_error.head !pending in
+      pending := Internal_error.tail !pending;
       if leaving then order := node :: !order
       else if not seen.(node) then begin
         seen.(node) <- true;
@@ -46,8 +46,8 @@ let build ?control vertices =
       let pending = ref [root] in
       while not (List.is_empty !pending) do
         Search_control.step control;
-        let node = List.hd !pending in
-        pending := List.tl !pending;
+        let node = Internal_error.head !pending in
+        pending := Internal_error.tail !pending;
         if components.(node) < 0 then begin
           components.(node) <- !component;
           pending := List.rev_append reverse.(node) !pending

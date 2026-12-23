@@ -217,7 +217,7 @@ let create ?control signature entry =
             let from, rest = destruct_function_type (type_of language) in
             require (type_equal from (type_of coding)) "wrong type for role regex_language";
             destruct_function_type rest
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "wrong type for role regex_language" in
+          with Refusal.Refused _ -> refuse "wrong type for role regex_language" in
         require (type_variables expression = []) "role regex_language must read expressions of a closed type";
         require (type_equal (type_of member) (arrow [carrier; words] prop_type)) "wrong type for role word_member";
         Some {language; member}

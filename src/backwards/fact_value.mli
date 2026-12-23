@@ -34,12 +34,16 @@ val case_names : t -> string list option
 
 val name_continuation : string list -> t -> t
 (** Name the trailing alternatives of a continuation rule. Names must be
-    nonempty and distinct; preceding premises must not mention the quantified
-    result. Reject an incompatible rule, including an already fixed result. *)
+    nonempty, and a name may repeat only over adjacent alternatives, which
+    it names as one group, as a function's case rule names the completed
+    instances of one equation; preceding premises must not mention the
+    quantified result. Reject an incompatible rule, including an already
+    fixed result. *)
 
 val name_cases : string list -> t -> t
-(** Rename a continuation or induction rule's branches. Infer the number of
-    induction predicates from the rule and retain each premise's role. *)
+(** Rename a continuation or induction rule's branches, as
+    {!name_continuation} admits names. Infer the number of induction
+    predicates from the rule and retain each premise's role. *)
 
 val specialise : (Kernel.thm -> Kernel.thm) -> t -> t
 (** Instantiate a fact for one use, as resolving a class law's dictionaries

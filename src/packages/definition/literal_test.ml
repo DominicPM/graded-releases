@@ -63,7 +63,7 @@ let rewrite rules term =
   List.find_map (fun rule ->
       match Rewrite.top_rewrite_conversion rule term with
       | theorem -> Some theorem
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) rules
+      | exception Refusal.Refused _ -> None) rules
 
 let is_truth term = term_equal term truth_term
 
@@ -114,7 +114,7 @@ let rec equality cache left right =
    comparison is taken apart below. *)
 and computed cache left right =
   try Computation.decide_equation (Lazy.force cache.evaluator) cache.test left right
-  with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Refusal.Refused _ -> None
 
 (* A comparison the structure does not settle: by the injectivity law of
    the literals' head, by linear arithmetic, or else by the simplifier,
@@ -219,7 +219,7 @@ and omega cache statement =
   match Linear_arithmetic.omega_prove cache.computation.algebra [] (Tactics.mk_goal ~bound:World.intuitionistic statement) with
   | Ok proved -> Some proved
   | Error _ -> None
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
 
 and arithmetic cache premise =
   let omega = omega cache in
@@ -242,7 +242,7 @@ and arithmetic cache premise =
                  (match omega statement with
                   | Some holds -> Proved (equality_modus_ponens (sym unfolded) holds)
                   | None -> unproved statement)
-             | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> unproved premise)
+             | _ | exception Refusal.Refused _ -> unproved premise)
       | _ -> unproved premise
 
 (* [⊢ test l l' = truth] or [= falsity] from [reflected], which is
@@ -357,7 +357,7 @@ let procedure caches _ term =
       match caches (type_of left) with
       | Some cache when headed cache left && headed cache right
                         && free_variables left = [] && free_variables right = [] ->
-          (try equality cache left right with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise Simp.Not_applicable)
+          (try equality cache left right with Refusal.Refused _ -> raise Simp.Not_applicable)
       | _ -> raise Simp.Not_applicable
 
 let test_procedure_name = "literal_test"
@@ -371,6 +371,6 @@ let test_procedure caches _ term =
        | Some cache when free_variables left = [] && free_variables right = []
                          && alpha_equal term (make_applications (cache.test.test, [ left; right ]))
                          && headed cache left && headed cache right ->
-           (try decide cache left right with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise Simp.Not_applicable)
+           (try decide cache left right with Refusal.Refused _ -> raise Simp.Not_applicable)
        | _ -> raise Simp.Not_applicable)
   | _ -> raise Simp.Not_applicable

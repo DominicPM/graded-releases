@@ -32,7 +32,7 @@ let receipt ~output ~previous ~stage =
 let refused name fragment f =
   match f () with
   | _ -> check (name ^ " (no failure)") false
-  | exception Failure actual -> check (name ^ ": " ^ actual) (contains actual fragment)
+  | exception Graded_presentation.Publication_error.Failed actual -> check (name ^ ": " ^ actual) (contains actual fragment)
 
 let write_receipt path text =
   write path text;

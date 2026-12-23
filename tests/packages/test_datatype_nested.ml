@@ -162,6 +162,43 @@ let () =
     exit 0
   end;
   check_local_induction ();
+  run "a nested argument's registered container is certified from what its own theory saw" (fun () ->
+      (* Batched queues register their container interface where lists'
+         is visible; here it is not, and the queue's interface is still
+         reconstructed from the lists' interface its theory saw. *)
+      let text = {|theory Queued where
+
+open import Data.List.Basic
+import Data.Queue.Batched as Queue
+
+/// Trees whose children wait in a batched queue.
+data tree α = Leaf | Node α (Queue.batched_queue (tree α))
+|} in
+      match Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Queued" text with
+      | entry ->
+          check "the datatype nested in batched queues has its induction rule"
+            (Option.is_some (Theory.find_fact entry.theory (Ident.of_string "Queued.tree.induct")))
+      | exception Failure message -> check ("a datatype nested in batched queues: " ^ message) false);
+  run "a call under a bounded quantifier over a nested argument's members descends" (fun () ->
+      (* [∀c. c ∈ ts ⇒ ⋯] is the universal predicate [∀c ← ts. ⋯], which
+         may appear beside it. *)
+      let text = {|theory Bounded where
+
+open import Data.List.Basic
+open import Data.List.Container
+
+/// Rose trees.
+data rose α = Node α (list (rose α))
+
+/// Every label satisfies the predicate.
+fun good : (α → prop) → rose α → prop where
+  good P (Node x ts) = (P x ∧ (∀c. c ∈ ts ⇒ good P c) ∧ (∀c ← ts. good P c))
+|} in
+      match Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Bounded" text with
+      | entry ->
+          check "a bounded quantifier over a list's members has its equation"
+            (Option.is_some (Theory.find_fact entry.theory (Ident.of_string "Bounded.good.simps")))
+      | exception Failure message -> check ("a bounded quantifier over a list's members: " ^ message) false);
   run "a datatype nested in a list" (fun () ->
       let rose = List.hd (Package.define_types environment rose_spec) in
       same_statement "induction over the members of a list"
@@ -595,6 +632,19 @@ let () =
         ("∀f1 f2. ∃!fn. fn Leaves = f1 ∧ (∀u1. fn (Pairs u1) = f2 u1 (Data.List.Basic.map (λvalue. Prelude.Product.pair "
          ^ "(Prelude.Product.fst value) (fn (Prelude.Product.snd value))) u1))") pairs.recursion);
 
+  run "a recursive occurrence away from the declared parameters inside a field is refused as non-regular" (fun () ->
+      let scope = Namespace.open_namespace (Ident.of_string "Prelude.Product") Namespace.empty in
+      let datatype text () = Parser.parse_datatype (Environment.syntax environment) ~scope text in
+      refused_at "an occurrence nested in a certified container" ~at:"1:42"
+        "constructor Bush: the recursive occurrence bush (α × α) must use the declared parameters, as bush α: \
+         a nonuniform occurrence is supported only as a field of its own, not inside another type [datatype.non_regular]"
+        (datatype "data bush α = Bush (Data.List.Basic.list (bush (α × α)))");
+      refused_at "an observation of codata" ~at:"1:39"
+        "observation tail: the recursive occurrence pairs (α × α) must use the declared parameters, as pairs α: \
+         a non-regular type, which needs polymorphic recursion, is supported only as a datatype [datatype.non_regular]"
+        (fun () -> Parser.parse_codata (Environment.syntax environment) ~scope
+            "codata pairs α where head : α, tail : pairs (α × α)"));
+
   run "a nested data declaration is read and published" (fun () ->
       let spec = Parser.parse_datatype (Environment.syntax environment)
           "data forest α = Grove α (Data.List.Basic.list (forest α)) (Data.Maybe.Basic.maybe (forest α))" in
@@ -789,6 +839,35 @@ fun stuck : tangle → ℕ where
 |} in
       fails_reporting "the refusal names the call no argument orders" "\n  call 2 is stuck (Unordered.Knot Data.List.Basic.Nil)\n"
         (fun () -> success (document unordered)));
+
+  run "recursion through operations whose results' members are their arguments' members" (fun () ->
+      let header = {|open import Data.List.Basic
+open import Data.List.Container
+
+/// Trees with two lists of children.
+data bramble α = Bramble α (list (bramble α)) (list (bramble α))
+|} in
+      (* The library registers the laws of reversal and concatenation, but
+         none for a reversal onto an accumulator. *)
+      let laws = {|
+/// A member of a list reversed onto another is a member of one of them.
+lemma member_reversed_onto [recursion]:
+  assumes x ∈ reverse_onto xs ys
+    shows x ∈ xs ∨ x ∈ ys
+using assms
+by (simp add: reverse_onto_reverse member_reverse)
+|} in
+      let reversed = {|
+/// The labels: a node's own, then its children's, the first list of
+/// children read from its end.
+fun labels : bramble α → list α where
+  labels (Bramble x l r) = x # concat (map labels (reverse_onto l r))
+|} in
+      fails_reporting "without the law, the call through a reversal has no order" "the recursive call labels"
+        (fun () -> success (document ("theory Unreversed where\n" ^ header ^ reversed)));
+      let theory = (success (document ("theory Reversed where\n" ^ header ^ laws ^ reversed))).theory in
+      check "the definition is published with its equations"
+        (Option.is_some (Theory.find_fact theory (Ident.of_string "Reversed.labels.simps"))));
 
   run "deriving operations through a map of a component is refused" (fun () ->
       let header = {|open import Arithmetic.Natural.Addition

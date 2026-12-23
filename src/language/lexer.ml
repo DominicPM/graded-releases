@@ -275,6 +275,8 @@ let no_symbols = symbols []
 
 let command_tokens = 100_000
 
+let radix_numeral_digits = 4096
+
 (* The deepest nesting of comments read. *)
 let comment_nesting = 256
 
@@ -555,6 +557,12 @@ let read ~headings ~embedded_ml ~documentation ~symbols ~limit ~max_nesting ~can
                      fail Diagnostic.Lex_numeral first !last
                        (if radix = 2 then "a binary literal has only the digits 0 and 1"
                         else "an octal literal has only the digits 0 to 7");
+                   let significant = ref (first + 2) in
+                   while !significant < !last && text.[!significant] = '0' do tick (); incr significant done;
+                   if !last - !significant > radix_numeral_digits then
+                     fail Diagnostic.Lex_numeral first !last
+                       (Printf.sprintf "a %s literal has more than %d significant digits"
+                          (match radix with 2 -> "binary" | 8 -> "octal" | _ -> "hexadecimal") radix_numeral_digits);
                    decimal_of_radix ~tick radix text (first + 2) !last in
              emit first !last (Numeral value);
              cursor := !last)
@@ -656,7 +664,22 @@ let scan_theory ?(cancelled = fun () -> false) ?(on_comment = ignore) ?on_failur
   Callback_guard.protect cancelled @@ fun cancelled ->
   read ~headings:true ~embedded_ml:true ~documentation:true ~symbols:no_symbols ~limit:None ~max_nesting:comment_nesting ~cancelled ~on_comment ?on_failure input
 
+let name text =
+  let source = Source.make ~uri:"<name>" ~version:0 text in
+  match scan (Source.whole source) with
+  | exception Error _ -> false
+  | [| token |] ->
+      (match token.kind with
+       | Name named -> String.equal named text
+       | Type_variable _ | Numeral _ | Symbol _ | String _ | Character _ | Heading_title _ | ML_block _ | Documentation _ -> false)
+  | _ -> false
+
 let backticked text =
+  let length = String.length text in
+  (* Only text that opens and closes with a backtick, and is valid UTF-8, is
+     worth reading: anything else is refused before a source is built. *)
+  if length < 3 || text.[0] <> '`' || text.[length - 1] <> '`' || Option.is_some (Text.invalid_offset text) then None
+  else
   let source = Source.make ~uri:"<backticked operator>" ~version:0 text in
   let named (token : token) = match token.kind with
     | Name _ -> true

@@ -160,10 +160,14 @@ module Make (_ : Datatype.Package) (_ : Unit_representation.S) (_ : Tuple.S) : s
       exposing the layer. [None] marks exactly a source recursive argument;
       invalid fields or late publication failures roll back all declarations. *)
 
-  val recursive : Environment.t -> name:Ident.t -> related_name:Ident.t -> parameter:Kernel.simple_type -> Datatype.t -> t
+  val recursive : Environment.t -> name:Ident.t -> related_name:Ident.t -> parameter:Kernel.simple_type ->
+    ?fields:t option list list -> Datatype.t -> t
   (** Derive a recursive datatype's checked container, constructor map laws
       and explicitly named public structural relation. Internal support
       declarations remain separate from the relation's public namespace.
+      [fields] gives, for each constructor and argument, the certified layer
+      of a field holding the live parameter inside another type, whose
+      positions end the container's paths; every such field needs one.
       Failure rolls back the whole construction. *)
 
   val registered : Environment.t -> name:Ident.t -> parameter:Kernel.simple_type -> Kernel.simple_type -> t option

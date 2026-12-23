@@ -185,7 +185,7 @@ by evaluate
                       (Evaluation.fold_conversion (environment ()) goal) goal) in
                 check label (closed_constructive theorem && Kernel.alpha_equal (Kernel.conclusion theorem) statement);
                 true
-              with Refusal.Refused message | Search_control.Resource_limit message ->
+              with Refusal.Refused message | Search_control.Resource_limit {message; _} ->
                 check (label ^ ": " ^ message) false;
                 false in
             if proved then verify rest in
@@ -337,7 +337,7 @@ by bitwise|} in
         match check_lemmas ~control body with
         | Ok _ -> "proved after " ^ string_of_int (Search_control.used control)
         | Error (diagnostic : Diagnostic.t) -> (Diagnostic.code_name diagnostic.code) ^ ": " ^ diagnostic.message
-        | exception Search_control.Resource_limit message -> "exhausted: " ^ message in
+        | exception Search_control.Resource_limit {message; _} -> "exhausted: " ^ message in
       check ("a tiny budget is exhausted, not refused: " ^ outcome 5) (String.starts_with ~prefix:"proof.resource: " (outcome 5));
       check ("the proof fits the default budget: " ^ outcome 1_000_000) (String.starts_with ~prefix:"proved after " (outcome 1_000_000));
       let used = match int_of_string_opt (let o = outcome 1_000_000 in String.sub o 13 (String.length o - 13)) with

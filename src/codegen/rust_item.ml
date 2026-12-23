@@ -167,11 +167,11 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
          its handlers' bodies run in place, not in stored closures. *)
       match Functional_ir.global head with
       | Some constant when Option.is_some (eliminated constant arguments) ->
-          let scrutinee, cases = Option.get (eliminated constant arguments) in
+          let scrutinee, cases = Internal_error.expected "eliminated" (eliminated constant arguments) in
           forwarded scrutinee;
           List.iter (fun (_, _, body) -> forwarded body) cases
       | Some constant when Option.is_some (natural_eliminated constant arguments) ->
-          let scrutinee, if_zero, _, if_successor = Option.get (natural_eliminated constant arguments) in
+          let scrutinee, if_zero, _, if_successor = Internal_error.expected "natural_eliminated" (natural_eliminated constant arguments) in
           List.iter forwarded [scrutinee; if_zero; if_successor]
       | Some _ | None ->
       match value.node with
@@ -265,7 +265,7 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
                (* Reading a local has no callback or allocation effects;
                   substituting it preserves the call's evaluation order.
                   Computed operands deliberately keep the ordinary call. *)
-               let actuals = List.map (fun argument -> Option.get (local_of argument)) arguments in
+               let actuals = List.map (fun argument -> Internal_error.expected "local_of" (local_of argument)) arguments in
                let substitution = List.fold_left2 (fun found (formal : local) (actual : local) ->
                    Syntax.type_match formal.ty actual.ty found) [] formals actuals in
                let replacements = ref (List.fold_left2 (fun found (formal : local) actual ->
@@ -342,9 +342,9 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
       | Borrow (Call (name, [Local record])) when Option.is_some (selection name) && not record.boxed ->
           (match record_layout record with
            | Some (_, names, types) ->
-               let index = Option.get (selection name) in
-               Borrow (Project (Local record, List.nth names index,
-                                {id = 0; name = List.nth names index; ty = List.nth types index; boxed = false}))
+               let index = Internal_error.expected "selection" (selection name) in
+               Borrow (Project (Local record, Internal_error.nth names index,
+                                {id = 0; name = Internal_error.nth names index; ty = Internal_error.nth types index; boxed = false}))
            | None -> value)
       | value -> map_children in_place value in
     let body = in_place body in
@@ -581,9 +581,9 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
          let position (local : local) = List.find_index (fun (parameter : local) -> parameter.id = local.id) parameters in
          (match replaced, position record with
           | [index, update], Some record when index >= 0 && Option.is_some (position update)
-                                              && not (List.mem (List.nth parameters record).id lent_ids) ->
+                                              && not (List.mem (Internal_error.nth parameters record).id lent_ids) ->
               let built = {built with path = absolute_path (Rust_program.current_modules program) built.path} in
-              updaters := Terms.add code.source (built, index, record, Option.get (position update)) !updaters
+              updaters := Terms.add code.source (built, index, record, Internal_error.expected "position" (position update)) !updaters
           | _ -> ())
      | _ -> ());
     (* Restrict summaries to an acyclic setter spine without callbacks
@@ -594,7 +594,7 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
       | Call (name, arguments) ->
           (match Option.bind (Hashtbl.find_opt callees name) (fun constant -> Terms.find_opt constant !updaters) with
            | Some (_, _, record, _) when List.length arguments = 2 ->
-               Option.map (fun (record, count) -> record, count + 1) (update_spine (List.nth arguments record))
+               Option.map (fun (record, count) -> record, count + 1) (update_spine (Internal_error.nth arguments record))
            | _ -> None)
       | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _
       | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _

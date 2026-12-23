@@ -95,7 +95,7 @@ let () =
     let fresh = quotation.width * booleans + shifts + (2 * quotation.width + 1) * count "addition"
         + (3 * quotation.width + 1) * count "subtraction" + quotation.width * count "numeral" in
     let frontier = quotation.width * List.length quotation.leaves + fresh in
-    Printf.eprintf "actual prefix8 quotation: expanded=%d physical=%d structural=%d inputs=%d width=%d frontier=%d\n%!"
+    measure "actual prefix8 quotation: expanded=%d physical=%d structural=%d inputs=%d width=%d frontier=%d"
       expanded (Term_nodes.length physical) (Structural.length structural)
       (List.length quotation.leaves) quotation.width frontier;
     check "the actual quotation retains exactly two opaque inputs" (List.length quotation.leaves = 2);

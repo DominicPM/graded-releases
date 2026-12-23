@@ -119,7 +119,10 @@ val sites :
     the public membership [member x v], beta-normal, which a call keeps
     when [x] occurs in its arguments or in another guard it keeps. So
     [List.map f ts] has the call [f t] under [member t ts], and a call that
-    does not mention the binder is reached as it would be under a lambda. *)
+    does not mention the binder is reached as it would be under a lambda.
+    A bounded quantifier [∀x. member x v ⇒ body] over such an entry's
+    membership is read as its universal predicate [every (λx. body) v],
+    so its calls are guarded by [member x v] alike. *)
 
 val group_sites :
   Environment.t -> package:string -> functions:(term * int) list -> parameters:term list -> ?avoid:term list ->
@@ -171,7 +174,10 @@ type t =
     that reads another operation's function has the [naturality] laws by
     which that operation reads the image: the law {!naturality} gives, or
     a registered one with the definitions of the combinators its right
-    side mentions; empty for a map that is the body's own. *)
+    side mentions; empty for a map that is the body's own. Its [readings]
+    then read that operation back as the equation writes it: for a bounded
+    quantifier [∀x. member x v ⇒ body], read as the universal predicate,
+    the nesting's [every_member]; otherwise none. *)
 and map = {
   element : term;
   value : term;
@@ -179,6 +185,7 @@ and map = {
   nesting : Datatype_registry.nesting;
   membership : term;
   naturality : thm list;
+  readings : thm list;
 }
 
 (** A local definition [let variable = bound in body], written
@@ -202,7 +209,8 @@ and local = { combinator : term; definition : thm; variable : term; bound : term
 val naturality : Datatype_registry.nesting -> position:int -> string -> thm option
 
 (** The {!naturality} laws a compiled body's maps record, by which an
-    equation's check reads the operations they stand for back. *)
+    equation's check reads the operations they stand for back, followed by
+    their readings, which apply once every image is read through its map. *)
 val naturality_laws : t -> thm list
 
 (** [lifted relate map]: the relation [λelement image. relate body image]
@@ -244,7 +252,10 @@ val value : signature -> term -> t -> term
     [compare_by], are read through the map, by their {!naturality}: [op F v
     ⋯] becomes the {!Map} of [F] over [v], recording the law, bound to an
     image [w] on which the operation is taken at the identity, [op (λg. g)
-    w ⋯]. So is an operation with a naturality law registered
+    w ⋯]. A bounded quantifier over a container's members, [∀x. member x v
+    ⇒ body], is read as the universal predicate [every (λx. body) v],
+    which it is by [every_member], so that its calls are guarded by
+    [member x v]. So is an operation with a naturality law registered
     [[recursion]], [⊢ op ⋯ G ⋯ (map f v) ⋯ = op ⋯ E ⋯ v ⋯], whose [E],
     its combinators unfolded, is [λy₁ ⋯ yₙ. G t₁ ⋯ tₙ] with one [tⱼ] the
     [f yₚ] and the others the other binders: [op ⋯ F ⋯ v ⋯] is read with

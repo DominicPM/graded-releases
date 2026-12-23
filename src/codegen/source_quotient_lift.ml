@@ -59,5 +59,5 @@ let find ?(world = World.intuitionistic) ?(dispatch = fun _ -> None) theory sour
          if not (Signature.admits signature law && List.is_empty (hypotheses law) && List.is_empty (context law)
                  && World.leq (grade law) world) then raise Exit;
          Some {lift with law}
-       with Exit | Kernel.Refused _ | Refusal.Refused _ -> None)
+       with Exit | Refusal.Refused _ -> None)
   | _ -> None

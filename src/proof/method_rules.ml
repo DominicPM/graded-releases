@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** A section registers rules exactly as [declare] does, for one call only. *)
 
 type t = {
@@ -40,7 +42,7 @@ let add range state ~strict selector safe theorems =
     raise (Rejected (range, Attribute.to_string selector ^ "!: only a rule the reasoner applies can be declared safe"));
   try match (selector : Attribute.t) with
   | Trans | Sym | Algebra | Code | Recursion | Set _ ->
-      failwith "calculation, algebra, code, recursion and rule set attributes do not select a method rule bucket"
+      Refusal.refuse "calculation, algebra, code, recursion and rule set attributes do not select a method rule bucket"
   | Spec -> {state with specs = Wp_rules.add ~kind:"spec" state.syntax state.specs theorems}
   | Wp -> {state with wp = Wp_rules.add state.syntax state.wp theorems}
   | Sep -> {state with separation = Sep_rules.add state.syntax state.separation theorems}
@@ -53,12 +55,12 @@ let add range state ~strict selector safe theorems =
   | Intro -> rules (Rules.add_intros ~strict ~safe state.reasoner theorems)
   | Elim -> rules (Rules.add_elims ~strict ~safe state.reasoner theorems)
   | Dest -> rules (Rules.add_dests ~strict ~safe state.reasoner theorems)
-  with Failure message | Kernel.Refused message | Refusal.Refused message -> raise (Rejected (range, message))
+  with Refusal.Refused message -> raise (Rejected (range, message))
 
 let delete state selector theorems =
   match (selector : Attribute.t) with
   | Trans | Sym | Algebra | Code | Recursion | Set _ ->
-      failwith "calculation, algebra, code, recursion and rule set attributes do not select a method rule bucket"
+      Refusal.refuse "calculation, algebra, code, recursion and rule set attributes do not select a method rule bucket"
   | Spec -> {state with specs = Wp_rules.delete state.specs theorems}
   | Wp -> {state with wp = Wp_rules.delete state.wp theorems}
   | Sep -> {state with separation = Sep_rules.delete state.separation theorems}
@@ -72,7 +74,7 @@ let delete state selector theorems =
 (* The reverse of an equation, under its universal quantifiers and the
    conditions it rests on: what [thm[symmetric]] is for a rewrite. *)
 let reversed theorem =
-  try Calculation_rules.reverse_equation theorem with Failure message | Kernel.Refused message | Refusal.Refused message -> failwith ("flip: " ^ message)
+  try Calculation_rules.reverse_equation theorem with Refusal.Refused message -> Refusal.refuse ("flip: " ^ message)
 
 (* [flip:] turns rewrites round: each equation is deleted, whichever way round
    the simpset holds it, and its reverse added. *)
@@ -80,11 +82,12 @@ let flip range state selector theorems =
   match (selector : Attribute.t) with
   | Simp ->
       let flipped = List.map (fun theorem ->
-          try reversed theorem with Failure message | Kernel.Refused message | Refusal.Refused message -> raise (Rejected (range, message))) theorems in
+          try reversed theorem with Refusal.Refused message -> raise (Rejected (range, message))) theorems in
       let simplifier = try Simp.addsimps ~strict:true (Simp.delsimps state.simplifier (theorems @ flipped)) flipped
-        with Failure message | Kernel.Refused message | Refusal.Refused message -> raise (Rejected (range, message)) in
+        with Refusal.Refused message -> raise (Rejected (range, message)) in
       {state with simplifier}
-  | _ -> raise (Rejected (range, Attribute.to_string selector ^ " flip: only rewrites can be flipped"))
+  | Cong | Intro | Elim | Dest | Split | Trans | Sym | Algebra | Code | Recursion | Sep | Wp | Spec | Set _ ->
+      raise (Rejected (range, Attribute.to_string selector ^ " flip: only rewrites can be flipped"))
 
 (* [only:] empties the bucket before filling it, so a proof can say that these
    rules and no others are to be used. For rewrites that keeps the
@@ -94,7 +97,7 @@ let flip range state selector theorems =
    rather than a larger one. *)
 let clear state = function
   | Attribute.Trans | Sym | Algebra | Code | Recursion | Set _ ->
-      failwith "calculation, algebra, code, recursion and rule set attributes do not select a method rule bucket"
+      Refusal.refuse "calculation, algebra, code, recursion and rule set attributes do not select a method rule bucket"
   | Spec -> {state with specs = Wp_rules.empty}
   | Wp -> {state with wp = Wp_rules.empty}
   | Sep -> {state with separation = Sep_rules.clear state.separation}
@@ -119,7 +122,7 @@ let cite_procedures selectors polarity state procedures =
       | _ when not simp -> refuse "which only a simplifier section can cite"
       | Add | Only ->
           (try {state with simplifier = Simp.cite_proc ~from:source state.simplifier procedure}
-           with Failure message | Kernel.Refused message | Refusal.Refused message -> raise (Rejected (fact.range, message)))
+           with Refusal.Refused message -> raise (Rejected (fact.range, message)))
       | Delete ->
           if not (Simp.has_proc state.simplifier procedure) then
             raise (Rejected (fact.range, "del: removed no rule; " ^ named ^ " is not registered here"));
@@ -139,7 +142,7 @@ let section ~resolve ~procedure ~default (state, offered) (modifier : Proof_scri
     | Proof_script.Flip, None ->
         if List.mem Attribute.Simp selectors then [Attribute.Simp]
         else raise (Rejected (range, "flip: this method has no rewrites to flip"))
-    | _ -> selectors in
+    | (Proof_script.Add | Delete | Only), _ | Flip, Some _ -> selectors in
   if selectors = [] then raise (Rejected (range, "this method has no default rule bucket; name one"));
   let strict = Option.is_some modifier.selector in
   let apply state selector =
@@ -157,7 +160,9 @@ let section ~resolve ~procedure ~default (state, offered) (modifier : Proof_scri
      survives [del:] or [only:] in the formula-search adapter even though the
      corresponding registration has been removed. Destruction rules share the
      elimination bucket, just as they do in the underlying ruleset. *)
-  let bucket = function Attribute.Dest -> Attribute.Elim | x -> x in
+  let bucket : Attribute.t -> Attribute.t = function
+    | Dest -> Elim
+    | (Simp | Cong | Intro | Elim | Split | Trans | Sym | Algebra | Code | Recursion | Sep | Wp | Spec | Set _) as bucket -> bucket in
   let selected selector = List.exists (fun s -> bucket s = bucket selector) selectors in
   let same a b = Kernel.alpha_equal (Kernel.conclusion a) (Kernel.conclusion b) in
   let offered = match modifier.polarity with

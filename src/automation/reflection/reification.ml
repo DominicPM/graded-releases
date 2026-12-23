@@ -272,7 +272,7 @@ let literal st meanings t =
   else if not (Evaluation.numeral_literal (numerals st) t || Evaluation.numeral_operation (numerals st) t) then None else
   let evaluator = Lazy.force st.plain in
   match Computation.evaluate ~allow_unchanged:true evaluator t with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
   | valued ->
       let value = right_side (conclusion valued) in
       match Evaluation.numeral_decimal (numerals st) value with
@@ -286,7 +286,7 @@ let literal st meanings t =
                    | Some argument ->
                        let right = substitute [ (argument, to_variable c) ] m.rhs in
                        match Computation.evaluate ~allow_unchanged:true evaluator right with
-                       | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+                       | exception Refusal.Refused _ -> None
                        | computed when alpha_equal (right_side (conclusion computed)) value ->
                            Some (Literal (m, argument, transitivity computed (sym valued)))
                        | _ -> None)
@@ -360,7 +360,7 @@ let rec read r st ~denotation ~source t =
             | Some th ->
                 let atoms = st.atoms in
                 match read r st ~denotation ~source (right_side (conclusion th)) with
-                | Atom _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> st.atoms <- atoms; None
+                | Atom _ | exception Refusal.Refused _ -> st.atoms <- atoms; None
                 | (Node _ | Literal _ | Unfolded _) as node -> Some (Unfolded (th, node)) in
           match unfolded with
           | Some node -> node

@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (* A kept value holds neither the owner nor the computation, so it compares,
    hashes and marshals as the value itself does, as a forced lazy value
    does. While a value is pending, [owner] is the domain computing it. *)

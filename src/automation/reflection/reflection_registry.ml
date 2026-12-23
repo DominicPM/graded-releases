@@ -40,19 +40,18 @@ let bounded control nodes =
     Search_control.step control;
     incr count;
     if depth > 128 || !count > max_syntax then
-      raise (Search_control.Resource_limit "reflection interface exceeds 100000 syntax nodes or depth 128");
+      Search_control.exceeded "reflection interface exceeds 100000 syntax nodes or depth 128";
     todo := (depth, node) :: !todo in
   let label value =
     let bytes = String.length value in
     if bytes > max_bytes - !strings then
-      raise (Search_control.Resource_limit "reflection evidence labels exceed 16 MiB");
+      Search_control.exceeded "reflection evidence labels exceed 16 MiB";
     strings := !strings + bytes in
   List.iter (add 0) nodes;
-  while !todo <> [] do
-    Search_control.step control;
-    match !todo with
-    | [] -> assert false
+  let rec drain () = match !todo with
+    | [] -> ()
     | (depth, node) :: rest ->
+        Search_control.step control;
         todo := rest;
         let add node = add (depth + 1) node in
         (match node with
@@ -62,8 +61,9 @@ let bounded control nodes =
          | Term (Variable { var_name = name; var_ty = ty; _ }) -> label name; add (Type ty)
          | Term (Constant (symbol, ty)) -> label symbol.name; add (Type ty)
          | Term (Application (left, right, _)) -> add (Term right); add (Term left)
-         | Term (Abstraction (left, right, _)) -> add (Term right); add (Term (var_term left)))
-  done;
+         | Term (Abstraction (left, right, _)) -> add (Term right); add (Term (var_term left)));
+        drain () in
+  drain ();
   !count, !strings
 
 let validate ?control signature entry =
@@ -121,7 +121,7 @@ let entry ?control ?(equations = []) ?(definitions = []) signature ~name ~handle
   let entry = {name; handler; carrier; checker; interpretation; soundness; terms; facts; equations; origin; procedure;
                bytes = 256 + strings + labels + 64 * (count + exported)} in
   if entry.bytes > max_bytes then
-    raise (Search_control.Resource_limit "reflection metadata exceeds its 16 MiB registry reservation");
+    Search_control.exceeded "reflection metadata exceeds its 16 MiB registry reservation";
   validate ~control signature entry;
   entry
 
@@ -182,7 +182,7 @@ let unify_carriers control ~both_flexible left right =
   let step () =
     Search_control.step control;
     if !remaining = 0 then
-      raise (Search_control.Resource_limit "reflection carrier comparison exceeds its bounded work allowance");
+      Search_control.exceeded "reflection carrier comparison exceeds its bounded work allowance";
     decr remaining in
   let resolve value =
     let rec follow path ((side, ty) as value) =
@@ -212,8 +212,7 @@ let unify_carriers control ~both_flexible left right =
                 visit (List.fold_left (fun rest argument -> step (); (side, argument) :: rest) rest arguments)
               end in
     visit [value] in
-  let bind ((side, ty) as variable) value =
-    let[@warning "-4"] name = match ty with Type_variable name -> name | _ -> assert false in
+  let bind ((side, _) as variable) name value =
     let key = side, name in
     (match snd value with
      | Type_variable _ -> ()
@@ -237,8 +236,8 @@ let unify_carriers control ~both_flexible left right =
         (* Any other pairing has incompatible carriers. *)
         match[@warning "-4"] ty, value with
         | Type_variable name, Type_variable variable when side = other && name = variable -> solve rest
-        | Type_variable _, _ when side = 0 || both_flexible -> bind left right; solve rest
-        | _, Type_variable _ when other = 0 || both_flexible -> bind right left; solve rest
+        | Type_variable name, _ when side = 0 || both_flexible -> bind left name right; solve rest
+        | _, Type_variable name when other = 0 || both_flexible -> bind right name left; solve rest
         | Type_application (symbol, xs, _), Type_application (head, ys, _) when symbol.stamp = head.stamp ->
             if Carrier_pairs.mem seen (left, right) then solve rest else begin
               Carrier_pairs.add seen (left, right) ();
@@ -269,7 +268,7 @@ let register ?control state entry =
   | Some _ -> refuse ("conflicting evidence for " ^ name)
   | None ->
       if entry.bytes > max_bytes - state.bytes then
-        raise (Search_control.Resource_limit "reflection metadata exceeds its 16 MiB registry reservation");
+        Search_control.exceeded "reflection metadata exceeds its 16 MiB registry reservation";
       let slot = entry.handler, head entry.carrier in
       List.iter (fun previous ->
           Search_control.step control;

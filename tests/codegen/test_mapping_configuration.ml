@@ -385,4 +385,14 @@ contract = "Any flag is acceptable"
       let other_mappings = fst (chosen (Mapping_configuration.assemble other (oracle "MappingOracleExample.hint"))) in
       check "the export's digest covers the oracle's reference definition"
         (Source_semantics.digest theory planned <> Source_semantics.digest other (plan other other_mappings)));
+  run "a generated file's header gives back the digest it records" (fun () ->
+      let digest = String.make 64 'a' in
+      let file digest = "(* " ^ String.concat "\n   " (Native_assumptions.header ~world:World.intuitionistic ~digest)
+                        ^ " *)\n\nmodule Logic = struct end\n" in
+      check "the recorded digest is read" (Native_assumptions.header_digest (file (Some digest)) = Some digest);
+      check "a header without one gives none" (Native_assumptions.header_digest (file None) = None);
+      check "a digest-like line outside the header is not the header's"
+        (Native_assumptions.header_digest (file None ^ String.make 20 '\n'
+                                           ^ "(* BLAKE2b-256 digest of the checked definitions and laws it implements:\n   "
+                                           ^ digest ^ " *)\n") = None));
   finish ()

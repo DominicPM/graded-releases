@@ -373,7 +373,7 @@ let remember table key prove =
   | None ->
       match prove () with
       | l -> Hashtbl.add table key (Some l); l
-      | exception (Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> Hashtbl.add table key None; raise Not_evaluable
+      | exception (Not_evaluable | Refusal.Refused _) -> Hashtbl.add table key None; raise Not_evaluable
 
 let facts c name = match c.st.env.facts name with
   | [] -> raise Not_evaluable
@@ -406,7 +406,7 @@ let prove_law c (vars, statement, proof) =
              Internal_error.expected "a recalled law" (Algebra_laws.recall st.env ~bound:st.goal.bound statement (fun () ->
                  Some (Tactics.prove ~bound:st.goal.bound ~ctx:(variable_set (free_variables statement)) statement
                          (Ring.ring_tactic st.env)))))
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise Not_evaluable in
+    with Refusal.Refused _ -> raise Not_evaluable in
   (vars, th)
 
 let num_ty st = type_of st.digits.one
@@ -417,7 +417,7 @@ let rec carrier_of st ty =
   match List.find_opt (fun (t, _) -> type_equal t ty) st.carriers with
   | Some (_, c) -> c
   | None ->
-      let c = try Option.bind (make_carrier st ty) classify with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Not_evaluable -> None in
+      let c = try Option.bind (make_carrier st ty) classify with Refusal.Refused _ | Not_evaluable -> None in
       st.carriers <- (ty, c) :: st.carriers;
       c
 
@@ -584,7 +584,7 @@ and law c key = remember c.laws key (fun () -> prove_law c (statement c key))
 and classify c =
   if c.kind = Natural then Some c
   else
-    let available key = match law c key with _ -> true | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Not_evaluable) -> false in
+    let available key = match law c key with _ -> true | exception (Refusal.Refused _ | Not_evaluable) -> false in
     if not (Option.is_some c.neg_f && available Add_neg && available Neg_mul) then None
     else
       let ordered = Option.is_some c.le_f && Option.is_some c.less_f
@@ -1060,7 +1060,7 @@ let cast_head st name =
   | None ->
       let about th = match strip_applications (left_side (snd (strip_forall (conclusion th)))) with
         | Constant ({ name = head; _ }, _), _ -> head = name
-        | (Variable _ | Application _ | Abstraction _), _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+        | (Variable _ | Application _ | Abstraction _), _ | exception Refusal.Refused _ -> false in
       (* Only a map with a law of the shape [f (numeral k) = numeral k] is
          tried, so a function such as the factorial is not. *)
       let numeral t = match strip_applications t with
@@ -1072,7 +1072,7 @@ let cast_head st name =
       let found = match Simp.rules_for st.env.simplifier name @ List.filter about st.env.laws with
         | laws when List.exists preserving laws -> Some laws
         | _ -> None
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+        | exception Refusal.Refused _ -> None in
       Hashtbl.add st.cast_heads name found;
       found
 
@@ -1098,7 +1098,7 @@ let cast_of st f =
                        | _ -> Some k
                        | exception Not_evaluable -> None)
                   | _ -> None)
-             | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+             | exception Refusal.Refused _ -> None)
         | (Variable _ | Application _ | Abstraction _), _ -> None in
       Algebra_terms.Terms.replace st.casts f found;
       found
@@ -1231,7 +1231,7 @@ let inspected_positions st name eqs arity =
           match strip_applications (left_side (snd (strip_implications (conclusion (Logic.specialise_all eq))))) with
           | _, patterns when List.length patterns <= arity ->
               List.iteri (fun i p -> if not (is_variable p) then positions.(i) <- true) patterns
-          | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> ()) eqs;
+          | _ | exception Refusal.Refused _ -> ()) eqs;
       Hashtbl.add st.inspected (name, arity) positions;
       positions
 
@@ -1521,7 +1521,7 @@ and established st p =
     let decided = Option.value ~default:(reflexive p) (walk st ~closed:true p) in
     let tidied = match Simp.simp_conversion (Simp.with_control Simp.basic_ss st.env.control) (right_side (conclusion decided)) with
       | tidy -> decided >> tidy
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> decided in
+      | exception Refusal.Refused _ -> decided in
     if alpha_equal (right_side (conclusion tidied)) truth_term then Some (from_equals_truth tidied) else None
 
 (** A call [t] of the constant [name] at the arguments [args], of the type
@@ -1697,7 +1697,7 @@ and simplified c t =
   | th when not (alpha_equal (right_side (conclusion th)) t) ->
       let e = eval c (right_side (conclusion th)) in
       { e with th = th >> e.th }
-  | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> raise Not_evaluable
+  | _ | exception Refusal.Refused _ -> raise Not_evaluable
 
 (** Whether a call of [name] with no equation that fits is outside its
     equations: every argument an equation inspects
@@ -1800,7 +1800,7 @@ and transport_image c shape arguments words =
   if List.length variables <> List.length arguments then raise Not_evaluable;
   let th = instantiate_theorem (List.combine arguments (List.map to_variable variables)) law in
   let images = List.map (fun w -> (image_value c tr w).th) words in
-  let rewritten = try Rewrite.pure_rewrite_conversion images (right_side (conclusion th)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> reflexive (right_side (conclusion th)) in
+  let rewritten = try Rewrite.pure_rewrite_conversion images (right_side (conclusion th)) with Refusal.Refused _ -> reflexive (right_side (conclusion th)) in
   let value = eval_law nat (right_side (conclusion rewritten)) in
   read_back c tr { th = th >> rewritten >> value.th; v = value.v }
 
@@ -1856,9 +1856,9 @@ and find_transport c =
       else
         match Algebra_laws.about ~resolve:st.env.resolve ~is_class:st.env.is_class ~dictionaries:st.env.dictionaries
                 ~scope:st.scope c.ty th with
-        | Some th -> (try Some (Logic.specialise_all th) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+        | Some th -> (try Some (Logic.specialise_all th) with Refusal.Refused _ -> None)
         | None -> None
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) st.env.laws in
+        | exception Refusal.Refused _ -> None) st.env.laws in
   let is_map f = match as_function_type (type_of f) with
     | Some (domain, range) -> type_equal domain c.ty && type_equal range nat_type
     | None -> false in
@@ -1913,9 +1913,9 @@ and find_modulus c =
              let k = numeral_arg nat (result e) in
              let scaled = apply_to_theorem (apply_to_term (get c.scale_f) e.th) c.one in
              Some { size = e.v.num; vanishing = converse c Scale_num [ k ] >> sym scaled >> th }
-         with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+         with Not_evaluable | Refusal.Refused _ -> None)
     | _ -> None
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | exception Refusal.Refused _ -> None in
   Modulus.smallest (fun md -> md.size) (List.filter_map read candidates)
 
 (** [⊢ C(a) = R] for the numeral of [a] and its residue [R] below the
@@ -2118,7 +2118,7 @@ and premise_holds st law =
         if negated && alpha_equal value falsity_term then Some (modus_ponens law (from_equals_falsity decided))
         else if (not negated) && alpha_equal value truth_term then Some (modus_ponens law (from_equals_truth decided))
         else None
-  with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Not_evaluable | Refusal.Refused _ -> None
 
 (** A decisive law specialised to the head [r] at the variables [x] and
     [y]: its premise, with its dictionaries grounded, is a comparison of
@@ -2146,7 +2146,7 @@ and prepare_law c r x y law =
           else equality_modus_ponens (sym grounded) (from_equals_truth assumed) in
         Prepared { rule = modus_ponens instance holding; relation; compared = rel; swapped = not (alpha_equal a x); negated }
     | Some _ | None -> Unprepared law
-  with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Unprepared law
+  with Not_evaluable | Refusal.Refused _ -> Unprepared law
 
 (** The laws of the test whose head is [r], at the carrier [c], specialised
     to it the first time it is decided. *)
@@ -2156,7 +2156,7 @@ and prepare_test c laws r =
   | None ->
       let x = make_variable ("evaluate_test_x", c.ty) and y = make_variable ("evaluate_test_y", c.ty) in
       let same_rule = match laws.same with
-        | Some same -> (try Some (Rewrite.part_match left_side same (make_applications (r, [ x; x ]))) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+        | Some same -> (try Some (Rewrite.part_match left_side same (make_applications (r, [ x; x ]))) with Refusal.Refused _ -> None)
         | None -> None in
       let prepared = { x; y; same_rule; prepared = List.map (prepare_law c r x y) laws.decisive } in
       Algebra_terms.Terms.replace c.st.prepared_tests r prepared;
@@ -2176,7 +2176,7 @@ and decide_test c laws r x y =
   let tested = make_applications (r, [ nx; ny ]) in
   cong2 r ex.th ey.th >> remembered c.st tested @@ fun () ->
   let p = prepare_test c laws r in
-  let instance part law = try Rewrite.part_match part law tested with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise Not_evaluable in
+  let instance part law = try Rewrite.part_match part law tested with Refusal.Refused _ -> raise Not_evaluable in
   let at_values rule = instantiate_theorem [ (nx, to_variable p.x); (ny, to_variable p.y) ] rule in
   let verdict = match laws.same, p.same_rule with
     | Some _, Some rule when v_compare ex.v ey.v = 0 && alpha_equal nx ny ->
@@ -2193,7 +2193,7 @@ and decide_test c laws r x y =
                 match cut_hypothesis (decide_values c compared relation (a, va) (b, vb)) (at_values rule) with
                 | verdict when hypotheses verdict = [] -> Some verdict
                 | _ -> None
-                | exception (Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+                | exception (Not_evaluable | Refusal.Refused _) -> None in
         let rec first = function
           | [] -> raise Not_evaluable
           | law :: rest ->
@@ -2212,7 +2212,7 @@ and closed st t =
       match st.env.resolve ~scope:st.scope (type_of v) with
       | Some _ -> true
       | None -> false
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false) (free_variables t)
+      | exception Refusal.Refused _ -> false) (free_variables t)
 
 (** The subterms of a closed term are closed, so closedness is decided once
     on the way down, until a binder. *)
@@ -2360,7 +2360,7 @@ and settled st t th =
     | rewritten when not (alpha_equal (right_side (conclusion rewritten)) t) ->
         let other = rewritten >> value st (right_side (conclusion rewritten)) in
         if is_constructed st (right_side (conclusion other)) then other else th
-    | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> th
+    | _ | exception Refusal.Refused _ -> th
 
 (** [⊢ (l = r) = d] from the values [⊢ l = vl] and [⊢ r = vr] of data,
     where [d] is [⊤] for the same value and otherwise what the constructors
@@ -2399,7 +2399,7 @@ and data_equation st el er =
              let tidy = Simp.simp_conversion (Simp.with_control Simp.basic_ss st.env.control) (right_side (conclusion parts_decided)) in
              let verdict = by_laws >> parts_decided >> tidy in
              if decided verdict then values >> verdict else values
-         | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> values)
+         | exception Refusal.Refused _ -> values)
     | _ -> values
 
 (** [⊢ c a = c v] for a call of a constant [c] with no equations, such as a
@@ -2563,7 +2563,7 @@ let operation_of st t =
    would have rewritten the term around it first. *)
 let literal_state env =
   let goal = { Tactics.ctx = []; asl = []; ambient = []; w = truth_term; bound = World.intuitionistic } in
-  lazy (try Some (state { (Algebra_laws.with_ancestry env) with simplifier = env.simplifier } goal) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+  lazy (try Some (state { (Algebra_laws.with_ancestry env) with simplifier = env.simplifier } goal) with Refusal.Refused _ -> None)
 
 let literal_comparison_name = "literal_comparison"
 
@@ -2579,7 +2579,7 @@ let literal_comparison (env : environment) =
                match test st t with
                | Some (c, laws, r, x, y) -> decide_test c laws r x y
                | None -> raise Simp.Not_applicable
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Not_evaluable -> raise Simp.Not_applicable)
+         with Refusal.Refused _ | Not_evaluable -> raise Simp.Not_applicable)
     | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> raise Simp.Not_applicable
 
 (* Whether a rule of the simpset rewrites a term or any part of it: a value
@@ -2598,7 +2598,7 @@ let rewritable ss t =
         List.exists (fun rule ->
             match Rewrite.part_match left rule t with
             | _ -> true
-            | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false) (Simp.rules_for ss name)
+            | exception Refusal.Refused _ -> false) (Simp.rules_for ss name)
     | (Variable _ | Application _ | Abstraction _), _ -> false in
   let rec within t =
     rewritten t
@@ -2632,7 +2632,7 @@ let literal_arithmetic (env : environment) =
                if alpha_equal value t || (not division && rewritable ss value) then raise Simp.Not_applicable;
                th
            | None -> raise Simp.Not_applicable
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Not_evaluable -> raise Simp.Not_applicable)
+         with Refusal.Refused _ | Not_evaluable -> raise Simp.Not_applicable)
     | _ -> raise Simp.Not_applicable
 
 (** {1 Numerals for other evaluators}
@@ -2645,7 +2645,7 @@ type numerals = state
 
 let numerals ?atoms env goal =
   try Some (state ?atoms env goal)
-  with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Not_evaluable -> None
+  with Refusal.Refused _ | Not_evaluable -> None
 
 let numeral_heads =
   List.map (fun name -> operations ^ name)
@@ -2706,14 +2706,14 @@ let numeral_value st t =
         match test st t with
         | Some (c, laws, r, x, y) -> (try Some (decide_test c laws r x y) with Not_evaluable -> carried ())
         | None -> carried ()
-  with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Not_evaluable | Refusal.Refused _ -> None
 
 let numeral_one st t =
   try
     match carrier_of st (type_of t) with
     | Some c when alpha_equal t (numeral c st.digits.one) -> Some (inst c Num_one [])
     | Some _ | None -> None
-  with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Not_evaluable | Refusal.Refused _ -> None
 
 let natural_view_uncached st t =
   try
@@ -2724,7 +2724,7 @@ let natural_view_uncached st t =
       | None -> None
       | Some k ->
           Some (successor_view nat t (Big.of_bits (num_bits st k)))
-  with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Not_evaluable | Refusal.Refused _ -> None
 
 let natural_view st t =
   (* Repeated list/array indexing revisits the same binary predecessors.
@@ -2801,7 +2801,7 @@ let numeral_successor (env : environment) =
         (match List.find_map attempt (own_equations st name) with
          | Some th -> th
          | None -> raise Simp.Not_applicable
-         | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Not_evaluable) -> raise Simp.Not_applicable)
+         | exception (Refusal.Refused _ | Not_evaluable) -> raise Simp.Not_applicable)
     | _ -> raise Simp.Not_applicable
 
 let natural_machine_value st t =
@@ -2811,7 +2811,7 @@ let natural_machine_value st t =
     if alpha_equal t zero_term || alpha_equal t nat.zero then Some 0
     else if alpha_equal t nat.one then Some 1
     else Option.bind (app1 nat.numeral_f t) (Numeral.machine_value ~control:st.env.control st.digits)
-  with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Not_evaluable | Refusal.Refused _ -> None
 
 let natural_machine_term_opt st value =
   if value < 0 then invalid_arg "Evaluation.natural_machine_term: negative value";
@@ -2891,7 +2891,7 @@ let numeral_decimal st t =
                   | Variable _ | Constant _ | Application _ | Abstraction _ -> None in
         Option.map (fun v -> (if v.negative then "-" else "") ^ Big.to_string v.num ^
                              (if Big.is_one v.den then "" else "/" ^ Big.to_string v.den)) value
-  with Not_evaluable | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Not_evaluable | Refusal.Refused _ -> None
 
 let fold_conversion env goal =
   let st = lazy (let st = state env goal in st.simplify_atoms <- true; st) in
@@ -2945,5 +2945,5 @@ let evaluate_conversion (env : environment) goal t =
 let evaluate_tactic env goal =
   Proof_trace.span Proof_trace.Engine "evaluate" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->
   try Tactics.conv_as "evaluate" (evaluate_conversion env goal) goal with
-  | Failure message | Kernel.Refused message | Refusal.Refused message when not (String.starts_with ~prefix:"evaluate: " message) ->
+  | Refusal.Refused message when not (String.starts_with ~prefix:"evaluate: " message) ->
       fail "internal inference failed: %s" message

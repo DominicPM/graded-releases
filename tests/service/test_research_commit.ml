@@ -14,7 +14,7 @@ let refuses_argument name expected f =
   match f () with
   | _ -> check (name ^ " (accepted)") false
   | exception Tool_failure.Failed failure ->
-      check (name ^ ": " ^ failure.code ^ ": " ^ failure.error) (failure.code = "argument.invalid" && failure.error = expected)
+      check (name ^ ": " ^ Tool_failure.Code.to_string failure.code ^ ": " ^ failure.error) (failure.code = Argument_invalid && failure.error = expected)
 
 let workspace () =
   let root = temporary_directory "graded-commit-" in
@@ -56,8 +56,8 @@ let () =
   run "replacement growth is refused before constructing an oversized source" (fun () ->
       let oversized = String.make (8 * 1024 * 1024 + 1) 'x' in
       let code = match Research_commit.apply_replacements "a" ["a", oversized] with
-        | _ -> "accepted" | exception Tool_failure.Failed failure -> failure.code in
-      check_eq "the source bound has a stable diagnostic" ~show:Fun.id "commit.source_limit" code);
+        | _ -> Tool_failure.Code.Diagnostic "accepted" | exception Tool_failure.Failed failure -> failure.code in
+      check_eq "the source bound has a stable diagnostic" ~show:Tool_failure.Code.to_string Commit_source_limit code);
 
   run "the replacements between two texts make the second from the first" (fun () ->
       let random = Random.State.make [|7|] in
@@ -112,9 +112,9 @@ let () =
           Research_commit.with_application workspace ~key:"k" ~token:"first" (fun () -> failwith "refused"));
       Research_commit.with_application workspace ~key:"k" ~token:"second" (fun () ->
           Research_commit.record workspace ~key:"k" ~token:"second" ~status:"applied" []);
-      check_eq "the bound key, with another token, is a key conflict" ~show:Fun.id "commit.key_conflict"
+      check_eq "the bound key, with another token, is a key conflict" ~show:Tool_failure.Code.to_string Commit_key_conflict
         (match Research_commit.with_application workspace ~key:"k" ~token:"first" ignore with
-         | () -> "accepted"
+         | () -> Tool_failure.Code.Diagnostic "accepted"
          | exception Tool_failure.Failed failure -> failure.code);
       Research_commit.with_application workspace ~key:"k" ~token:"second" ignore;
       check "the bound token is recorded" (match Research_commit.recorded workspace ~key:"k" with
@@ -127,12 +127,12 @@ let () =
       check "an unchanged source is verified" (Research_commit.no_new_ml (source before) (source before) = Research_commit.Verified);
       let refused = match Research_commit.no_new_ml (source before) (source after) with
         | _ -> false
-        | exception Tool_failure.Failed failure -> failure.code = "commit.embedded_ml" in
+        | exception Tool_failure.Failed failure -> failure.code = Commit_embedded_ml in
       check "a second identical embedded command is refused" refused;
       let moved = "theory Example where\nnamespace Other where\n" ^ ml ^ "end\n" in
       let refused = match Research_commit.no_new_ml (source before) (source moved) with
         | _ -> false
-        | exception Tool_failure.Failed failure -> failure.code = "commit.embedded_ml" in
+        | exception Tool_failure.Failed failure -> failure.code = Commit_embedded_ml in
       check "moving an embedded command into a different scope is refused" refused;
       let expanded = "theory Example where\nnamespace Other where\nlemma kept: shows ⊤ by truth\n" ^ ml ^ "end\n" in
       check "added ordinary commands are verified" (Research_commit.no_new_ml (source moved) (source expanded) = Research_commit.Verified));
@@ -146,7 +146,7 @@ let () =
       check "its refusal is the embedded OCaml one"
         (match Research_commit.unverified_failure () with
          | _ -> false
-         | exception Tool_failure.Failed failure -> failure.code = "commit.embedded_ml"));
+         | exception Tool_failure.Failed failure -> failure.code = Commit_embedded_ml));
   run "a failed destination directory sync can be retried" (fun () ->
       let root, workspace = workspace () in
       let directory = Filename.concat root "Destination" in
@@ -164,6 +164,16 @@ let () =
       Research_commit.sync_install staged;
       check "retry retains the installed text"
         (In_channel.with_open_bin path In_channel.input_all = "theory Destination.New where\n"));
+  run "installing onto a symbolic link replaces its target and keeps the link" (fun () ->
+      let root, workspace = workspace () in
+      let target = Filename.concat root "Target.grd" and link = Filename.concat root "Link.grd" in
+      Out_channel.with_open_bin target (fun channel -> output_string channel "theory Target where\n");
+      Unix.symlink "Target.grd" link;
+      let staged = Research_commit.stage workspace ~uri:(Workspace.uri_of_path link) ~existed:true "theory Target where\n/// new\n" in
+      Research_commit.install workspace staged ~before:(Some "theory Target where\n") ~after_install:ignore;
+      check "the target holds the new text and the link is still a link"
+        ((Unix.lstat link).st_kind = Unix.S_LNK
+         && In_channel.with_open_bin target In_channel.input_all = "theory Target where\n/// new\n"));
   run "an indeterminate intent does not read its destinations" (fun () ->
       let root, workspace = workspace () in
       let path = Filename.concat root "Pending.grd" in
@@ -220,10 +230,10 @@ let () =
           if not (Sys.file_exists directory) then Unix.mkdir directory 0o700;
           Out_channel.with_open_bin appeared (fun channel -> output_string channel incoming);
           check_eq "new source availability is rechecked, not taken on the old check" ~show:Fun.id expected
-            (match Research_edits.apply environment ~token:"guarded" ~key:"guarded" edit with
+            (match Research_apply.apply environment ~token:"guarded" ~key:"guarded" edit with
              | receipt -> if J.member_opt "refreshed" receipt = Some (J.Bool true) then "rechecked and applied"
                  else "applied unchecked"
-             | exception Tool_failure.Failed failure -> failure.code
+             | exception Tool_failure.Failed failure -> Tool_failure.Code.to_string failure.code
              | exception Graded.Diagnostic.Rejected diagnostic -> Graded.Diagnostic.code_name diagnostic.code);
           if expected = "rechecked and applied" then
             check_eq "the rechecked text is written" ~show:Fun.id after (In_channel.with_open_bin path In_channel.input_all)
@@ -233,7 +243,7 @@ let () =
             check "a refusal does not bind the idempotency key"
               (Option.is_none (Research_commit.recorded environment.workspace ~key:"guarded"));
             Sys.remove appeared;
-            ignore (Research_edits.apply environment ~token:"guarded" ~key:"guarded" edit);
+            ignore (Research_apply.apply environment ~token:"guarded" ~key:"guarded" edit);
             check_eq "restoring availability permits the same token and key" ~show:Fun.id after
               (In_channel.with_open_bin path In_channel.input_all))))
     (* A prelude makes the root a library, whose structure the recheck finds
@@ -263,9 +273,9 @@ let () =
       Out_channel.with_open_bin (Filename.concat directory "Prelude.grd")
         (fun channel -> output_string channel "theory Prelude.Prelude where\n");
       let children = List.mapi (fun index edit -> string_of_int index, edit) edits in
-      check_eq "the recheck refuses the batch in the library the prelude makes" ~show:Fun.id "commit.structure"
-        (match Research_edits.apply_batch environment ~token:"batch" ~key:"batch" children with
-         | _ -> "accepted"
+      check_eq "the recheck refuses the batch in the library the prelude makes" ~show:Tool_failure.Code.to_string Commit_structure
+        (match Research_apply.apply_batch environment ~token:"batch" ~key:"batch" children with
+         | _ -> Tool_failure.Code.Diagnostic "accepted"
          | exception Tool_failure.Failed failure -> failure.code);
       List.iter (fun (path, before, _) ->
           check_eq "neither destination is replaced" ~show:Fun.id before
@@ -295,9 +305,9 @@ let () =
                           base_digest = Workspace.digest source_text};
         content = Research_edits.Text "theory New where\nlemma fact: shows ⊤ by (truth)\n";
       } in
-      check_eq "the unsaved source is refused" ~show:Fun.id "commit.unsaved"
+      check_eq "the unsaved source is refused" ~show:Tool_failure.Code.to_string Commit_unsaved
         (match Research_edits.prepare environment ~dependants:true [proposal] with
-         | _ -> "accepted"
+         | _ -> Tool_failure.Code.Diagnostic "accepted"
          | exception Tool_failure.Failed failure ->
              check_eq "the refusal identifies the unsaved move source" ~show:Fun.id
                ("the destination has unsaved changes in the editor: " ^ source_uri ^
@@ -307,9 +317,9 @@ let () =
       let edits, _ = Research_edits.prepare environment ~dependants:true [proposal] in
       let edit = match edits with [edit] -> edit | _ -> failwith "expected one prepared move" in
       Atomic.set environment.documents (Graded.Document_engine.documents engine);
-      check_eq "the source becoming unsaved refuses application" ~show:Fun.id "commit.unsaved"
-        (match Research_edits.apply environment ~token:"unsaved" ~key:"unsaved" edit with
-         | _ -> "accepted"
+      check_eq "the source becoming unsaved refuses application" ~show:Tool_failure.Code.to_string Commit_unsaved
+        (match Research_apply.apply environment ~token:"unsaved" ~key:"unsaved" edit with
+         | _ -> Tool_failure.Code.Diagnostic "accepted"
          | exception Tool_failure.Failed failure -> failure.code);
       check "the refused application does not create the destination" (not (Sys.file_exists destination));
       check_eq "the refused application preserves its source" ~show:Fun.id source_text
@@ -338,14 +348,14 @@ let () =
       let edits, _ = Research_edits.prepare environment ~dependants:true [proposal] in
       let edit = match edits with [edit] -> edit | _ -> failwith "expected one prepared move" in
       fails_with "the first application refuses before unlinking" "injected source removal refusal" (fun () ->
-          ignore (Research_edits.apply environment ~token:"retry-before" ~key:"retry-before" edit));
+          ignore (Research_apply.apply environment ~token:"retry-before" ~key:"retry-before" edit));
       check_eq "the destination is durable before source removal" ~show:Fun.id destination_text
         (In_channel.with_open_bin destination In_channel.input_all);
       check_eq "the source remains before unlinking" ~show:Fun.id source_text
         (In_channel.with_open_bin source In_channel.input_all);
       check "the source remains in its initial removal state"
         (edit.removal = Research_edits.Source_present);
-      ignore (Research_edits.apply environment ~token:"retry-before" ~key:"retry-before" edit);
+      ignore (Research_apply.apply environment ~token:"retry-before" ~key:"retry-before" edit);
       check "the retry removes and synchronises the source" (not (Sys.file_exists source));
       check "the completed source removal is synchronised"
         (edit.removal = Research_edits.Source_removal_synced));
@@ -380,7 +390,7 @@ let () =
       Atomic.set environment.documents (Graded.Document_engine.documents engine);
       Atomic.set environment.editor true;
       fails_with "the first application fails after source removal" "injected source directory sync failure" (fun () ->
-          ignore (Research_edits.apply environment ~token:"retry" ~key:"retry" edit));
+          ignore (Research_apply.apply environment ~token:"retry" ~key:"retry" edit));
       check_eq "the destination is already durable" ~show:Fun.id destination_text
         (In_channel.with_open_bin destination In_channel.input_all);
       check "the source is already absent after that failure" (not (Sys.file_exists source));
@@ -396,7 +406,7 @@ let () =
              List.length files = 2 && List.exists (fun file ->
                  J.member_opt "removed" file = Some (J.Bool true)) files
          | _ -> false);
-      ignore (Research_edits.apply environment ~token:"retry" ~key:"retry" edit);
+      ignore (Research_apply.apply environment ~token:"retry" ~key:"retry" edit);
       check "the unchanged old buffer remains open during the pending-sync retry"
         (Atomic.get environment.documents <> []);
       check "the retry synchronises the completed source removal"
@@ -429,11 +439,11 @@ let () =
       let edits, _ = Research_edits.prepare ~publication:Research_edits.Batch_member
           environment ~dependants:true [proposal] in
       let edit = match edits with [edit] -> edit | _ -> failwith "expected one prepared move" in
-      let failure = match Research_edits.apply_batch environment ~token:"batch-retry" ~key:"batch-retry"
+      let failure = match Research_apply.apply_batch environment ~token:"batch-retry" ~key:"batch-retry"
                             ["child", edit] with
         | _ -> failwith "a batch with a refused member does not succeed"
         | exception Tool_failure.Failed failure -> failure in
-      check_eq "the batch fails with the refusal" ~show:Fun.id "commit.refused" failure.code;
+      check_eq "the batch fails with the refusal" ~show:Tool_failure.Code.to_string Commit_refused failure.code;
       check "the refusal may be retried" failure.retryable;
       check "the refusal names every changed URI"
         (contains failure.error destination_uri && contains failure.error source_uri);
@@ -447,7 +457,7 @@ let () =
              List.length files = 2 && List.exists (fun file ->
                  J.member_opt "removed" file = Some (J.Bool true)) files
          | _ -> false);
-      let retry = Research_edits.apply_batch environment ~token:"batch-retry" ~key:"batch-retry"
+      let retry = Research_apply.apply_batch environment ~token:"batch-retry" ~key:"batch-retry"
           ["child", edit] in
       check_eq "the same batch token completes its pending directory sync" ~show:Fun.id "applied"
         (J.field "status" J.as_string retry);
@@ -467,7 +477,7 @@ let () =
       Research_edits.uri = Workspace.uri_of_path destination; version = None; base_digest = None;
       move_from = Some {Research_edits.uri = Workspace.uri_of_path source; base_digest = digest}; content} in
     let code f = match f () with
-      | _ -> "accepted"
+      | _ -> Tool_failure.Code.Diagnostic "accepted"
       | exception Tool_failure.Failed failure -> failure.code in
     environment, source, destination, source_text, proposal, code in
   run "a move given as replacements rewrites its source like a text move" (fun () ->
@@ -482,23 +492,23 @@ let () =
       check "the moved theory checks completely" edit.verdict.complete;
       check_eq "the receipt reports the move as a text move does" ~show:(fun json -> J.encode json)
         (Research_edits.prepared_receipt "token" text) (Research_edits.prepared_receipt "token" edit);
-      ignore (Research_edits.apply environment ~token:"moved" ~key:"moved" edit);
+      ignore (Research_apply.apply environment ~token:"moved" ~key:"moved" edit);
       check_eq "the destination holds the rewritten text" ~show:Fun.id expected
         (In_channel.with_open_bin destination In_channel.input_all);
       check "the source is removed" (not (Sys.file_exists source)));
   run "a move given as replacements is refused against a stale source digest" (fun () ->
       let environment, _, destination, source_text, proposal, code = replacement_move () in
-      check_eq "the stale digest is refused" ~show:Fun.id "commit.destination_changed"
+      check_eq "the stale digest is refused" ~show:Tool_failure.Code.to_string Commit_destination_changed
         (code (fun () -> Research_edits.prepare environment ~dependants:true
                   [proposal ~digest:(Workspace.digest (source_text ^ "\n"))
                      (Research_edits.Replacements ["theory Old", "theory New"])]));
       check "nothing is created" (not (Sys.file_exists destination)));
   run "a move given as replacements needs each old text exactly once" (fun () ->
       let environment, _, _, _, proposal, code = replacement_move () in
-      check_eq "an ambiguous old text is refused" ~show:Fun.id "commit.replacement"
+      check_eq "an ambiguous old text is refused" ~show:Tool_failure.Code.to_string Commit_replacement
         (code (fun () -> Research_edits.prepare environment ~dependants:true
                   [proposal (Research_edits.Replacements ["theory Old", "theory New"; "shows ⊤", "shows ⊤ ∧ ⊤"])]));
-      check_eq "a missing old text is refused" ~show:Fun.id "commit.replacement"
+      check_eq "a missing old text is refused" ~show:Tool_failure.Code.to_string Commit_replacement
         (code (fun () -> Research_edits.prepare environment ~dependants:true
                   [proposal (Research_edits.Replacements ["theory Absent", "theory New"])])));
   run "a move given as no replacements is refused, since its header must change" (fun () ->
@@ -523,7 +533,7 @@ let () =
       {Research_edits.uri = Workspace.uri_of_path path; version = None; base_digest = None; move_from = None;
        content = Research_edits.Delete (Option.value digest ~default:(Workspace.digest text))} in
     let code f = match f () with
-      | _ -> "accepted"
+      | _ -> Tool_failure.Code.Diagnostic "accepted"
       | exception Tool_failure.Failed failure -> failure.code in
     environment, lower, upper, beside, delete, code in
   let contents path = In_channel.with_open_bin path In_channel.input_all in
@@ -545,7 +555,7 @@ let () =
                                  base_digest = None; move_from = None; content = Research_edits.Text text} in
         match Research_edits.prepare environment ~dependants:false (List.map edit files) with
         | _ -> "accepted"
-        | exception Tool_failure.Failed failure -> failure.code ^ ": " ^ failure.error in
+        | exception Tool_failure.Failed failure -> Tool_failure.Code.to_string failure.code ^ ": " ^ failure.error in
       let other = "A/Other.grd", "/// Another.\ntheory A.Other where\n" in
       let refusal = prepared ~library:true [other] in
       check ("a theory its owner does not export is refused before checking: " ^ refusal)
@@ -577,7 +587,7 @@ let () =
       let failure = match prepare added with
         | _ -> failwith "an edit introducing a misaligned clause was prepared"
         | exception Tool_failure.Failed failure -> failure in
-      check_eq "the refusal's code" ~show:Fun.id "commit.style" failure.code;
+      check_eq "the refusal's code" ~show:Tool_failure.Code.to_string Commit_style failure.code;
       check ("only the new finding is named: " ^ failure.error)
         (contains failure.error "A.Leaf:10: a statement clause is not right-aligned (corrected by the replacements)"
          && not (contains failure.error "parenthesised"));
@@ -614,7 +624,7 @@ let () =
       let prepare = workspace ~library:true ~leaf:("/// A leaf.\ntheory A.Leaf where\n\n/// A fact.\nlemma old: shows " ^ uses ^ " by simp\n") () in
       let style_refusal text = match prepare text with
         | _ -> None
-        | exception Tool_failure.Failed failure when failure.code = "commit.style" -> Some failure.error
+        | exception Tool_failure.Failed failure when failure.code = Commit_style -> Some failure.error
         | exception (Tool_failure.Failed _ | Graded.Diagnostic.Rejected _) -> None in
       check "a repeated qualifier whose first use moves to a rewritten line is the file's own"
         (style_refusal ("/// A leaf.\ntheory A.Leaf where\n\n/// A renamed fact.\nlemma renamed: shows " ^ uses ^ " by simp\n") = None);
@@ -677,10 +687,10 @@ let () =
                                          /// More.\nlemma extra: shows ⊤ by (truth)\n"] with
          | _ -> false
          | exception (Tool_failure.Failed _ | Graded.Diagnostic.Rejected _) -> true);
-      check_eq "with nothing left out of the join, an unresolved reference refuses the edit" ~show:Fun.id "commit.documentation"
+      check_eq "with nothing left out of the join, an unresolved reference refuses the edit" ~show:Tool_failure.Code.to_string Commit_documentation
         (match prepare (new_directory @ ["Lang/Lang.grd", "/// See [`fact@Lang.New.Basic.missing`].\n\
                                                           theory Lang.Lang where\nimport Lang.New.New public\n"]) with
-         | _ -> "accepted"
+         | _ -> Tool_failure.Code.Diagnostic "accepted"
          | exception Tool_failure.Failed failure -> failure.code));
   run "a deletion is decoded from delete {baseDigest} and takes nothing else" (fun () ->
       let file = Research_edits.decode_file
@@ -692,10 +702,10 @@ let () =
                        "delete", J.Object ["baseDigest", J.String "digest"]])));
   run "a deletion is refused while a theory importing it is left unchanged" (fun () ->
       let environment, lower, upper, _, delete, code = deletion () in
-      check_eq "an unchanged importer refuses the deletion, whether or not dependants are checked" ~show:Fun.id
-        "commit.importers"
+      check_eq "an unchanged importer refuses the deletion, whether or not dependants are checked" ~show:Tool_failure.Code.to_string
+        Commit_importers
         (code (fun () -> Research_edits.prepare environment ~dependants:false [delete lower]));
-      check_eq "a stale digest is refused" ~show:Fun.id "commit.destination_changed"
+      check_eq "a stale digest is refused" ~show:Tool_failure.Code.to_string Commit_destination_changed
         (code (fun () -> Research_edits.prepare environment ~dependants:false
                   [delete ~digest:(Workspace.digest "theory Lower where\n") lower; delete upper]));
       check "the importer's edit must stop importing the deleted theory"
@@ -715,12 +725,26 @@ let () =
         path, text in
       let linked = write "Linked/Target.grd" "theory Linked.Target where\nlemma fact: shows ⊤ by (truth)\n" in
       let linker = write "Linker.grd" "theory Linker where\n/// See [`theory@Linked.Target`].\nlemma other: shows ⊤ by (truth)\n" in
-      check_eq "a theory whose documentation links to it, without importing it, refuses the deletion" ~show:Fun.id
-        "commit.links" (code (fun () -> Research_edits.prepare environment ~dependants:false [delete linked]));
-      check_eq "the deletion is prepared once the link is edited with it" ~show:Fun.id "accepted"
+      check_eq "a theory whose documentation links to it, without importing it, refuses the deletion" ~show:Tool_failure.Code.to_string
+        Commit_links (code (fun () -> Research_edits.prepare environment ~dependants:false [delete linked]));
+      check_eq "the deletion is prepared once the link is edited with it" ~show:Tool_failure.Code.to_string (Tool_failure.Code.Diagnostic "accepted")
         (code (fun () -> Research_edits.prepare environment ~dependants:false
                   [delete linked; {Research_edits.uri = Workspace.uri_of_path (fst linker); version = None; base_digest = None;
                                    move_from = None; content = Research_edits.Replacements ["See [`theory@Linked.Target`].", "Unlinked."]}])));
+  run "a symbolic link to a theory file is neither deleted nor moved through its theory" (fun () ->
+      let environment, _, _, beside, delete, code = deletion () in
+      let link = Filename.concat (Filename.dirname (fst beside)) "Link.grd" in
+      Unix.symlink "Beside.grd" link;
+      check_eq "deleting through the link is refused as an argument fault" ~show:Tool_failure.Code.to_string Argument_invalid
+        (code (fun () -> Research_edits.prepare environment ~dependants:false [delete (link, snd beside)]));
+      let moved = {Research_edits.uri = Workspace.uri_of_path (Filename.concat (Filename.dirname link) "Moved.grd");
+                   version = None; base_digest = None;
+                   move_from = Some {Research_edits.uri = Workspace.uri_of_path link; base_digest = Workspace.digest (snd beside)};
+                   content = Research_edits.Replacements ["theory Beside", "theory Moved"]} in
+      check_eq "moving from the link is refused too" ~show:Tool_failure.Code.to_string Argument_invalid
+        (code (fun () -> Research_edits.prepare environment ~dependants:false [moved]));
+      check "the file the link names is deleted as itself"
+        (match Research_edits.prepare environment ~dependants:false [delete beside] with _ -> true));
   run "a deletion applies with its importer edited, idempotently" (fun () ->
       let environment, lower, upper, _, delete, _ = deletion () in
       let upper_after = "theory Upper where\nlemma again: shows ⊤ by (truth)\n" in
@@ -732,7 +756,7 @@ let () =
       check "the receipt reports the deletion"
         (J.member_opt "delete" (Research_edits.prepared_receipt "token" deleted) = Some (J.Bool true));
       let children = List.mapi (fun index edit -> string_of_int index, edit) edits in
-      let receipt = Research_edits.apply_batch environment ~token:"delete" ~key:"delete" children in
+      let receipt = Research_apply.apply_batch environment ~token:"delete" ~key:"delete" children in
       check_eq "the batch is applied" ~show:Fun.id "applied" (J.field "status" J.as_string receipt);
       check "the deleted file is gone" (not (Sys.file_exists (fst lower)));
       check_eq "the importer is edited" ~show:Fun.id upper_after (contents (fst upper));
@@ -745,7 +769,7 @@ let () =
          | Some ("delete", "applied", files) ->
              List.exists (fun file -> J.member_opt "removed" file = Some (J.Bool true)) files
          | _ -> false);
-      let again = Research_edits.apply_batch environment ~token:"delete" ~key:"delete" children in
+      let again = Research_apply.apply_batch environment ~token:"delete" ~key:"delete" children in
       check_eq "applying again is answered as applied" ~show:Fun.id "applied" (J.field "status" J.as_string again);
       check_eq "and changes nothing more" ~show:(String.concat ",") []
         (J.field "replaced" (J.elements J.as_string) again));
@@ -758,7 +782,7 @@ let () =
             move_from = Some {Research_edits.uri = Workspace.uri_of_path (fst beside);
                               base_digest = Workspace.digest (snd beside)};
             content = Research_edits.Replacements ["theory Beside", "theory Moved"]}] in
-      let receipt = Research_edits.apply_batch environment ~token:"several" ~key:"several"
+      let receipt = Research_apply.apply_batch environment ~token:"several" ~key:"several"
           (List.mapi (fun index edit -> string_of_int index, edit) edits) in
       check_eq "the batch is applied" ~show:Fun.id "applied" (J.field "status" J.as_string receipt);
       check "both deleted files and the move source are gone"
@@ -772,7 +796,7 @@ let () =
         | [edit], _ -> edit
         | _ -> failwith "expected one prepared deletion" in
       fails_with "the first application fails after removal" "injected deletion sync failure" (fun () ->
-          ignore (Research_edits.apply environment ~token:"sync" ~key:"sync" edit));
+          ignore (Research_apply.apply environment ~token:"sync" ~key:"sync" edit));
       check "the file is already absent" (not (Sys.file_exists (fst beside)));
       check_eq "the token reports the partial deletion" ~show:Fun.id "partial"
         (J.field "status" J.as_string (Research_edits.status "sync" edit));
@@ -780,7 +804,7 @@ let () =
         (match Research_commit.recorded environment.workspace ~key:"sync" with
          | Some ("sync", "partial", [file]) -> J.member_opt "removed" file = Some (J.Bool true)
          | _ -> false);
-      ignore (Research_edits.apply environment ~token:"sync" ~key:"sync" edit);
+      ignore (Research_apply.apply environment ~token:"sync" ~key:"sync" edit);
       check "the retry synchronises the removal" (edit.removal = Research_edits.Source_removal_synced);
       check_eq "the deletion is applied" ~show:Fun.id "applied"
         (J.field "status" J.as_string (Research_edits.status "sync" edit)));
@@ -809,13 +833,13 @@ let () =
       | [edit], _ -> edit
       | _ -> failwith "expected one prepared edit" in
     let code f = match ignore (f ()) with
-      | () -> "accepted"
+      | () -> Tool_failure.Code.Diagnostic "accepted"
       | exception Tool_failure.Failed failure -> failure.code in
     environment, root, left, right, edit, code in
   run "a token made stale by an unrelated application is refreshed and applied" (fun () ->
       let environment, _, left, right, edit, code = siblings () in
       let stale = edit left and other = edit right in
-      ignore (Research_edits.apply environment ~token:"right" ~key:"right" other);
+      ignore (Research_apply.apply environment ~token:"right" ~key:"right" other);
       let refreshed, report = Research_edits.refresh environment ~dependants:true [stale] in
       let fresh = match refreshed with [fresh] -> fresh | _ -> failwith "expected one refreshed edit" in
       check "the refresh rechecks the importers, joining the umbrella"
@@ -823,33 +847,33 @@ let () =
                                    && J.field "status" J.as_string entry = "imports only") report);
       check "the refreshed edit guards its importers" (Option.is_some fresh.verdict.importer_guard);
       check_eq "the refreshed edit has the same text" ~show:Fun.id stale.after fresh.after;
-      ignore (Research_edits.apply environment ~token:"left" ~key:"left" fresh);
+      ignore (Research_apply.apply environment ~token:"left" ~key:"left" fresh);
       check_eq "the refreshed edit is applied" ~show:Fun.id stale.after (In_channel.with_open_bin left In_channel.input_all);
-      check_eq "an applied token is not refreshed" ~show:Fun.id "commit.applied"
+      check_eq "an applied token is not refreshed" ~show:Tool_failure.Code.to_string Commit_applied
         (code (fun () -> ignore (Research_edits.refresh environment ~dependants:true [fresh]))));
   run "a refresh is refused once the edit no longer fits the workspace" (fun () ->
       let environment, root, left, _, edit, code = siblings () in
       let stale = edit left in
       Out_channel.with_open_bin left (fun channel -> output_string channel "theory Left where\n");
-      check_eq "a changed destination refuses the refresh" ~show:Fun.id "commit.destination_changed"
+      check_eq "a changed destination refuses the refresh" ~show:Tool_failure.Code.to_string Commit_destination_changed
         (code (fun () -> ignore (Research_edits.refresh environment ~dependants:true [stale])));
       let created = edit (Filename.concat root "New.grd") in
       Out_channel.with_open_bin (Filename.concat root "New.grd") (fun channel -> output_string channel "theory New where\n");
-      check_eq "a destination created meanwhile refuses the refresh" ~show:Fun.id "commit.destination_changed"
+      check_eq "a destination created meanwhile refuses the refresh" ~show:Tool_failure.Code.to_string Commit_destination_changed
         (code (fun () -> ignore (Research_edits.refresh environment ~dependants:true [created])));
       let directory = temporary_directory "graded-refresh-text-" in
       let text_file = Filename.concat directory "Left.grd" in
       Out_channel.with_open_bin text_file (fun channel -> output_string channel "theory Left where\nlemma kept: shows ⊤ by (truth)\n");
       let named = edit ~content:(fun _ -> Research_edits.Text_file text_file) left in
       Out_channel.with_open_bin text_file (fun channel -> output_string channel "theory Left where\n");
-      check_eq "a changed textFile refuses the refresh" ~show:Fun.id "commit.text_file_changed"
+      check_eq "a changed textFile refuses the refresh" ~show:Tool_failure.Code.to_string Commit_text_file_changed
         (code (fun () -> ignore (Research_edits.refresh environment ~dependants:true [named]))));
   run "a stale token is rechecked and published" (fun () ->
       let environment, _, left, right, edit, _ = siblings () in
       let stale = edit left and other = edit right in
       let prepared = stale.verdict in
-      ignore (Research_edits.apply environment ~token:"right" ~key:"right" other);
-      let receipt = Research_edits.apply environment ~token:"left" ~key:"left" stale in
+      ignore (Research_apply.apply environment ~token:"right" ~key:"right" other);
+      let receipt = Research_apply.apply environment ~token:"left" ~key:"left" stale in
       check_eq "the stale token is applied" ~show:Fun.id "applied" (J.field "status" J.as_string receipt);
       check "the receipt says it was rechecked" (J.member_opt "refreshed" receipt = Some (J.Bool true));
       check "the recheck joined the umbrella again"
@@ -859,7 +883,7 @@ let () =
       check "the token adopts the recheck's verdict" (stale.verdict != prepared);
       check_eq "the checked text is written" ~show:Fun.id stale.after (In_channel.with_open_bin left In_channel.input_all);
       check_eq "a retry under the key reports the application" ~show:Fun.id "applied"
-        (J.field "status" J.as_string (Research_edits.apply environment ~token:"left" ~key:"left" stale)));
+        (J.field "status" J.as_string (Research_apply.apply environment ~token:"left" ~key:"left" stale)));
   run "a stale token whose recheck fails is refused with its diagnostic and stays stale" (fun () ->
       let root, _ = workspace () in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore
@@ -878,12 +902,12 @@ let () =
         | _ -> failwith "expected one prepared edit" in
       let prepared = edit.verdict in
       ignore (write "Lower" "theory Lower where\nlemma other: shows ⊤ by (truth)\n");
-      let refusal = match Research_edits.apply environment ~token:"upper" ~key:"upper" edit with
+      let refusal = match Research_apply.apply environment ~token:"upper" ~key:"upper" edit with
         | _ -> "accepted"
         | exception Graded.Diagnostic.Rejected diagnostic ->
             if Graded.Source.uri diagnostic.primary.source = Workspace.uri_of_path upper then "diagnostic in Upper"
             else "diagnostic elsewhere"
-        | exception Tool_failure.Failed failure -> failure.code in
+        | exception Tool_failure.Failed failure -> Tool_failure.Code.to_string failure.code in
       check_eq "the recheck's failure refuses the application" ~show:Fun.id "diagnostic in Upper" refusal;
       check_eq "the destination is unchanged" ~show:Fun.id before (In_channel.with_open_bin upper In_channel.input_all);
       check "the refusal does not bind its key" (Option.is_none (Research_commit.recorded environment.workspace ~key:"upper"));
@@ -898,7 +922,7 @@ let () =
           Atomic.incr ready;
           while Atomic.get ready < 2 do Domain.cpu_relax () done;
           let token = Filename.basename path in
-          Research_edits.apply environment ~token ~key:token edit)) edits in
+          Research_apply.apply environment ~token ~key:token edit)) edits in
       let receipts = List.map Domain.join domains in
       List.iter (fun receipt ->
           check_eq "each application is published" ~show:Fun.id "applied" (J.field "status" J.as_string receipt)) receipts;
@@ -952,11 +976,11 @@ let () =
         (match edits with [left; right] -> left.Research_edits.verdict.dependencies == right.Research_edits.verdict.dependencies | _ -> false);
       ignore (write "Lower" "theory Lower where\nlemma other: shows ⊤ by (truth)\n");
       check_eq "the recheck against the changed dependency refuses the batch" ~show:Fun.id "rejected"
-        (match Research_edits.apply_batch environment ~token:"batch" ~key:"batch"
+        (match Research_apply.apply_batch environment ~token:"batch" ~key:"batch"
                  (List.mapi (fun index edit -> string_of_int index, edit) edits) with
          | _ -> "accepted"
          | exception Graded.Diagnostic.Rejected _ -> "rejected"
-         | exception Tool_failure.Failed failure -> failure.code);
+         | exception Tool_failure.Failed failure -> Tool_failure.Code.to_string failure.code);
       List.iter (fun (path, before) ->
           check_eq "neither destination is replaced" ~show:Fun.id before (In_channel.with_open_bin path In_channel.input_all))
         members;
@@ -1027,14 +1051,14 @@ let () =
       Unix.utimes (path "Gamma") stamp.st_atime stamp.st_mtime;
       let refusal = match Research_observation.verify workspace verified with
         | _ -> "accepted"
-        | exception Tool_failure.Failed failure -> failure.code ^ ": " ^ failure.error in
+        | exception Tool_failure.Failed failure -> Tool_failure.Code.to_string failure.code ^ ": " ^ failure.error in
       check_eq "a same-size change with its modification time restored is refused" ~show:Fun.id
         "commit.dependency_changed: dependency changed since preparation: Gamma" refusal;
       write "Gamma" "theory Gamma where\n";
       write "Absent" "theory Absent where\n";
-      check_eq "a theory appearing since is refused" ~show:Fun.id "commit.dependency_changed"
+      check_eq "a theory appearing since is refused" ~show:Tool_failure.Code.to_string Commit_dependency_changed
         (match Research_observation.verify workspace verified with
-         | _ -> "accepted"
+         | _ -> Tool_failure.Code.Diagnostic "accepted"
          | exception Tool_failure.Failed failure -> failure.code));
   run "an importer index survives a theory renamed while it is read" (fun () ->
       let root, _ = workspace () in
@@ -1060,7 +1084,7 @@ let () =
         | _ -> None
         | exception Tool_failure.Failed failure -> Some failure in
       check "the persistently replaced theory refuses the scan with commit.import_index, retryably"
-        (match failure with Some {code = "commit.import_index"; retryable = true; _} -> true | _ -> false);
+        (match failure with Some {code = Commit_import_index; retryable = true; _} -> true | _ -> false);
       let cache = Research_dependants.create () in
       let index = Research_dependants.index cache ~root in
       Sys.remove path;
@@ -1068,7 +1092,7 @@ let () =
         | _ -> None
         | exception Tool_failure.Failed failure -> Some failure in
       check "a theory removed before its commands are read refuses retryably"
-        (match failure with Some {code = "commit.import_index"; retryable = true; _} -> true | _ -> false);
+        (match failure with Some {code = Commit_import_index; retryable = true; _} -> true | _ -> false);
       check_eq "and a fresh scan leaves it out" ~show:(String.concat ",") []
         (List.map Graded.Theory_name.to_string
            (Research_dependants.closure (Research_dependants.index cache ~root) [Graded.Theory_name.of_string "Base"])));
@@ -1089,7 +1113,7 @@ let () =
     let change_lower () =
       ignore (write "Lower" "theory Lower where\nlemma fact: shows ⊤ by (truth)\nlemma other: shows ⊤ by (truth)\n") in
     let code f = match ignore (f ()) with
-      | () -> "accepted"
+      | () -> Tool_failure.Code.Diagnostic "accepted"
       | exception Tool_failure.Failed failure -> failure.code in
     environment, root, write, importing, change_lower, code in
   run "a partly applied move resumes once a dependency it no longer needs to guard changes" (fun () ->
@@ -1106,14 +1130,14 @@ let () =
         (List.exists (fun observation -> Graded.Theory_name.to_string (Research_observation.theory observation) = "Lower")
            edit.verdict.dependencies);
       check "the source removal fails after installing the destination"
-        (match Research_edits.apply environment ~token:"move" ~key:"move" edit with
+        (match Research_apply.apply environment ~token:"move" ~key:"move" edit with
          | _ -> false
          | exception Sys_error message -> message = "injected second installation failure");
       change_lower ();
-      check_eq "a partly applied token is not refreshed" ~show:Fun.id "commit.applied"
+      check_eq "a partly applied token is not refreshed" ~show:Tool_failure.Code.to_string Commit_applied
         (code (fun () -> Research_edits.refresh environment ~dependants:true [edit]));
       check_eq "applying it again resumes it" ~show:Fun.id "applied"
-        (J.field "status" J.as_string (Research_edits.apply environment ~token:"move" ~key:"move" edit));
+        (J.field "status" J.as_string (Research_apply.apply environment ~token:"move" ~key:"move" edit));
       check "the source is removed" (not (Sys.file_exists source));
       check_eq "the destination is installed" ~show:Fun.id (importing "New")
         (In_channel.with_open_bin destination In_channel.input_all));
@@ -1125,13 +1149,13 @@ let () =
                {Research_edits.uri = Workspace.uri_of_path path; version = None; base_digest = None; move_from = None;
                 content = Research_edits.Text (importing name)}) members) in
       let children = List.mapi (fun index edit -> string_of_int index, edit) edits in
-      let statuses = match Research_edits.apply_batch environment ~token:"batch" ~key:"batch" children with
+      let statuses = match Research_apply.apply_batch environment ~token:"batch" ~key:"batch" children with
         | _ -> []
-        | exception Tool_failure.Failed {code = "commit.refused"; errors; _} ->
+        | exception Tool_failure.Failed {code = Commit_refused; errors; _} ->
             List.map (J.field "status" J.as_string) errors in
       check_eq "the second member is refused" ~show:(String.concat ",") ["applied"; "refused"] statuses;
       change_lower ();
-      let receipt = Research_edits.apply_batch environment ~token:"batch" ~key:"batch" children in
+      let receipt = Research_apply.apply_batch environment ~token:"batch" ~key:"batch" children in
       check_eq "applying the batch again completes it" ~show:Fun.id "applied" (J.field "status" J.as_string receipt);
       List.iter (fun (name, path) ->
           check_eq "each member is installed" ~show:Fun.id (importing name) (In_channel.with_open_bin path In_channel.input_all))
@@ -1160,7 +1184,7 @@ let () =
                 edit.verdict.dependencies));
       ignore (write "Lib" "theory Lib where\ndef beacon_light : prop → prop where beacon_light p = p\nlemma more: shows ⊤ by (truth)\n");
       check_eq "changing it leaves the edit appliable" ~show:Fun.id "applied"
-        (J.field "status" J.as_string (Research_edits.apply environment ~token:"root" ~key:"root" edit)));
+        (J.field "status" J.as_string (Research_apply.apply environment ~token:"root" ~key:"root" edit)));
   (* Checking an edited theory past its failures takes as long as checking
      what its first failure hid, after the load has ended; progress must
      say so, rather than show every theory checked and nothing under way. *)
@@ -1198,7 +1222,7 @@ let () =
                    edit left (failing_text "Left"); edit right (failing_text "Right")] with
           | _ -> failwith "the failing edits were prepared"
           | exception Tool_failure.Failed failure -> failure) in
-      check_eq "the edits are refused with every error" ~show:Fun.id "commit.errors" refusal.code;
+      check_eq "the edits are refused with every error" ~show:Tool_failure.Code.to_string Commit_errors refusal.code;
       check "each theory's second failure, hidden by its first, is found"
         (contains refusal.error "Left" && contains refusal.error "Right"
          && List.length (List.filter (fun line -> String.starts_with ~prefix:"- " line)

@@ -10,6 +10,7 @@
 const view = require('./proof-view');
 const { validReply, cite } = require('./proof-model');
 const { states, verdicts } = require('./media/protocol');
+const { requests } = require('./server-protocol');
 
 /** How long a server may leave a proof state unanswered before the Goals view says so, in milliseconds. */
 const slowReply = 20000;
@@ -73,7 +74,7 @@ function createProofReader({ vscode, sessions, goals, library, notation, output,
     try {
       const at = { line: position.line, character: position.character };
       const token = freshToken(tools.goals);
-      const reply = await session.client.sendRequest('graded/goals', { textDocument: { uri: expected.uri }, position: at }, token);
+      const reply = await session.client.sendRequest(requests.goals, { textDocument: { uri: expected.uri }, position: at }, token);
       if (isDisposed() || active.document.version !== expected.version || !view.isCurrent(reply, expected, sequence)) return;
       if (Number.isSafeInteger(reply.generation) && reply.generation < sessions.generation(session.key)) return;
       if (reply.state === states.failed && reply.diagnostic?.code === 'workspace.name') explainName(expected.uri, reply.diagnostic.message);
@@ -105,7 +106,7 @@ function createProofReader({ vscode, sessions, goals, library, notation, output,
     // The comparison only embellishes the state shown, so failing to read it is no failure of the state.
     let previous;
     try {
-      previous = await session.client.sendRequest('graded/goals', { textDocument: { uri: snapshot.uri },
+      previous = await session.client.sendRequest(requests.goals, { textDocument: { uri: snapshot.uri },
         position: snapshot.position, observation: snapshot.observation - 1, generation: snapshot.generation, background: true }, token);
     } catch (error) { output.debug(`Previous proof state: ${error.message || error}`); return; }
     if (goals.current === snapshot && validReply(previous) && previous.version === snapshot.version) goals.compareWith(previous);
@@ -136,7 +137,7 @@ function createProofReader({ vscode, sessions, goals, library, notation, output,
       if (!insists && settled?.version === version && settled.generation === generation && settled.session === session.id) continue;
       const previous = pin.snapshot;
       try {
-        const reply = await session.client.sendRequest('graded/goals', {
+        const reply = await session.client.sendRequest(requests.goals, {
           textDocument: { uri: pin.snapshot.uri }, position: pin.anchor, background: true
         }, token);
         if (isDisposed() || !session.isCurrent() || document.version !== version || !validReply(reply)

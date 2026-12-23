@@ -2,8 +2,8 @@
 
 (name graded)
 
-; The package's dependencies, which CI installs at fixed versions
-; (.github/workflows/ci.yml).  No opam file is
+; The package's dependencies. docs/installation.md gives the versions
+; development uses.  No opam file is
 ; generated, since the repository's top level holds only the sources and
 ; their build files.  `dune install` installs the executables alone: an
 ; installed one is pointed at the embedded-OCaml SDK in the build directory

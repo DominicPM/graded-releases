@@ -30,7 +30,7 @@ let resolve ?control ~source_code ~instance_code ?source theory written =
               ~exists:(fun name -> Option.is_some (constant_type_opt signature name)) (Ident.of_string name) with
           | None -> error source_code ("unknown or inaccessible constant selector " ^ name ^ Theory.hidden_note theory (Ident.of_string name))
           | Some name -> Ok (make_constant signature (Ident.to_string name, []))
-        with Kernel.Refused message | Refusal.Refused message -> error source_code message in
+        with Refusal.Refused message -> error source_code message in
       Result.bind nominal (fun constant -> match instance with
         | None -> Ok {constant; exact = false}
         | Some instance ->
@@ -49,4 +49,4 @@ let resolve ?control ~source_code ~instance_code ?source theory written =
                       && free_variables actual = []) then
                 Refusal.refuse "selected type is not an exact instance of this declaration";
               Ok {constant = actual; exact = true}
-            with Kernel.Refused message | Refusal.Refused message -> error instance_code ("constant selector " ^ written ^ ": " ^ message))
+            with Refusal.Refused message -> error instance_code ("constant selector " ^ written ^ ": " ^ message))

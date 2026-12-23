@@ -106,6 +106,7 @@ type code =
   | FunctionalVisibility
   | Grade
   | Implementation
+  | Internal
   | IrBinding
   | IrCase
   | IrCodata
@@ -154,6 +155,7 @@ type code =
   | NativeBlocked
   | NaturalLaw
   | NaturalLiteral
+  | NonuniformDatatype
   | NormalisationBinding
   | NormalisationGrade
   | NormalisationProof
@@ -216,6 +218,7 @@ type code =
   | Root
   | RootInstance
   | Roots
+  | RustForm
   | RustWordBackend
   | RustWordExpressionLimit
   | RustWordInput
@@ -254,6 +257,12 @@ type t = {
 
 val make : ?primary:Graded.Source.range -> ?related:(Graded.Source.range * string) list ->
   code -> string -> t
+val internal : target:string -> phase:string -> exn -> t
+(** [export.internal]: a fault of Graded itself, which is neither a refusal of
+    the source nor a budget, found while a target was [phase]. It carries
+    {!Graded.Internal_error.describe}'s text and no source position. Control
+    exceptions must not be passed. *)
+
 val resource_limit : roots:string list -> exn -> t
 (** [export.resource_limit] for a budget that {!Graded.Control_exception.exhaustion}
     reports, naming the exhausted budget and the roots whose export it ended.

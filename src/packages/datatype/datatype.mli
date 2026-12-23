@@ -7,7 +7,9 @@
     certified container, as [list (rose α)] does. Type parameters may be
     phantom, including at empty parameter types. Several datatypes may be
     declared together as a group of sorts whose constructors refer to one
-    another; nonuniform recursion is refused.
+    another. A datatype declared alone may be nonuniform, recurring at
+    other instances of one parameter, as [seq (α × α)] does in
+    [data seq α = Nil | Cons α (seq (α × α))]; {!Nonuniform} constructs it.
     {!Parser.parse_datatype} provides the concrete syntax front end.
 
     Nothing is added to the kernel.  A value is represented by the labelled

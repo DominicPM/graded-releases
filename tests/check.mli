@@ -2,7 +2,9 @@
     counted and reported, and {!finish} exits with status 1 if any failed, so
     one executable reports every failure of a run.  An executable that ends
     without {!finish}, by returning or by [exit], still fails, with status 2,
-    when an assertion failed. *)
+    when an assertion failed.  One that uses more processor time than
+    [GRADED_TEST_TIMEOUT] seconds (by default 1800, and without limit when it
+    is 0) is ended with status 3, naming the block it was in. *)
 
 open Graded
 
@@ -30,7 +32,10 @@ val check_eq : ?equal:('a -> 'a -> bool) -> string -> show:('a -> string) -> 'a 
 val run : string -> (unit -> unit) -> unit
 
 (** Exit with status 1 if any assertion failed, saying, when a randomised
-    test ran, which seed repeats the run. *)
+    test ran, which seed repeats the run. An executable in which neither an
+    assertion nor a block ran fails. With [GRADED_TEST_VERBOSE] set, also
+    print how many assertions ran, and name each block in which none did:
+    such a block checks something only if it raises when that fails. *)
 val finish : unit -> unit
 
 (** {1 Randomness} *)
@@ -144,6 +149,32 @@ val patient_deadline : unit -> Deadline.t
     of cost that, unlike elapsed time, does not depend on the machine. *)
 val work : (unit -> 'a) -> 'a * int
 
+(** [measure format ...] prints a line reporting a measurement when
+    [GRADED_TEST_VERBOSE] is set to anything but [0], and nothing otherwise:
+    a passing run is silent. *)
+val measure : ('a, unit, string, unit) format4 -> 'a
+
+(** {1 Diagnostics} *)
+
+(** [captured action] is the result of [action] and the lines it gave
+    {!Graded.Stderr_line.print}, from any domain, in order and written nowhere: a test
+    that injects a fault asserts the report instead of printing it. *)
+val captured : (unit -> 'a) -> 'a * string list
+
+(** [reporting expected action] is the result of [action], requiring each
+    fragment of [expected] to occur in some line [action] gives
+    {!Graded.Stderr_line.print}, and every such line to contain a fragment of
+    [expected] or of [permitted] (none by default), for what a race may or
+    may not report. The lines are written nowhere. *)
+val reporting : ?permitted:string list -> string list -> (unit -> 'a) -> 'a
+
+(** [succeeds_in_child reports body]: whether [body] neither raises nor fails
+    an assertion in a forked process of its own, {!reporting} [reports], and
+    ends within {!patience}: a regression that strands a task or deadlocks
+    then fails one test instead of hanging the executable. This process must
+    not have started a domain. *)
+val succeeds_in_child : ?permitted:string list -> string list -> (unit -> unit) -> bool
+
 (** {1 Text} *)
 
 (** [contains text fragment] is whether [fragment] occurs in [text]. *)
@@ -155,6 +186,12 @@ val contains : string -> string -> bool
     it and everything in it is removed when the test executable exits,
     symbolic links unlinked rather than followed. *)
 val temporary_directory : string -> string
+
+(** Give this process, and the programs it starts from now on, a fresh runtime
+    directory in place of the user's, removed when the executable exits: a
+    test that listens or attaches as a research authority neither meets the
+    sockets of the user's own servers nor leaves any beside them. *)
+val private_sockets : unit -> unit
 
 (** [built path] is [path] relative to the directory of the running test
     executable, where the build places the helper programs and the built

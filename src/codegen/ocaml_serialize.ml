@@ -5,6 +5,7 @@ open Ocaml_ir
 
 let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
   let control = Search_control.resolve control in
+  Ocaml_check.require program;
   (* A reference to a source constructor names its target spelling, such as
      [None] for the absent value of a native option. *)
   let linker = constructor_linker linker program.constructor_links in
@@ -73,8 +74,8 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
   let reference names relocations name =
     Search_control.step control;
     let path = String.split_on_char '.' name in
-    let basename = List.hd (List.rev path) in
-    let modules = List.rev (List.tl (List.rev path)) in
+    let basename = Internal_error.head (List.rev path) in
+    let modules = List.rev (Internal_error.tail (List.rev path)) in
     let relocated, modules = match Native_names.find_opt name !relocations with
       | Some (logical, part) when not (starts logical !current_modules) ||
                                   Option.fold ~none:false ~some:((<>) part) !current_part ->
@@ -85,19 +86,19 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
       | _, target -> prefix, target in
     let common, suffix = shared [] (if relocated then !current_printed else !current_modules) modules in
     let suffix = suffix @ [basename] in
-    let first = List.hd suffix in
+    let first = Internal_error.head suffix in
     let occupied = if List.length suffix = 1 then !names else !module_paths in
     let rec shadows scope =
       if scope = common then false
       else Names.mem (String.concat "." (scope @ [first])) occupied ||
-        shadows (List.rev (List.tl (List.rev scope))) in
+        shadows (List.rev (Internal_error.tail (List.rev scope))) in
     if relocated || not (shadows !current_modules) then String.concat "." suffix
     (* A module that a nested module of the same name hides is reached
        through an alias declared beside it, in the innermost module the
        reference shares with it, before the module whose body uses it. *)
     else if starts !unit_prefix common && List.length suffix > 1
             && List.nth_opt !current_modules (List.length common) <> Some first then
-      String.concat "." (module_alias common first :: List.tl suffix)
+      String.concat "." (module_alias common first :: Internal_error.tail suffix)
     else refuse Problem.FunctionalLayoutShadow
       ("OCaml reference to " ^ name ^ " is shadowed in module " ^ String.concat "." !current_modules ^
        "; rename the shadowing declaration or choose another module placement") in
@@ -122,11 +123,11 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
   let label annotation field = match annotation with
     | Named (name, _) ->
         let path = String.split_on_char '.' (type_reference name) in
-        String.concat "." (List.rev (field :: List.tl (List.rev path)))
+        String.concat "." (List.rev (field :: Internal_error.tail (List.rev path)))
     | _ -> field in
   let constructor = function Named_constructor name -> constructor_reference name | Boolean_literal value -> string_of_bool value
     | Option_constructor present -> if present then "Some" else "None"
-    | Record_constructor _ | Tuple_constructor | List_constructor _ -> assert false in
+    | Record_constructor _ | Tuple_constructor | List_constructor _ -> Internal_error.violated "a constructor of this form is written only as a pattern or an expression of its own" in
   let open Pretty in
   (* The layout follows ocamlformat's default profile, so generated code is
      already in the form its readers' tools would give it. *)
@@ -198,7 +199,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
         " } : " ^ ty 0 annotation ^ ")"
     | Tuple_constructor -> (match fields with [] -> "()" | _ -> String.concat ", " fields)
     | List_constructor false -> "[]"
-    | List_constructor true -> (match fields with [head; tail] -> head ^ " :: " ^ tail | _ -> assert false)
+    | List_constructor true -> (match fields with [head; tail] -> head ^ " :: " ^ tail | _ -> Internal_error.violated "a cons pattern has a head and a tail")
     | _ -> constructor form ^ (match fields with [] -> "" | [field] -> " " ^ field | _ -> " (" ^ String.concat ", " fields ^ ")") in
   (* The operands of a chain of conses, its last tail among them; whether
      the chain is a list literal, ending in the empty list after more than
@@ -209,7 +210,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
   let list_literal value = match List.rev (cons_operands value) with
     | Construct (List_constructor false, []) :: _ :: _ :: _ -> true
     | _ -> false in
-  let literal_elements value = List.rev (List.tl (List.rev (cons_operands value))) in
+  let literal_elements value = List.rev (Internal_error.tail (List.rev (cons_operands value))) in
   (* [guarded] marks a position whose following text a bare match would
      capture as further cases, such as the body of an enclosing case.
      [leading] is the slack of a name or call that leads the expression, as
@@ -655,15 +656,15 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
           | List_alias, constructors ->
               (match List.find_opt (fun (_, fields, _) -> List.length fields = 2) constructors with
                | Some (_, [element; _], _) -> abbreviation (fun () -> ty 91 element ^ " " ^ spell Type ["Stdlib"; "List"; "t"])
-               | _ -> assert false)
+               | _ -> Internal_error.violated "a list alias has a constructor of two fields")
           | Tuple_alias, [_, fields, _] ->
               abbreviation (fun () -> match fields with [] -> spell Type ["Stdlib"; "Unit"; "t"] | [field] -> ty 0 field
                 | _ -> String.concat " * " (List.map (ty 11) fields))
-          | Tuple_alias, _ -> assert false
+          | Tuple_alias, _ -> Internal_error.violated "a tuple alias has one constructor"
           | Option_alias, constructors ->
               (match List.find_opt (fun (_, fields, _) -> fields <> []) constructors with
                | Some (_, [field], _) -> abbreviation (fun () -> ty 91 field ^ " " ^ spell Type ["Stdlib"; "Option"; "t"])
-               | _ -> assert false)
+               | _ -> Internal_error.violated "an option alias has a constructor of one field")
           | Record_type fields, [_, types, _] ->
               let count = List.length fields in
               let fields = List.mapi (fun position ((name, document), field_type) ->
@@ -674,7 +675,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
                   datatype.constructors in
               after (Doc_ir.with_sections datatype.documentation sections)
                 (Pretty.group (text (prefix false ^ " {") ^^ nest 2 (space ^^ separate space fields) ^^ space ^^ text "}"))
-          | Record_type _, _ -> assert false
+          | Record_type _, _ -> Internal_error.violated "a record type has one constructor"
           | Variant, _ ->
               let constructors = List.map (fun (name, fields, document) ->
                   (* Fields too long for the constructor's line follow its
@@ -693,7 +694,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
            of them it documents. *)
         if index = 0 then item
         else
-          let previous = List.nth group (index - 1) and current = List.nth group index in
+          let previous = Internal_error.nth group (index - 1) and current = Internal_error.nth group index in
           let comment_between = (Option.is_some previous.documentation && comment_follows previous)
                                 || (Option.is_some current.documentation && not (comment_follows current)) in
           found ^^ (if comment_between then blank_line else hardline) ^^ item) empty in
@@ -887,7 +888,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
       match loop with
       | Some (changing, body) ->
           (* The loop is charged on each entry, as the definition was. *)
-          let names = List.map (List.nth definition.parameters) changing in
+          let names = List.map (Internal_error.nth definition.parameters) changing in
           let used = Names.union (local_uses body) (Names.of_list names) in
           let header = text ("let " ^ definition.name) ^^
             parameters definition.parameters (unused_among used definition.parameters) ^^ text " =" in
@@ -910,7 +911,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
   (* ocamlformat separates items by an empty line, except consecutive
      one-line items of the same kind. *)
   let join items =
-    let kind item = List.hd (String.split_on_char ' ' item) in
+    let kind item = Internal_error.head (String.split_on_char ' ' item) in
     let single item = not (String.contains item '\n') in
     let rec go = function
       | first :: (second :: _ as rest) ->
@@ -928,7 +929,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
         let rec relative source target = match source, target with
           | x :: source, y :: target when String.equal x y -> relative source target
           | _, target -> target in
-        let path = String.concat "." (relative (List.rev (List.tl (List.rev here))) printed) in
+        let path = String.concat "." (relative (List.rev (Internal_error.tail (List.rev here))) printed) in
         [if interface then "include module type of struct\n  include " ^ path ^ "\nend" else "include " ^ path] in
   (* Count a printed piece of a logical module: an alias of it declared
      before this piece names the module without it. *)
@@ -984,7 +985,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
                  pieces := (logical, here) :: List.remove_assoc logical !pieces;
                  printed_piece logical;
                  needed_aliases prefix @
-                ["module " ^ part ^ (if interface then " : sig\n" else " = struct\n") ^ indent (join (included @ body)) ^ "\nend"])
+                [Printf.sprintf "(* %s holds the members of %s that the code before the rest of %s needs; %s includes it. *)\n"
+                   part (String.concat "." (prefix @ [name])) (String.concat "." (prefix @ [name])) name
+                 ^ "module " ^ part ^ (if interface then " : sig\n" else " = struct\n") ^ indent (join (included @ body)) ^ "\nend"])
         | Module (name, children) ->
             let logical = prefix @ [name] and here = printed @ [name] in
             match earlier interface logical here @ items interface logical here (depth + 1) children with
@@ -1341,7 +1344,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     join (hook_aliases @ support @ generated @ codecs) ^ "\n" in
   let parents = List.map (fun (datatype : datatype) -> datatype.documentation) (List.concat program.datatypes) in
   let companion = List.filter_map (fun (definition : Functional_program.definition) ->
-      Option.map (fun doc -> "## " ^ qualified (Option.get (Layout.find program.source.values definition.symbol.constant)) ^ "\n\n" ^
+      Option.map (fun doc -> "## " ^ qualified (Internal_error.expected "Layout.find" (Layout.find program.source.values definition.symbol.constant)) ^ "\n\n" ^
           (Doc_ir.markdown ~target_language:"ocaml" ~linker doc).companion)
         (Functional_native.definition_documentation parents definition)) program.source.source.order in
   let companion = companion @ List.filter_map (fun (datatype : datatype) ->
@@ -1382,6 +1385,16 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
       "## Unsigned source view " ^ Ident.to_string entry.name ^ "\n\n" ^
       Printf.sprintf "Logical width %d; native storage `%s`.\n\n" entry.width (Ocaml_word.ocaml_type binding.storage) ^
       String.concat "\n\n" documents) program.unsigned in
+  (* The library the export was generated for, constant by constant, so that a
+     host linking it can tell when the library has changed. *)
+  let equation_table () = if not settings.equation_table then [] else match program.units with
+    | [unit] ->
+        let definitions = Theory.constant_equations program.source.source.theory in
+        let table = List.concat_map (Native_search.equation_digests definitions) program.source.source.roots
+                    |> List.sort_uniq compare in
+        [{Native.path = Filename.remove_extension unit.file ^ ".equations"; role = Documentation;
+          contents = String.concat "" (List.map (fun (name, digest) -> digest ^ " " ^ name ^ "\n") table)}]
+    | _ -> refuse Problem.FunctionalLayout "an OCaml equation table needs a single generated compilation unit" in
   try
     let artifacts = List.concat_map (fun unit ->
         implementation_aliases := [];
@@ -1390,7 +1403,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
         let interface = contents true unit in
         [{Native.path = unit.file; contents = implementation; role = Source};
          {Native.path = Filename.remove_extension unit.file ^ ".mli"; contents = interface; role = Interface}]) program.units in
-    Ok {Native.artifacts = artifacts @
+    Ok {Native.artifacts = artifacts @ equation_table () @
         (if companion = [] then [] else [{Native.path = "graded-docs.md"; contents = String.concat "\n\n" companion; role = Documentation}]);
       notices = List.sort_uniq String.compare
           (List.map (fun obstacle -> "OCaml arrays stay persistent: " ^ obstacle) program.obstacles

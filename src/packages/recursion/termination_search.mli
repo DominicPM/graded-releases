@@ -52,13 +52,17 @@ val known : Environment.t -> Recursive_expression.call -> Kernel.thm list -> Ker
     compares it; [guards] are the call's guards, assumed. *)
 
 val membership_facts : Environment.t -> Kernel.thm list -> Kernel.thm list
-(** [membership_facts environment assumed]: the membership laws registered
-    [[recursion]], [⊢ ∀⋯. member y w ⇒ member a v ∧ ⋯], by which a value
-    taken from an operation's result is found stored in its source, with
-    the guards [assumed] restated by the decompositions among them, as
-    [(t, v) ∈ zip ts us] from [p ∈ zip ts us] and [p = (t, v)], for the laws
-    to read; none without such laws. The descent through a nested argument
-    reads its calls' guards with them. *)
+(** [membership_facts environment assumed]: the guards [assumed] restated
+    by the decompositions among them, as [(t, v) ∈ zip ts us] from [p ∈
+    zip ts us] and [p = (t, v)], and the instances there of the membership
+    laws registered [[recursion]], [⊢ ∀⋯. member y w ⇒ member a v ∧ ⋯], by
+    which a value taken from an operation's result is found stored in its
+    source; then the laws instantiated at the memberships those instances
+    conclude, as [t ∈ reverse l ⇒ t ∈ l] where a law concludes [t ∈
+    reverse l ∨ t ∈ r], and so on for a few rounds. The laws themselves
+    are not among the facts, so a search never chains them backwards.
+    None without such laws. The descent through a nested argument reads
+    its calls' guards with them. *)
 
 val descent : Environment.t -> Recursive_expression.call -> Kernel.term -> Kernel.term -> (Kernel.term * Kernel.term) list option
 (** [descent environment call component projection]: when the call's

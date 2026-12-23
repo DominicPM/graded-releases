@@ -125,6 +125,37 @@ val syntax : ?control:Graded.Search_control.t -> t -> cursor -> Query_result.not
 (** The notation declarations in scope at the cursor, each with its name,
     kind, source text and location, as a syntax listing. *)
 
+(** What {!References} needs of a view. Ranges here are in the view's own
+    checked text; {!current_location_in} carries them to a newer one. *)
+
+val named : t -> cursor -> Graded.Documentation.entity option
+(** The declaration that checking resolved the name or notation literal
+    under the cursor to. [None] for a variable, and for a name no
+    occurrence was recorded of, such as the one a declaration introduces. *)
+
+val word_at : Document_text.t -> int -> (Graded.Ident.t * Graded.Source.range) option
+(** The name at a byte offset, with any qualifier, and where it is written. *)
+
+val uses : t -> (Graded.Documentation.entity * Graded.Source.range) list
+(** Every occurrence naming a declaration, in command order. A range covers
+    what was elaborated, so a type's includes its arguments. *)
+
+val variable_occurrences : t -> Graded.Source.range list
+(** Every occurrence resolved as a variable. *)
+
+val commands : t -> (Graded.Theory_syntax.command * Graded.Theory_document.result) list
+(** Each command that was checked, with its result. *)
+
+val tokens : Graded.Source.range -> Graded.Lexer.token array
+(** The theory lexer's tokens of a range, or those before a lexical error. *)
+
+val theory : t -> Graded.Theory.t
+(** The theory the checked commands leave. *)
+
+val current_location_in : t -> Graded.Source.t -> Graded.Source.range -> Graded.Source.range option
+(** A location of the view's checked text in a newer text of the document;
+    [None] in the changed region. Locations in other sources are unaffected. *)
+
 val entity_definition : t -> Graded.Documentation.entity -> Graded.Source.range list
 (** Source locations of a declaration by canonical name: where it was
     written, or else where it was documented. *)

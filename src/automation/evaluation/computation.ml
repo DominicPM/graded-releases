@@ -303,7 +303,7 @@ let own_equations st name suffix =
     [0 ≤ x ⇒ abs x = x]; the rule applies where they compute to [⊤]. *)
 let rec verdict st ?named ?(conditional = false) ~filter part =
   match Logic.specialise_all_preview [] part with
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Refused ("it cannot be specialised: " ^ message)
+  | exception Refusal.Refused message -> Refused ("it cannot be specialised: " ^ message)
   | parameters, statement ->
       let premises, equation = match as_equation statement with
         | Some _ -> [], statement
@@ -434,7 +434,7 @@ let load_specification st name =
   if not (Hashtbl.mem st.loaded key) then begin
     Hashtbl.add st.loaded key ();
     let parts th = match Logic.specialise_all th with
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> []
+      | exception Refusal.Refused _ -> []
       | th -> Logic.conjuncts th in
     List.iter (add_rule st)
       (rules_from st ~conditional:true ~filter:false ~origin:Simplifier (List.concat_map parts (own_equations st name ".spec")))
@@ -464,7 +464,7 @@ let ground_dictionary st d =
     | Some r -> r
     | None ->
         let r = match Rewrite.ground_dictionaries_conversion st.env.algebra.dictionaries d with
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+          | exception Refusal.Refused _ -> None
           | th when alpha_equal (right_side (conclusion th)) d -> None
           | th -> Some th in
         Term_table.replace st.grounded d r;
@@ -522,7 +522,7 @@ let instance_of rule head =
           let equation = if theta = [] then generic else instantiate_type_variables theta generic in
           let left = left_side (snd (strip_implications (conclusion equation))) in
           Some { equation; patterns = snd (strip_applications left) }
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+        with Refusal.Refused _ -> None in
       Term_table.add rule.instances head i;
       i
 
@@ -543,9 +543,9 @@ let instance_of rule head =
 let charge st =
   st.rewrites <- st.rewrites + 1;
   if st.rewrites > st.limit then
-    raise (Search_control.Resource_limit
-             (Printf.sprintf "compute: more than %d certified rewrites; raise the bound with (limit n), \
-                              though a deeply nested computation may exhaust the stack or the work budget first" st.limit));
+    Search_control.exceeded
+      (Printf.sprintf "compute: more than %d certified rewrites; raise the bound with (limit n), \
+                       though a deeply nested computation may exhaust the stack or the work budget first" st.limit);
   if st.rewrites land 255 = 0 then Search_control.step st.env.algebra.control
 
 (* Datatype patterns need the ordinary weak-head evaluator. Only an
@@ -905,7 +905,7 @@ and apply st ~expose ~alternatives rule head nodes =
         let kernel_refusal message = not (String.starts_with ~prefix:"compute: " message) in
         match match_patterns st ~expose ~alternatives instance.patterns (List.filteri (fun i _ -> i < n) (List.map snd nodes)) with
         | exception Mismatch -> None
-        | exception (Failure message | Kernel.Refused message | Refusal.Refused message) when kernel_refusal message -> None
+        | exception Refusal.Refused message when kernel_refusal message -> None
         | ths, substitution ->
             let call = if n = 0 then head else fst (List.nth nodes (n - 1)) in
             match
@@ -915,7 +915,7 @@ and apply st ~expose ~alternatives rule head nodes =
                 rewritten (List.filteri (fun i _ -> i >= n) nodes)
             with
             | exception Unmet -> None
-            | exception (Failure message | Kernel.Refused message | Refusal.Refused message) when kernel_refusal message -> None
+            | exception Refusal.Refused message when kernel_refusal message -> None
             | step -> charge st; Some step
 
 (** The equation of a conditional rule's instance with its premises
@@ -1203,7 +1203,7 @@ let remaining_constants st value =
         if not (cutpoint st value || Physical_terms.mem seen value) then begin
           incr count;
           if !count > st.limit then
-            raise (Search_control.Resource_limit "compute: remaining-syntax diagnostics exceed the node limit");
+            Search_control.exceeded "compute: remaining-syntax diagnostics exceed the node limit";
           Physical_terms.add seen value ();
           match value with
           | Constant (symbol, _) -> Hashtbl.replace names symbol.name ()
@@ -1278,11 +1278,10 @@ let explaining_exhaustion st f =
             Printf.sprintf "; the numeral evaluator could not certify %s on closed operands with the laws in reach, \
                             so their own equations computed them" (String.concat ", " (List.rev labels)) in
       blocked ^ numerals ^ uncertified
-    with Search_control.Resource_limit _ | Search_control.Cancelled | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> "" in
+    with Search_control.Resource_limit _ | Search_control.Cancelled | Refusal.Refused _ -> "" in
   try f () with
-  | Search_control.Resource_limit message
-    when not (String.starts_with ~prefix:Search_control.memory_budget_reached message) ->
-      raise (Search_control.Resource_limit (message ^ notes ()))
+  | Search_control.Resource_limit limit when limit.Control_exception.cause <> Control_exception.Memory ->
+      raise (Search_control.Resource_limit (Control_exception.extend limit (notes ())))
   (* A deadline or cancellation stops the computation where it is; what it
      met is recorded for the report of the stop. *)
   | Search_control.Cancelled ->
@@ -1423,7 +1422,7 @@ let remember evaluator input =
   | None ->
       if Option.is_some st.cutpoints then fail "memo promotion is unavailable with opaque cutpoints";
       if evaluator.promotion_count = memo_limit then
-        raise (Search_control.Resource_limit "compute: more than 128 promoted conversions");
+        Search_control.exceeded "compute: more than 128 promoted conversions";
       let proof = match Memo.find_opt evaluator.completed input with
         | Some proof -> proof
         | None -> fail "memo promotion needs a recent successful conversion of this exact input" in
@@ -1434,7 +1433,7 @@ let remember evaluator input =
         try Quotation_bounds.measure ~initial:evaluator.promotion_usage
             ~step:(fun () -> Work_budget.step (); Search_control.step control) [conclusion proof]
         with Quotation_bounds.Limit_exceeded message ->
-          raise (Search_control.Resource_limit ("compute memo conversions: " ^ message)) in
+          Search_control.exceeded ("compute memo conversions: " ^ message) in
       let rule = match verdict st ~filter:false proof with
         | Rule rule -> rule
         | Irrelevant | Refused _ | Stronger _ | Unsupported _ -> fail "the completed conversion is not a closed constant-headed computation rule" in
@@ -1450,5 +1449,5 @@ let remember evaluator input =
 let compute_tactic ?limit ?opaque env facts goal =
   Proof_trace.span Proof_trace.Engine "compute" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->
   try Tactics.conv_as "compute" (compute_conversion ?limit ?opaque env goal facts) goal with
-  | Failure message | Kernel.Refused message | Refusal.Refused message when not (String.starts_with ~prefix:"compute: " message) ->
+  | Refusal.Refused message when not (String.starts_with ~prefix:"compute: " message) ->
       fail "internal inference failed: %s" message

@@ -57,21 +57,23 @@ test('the editor\'s text colour comes from the theme, its includes, and the user
   assert.equal(resolve({ tokenColors: [], semanticTokenColors: {} }, 'Bare').foreground, undefined);
 });
 
-test('hover mathematics is drawn in the theme\'s text colour, or the default for its kind', () => {
+test('hover mathematics is drawn in the theme\'s text colour, or the default for its kind', async () => {
   const { createDocumentation } = require('../documentation');
   const vscode = {
     window: { activeColorTheme: { kind: 2 } },
     workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }) },
     MarkdownString: class { constructor(value) { this.value = value; } }
   };
-  const drawn = foreground => {
-    const markdown = createDocumentation(vscode, () => {}, () => foreground)
-      .markdown({ value: '![formula](graded-math:inline,x)' }, { uri: { toString: () => 'file:///A.grd' } }, { line: 0, character: 0 });
-    const uri = markdown.value.match(/\((data:image\/svg\+xml;base64,[^)]*)\)/)[1];
-    return Buffer.from(uri.slice(uri.indexOf(',') + 1), 'base64').toString('utf8');
+  const drawn = async foreground => {
+    const documentation = createDocumentation(vscode, () => {}, () => foreground);
+    try {
+      const markdown = await documentation.markdown({ value: '![formula](graded-math:inline,x)' }, { uri: { toString: () => 'file:///A.grd' } }, { line: 0, character: 0 });
+      const uri = markdown.value.match(/\((data:image\/svg\+xml;base64,[^)]*)\)/)[1];
+      return Buffer.from(uri.slice(uri.indexOf(',') + 1), 'base64').toString('utf8');
+    } finally { documentation.dispose(); }
   };
-  assert.ok(drawn('#abcdef').includes('#abcdef'));
-  assert.ok(drawn(undefined).includes('#cccccc'));
+  assert.ok((await drawn('#abcdef')).includes('#abcdef'));
+  assert.ok((await drawn(undefined)).includes('#cccccc'));
 });
 
 test('theme files may contain comments and trailing commas, but strings keep their slashes', () => {
@@ -106,4 +108,17 @@ test('the most specific scope wins, then semantic colours, then the user\'s cust
     { rules: { variable: { foreground: '#999999' } } });
   assert.equal(customised.function, '#888888');
   assert.equal(customised.variable, '#999999');
+});
+
+test('a theme that cannot be found is said not to be, once, and terms keep the default colours', () => {
+  const { load } = require('../theme-colours');
+  const traced = [];
+  const vscode = {
+    extensions: { all: [] },
+    window: { activeColorTheme: { kind: 2 } },
+    workspace: { getConfiguration: () => ({ get: key => key === 'colorTheme' ? 'Remote Only Dark' : undefined }) }
+  };
+  assert.deepEqual(load(vscode, line => traced.push(line)), {});
+  assert.equal(traced.length, 1);
+  assert.match(traced[0], /"Remote Only Dark" is not installed where this extension runs/);
 });

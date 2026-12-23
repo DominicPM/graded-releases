@@ -239,7 +239,7 @@ let read_range reader =
         let version = read_int reader in
         let source = match Source.make ~uri ~version (read_string reader) with
           | source -> source
-          | exception (Invalid_argument _ | Failure _) -> malformed "recorded source" in
+          | exception (Refusal.Refused _ | Invalid_argument _) -> malformed "recorded source" in
         Dynarray.add_last reader.made source;
         source
     | 3 ->
@@ -256,7 +256,7 @@ let read_range reader =
   let stop = read_int reader in
   match Source.range source start stop with
   | range -> range
-  | exception (Invalid_argument _ | Failure _) -> malformed "source range"
+  | exception Invalid_argument _ -> malformed "source range"
 
 let built cache count make reader =
   let index = read_int reader in

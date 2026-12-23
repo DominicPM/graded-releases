@@ -37,7 +37,7 @@ let declarations lowering =
       not (is_function source) && match source with
       | Type_variable _ -> true
       | _ when lowering.unsigned source || native_natural context source -> true
-      | _ when Option.is_some (carrier context source) -> printable groups (Option.get (carrier context source))
+      | _ when Option.is_some (carrier context source) -> printable groups (Internal_error.expected "carrier" (carrier context source))
       | _ when opaque_quotient context source || Option.is_some (codata context source)
              || Option.is_some (native_codata context source) -> false
       | Type_application (_, arguments, _) ->
@@ -109,12 +109,12 @@ let declarations lowering =
          | None -> []);
        constructors = List.mapi (fun index ((constructor : Functional_ir.constructor), name, doc) ->
            let instances = List.map (fun constructors -> (Array.get constructors index).Functional_ir.constant) actual in
-           let first = List.hd instances in
+           let first = Internal_error.head instances in
            begin_item context first;
            let result = name, List.map (fun field -> let actual = lowering.ty field in
                if lowering.boxed group.ty field then Boxed actual else actual) constructor.fields, doc in
            complete context first;
-           List.iter (fun constant -> begin_item context constant; complete context constant) (List.tl instances);
+           List.iter (fun constant -> begin_item context constant; complete context constant) (Internal_error.tail instances);
            result) group.constructors;
        destination = binding.destination; documentation = binding.documentation; phantom = None;
        linked = List.memq group linked_groups}) datatype_groups in

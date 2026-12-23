@@ -1,4 +1,4 @@
-.PHONY: all build test test-integration editor-test editor-host-test editor-package html book bench bench-checking repl clean \
+.PHONY: all build test test-integration test-seeds test-cold regenerate-exports editor-test editor-host-test editor-package html book bench bench-checking repl clean \
         sail-toolchain sail-to-graded sail-to-graded-test sail-arm-sources sail-arm-model sail-arm-check sail-arm-record sail-arm-bench \
         arm-to-graded arm-to-graded-test \
         menhir-to-graded menhir-to-graded-test ocaml-parser-sources ocaml-parser-model ocaml-parser-check
@@ -42,6 +42,33 @@ test:
 test-integration:
 	$(TEST_ENV) \
 	opam exec -- dune build --root . @tests/integration
+
+# The randomised tests under each of SEEDS, where make test uses one fixed
+# seed. A failure prints the seed that repeats it.
+SEEDS ?= 1 2 3 4 5
+test-seeds:
+	@for seed in $(SEEDS); do \
+	  echo "GRADED_TEST_SEED=$$seed"; \
+	  GRADED_TEST_SEED=$$seed $(TEST_ENV) opam exec -- dune build --root . @tests/randomised || exit 1; done
+
+# Tests over small library fixtures, checking the library from source where
+# the other targets read its trusted images.
+test-cold:
+	GRADED_CORES="$${GRADED_CORES-2}" GRADED_TEST_IMAGES= opam exec -- dune build --root . @tests/cold-library
+
+# Regenerates the checked-in solver exports of src/automation/solvers from the
+# library: every profiled export and the integer search, or only the one named
+# by EXPORT (a profile name without .toml, or integers). Each takes minutes.
+# Dune then rebuilds the prover, whose theory images the new exports invalidate.
+# An export is stale when the prover refuses a search naming it, or when
+# dune build @tests/solver-exports fails.
+EXPORT ?=
+regenerate-exports:
+	opam exec -- dune build --root . ./tests/test_solver_exports.exe ./tests/test_integer_solver_codegen.exe
+	@cd tests && if [ "$(EXPORT)" != integers ]; then \
+	  GRADED_UPDATE_EXPECTED=1 ../_build/default/tests/test_solver_exports.exe $(EXPORT); fi
+	@cd tests && if [ -z "$(EXPORT)" ] || [ "$(EXPORT)" = integers ]; then \
+	  GRADED_UPDATE_EXPECTED=1 ../_build/default/tests/test_integer_solver_codegen.exe; fi
 
 editor-test:
 	npm --prefix editors/vscode test
@@ -166,7 +193,7 @@ sail-arm-model: sail-to-graded
 	env -u SAIL_OUT -u SAIL_SHARDS -u SAIL_FINITE_WIDTHS -u SAIL_IMPLEMENTATION_INTEGERS \
 	  -u SAIL_DECODER_PARTS -u SAIL_DECODER_PART_SIZE \
 	  SAIL_SCRATCH="$(SAIL_SCRATCH)" SAIL_ARM="$(SAIL_ARM)" \
-	  SAIL_ROOTS=all SAIL_REQUIRE_COMPLETE=true SAIL_REGISTER_INITIALIZERS=true \
+	  SAIL_ROOTS=all SAIL_REGISTER_INITIALIZERS=true \
 	  SAIL_STATE_SHARDS=true SAIL_SQRT_PROFILE=ocaml-rational SAIL_INTEGER_SLICES=lem-word \
 	  $(SAIL_TOOLCHAIN) exec bin/sail_to_graded/survey.sh
 

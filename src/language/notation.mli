@@ -3,7 +3,12 @@
     binders and type arrow are declarations like any other, installed by
     {!Logical_syntax}, so a module declaring new constants gives them notation
     in exactly the way the logic does, and reading and printing both follow.
-    The table is an immutable snapshot. *)
+    The table is an immutable snapshot. Tables of the same declarations and
+    activations are one object, however each was built, and tables that
+    differ share the storage of what they have in common ({!Shared_table}):
+    the tables of a library's theories, each joined afresh from what its
+    imports export, take little more than one. So a table's physical
+    identity is the key by which caches find what they prepared for it. *)
 type t
 
 val empty : t
@@ -22,8 +27,7 @@ val add_mixfix : t -> Mixfix.t -> t
 
 val add_mixfixes : t -> Mixfix.t list -> t
 (** Register validated declarations, rejecting duplicate canonical names, as
-    {!add_mixfix} would one after another but in a single pass over the table:
-    a bundle of [n] declarations costs one walk of the table, not [n]. *)
+    {!add_mixfix} would one after another. *)
 
 val map_origins : (Source.range -> Source.range) -> t -> t
 (** Relocate each declaration's origin after a source edit. A table none of
@@ -38,8 +42,7 @@ val activate_mixfix : t -> Mixfix.t -> t
 
 val activate_mixfixes : t -> Mixfix.t list -> t
 (** Include several declarations, as {!activate_mixfix} would one after
-    another but in a single pass over the table, which is what a bundle of
-    many notations needs each time its scope is entered. *)
+    another. *)
 
 val in_scope : Namespace.t -> t -> t
 (** Select notation from the current namespace, its parents and explicit
@@ -64,8 +67,8 @@ val literals : t -> string list
     {!Math_syntax.lexicon}, which is built from this list once per table. *)
 
 val is_literal : t -> string -> bool
-(** Whether a spelling is one of {!literals}, which the table keeps as a set
-    so that asking costs a lookup. *)
+(** Whether a spelling is one of {!literals}, which are kept as a set for the
+    tables used last, so that asking costs a lookup. *)
 
 val merge : t list -> t
 (** Merge imported syntax, rejecting conflicting declarations of one name. *)

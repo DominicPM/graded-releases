@@ -5,6 +5,33 @@ the exact goal, imports and facts used by the slow proof. Use MCP for
 repository investigations. The CLI examples below apply to independent
 projects and implementation tests.
 
+## Start from what the server reports
+
+Every check times its commands and the method calls inside their proofs.
+A `graded_commit` receipt lists, as `slow`, each declaration of the edited
+file that took at least 5 s, with its slowest method call, the search steps
+that call used against its budget, and the remedy the measurements support;
+`performance.slow_proof` and `performance.slow_theory` hints say the same at
+the declaration and the theory. The editor shows them for the document in
+view. See [slow declarations and theories](mcp.md#slow-declarations-and-theories)
+for the fields and the advice codes.
+
+The usual remedies, by advice code:
+
+- `closing_call`: one call, often `auto`, `blast`, `iprover` or `simp` with a
+  long fact list, took nearly all the time. Split the goal with `consider`,
+  `obtain` or `have`; cite the facts each step needs; or prove helper
+  lemmas. Confirm the diagnosis with a traced experiment, below.
+- `spread`: extract the slowest steps into helper lemmas.
+- `outside_methods`: the statement, a definition package or reconstruction
+  is the cost; state less in each declaration.
+- `split_theory`: split the theory along its sections into a subject
+  directory with an umbrella theory.
+
+The limits are read from `GRADED_SLOW_PROOF_WARN_SECONDS`,
+`GRADED_SLOW_PROOF_STRONG_SECONDS`, `GRADED_SLOW_THEORY_SECONDS` and
+`GRADED_SLOW_THEORY_DECLARATIONS`.
+
 ## Begin with a bounded experiment
 
 Reopen the smallest faithful context, repeat the exact method and request

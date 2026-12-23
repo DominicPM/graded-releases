@@ -55,7 +55,7 @@ let field_paths paths guards =
             | Some types ->
                 let projection = instantiate types projection in
                 match specialise_matching_list (snd (strip_applications shape)) rule with
-                | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _) -> None
+                | exception (Refusal.Refused _ | Invalid_argument _) -> None
                 | computed when alpha_equal (left_side (conclusion computed)) (make_application (projection, shape)) ->
                     (* [x = π value], and [x = π path] when [value = path]. *)
                     let field = sym (transitivity (apply_to_term projection guard) computed) in

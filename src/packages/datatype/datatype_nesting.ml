@@ -187,7 +187,7 @@ let public_relation ~hole container (mapping : Container_map.t) ~map ~map_law ~m
 let optional_operations environment ~hole ~target body =
   let registry = Environment.container_interfaces environment in
   match Container_interface_registry.find registry ~value_type:body ~parameter:hole with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _) -> None, None, None
+  | exception (Refusal.Refused _ | Invalid_argument _) -> None, None, None
   | None -> None, None, None
   | Some entry ->
       let at kind = Container_interface_registry.instance entry kind ~value_type:body ~target_parameter:target in
@@ -205,7 +205,7 @@ let member_equations environment ~hole ~member body =
   let registry = Environment.container_interfaces environment in
   let entry = match Container_interface_registry.find registry ~value_type:body ~parameter:hole with
     | entry -> entry
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Invalid_argument _) -> None in
+    | exception (Refusal.Refused _ | Invalid_argument _) -> None in
   match entry, Datatype_registry.declared_at (Environment.datatypes environment) body with
   | Some entry, Some datatype when entry.member_equations <> [] ->
       (match Matching.match_type datatype.ty body [] with
@@ -239,14 +239,14 @@ let member_equations environment ~hole ~member body =
                 | left, right when alpha_equal (right_side (conclusion left)) (right_side (conclusion right)) ->
                     Some (Logic.generalise_list (y :: variables) (transitivity left (sym right)))
                 | _ -> None
-                | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) datatype.constructors)
+                | exception Refusal.Refused _ -> None) datatype.constructors)
   | _ -> []
 
 (** Whether the signature still admits every term and law of a layer. *)
 let admitted signature (nesting : Datatype_registry.nesting) =
   List.for_all (Signature.admits signature)
     ([ nesting.container.admissibility; nesting.container.representation; nesting.contents_map; nesting.injective;
-      nesting.lift; nesting.related_map; nesting.map_law; nesting.every_law; nesting.member_law;
+      nesting.lift; nesting.injective_on; nesting.lift_on; nesting.related_map; nesting.map_law; nesting.every_law; nesting.member_law;
       nesting.composition; nesting.identity; nesting.congruence; nesting.member_map; nesting.every_member ]
      @ nesting.member_equations @ nesting.paths
      @ List.concat_map (fun (operation : Container_interface_registry.operation) -> operation.laws)
@@ -263,7 +263,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
 
   let certify ?providers environment ~name ~hole body =
     let shown = Printer.string_of_type_in (Printer.options (Environment.syntax environment)) Namespace.empty body in
-    let layer = try Layers.create environment ~name ~parameter:hole body with Failure message | Kernel.Refused message | Refusal.Refused message ->
+    let layer = try Layers.create environment ~name ~parameter:hole body with Refusal.Refused message ->
       uncertified ?providers environment body ~advice:""
         ~reason:("data: the nested argument type " ^ shown ^ " has no certified container: " ^ message) in
     let container = layer.container and mapping = layer.mapping in
@@ -286,7 +286,8 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
       | Error reason -> Error reason in
     Datatype_registry.nesting ~equal_by ~compare_by ~total ~relation ~identity ~congruence ~member_map ~every_member ~container ~mapping:mapping.constant ~target:mapping.target_parameter
       ~contents_map:(Container_map.contents_map container mapping) ~injective:(Container_map.injective container mapping)
-      ~lift:(Container_map.lift container mapping) ~related_map:(Container_map.related_map container mapping)
+      ~lift:(Container_map.lift container mapping) ~injective_on:(Container_map.injective_on container mapping)
+      ~lift_on:(Container_map.lift_on container mapping) ~related_map:(Container_map.related_map container mapping)
       ~map ~map_law ~every ~every_law ~member ~member_law
       ~member_equations:(member_equations environment ~hole ~member body)
       ~composition:(composition ~hole ~map_law (Container_map.composition_law container mapping))

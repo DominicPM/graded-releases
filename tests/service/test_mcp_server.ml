@@ -51,9 +51,9 @@ let tools = [
   tool "violate" (fun _ -> Internal_error.violated "an injected fault");
   tool "unexpected" (fun _ -> raise Not_found);
   tool "misuse" (fun _ -> invalid_arg "an injected misuse");
-  tool "refuse" (fun _ -> failwith "an injected refusal");
+  tool "refuse" (fun _ -> Refusal.refuse "an injected refusal");
   tool "cancel" (fun _ -> raise Control_exception.Cancelled);
-  tool "exhaust" (fun _ -> raise (Control_exception.Resource_limit "an injected limit"));
+  tool "exhaust" (fun _ -> Control_exception.exceeded "an injected limit");
   tool "overflow" (fun _ -> raise Stack_overflow);
   tool "memory" (fun _ -> raise Out_of_memory);
   tool "interrupt" (fun _ ->
@@ -112,10 +112,9 @@ let serve () =
 
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  reporting ["graded_mcp: a response could not be written"] (fun () ->
   run "queue handoff faults preserve calls, byte accounting and worker ownership" (fun () ->
-      match Unix.fork () with
-      | 0 ->
-          (try
+      check "failed handoffs preserve queue and worker ownership" (succeeds_in_child ["graded_mcp: Out of memory"; "graded_mcp: Stack overflow"] (fun () ->
              let ensure message condition = if not condition then failwith message in
              let await message predicate =
                let deadline = patient_deadline () in
@@ -225,7 +224,7 @@ let () =
                  ensure "setup failure prevented later responses on the connection"
                    (member "isError" (result (Some (response id))) = Bool false);
                  await "the reused request ID stayed owned" (fun () -> Mcp_server.idle connection))
-               [Out_of_memory; Stack_overflow; Control_exception.Cancelled; Failure "setup fault"];
+               [Out_of_memory; Stack_overflow; Control_exception.Cancelled; Refusal.Refused "setup fault"];
              let fill () =
                for index = 1 to Domain_budget.call_workers do
                  Mcp_server.handle connection (encode (call (100 + index) "occupy"))
@@ -240,24 +239,12 @@ let () =
              await "the setup interrupt never ran" (fun () -> Atomic.get fault = None);
              ensure "setup interruption did not reach the connection's shutdown boundary"
                (try Mcp_server.disconnect connection; false with Sys.Break -> true);
-             ensure "setup interruption executed the tool" (Atomic.get ran = before);
-             Unix._exit 0
-           with exn -> prerr_endline (Printexc.to_string exn); Unix._exit 1)
-      | pid ->
-          let deadline = patient_deadline () in
-          let rec wait () = match Unix.waitpid [Unix.WNOHANG] pid with
-            | 0, _ when not (Deadline.expired deadline) -> Unix.sleepf 0.01; wait ()
-            | 0, _ -> Unix.kill pid Sys.sigkill; ignore (Unix.waitpid [] pid); false
-            | _, Unix.WEXITED 0 -> true
-            | _ -> false in
-          check "failed handoffs preserve queue and worker ownership" (wait ()));
+             ensure "setup interruption executed the tool" (Atomic.get ran = before))));
 
   run "exhausted response sends finish calls and preserve every permanent worker" (fun () ->
       (* Fork before this executable starts its worker pool: a regression's
          lost worker or unfinished call cannot hang the remaining tests. *)
-      match Unix.fork () with
-      | 0 ->
-          (try
+      check "transport exhaustion preserves connection liveness and pool capacity" (succeeds_in_child [] (fun () ->
              let ensure message condition = if not condition then failwith message in
              let await message predicate =
                let deadline = patient_deadline () in
@@ -366,17 +353,7 @@ let () =
              Mcp_server.handle interrupted (encode (call 1 "count"));
              await "the transport interrupt did not occur" (fun () -> Atomic.get sent_interrupt);
              ensure "a transport interrupt did not reach disconnection"
-               (try Mcp_server.disconnect interrupted; false with Sys.Break -> true);
-             Unix._exit 0
-           with exn -> prerr_endline (Printexc.to_string exn); Unix._exit 1)
-      | pid ->
-          let deadline = patient_deadline () in
-          let rec wait () = match Unix.waitpid [Unix.WNOHANG] pid with
-            | 0, _ when not (Deadline.expired deadline) -> Unix.sleepf 0.01; wait ()
-            | 0, _ -> Unix.kill pid Sys.sigkill; ignore (Unix.waitpid [] pid); false
-            | _, Unix.WEXITED 0 -> true
-            | _ -> false in
-          check "transport exhaustion preserves connection liveness and pool capacity" (wait ()));
+               (try Mcp_server.disconnect interrupted; false with Sys.Break -> true))));
 
   run "a fault in a tool is a failed tool result with a stable code" (fun () ->
       let state = ready () in
@@ -521,7 +498,7 @@ let () =
          the socket buffers, twice over, while its client reads nothing. A
          worker waiting for the client could not take the second round. *)
       let rounds = Domain_budget.calls_per_connection in
-      let finished = Atomic.make 0 and payload = String.make (max 65536 (Mcp_server.output_limit / (6 * rounds))) 'x' in
+      let finished = Atomic.make 0 and payload = String.make (max 65536 (Mcp_transport.output_limit / (6 * rounds))) 'x' in
       let client, ended, domain = served [tool "large" (fun _ -> Atomic.incr finished; Object ["payload", String payload])] in
       Fun.protect ~finally:(fun () -> Unix.close client; Domain.join domain) (fun () ->
           let await total =
@@ -548,13 +525,31 @@ let () =
           read_answers client (2 * rounds);
           check "every queued reply reaches the client once it reads" (not (Atomic.get ended))));
 
+  run "a result beyond the transport limit is cut short and says so, not replaced by a failure" (fun () ->
+      let rows = Array (List.init 20_000 (fun index -> String (Printf.sprintf "%05d %s" index (String.make 400 'x')))) in
+      let state = Mcp_server.create ~phase:Ready ~version:"test" [
+          tool "wide" (fun _ -> Object ["rows", rows; "kept", String "small"]);
+          tool "deep" (fun _ -> Object ["nest", List.fold_left (fun inner _ -> Array [inner]) Null (List.init 200 Fun.id)])] in
+      let answer name = result (Mcp_server.receive state (call 1 name)) in
+      let wide = answer "wide" in
+      let value = member "structuredContent" wide in
+      check "the cut result is still a success" (member "isError" wide = Bool false);
+      check "its other fields are intact and the array is shorter"
+        (member "kept" value = String "small" && List.length (as_array (member "rows" value)) = 2000);
+      check "the note names the field and how much was omitted"
+        (as_array (member "truncated" value) = [String "rows: 18000 of 20000 items omitted"]);
+      check "the text copy is the same value" (parse (as_string (member "text" (List.hd (as_array (member "content" wide))))) = value);
+      let deep = answer "deep" in
+      check "a value no cutting makes encodable still fails as unencodable"
+        (member "isError" deep = Bool true && member "code" (member "structuredContent" deep) = String "response.unencodable"));
+
   run "a client that leaves too much output unread is disconnected" (fun () ->
       let payload = String.make (Mcp_server.result_limit - 1024) 'y' and finished = Atomic.make 0 in
       let client, ended, domain = served [tool "huge" (fun _ -> Atomic.incr finished; Object ["payload", String payload])] in
       Fun.protect ~finally:(fun () -> Unix.close client; Domain.join domain) (fun () ->
           (* Each reply carries its value twice, so a handful exceed the limit.
              One call at a time stays within any connection's allowance. *)
-          let replies = 1 + Mcp_server.output_limit / (2 * Mcp_server.result_limit) in
+          let replies = 1 + Mcp_transport.output_limit / (2 * Mcp_server.result_limit) in
           let deadline = patient_deadline () in
           for id = 1 to replies do
             if not (Atomic.get ended) then (
@@ -571,6 +566,75 @@ let () =
           done;
           check "the bounded output queue ends a connection whose client stopped reading" (Atomic.get ended)));
 
+  run "a connection whose responses cannot be written reports it once, however many calls were outstanding" (fun () ->
+      let lines = ref [] and lock = Mutex.create () in
+      let capture line = Mutex.protect lock (fun () -> lines := line :: !lines) in
+      Stderr_line.with_sink capture (fun () ->
+          let state = Mcp_server.create ~phase:Ready ~version:"test" [tool "quick" (fun _ -> Object [])] in
+          let connection = Mcp_server.connect state (fun _ -> raise (Sys_error "the client closed the connection")) in
+          for id = 1 to 8 do Mcp_server.handle connection (encode (call id "quick")) done;
+          let deadline = patient_deadline () in
+          while not (Mcp_server.idle connection) do
+            if Deadline.expired deadline then failwith "the calls never finished";
+            Unix.sleepf 0.001
+          done;
+          Mcp_server.disconnect connection);
+      check "one line says why, whatever the number of calls"
+        (match !lines with
+         | [line] -> contains line "the client closed the connection"
+         | _ -> false));
+
+  run "disconnecting gives up on a call that ignores its cancellation, and says so" (fun () ->
+      let started = Atomic.make false and release = Atomic.make false in
+      let lines = ref [] and lock = Mutex.create () in
+      let capture line = Mutex.protect lock (fun () -> lines := line :: !lines) in
+      let state = Mcp_server.create ~phase:Ready ~version:"test" [
+          tool "stubborn" (fun _ ->
+              Atomic.set started true;
+              while not (Atomic.get release) do Unix.sleepf 0.001 done;
+              Object [])] in
+      let connection = Mcp_server.connect state ignore in
+      Fun.protect ~finally:(fun () -> Atomic.set release true) (fun () ->
+          Mcp_server.handle connection (encode (call 1 "stubborn"));
+          let deadline = patient_deadline () in
+          while not (Atomic.get started) do
+            if Deadline.expired deadline then failwith "the stubborn call never started";
+            Unix.sleepf 0.001
+          done;
+          Stderr_line.with_sink capture (fun () -> Mcp_server.disconnect ~seconds:0.2 connection);
+          (* The call runs until it is released below, so returning at all
+             is what shows that the disconnect stopped waiting for it. *)
+          check "the disconnect returns although the call still runs" (not (Mcp_server.idle connection));
+          check "a line on standard error names the abandoned call"
+            (match !lines with [line] -> contains line "1 tool call did not stop" | _ -> false)));
+
+  run "queued protocol output is charged to one allowance for the process, and uncharged when its connection ends" (fun () ->
+      let payload = String.make (3 * 1024 * 1024 / 2) 'z' and finished = Atomic.make 0 in
+      let tools = [tool "big" (fun _ -> Atomic.incr finished; Object ["payload", String payload])] in
+      check "the charge starts empty" (Mcp_transport.queued_output_bytes () = 0);
+      (* A reply carries its value twice, so about 3 MiB each, within the
+         connection's own limit but not the process's 5 MiB. *)
+      Mcp_transport.with_process_output_limit (5 * 1024 * 1024) (fun () ->
+          let client, ended, domain = served tools in
+          Fun.protect ~finally:(fun () -> Unix.close client; Domain.join domain) (fun () ->
+              let deadline = patient_deadline () in
+              for id = 1 to 2 do
+                if not (Atomic.get ended) then (
+                  request client id "big";
+                  while Atomic.get finished < id && not (Atomic.get ended) do
+                    if Deadline.expired deadline then failwith "the large replies were never produced";
+                    Unix.sleepf 0.001
+                  done;
+                  Unix.sleepf 0.05)
+              done;
+              while not (Atomic.get ended) do
+                if Deadline.expired deadline then failwith "output beyond the process allowance kept the connection open";
+                Unix.sleepf 0.005
+              done;
+              check "a client's unread output is cut off by the process allowance, well within its own limit"
+                (Atomic.get ended && 2 * 3 * 1024 * 1024 < Mcp_transport.output_limit)));
+      check "an ended connection leaves nothing charged" (Mcp_transport.queued_output_bytes () = 0));
+
   run "stopped line readers return with idle-open or partial input" (fun () ->
       List.iter (fun partial ->
           let reader, writer = Unix.pipe ~cloexec:true () in
@@ -579,7 +643,7 @@ let () =
           let delivered = Atomic.make false and lines = ref [] in
           let worker = Graded.Domain_budget.spawn (fun () ->
               Atomic.set begun true;
-              match Mcp_server.read_lines ~stopped:(fun () -> Atomic.get stopped) input (fun line ->
+              match Mcp_transport.read_lines ~stopped:(fun () -> Atomic.get stopped) input (fun line ->
                   lines := line :: !lines; Atomic.set delivered true) with
               | () -> Atomic.set finished true
               | exception error -> Atomic.set finished true; raise error) in
@@ -597,7 +661,7 @@ let () =
                 Unix.sleepf 0.001
               done;
               check "a stop neither needs EOF nor delivers a partial line"
-                (List.rev !lines = if partial then [Mcp_server.Line "first"] else []))) [false; true]);
+                (List.rev !lines = if partial then [Mcp_transport.Line "first"] else []))) [false; true]);
 
   run "optional stop preserves buffered-channel data and suppresses later complete lines" (fun () ->
       let reader, writer = Unix.pipe ~cloexec:true () in
@@ -606,25 +670,25 @@ let () =
           ignore (Unix.write_substring writer "xbuffered\nsecond\n" 0 17);
           check "the channel has prefetched beyond the descriptor read" (input_char input = 'x');
           let stopped = ref false and lines = ref [] in
-          Mcp_server.read_lines ~stopped:(fun () -> !stopped) input (fun line -> lines := line :: !lines; stopped := true);
+          Mcp_transport.read_lines ~stopped:(fun () -> !stopped) input (fun line -> lines := line :: !lines; stopped := true);
           check "prefetched bytes are delivered before any descriptor readiness wait"
-            (!lines = [Mcp_server.Line "buffered"])));
+            (!lines = [Mcp_transport.Line "buffered"])));
 
   run "optional nonblocking readers preserve EOF tails and tolerate interrupted waits" (fun () ->
       let reader, writer = Unix.pipe ~cloexec:true () in
       let input = Unix.in_channel_of_descr reader in
       ignore (Unix.write_substring writer "tail" 0 4); Unix.close writer;
       let lines = ref [] in
-      Mcp_server.read_lines ~stopped:(fun () -> false) input (fun line -> lines := line :: !lines);
+      Mcp_transport.read_lines ~stopped:(fun () -> false) input (fun line -> lines := line :: !lines);
       close_in_noerr input;
-      check "ordinary EOF still delivers the final unterminated line" (!lines = [Mcp_server.Line "tail"]);
+      check "ordinary EOF still delivers the final unterminated line" (!lines = [Mcp_transport.Line "tail"]);
       let reader, writer = Unix.pipe ~cloexec:true () in
       let input = Unix.in_channel_of_descr reader and stopped = Atomic.make false in
       let previous = Sys.signal Sys.sigusr1 (Sys.Signal_handle (fun _ -> Atomic.set stopped true)) in
       let sender = Graded.Domain_budget.spawn (fun () -> Unix.sleepf 0.01; Unix.kill (Unix.getpid ()) Sys.sigusr1) in
       Fun.protect ~finally:(fun () -> Domain.join sender; Sys.set_signal Sys.sigusr1 previous; Unix.close writer; close_in_noerr input)
         (fun () ->
-           Mcp_server.read_lines ~stopped:(fun () -> Atomic.get stopped) input (fun _ -> failwith "idle signal fixture delivered data");
+           Mcp_transport.read_lines ~stopped:(fun () -> Atomic.get stopped) input (fun _ -> failwith "idle signal fixture delivered data");
            check "an interrupted idle wait observes stop without an input byte" (Atomic.get stopped)));
 
   run "chunked lines preserve boundaries and recover after oversized input" (fun () ->
@@ -634,9 +698,9 @@ let () =
               output_string output (String.make 9000 'a' ^ "\n");
               output_string output (String.make (Graded_wire.Limits.agent.max_bytes + 1) 'b' ^ "\nlast"));
           let lines = ref [] in
-          In_channel.with_open_bin path (fun input -> Mcp_server.read_lines input (fun line -> lines := line :: !lines));
+          In_channel.with_open_bin path (fun input -> Mcp_transport.read_lines input (fun line -> lines := line :: !lines));
           check "all complete and final lines are delivered" (List.rev !lines =
-              [Mcp_server.Line (String.make 9000 'a'); Oversized; Line "last"])));
+              [Mcp_transport.Line (String.make 9000 'a'); Oversized; Line "last"])));
 
   run "a prompt call answers while every call worker is busy, and is refused at once when no prompt worker is free" (fun () ->
       let per = Domain_budget.calls_per_connection in
@@ -769,5 +833,5 @@ let () =
       Mcp_server.handle overflow (encode (call 2 "park"));
       check "a freed worker takes the next call" (succeeded (overflow_response 2));
       List.iter (fun (connection, _, _) -> Mcp_server.disconnect connection)
-        ((waiting, waiting_response, 0) :: (overflow, overflow_response, 0) :: busy @ fillers));
+        ((waiting, waiting_response, 0) :: (overflow, overflow_response, 0) :: busy @ fillers)));
   finish ()

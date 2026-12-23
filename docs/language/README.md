@@ -31,6 +31,8 @@ equation still matters when the simplifier uses it.
    types and how Graded supplies dictionary arguments.
 6. [Relations](relations.md) introduces inductive and coinductive predicates.
 7. [Notation](notation.md) is the syntax reference for mathematical presentation.
+8. [Native mappings](mappings.md) explains how a checked type is presented as a
+   code generator's own type.
 
 ## How source is read
 

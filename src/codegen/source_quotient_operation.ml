@@ -65,7 +65,7 @@ let create ?(world = World.intuitionistic) theory ~quotient ~operation ~law =
           | Application (projection, value, _) when term_equal projection quotient.projection -> true, value
           | value -> false, value in
         Ok {quotient; operation; law; inputs; representative; result_type = type_of right; projected_result; world}
-      with Exit | Kernel.Refused _ | Refusal.Refused _ ->
+      with Exit | Refusal.Refused _ ->
         refuse "the theorem is not the exact operation applied to distinct projected or direct inputs"
 
 (* The projection's representative is its own input: [∀p. q p = q p]. *)

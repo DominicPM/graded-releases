@@ -80,6 +80,13 @@ let same_theorem left right =
   printed left = printed right && World.equal (Kernel.grade left) (Kernel.grade right)
   && Kernel.axiom_dependencies left = Kernel.axiom_dependencies right
 
+(* What a page links of a theory: each occurrence a command reports, the
+   place it names and what it names. *)
+let occurrences loaded name =
+  List.map (fun (result : Theory_document.result) ->
+      List.map (fun (o : Parser.occurrence) -> Source.uri o.range.source, o.range.start, o.range.stop, o.kind) result.occurrences)
+    (checked loaded name).results
+
 let () =
   run "a rule set and its members load from an image as they were checked" (fun () ->
       let root = temporary_directory "graded-image-rule-set-" in
@@ -99,6 +106,30 @@ let () =
           check "the owner was installed from its image" (not (source_checked warm owner));
           check "with the set's members in order"
             (members warm = members cold && Option.map List.length (members cold) = Some 2)));
+  run "a fact carried across a sublocale edge of the ancestry is installed from its image" (fun () ->
+      let root = temporary_directory "graded-image-ancestral-" in
+      let directory = Filename.concat root "images" in
+      let name = Theory_name.of_string in
+      let owner = name "Owner" and view = name "View" and hidden = name "Hidden" and carrier = name "Carrier"
+      and late = name "Late" and final = name "Final" in
+      write root owner "theory Owner where\n\
+                        locale Pointed = fixes p : prop assumes h: p where\n  lemma original: shows p by exact h\nend\n";
+      write root view "theory View where\nimport Owner\nlocale View = Owner.Pointed p + fixes p : prop\n";
+      (* Only Hidden imports View: Carrier sees its sublocale edge through nothing but its ancestry. *)
+      write root hidden "theory Hidden where\nimport View\ndef marker : prop where marker = ⊤\n";
+      write root carrier "theory Carrier where\nimport Hidden\ndef carried : prop where carried = ⊤\n";
+      write root late "theory Late where\nimport Owner\nimport Carrier\n\
+                       context Owner.Pointed where\n  lemma later: shows p ∧ p by (split; exact h)\nend\n";
+      write root final "theory Final where\nimport Late\n";
+      let transported loaded = List.hd (Theory.fact (checked loaded late).theory (Ident.of_string "View.View.Pointed.later")).theorems in
+      let cold = with_store directory (fun store -> load store root final) in
+      with_store directory (fun store ->
+          let warm = load store root final in
+          check "every import was installed whole, Late with its transported fact"
+            ((I.usage store).installed = 5 && (I.usage store).install_failures = 0);
+          check "the fact crossed the edge of the ancestry as it did when checked"
+            (same_theorem (transported cold) (transported warm))));
+
   run "a first load checks from source and writes an image of every theory" (fun () ->
       let root, directory = fixture "graded-image-first-" in
       with_store directory (fun store ->
@@ -226,17 +257,17 @@ let () =
       let _, directory = fixture "graded-image-allowance-" in
       let store = I.create ~secret ~limits:{I.default_limits with max_encode_seconds = 0.05} ~directory () in
       Fun.protect ~finally:(fun () -> I.close store) (fun () ->
-          let started = Unix.gettimeofday () in
           (* Work charged as the kernel's encoding charges each node it
-             writes, for a minute unless something stops it. *)
+             writes, without end unless something stops it. *)
+          let completed = ref false and deadline = patient_deadline () in
           let late () =
-            while Unix.gettimeofday () -. started < 60. do Work_budget.step () done;
+            while not (Deadline.expired deadline) do Work_budget.step () done;
+            completed := true;
             "late bytes" in
           I.For_test.submit store ~control:(Search_control.start Search_control.default)
             ~key:(Digest.BLAKE256.string "Late") ~name:"Late" late;
           I.drain store;
-          check "the encoding stopped at its allowance, long before its work would end"
-            (Unix.gettimeofday () -. started < 30.);
+          check "the encoding was stopped before its work ended" (not !completed);
           let usage = I.usage store in
           check "no image was written, and the write is counted as failed"
             (usage.writes = 0 && usage.write_failures = 1 && images directory = []);
@@ -798,8 +829,11 @@ by sep
           let usage = I.usage foreign in
           check "no theory was installed, and the imports were elaborated with certified proofs"
             (usage.installed = 0 && usage.accepted > 0 && usage.refused = 0 && not (source_checked loaded lower));
-          check "the foreign records were written"
-            (List.mem_assoc "another build of the front end recorded it" usage.fallbacks && usage.writes >= 2);
+          check "the imports report the occurrences of their proofs, which no proof ran to report"
+            (List.for_all (fun name -> occurrences loaded name = occurrences original name) [lower; middle; upper]);
+          check "among them a name only a proof reads"
+            (List.exists (List.exists (fun (_, _, _, kind) -> kind = Parser.Fact "Lower.presented"))
+               (occurrences loaded middle));
           loaded) in
       check "the portable records retained their exact bytes"
         (List.for_all (fun (path, bytes) -> In_channel.with_open_bin path In_channel.input_all = bytes) portable);
@@ -811,6 +845,8 @@ by sep
         let imported = checked loaded lower in
         check "the restored import has a presentation for each command"
           (List.length imported.results = List.length imported.document.commands);
+        check "which links what its proofs name as the checked theory did"
+          (List.for_all (fun name -> occurrences loaded name = occurrences expected name) [lower; middle]);
         check "the consumer theorem retained its sequent, grade and axioms"
           (same_theorem (theorem loaded upper "transported") (theorem expected upper "transported")) in
       with_store directory (fun store -> check_warm store original);
@@ -872,6 +908,8 @@ by sep
             (usage.unusable = 3 && usage.installed = 6 && usage.misses = 0 && usage.writes = 0)));
 
   run "the store holds the only authority to admit stored theorems" (fun () ->
+      let _, directory = fixture "graded-image-authority-" in
+      with_store directory ignore;
       fails_with "nothing else can claim it" "image: the authority to admit stored theorems is already held"
         (fun () -> Kernel.Image.claim ()));
 

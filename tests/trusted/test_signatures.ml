@@ -42,6 +42,42 @@ let () =
               Budget.step ();
               Budget.uncharged Budget.step));
       check "the inner step completed the observer's cadence" (!observations = 1));
+  run "a signature's declarations are searched and folded without listing them" (fun () ->
+      let signature = declare_proposition (declare_proposition (declare_proposition_over base "pred" nat_type) "alpha_prop") "beta_prop" in
+      let signature = empty_type signature ("Zed", 0) in
+      let visited = ref [] in
+      check "the constants are found by a predicate that sees each name and type"
+        (exists_constant (fun name ty -> visited := name :: !visited; name = "beta_prop" && type_equal ty prop_type) signature);
+      check "the search stops at the first match, having visited each constant at most once"
+        (List.hd !visited = "beta_prop" && List.length !visited < List.length (constants signature)
+         && List.length (List.sort_uniq compare !visited) = List.length !visited);
+      check "a predicate nothing satisfies visits every constant"
+        (not (exists_constant (fun _ _ -> false) signature) && not (exists_constant (fun name _ -> name = "missing") signature));
+      check "folding the constants and the types gives the listings"
+        (List.rev (fold_constants (fun name ty found -> (name, ty) :: found) signature []) = constants signature
+         && List.rev (fold_types (fun name arity found -> (name, arity) :: found) signature []) = types signature);
+      check "a type is found by name and arity"
+        (exists_type (fun name arity -> name = "Zed" && arity = 0) signature && not (exists_type (fun name _ -> name = "Absent") signature)));
+  run "a sharer belongs to the domain that made it" (fun () ->
+      let share = make_sharer () in
+      let theorem = reflexivity (make_variable ("shared_here", prop_type)) in
+      check "it shares on its own domain" (term_equal (conclusion (share theorem)) (conclusion theorem));
+      let elsewhere = Domain.join (Domain.spawn (fun () ->
+          match share theorem with _ -> `Shared | exception Invalid_argument message -> `Refused message)) in
+      check "another domain is refused, since its memo is not synchronised"
+        (match elsewhere with `Refused message -> String.starts_with ~prefix:"Kernel.make_sharer" message | `Shared -> false));
+  run "a work scope's entry is its first charge" (fun () ->
+      let charges steps =
+        let made = ref 0 in
+        (try Work_budget.with_limit ~steps ~poll:ignore (fun () -> while true do Work_budget.step (); incr made done)
+         with Work_budget.Exhausted -> ());
+        !made in
+      check "the action may charge one fewer than the steps given" (charges 1 = 0 && charges 2 = 1 && charges 10 = 9);
+      let outer = ref 0 in
+      (try Work_budget.with_limit ~steps:3 ~poll:ignore (fun () ->
+           Work_budget.with_limit ~steps:100 ~poll:ignore (fun () -> while true do Work_budget.step (); incr outer done))
+       with Work_budget.Exhausted -> ());
+      check "entering a nested scope charges the scopes around it as well" (!outer = 1));
   run "independent same-name declarations" (fun () ->
       let left = empty_type base ("Branch", 0) in
       let right = empty_type base ("Branch", 0) in

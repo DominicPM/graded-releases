@@ -29,7 +29,7 @@ let find theory ty = match ty with
                    relation = term declaration.relation; eq_iff = theorem declaration.eq_iff;
                    represented = theorem declaration.represented; cases = theorem declaration.cases;
                    induct = theorem declaration.induct; lift = theorem declaration.lift}
-               with Kernel.Refused _ | Refusal.Refused _ -> None)
+               with Refusal.Refused _ -> None)
           | _ -> None) (Theory.quotients theory)
 
 

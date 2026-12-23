@@ -12,12 +12,12 @@ let apply_replacements text replacements =
       | [position] ->
           if String.length next > Document_engine.default_limits.max_document_bytes
                                   - (String.length text - String.length old) then
-            Tool_failure.fail "commit.source_limit" "a replacement exceeds the 8 MiB source limit";
+            Tool_failure.fail Commit_source_limit "a replacement exceeds the 8 MiB source limit";
           index + 1, String.sub text 0 position ^ next
                      ^ String.sub text (position + String.length old) (String.length text - position - String.length old)
-      | [] -> Tool_failure.fail "commit.replacement"
+      | [] -> Tool_failure.fail Commit_replacement
                 (Printf.sprintf "replacements[%d]: old text is missing from the current file" index)
-      | found -> Tool_failure.fail "commit.replacement"
+      | found -> Tool_failure.fail Commit_replacement
                    (Printf.sprintf "replacements[%d]: old text is ambiguous (%d occurrences)" index (List.length found)))
     (0, text) replacements |> snd
 
@@ -124,11 +124,11 @@ let no_new_ml before after =
           | item :: remaining -> take (item :: earlier) remaining in
         (match take [] available with Some remaining -> preserved remaining rest | None -> false) in
   if not (preserved old next) then
-    Tool_failure.fail "commit.embedded_ml" "new or modified embedded OCaml is disabled for research source proposals";
+    Tool_failure.fail Commit_embedded_ml "new or modified embedded OCaml is disabled for research source proposals";
   if unverified then Unverified else Verified
 
 let unverified_failure () =
-  Tool_failure.fail "commit.embedded_ml" "cannot verify embedded OCaml in changed, unparsed source"
+  Tool_failure.fail Commit_embedded_ml "cannot verify embedded OCaml in changed, unparsed source"
 
 let changed_end before after =
   let a = String.length before and b = String.length after in
@@ -143,7 +143,13 @@ let discard staged =
   List.iter (fun directory -> try Unix.rmdir directory with Unix.Unix_error _ -> ()) (List.rev staged.directories)
 
 let stage workspace ~uri ~existed text =
-  let path = Workspace.path_of_uri uri in
+  (* A symbolic link to a theory file is replaced through, so that its
+     target takes the text and the link remains; renaming onto the link
+     itself would silently replace it with a regular file. The workspace has
+     already resolved the same link to find the theory's name, so the target
+     lies beneath the root. *)
+  let path = let path = Workspace.path_of_uri uri in
+    if existed then (try Unix.realpath path with Unix.Unix_error _ -> path) else path in
   let directories = Workspace.create_parents workspace path in
   let temporary, channel =
     try Filename.open_temp_file ~perms:0o644 ~temp_dir:(Filename.dirname path) ".graded-" ".tmp"
@@ -173,7 +179,7 @@ let install workspace staged ~before ~after_install =
   (match[@warning "-4"] Workspace.read workspace (Workspace.name_of_uri workspace staged.uri), before with
    | Ok actual, Some before when Source.text actual = before -> ()
    | Error _, None when not (Sys.file_exists staged.destination) -> ()
-   | _ -> Tool_failure.fail "commit.destination_changed" "destination changed while writing the prepared edit");
+   | _ -> Tool_failure.fail Commit_destination_changed "destination changed while writing the prepared edit");
   Unix.rename staged.temporary staged.destination;
   after_install ();
   sync_install staged
@@ -188,7 +194,7 @@ let remove workspace ~uri ~before ~after_remove =
   (* Anything but the recorded text means the source moved. *)
   (match[@warning "-4"] Workspace.read workspace (Workspace.name_of_uri workspace uri) with
    | Ok actual when Source.text actual = before -> ()
-   | _ -> Tool_failure.fail "commit.source_changed" "a file the prepared edit removes changed while it was applied");
+   | _ -> Tool_failure.fail Commit_source_changed "a file the prepared edit removes changed while it was applied");
   Sys.remove path;
   after_remove ();
   sync_removal ~uri
@@ -314,7 +320,7 @@ let with_application ?(poll = fun () -> ()) workspace ~key ~token action =
       if Sys.file_exists path then (
         let binding = J.parse ~max_bytes:(1024 * 1024) (In_channel.with_open_bin path In_channel.input_all) in
         if J.field "key" J.as_string binding <> key || J.field "token" J.as_string binding <> token then
-          Tool_failure.fail "commit.key_conflict" "this idempotency key was already used to apply another edit");
+          Tool_failure.fail Commit_key_conflict "this idempotency key was already used to apply another edit");
       action ())
 
 let retention = 30. *. 24. *. 60. *. 60.
@@ -341,7 +347,7 @@ let record_text ~key ~token ~status files =
    a source removal for every move. Partial receipts contain a subset. *)
 let validate_record ~key ~token files =
   try ignore (record_text ~key ~token ~status:"partial_or_refused" files) with
-  | J.Unencodable _ -> Tool_failure.fail "commit.record_too_large" "the application receipt exceeds the record size limit"
+  | J.Unencodable _ -> Tool_failure.fail Commit_record_too_large "the application receipt exceeds the record size limit"
 
 let collect_periodically workspace =
   let now = Unix.gettimeofday () in
@@ -356,7 +362,7 @@ let record workspace ~key ~token ~status files =
       close_out channel; Unix.rename temporary path);
   sync_directory (Filename.dirname path);
   (* Collecting old records is housekeeping: the application is recorded. *)
-  try collect_periodically workspace with Failure _ | Sys_error _ | Unix.Unix_error _ -> ()
+  try collect_periodically workspace with Refusal.Refused _ | Sys_error _ | Unix.Unix_error _ -> ()
 
 let clear_record workspace ~key =
   let path = record_path workspace key in

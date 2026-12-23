@@ -132,7 +132,7 @@ let instance_rules control signature bound contexts =
                     if List.exists (fun (step : instance_rule) -> compare_thm step.theorem theorem = 0) previous then index else
                       Symbols.add symbol ({instance; operation = head; theorem; retained_theory = Theory.name theory} :: previous) index
                 | _ -> index
-              with Kernel.Refused _ | Refusal.Refused _ -> index) index instance.operation_constants instance.computation_equations)
+              with Refusal.Refused _ -> index) index instance.operation_constants instance.computation_equations)
         index (Theory.instance_reductions theory)) Symbols.empty contexts
 
 (* Indexing every fact of a theory and its contexts is the bulk of a
@@ -266,7 +266,7 @@ let default_projection catalog constant =
                   then None
                   else Some (constructor, equation, candidate.evidence)
               | _ -> None
-            with Kernel.Refused _ | Refusal.Refused _ -> None) candidates in
+            with Refusal.Refused _ -> None) candidates in
         let rec cover found = function
           | [] -> Some (List.rev found)
           | (constructor : Datatype.constructor) :: rest ->
@@ -297,7 +297,7 @@ let projection_slot receipt =
              let _, fields = strip_applications argument in
              List.find_index (term_equal (right_side (conclusion specialised))) fields
          | _ -> None
-       with Kernel.Refused _ | Refusal.Refused _ -> None)
+       with Refusal.Refused _ -> None)
   | (Constructor_projection | Instance_dispatch | Named_alias_eta | Instance_dispatch_and_alias_eta), _ -> None
 
 let constructor_projections catalog constructor =
@@ -326,7 +326,7 @@ let constructor_projections catalog constructor =
               let selector = try
                   let input, _ = destruct_function_type (type_of head) in
                   Some (instantiate (type_match input instance []) head)
-                with Kernel.Refused _ | Refusal.Refused _ -> None in
+                with Refusal.Refused _ -> None in
               match selector with
               | None -> recover found rest
               | Some selector -> match default_projection catalog selector with
@@ -360,7 +360,7 @@ let dispatch catalog used =
       | [] -> Refusal.refuse "no canonical instance computation applies"
       | (step : instance_rule) :: rest ->
           let equation = Rewrite.types_apart_from [term] step.theorem in
-          let rewritten = try Some (Rewrite.top_rewrite_conversion equation term) with Kernel.Refused _ | Refusal.Refused _ -> None in
+          let rewritten = try Some (Rewrite.top_rewrite_conversion equation term) with Refusal.Refused _ -> None in
           match rewritten with
           | None -> attempt rest
           | Some rewritten ->
@@ -380,7 +380,7 @@ let dispatch_conversion catalog term =
     let conversion = dispatch catalog used term in
     Ok (if !used = [] then None else Some conversion)
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.NormalisationProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.NormalisationProof message]
 
 let rewrite_entry catalog ?implementation (original : Equation_bundle.entry) =
   let refuse code message = raise (Refused (Problem.make code message)) in
@@ -403,7 +403,7 @@ let rewrite_entry catalog ?implementation (original : Equation_bundle.entry) =
           original = Some original; implementation; instance_steps = List.rev !used})
         (Equation_bundle.entry catalog.signature ~constant:original.constant ~equations ~origin:original.origin)
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.NormalisationProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.NormalisationProof message]
 
 let eta_expand_alias catalog (original : Equation_bundle.entry) =
   Search_control.observe catalog.control @@ fun () ->
@@ -422,7 +422,7 @@ let eta_expand_alias catalog (original : Equation_bundle.entry) =
       (* Only a function type has a result to descend into. *)
       match[@warning "-4"] ty with
       | Type_application (symbol, [input; output], _) when symbol_equal symbol function_symbol ->
-          if List.length found >= 1024 then raise (Search_control.Resource_limit "named alias exceeds 1024 arguments");
+          if List.length found >= 1024 then Search_control.exceeded "named alias exceeds 1024 arguments";
           if first_order input then arguments (input :: found) output else None
       | _ -> if first_order ty then Some (List.rev found) else None in
     let rec closed_application = function

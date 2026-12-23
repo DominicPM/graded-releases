@@ -11,6 +11,66 @@ open Fixture
 let set_scope = Namespace.open_namespace (Ident.of_string "Sets.Set.Basic") Namespace.empty
 
 let () =
+  run "type unification is most general, idempotent and linear in the variables it binds" (fun () ->
+      let variable name = make_type_variable name in
+      let alpha = alpha_type and beta = beta_type in
+      let bound_to result variable = List.find_map (fun ((ty : simple_type), (key : type_variable)) ->
+          if type_equal (key :> simple_type) variable then Some ty else None) result in
+      let solved = Syntax.type_unify [alpha; beta] [] [alpha, make_function_type (beta, nat_type); beta, nat_type] in
+      check "each variable is bound to its fully resolved type"
+        (List.length solved = 2
+         && Option.fold ~none:false ~some:(type_equal nat_type) (bound_to solved beta)
+         && Option.fold ~none:false ~some:(type_equal (make_function_type (nat_type, nat_type))) (bound_to solved alpha));
+      let given = [nat_type, to_type_variable alpha] in
+      let extended = Syntax.type_unify [beta] given [beta, alpha] in
+      check "a given substitution is extended, with the new bindings first, and kept idempotent"
+        (match extended with
+         | [((first : simple_type), (key : type_variable)); ((second : simple_type), (held : type_variable))] ->
+             type_equal (key :> simple_type) beta && type_equal first nat_type
+             && type_equal (held :> simple_type) alpha && type_equal second nat_type
+         | _ -> false);
+      let clashes pairs flexible = match Syntax.type_unify flexible [] pairs with
+        | _ -> false | exception Syntax.Type_clash _ -> true in
+      check "different constructors clash" (clashes [nat_type, prop_type] []);
+      check "a rigid variable is not instantiated" (clashes [alpha, nat_type] []);
+      check "a variable does not unify with a type that contains it" (clashes [alpha, make_function_type (alpha, nat_type)] [alpha]);
+      check "a clash is found through a chain of bindings"
+        (clashes [alpha, beta; beta, nat_type; alpha, prop_type] [alpha; beta]);
+      let count = 3000 in
+      let chain = List.init count (fun index -> variable ("t" ^ string_of_int index)) in
+      let rec links = function a :: (b :: _ as rest) -> (a, b) :: links rest | [_] | [] -> [] in
+      let pairs = links chain @ [List.nth chain (count - 1), nat_type] in
+      let before = Gc.allocated_bytes () in
+      let result = Syntax.type_unify chain [] pairs in
+      let allocated = Gc.allocated_bytes () -. before in
+      check "a chain of variables ends bound to the type that closes it, each resolved"
+        (List.length result = count && List.for_all (fun (ty, _) -> type_equal ty nat_type) result);
+      check "binding a variable does not rewrite every earlier binding"
+        (allocated < 40_000_000.));
+  run "the union of contexts is the larger context itself where one holds the other" (fun () ->
+      let variables = List.init 40 (fun index -> make_variable (Printf.sprintf "v%02d" index, prop_type)) in
+      let whole = variable_set variables in
+      (* The last term of each is built afresh, so that only the order identifies them. *)
+      let copy = variable_set (List.map (fun v -> make_variable (match v with Variable x -> x.var_name, x.var_ty | _ -> assert false)) whole) in
+      let even = List.filteri (fun index _ -> index mod 2 = 0) whole and odd = List.filteri (fun index _ -> index mod 2 = 1) whole in
+      check "a subset joins its superset to the superset, in either order, whichever term ends it"
+        (List.for_all (fun subset ->
+             context_union subset whole == whole && context_union whole subset == whole
+             && context_union subset copy == copy && context_union copy subset == copy) [even; odd; [List.hd whole]; [List.nth whole 39]; []]);
+      check "contexts neither of which holds the other join to their union, copying no more than they must"
+        (let union = context_union even odd in
+         List.equal term_equal union whole && union != even && union != odd);
+      check "equal contexts join to the first" (context_union whole copy == whole));
+  run "free variables of several terms are each listed once in the order of a joint traversal" (fun () ->
+      let var name ty = make_variable (name, ty) in
+      let a = var "a" prop_type and b = var "b" prop_type and c = var "c" nat_type in
+      let f = var "f" (make_function_type (nat_type, prop_type)) in
+      let terms = [make_conjunction (b, a); make_application (f, c); make_conjunction (a, make_application (f, c)); truth_term] in
+      check "the variables agree with the joint traversal, in its order"
+        (List.equal term_equal (Syntax.free_variables_each terms) (free_variables_of_list terms));
+      let many = List.init 500 (fun index -> make_application (f, var ("n" ^ string_of_int index) nat_type)) in
+      check "many terms give the same variables, each once"
+        (List.equal term_equal (Syntax.free_variables_each (many @ many)) (free_variables_of_list (many @ many))));
   run "eta normalization observes work limits" (fun () ->
       let f = make_variable ("f", make_function_type (prop_type, prop_type)) in
       let term = List.fold_left (fun term _ -> make_application (f, term))
@@ -145,7 +205,7 @@ lemma expanded_right:
       List.iter (fun dictionaries ->
           check "grounding a cycle is resource exhaustion, not an ordinary mismatch"
             (match Dictionary_matching.term_match_opt ~dictionaries [] fa fb with
-             | _ -> false | exception Search_control.Resource_limit message -> message = "dictionary grounding cycle"))
+             | _ -> false | exception Search_control.Resource_limit {message; _} -> message = "dictionary grounding cycle"))
         [batch; incremental];
       let nested x = List.fold_left (fun x _ -> make_application (nest, x)) x (List.init 700 Fun.id) in
       check "deep acyclic dictionary terms remain ordinary mismatches"

@@ -83,7 +83,7 @@ let circuit () =
   check "circuit replay retains only actual original input assumptions"
     (List.for_all (fun hypothesis -> List.exists (Kernel.alpha_equal hypothesis) inputs) (Kernel.hypotheses theorem));
   check "circuit reconstruction reuses actual signed unit evidence" (!work < 180_000);
-  Printf.printf "Eight-input parity circuit replay: %d certificate steps, %d primitive charges, %.0f allocated bytes\n%!"
+  measure "Eight-input parity circuit replay: %d certificate steps, %d primitive charges, %.0f allocated bytes"
     (List.length steps) !work allocation
 
 (* A chain of [n] implications from [x1] to the refuted [xn]: each step
@@ -452,10 +452,10 @@ let () =
         [Failure "smt: malformed inference"; Control_exception.Cancelled; Out_of_memory; Stack_overflow]);
   run "the work of a replay step does not grow with the input clauses it rests on" (fun () ->
       let short = chain_work 200 and long = chain_work 400 in
-      Printf.printf "Implication chains: %d charges for 200 inputs, %d for 400\n%!" short long;
+      measure "Implication chains: %d charges for 200 inputs, %d for 400" short long;
       check "doubling the chain about doubles the work" (10 * long < 22 * short);
       let shared = chain_work ~shared:true 400 in
-      Printf.printf "Implication chain of 400 inputs sharing one hypothesis: %d charges\n%!" shared;
+      measure "Implication chain of 400 inputs sharing one hypothesis: %d charges" shared;
       (* Conjoining the inputs and opening each from the conjunction costs
          about as much again as their replay, and a shared hypothesis gains
          nothing from it. *)

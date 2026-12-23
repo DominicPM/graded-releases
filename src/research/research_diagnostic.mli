@@ -39,9 +39,13 @@ val render : Graded.Diagnostic.t -> Graded_wire.Json.t
     its message with any expected and actual values and explanation; where
     it is, as [{argument, range}] in the agent's text or [{uri, range}] in a
     workspace file, absent when it is in neither; the remaining goals of a
-    failed proof, each [{variables?, assumptions?, conclusion}]; the
-    checker's suggested fixes, each [{title, edits}] with each edit placed
-    as a location is and giving its [newText], leaving out a fix with an
+    failed proof, each [{variables?, assumptions?, conclusion}], with at
+    most 50 variables and 50 assumptions, the last introduced, and, for a goal
+    with more, [omittedVariables] or [omittedAssumptions] counting those left
+    out and an [inspect] note pointing to [graded_inspect]; the
+    checker's suggested fixes, each [{title, files}] with each file or
+    argument the fix edits named once, as [{uri, edits}] or
+    [{argument, edits}], and each edit [{range, newText}], leaving out a fix with an
     edit in neither the agent's text nor a workspace file; and the
     related locations, each [{location?, message}]. A range is
     [{start, end}] of zero-based [{line, character}] positions, characters

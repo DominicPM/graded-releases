@@ -191,7 +191,7 @@ let specialise_call catalog ~view call =
     let has_callback = ref false in
     let rec arity count ty =
       visit ();
-      if count > 1024 then raise (Search_control.Resource_limit "dictionary helper exceeds 1024 parameters");
+      if count > 1024 then Search_control.exceeded "dictionary helper exceeds 1024 parameters";
       (* Only a function type has a result to descend into. *)
       match[@warning "-4"] ty with
       | Type_application (symbol, [domain; range], _) when symbol_equal symbol function_symbol ->
@@ -254,7 +254,7 @@ let specialise_call catalog ~view call =
     let entry = chosen (Equation_bundle.entry catalog.signature ~constant:helper ~equations:[equation] ~origin:source.origin) in
     Ok {call; source; dictionaries; entry; view; callbacks}
   with Refused problems -> Error problems
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make ?primary:!origin Problem.Specialisation message]
+     | Refusal.Refused message -> Error [Problem.make ?primary:!origin Problem.Specialisation message]
 
 (* Substitute a registered dictionary into each selected pattern equation.
    No body reduction is performed; recursive execution still needs a separate
@@ -383,7 +383,7 @@ let specialise_patterns catalog ~view call =
     let entry = chosen (Equation_bundle.entry catalog.signature ~constant:call ~equations ~origin:source.origin) in
     Ok {call; source; dictionaries; entry; view; callbacks}
   with Refused problems -> Error problems
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.Specialisation message]
+     | Refusal.Refused message -> Error [Problem.make Problem.Specialisation message]
 
 (* A helper with no executable equations of its own, such as the minimum of
    a linear order, may be presented at a closed dictionary by a checked fact
@@ -444,7 +444,7 @@ let specialise_presented catalog call =
              || not (List.for_all (fun variable -> List.exists (term_equal variable) (remaining @ dictionary_variables))
                        quantified)
           then None else
-          let substitution = List.map (fun found -> let instance, variable = Option.get found in
+          let substitution = List.map (fun found -> let instance, variable = Internal_error.expected "found" found in
               instance, to_variable variable) instances in
           let equation = instantiate_variables ~context:(Context.of_terms remaining) substitution equation in
           let reduce = Conversion.try_conversion (Source_dictionary.computation_conversion catalog.dictionaries) in
@@ -469,7 +469,7 @@ let specialise_presented catalog call =
           let equation = Logic.generalise_list remaining equation in
           Some (fact, original, equation))
       | _ -> None
-      | exception (Kernel.Refused _ | Refusal.Refused _) -> None in
+      | exception Refusal.Refused _ -> None in
     match List.find_map attempt (Source_selection.presentation catalog.selection helper) with
     | None -> refuse "no checked fact presents the helper at a registered instance"
     | Some (fact, original, equation) ->
@@ -478,7 +478,7 @@ let specialise_presented catalog call =
             ~origin:source.origin) in
         Ok {call; source; dictionaries; entry; view = None; callbacks = []}
   with Refused problems -> Error problems
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.SpecialisationPresentation message]
+     | Refusal.Refused message -> Error [Problem.make Problem.SpecialisationPresentation message]
 
 (* A constant presented by instance code equations at exactly the closed
    dictionaries of the call, [∀x̄. f D p̄ = r], takes them as its source
@@ -562,7 +562,7 @@ let specialise_instance_code catalog call =
     let entry = chosen (Equation_bundle.entry catalog.signature ~constant:call ~equations ~origin:source.origin) in
     Ok {call; source; dictionaries; entry; view = None; callbacks = []}
   with Refused problems -> Error problems
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.Specialisation message]
+     | Refusal.Refused message -> Error [Problem.make Problem.Specialisation message]
 
 let specialise catalog call =
   if Option.is_some (Source_selection.instance_code catalog.selection call) then specialise_instance_code catalog call else
@@ -591,7 +591,7 @@ let specialise_view catalog written =
               | Error original ->
                   (match specialise_patterns catalog ~view:(Some canonical) call with
                    | Ok receipt -> Ok receipt | Error _ -> Error original)))
-  with Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.SpecialisationView message]
+  with Refusal.Refused message -> Error [Problem.make Problem.SpecialisationView message]
 let validate catalog receipt =
   Search_control.observe catalog.control @@ fun () ->
   let rec dictionaries = function

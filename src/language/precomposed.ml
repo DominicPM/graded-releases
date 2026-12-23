@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (* Generated from the Unicode Character Database: every character whose
    canonical decomposition is a letter that begins a name or a type variable
    followed by combining marks that continue one ({!Ident.mark}), sorted by

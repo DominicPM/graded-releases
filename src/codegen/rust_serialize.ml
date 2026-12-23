@@ -5,8 +5,7 @@ open Rust_ir
 
 module Files = Map.Make (String)
 
-let serialize ?control _ ~linker program =
-  let control = Search_control.resolve control in
+let emit ~control ~linker program =
   let notices = ref [] in
   (* A reference to a source constructor names its target spelling, such as
      [None] for the absent value of a native option. *)
@@ -173,7 +172,7 @@ let serialize ?control _ ~linker program =
     | Normalize_unsigned (storage, value) ->
         let mask = match Rust_word.literal storage ~decimal:"18446744073709551615" with
           | Ok mask -> Rust_word.render mask
-          | Error _ -> assert false in
+          | Error _ -> Internal_error.violated "the largest 64-bit mask is a valid literal" in
         (* A normalization is only ever the value of a parameter's entry
            [let], which needs no parentheses around it. *)
         expression value ^^ text (" & " ^ mask)
@@ -196,8 +195,8 @@ let serialize ?control _ ~linker program =
        own methods. A function parameter called once, or held by reference,
        is passed to [map] itself rather than wrapped in a closure. *)
     | Match (value, ([_; _] as branches)) when Option.is_some (option_branches branches) ->
-        let none, (some, present) = Option.get (option_branches branches) in
-        Option.get (option_method (receiver value) none some present)
+        let none, (some, present) = Internal_error.expected "option_branches" (option_branches branches) in
+        Internal_error.expected "option_method" (option_method (receiver value) none some present)
     | Shared_callable value -> shared value
     | Closure _ | List_cons _ | List_match _ | Let _ | Match (_, [_]) | Vector ((Vector_set _ | Vector_push _ | Vector_modify _), _) ->
         (match statements value with [document] -> document | items -> block items)
@@ -218,7 +217,7 @@ let serialize ?control _ ~linker program =
            inside the macro. *)
         text "vec![" ^^ expression entry ^^ text ("; " ^ spell Value path ^ "(") ^^ expression count ^^
           text ").expect(\"an array longer than the address space\")]"
-    | Vector _ -> assert false
+    | Vector _ -> Internal_error.violated "a native array operation other than construction is written by its own case"
     | Clone value -> receiver value ^^ text ".clone()"
     | Observation (value, field, cloned) -> receiver value ^^ text ("." ^ field ^ if cloned then ".clone()" else "")
     (* A link bound by a pattern is already the link the constructor needs. *)
@@ -555,7 +554,7 @@ let serialize ?control _ ~linker program =
       | Next updates ->
           [compound (assigned (text ("(" ^ String.concat ", " (List.map (fun ((local : local), _) -> local.name) updates) ^ ")"))
              (listed "(" ")" 60 (List.map snd updates)))]
-      | Then (Push_back value, rest) -> statement (call (Option.get recursion.accumulator ^ ".push_back") [value]) :: go rest
+      | Then (Push_back value, rest) -> statement (call (Internal_error.expected "recursion.accumulator" recursion.accumulator ^ ".push_back") [value]) :: go rest
       | Then (Push_frame [], rest) -> statement (text (stack ^ " += 1")) :: go rest
       | Then (Push_frame values, rest) ->
           let values = List.mapi (fun position value ->
@@ -907,7 +906,7 @@ let serialize ?control _ ~linker program =
             | _ ->
                 List.fold_left (fun chain operand ->
                     let before = lines chain in
-                    let last = List.nth before (List.length before - 1) in
+                    let last = Internal_error.nth before (List.length before - 1) in
                     let snuggled = chain ^^ text (" " ^ operator ^ " ") ^^ operand in
                     let after = List.filteri (fun index _ -> index >= List.length before - 1) (lines snuggled) in
                     if columns last <= indent + 4 && List.for_all (fun line -> columns line <= margin) after then snuggled
@@ -993,19 +992,19 @@ let serialize ?control _ ~linker program =
         | Vec_alias ->
           (match datatype.constructors with
            | [_, [Named (_, [element])], _] -> spell Type "::std::vec::Vec" ^ "<" ^ ty element ^ ">"
-           | _ -> assert false)
+           | _ -> Internal_error.violated "a vector alias has one constructor of one vector field")
         | Deque_alias ->
           (match List.find_opt (fun (_, fields, _) -> List.length fields = 2) datatype.constructors with
            | Some (_, [element; _], _) -> spell Type "::std::collections::VecDeque" ^ "<" ^ ty element ^ ">"
-           | _ -> assert false)
+           | _ -> Internal_error.violated "a deque alias has a constructor of two fields")
         | Bool_alias -> spell Type "::core::primitive::bool"
         | Option_alias ->
           (match List.find_opt (fun (_, fields, _) -> fields <> []) datatype.constructors with
-           | Some (_, [field], _) -> spell Type "::std::option::Option" ^ "<" ^ ty field ^ ">" | _ -> assert false)
+           | Some (_, [field], _) -> spell Type "::std::option::Option" ^ "<" ^ ty field ^ ">" | _ -> Internal_error.violated "an option alias has a constructor of one field")
         | Tuple_alias -> match datatype.constructors with
           | [_, [field], _] -> "(" ^ ty field ^ ",)"
           | [_, fields, _] -> "(" ^ String.concat ", " (List.map ty fields) ^ ")"
-          | _ -> assert false in
+          | _ -> Internal_error.violated "a tuple alias has one constructor" in
       documentation (Doc_ir.with_sections datatype.documentation sections) ^^
         text (visibility datatype.destination.visibility ^ "type " ^ datatype.name ^ generics datatype.parameters ^ " = " ^ native ^ ";")
     | None ->
@@ -1018,7 +1017,7 @@ let serialize ?control _ ~linker program =
                 (List.combine names datatype.field_documentation) fields
               @ Option.fold ~none:[] ~some:(fun (name, parameters) ->
                   [text ("pub " ^ name ^ ": " ^ marker parameters ^ ",")]) datatype.phantom)
-      | _ -> assert false
+      | _ -> Internal_error.violated "a record layout has one constructor"
     else if datatype.tuple then match datatype.constructors with
       | [_, fields, _] ->
           documentation (Doc_ir.with_sections datatype.documentation sections) ^^
@@ -1027,7 +1026,7 @@ let serialize ?control _ ~linker program =
                 [visibility datatype.destination.visibility ^ marker parameters]) datatype.phantom in
           header ^^ text ("struct " ^ datatype.name ^ generics datatype.parameters ^
             (if fields = [] then "" else "(" ^ String.concat ", " fields ^ ")") ^ ";")
-      | _ -> assert false
+      | _ -> Internal_error.violated "a struct layout has one constructor"
     else documentation datatype.documentation ^^ header ^^ text ("enum " ^ datatype.name ^ generics datatype.parameters) ^^
       (* A variant's fields go on lines of their own past rustfmt's
          sixty-column width for a call's arguments. *)
@@ -1512,7 +1511,7 @@ pub mod %s {
     (if imports = [] then "" else String.concat "\n" imports ^ "\n\n") ^ String.concat "\n\n" (here @ nested) in
   let parents = List.map (fun (datatype : datatype) -> datatype.documentation) program.datatypes in
   let companion = List.filter_map (fun (item : Functional_program.definition) ->
-      Option.map (fun document -> "## " ^ Layout.qualified ~separator:"::" (Option.get (Layout.find program.source.values item.symbol.constant)) ^ "\n\n" ^
+      Option.map (fun document -> "## " ^ Layout.qualified ~separator:"::" (Internal_error.expected "Layout.find" (Layout.find program.source.values item.symbol.constant)) ^ "\n\n" ^
         (Doc_ir.markdown ~target_language:"rust" ~linker document).companion)
         (Functional_native.definition_documentation parents item)) program.source.source.order @
       List.filter_map (fun (datatype : datatype) -> Option.map (fun document -> "## " ^ Layout.qualified ~separator:"::" datatype.destination ^ "\n\n" ^
@@ -1543,7 +1542,7 @@ pub mod %s {
   let artifacts = Files.bindings units |> List.map (fun (file, local) ->
       let local = List.rev local in
       {Native.path = file; role = Source; contents = module_items [] local ^ "\n"}) in
-  Ok {Native.artifacts = artifacts @
+  {Native.artifacts = artifacts @
         (if companion = [] then [] else [{Native.path = "graded-docs.md"; role = Documentation; contents = String.concat "\n\n" companion}]);
       notices = List.sort_uniq String.compare !notices;
       clones = program.clones;
@@ -1561,3 +1560,9 @@ pub mod %s {
            ["A codata value is a shared LazyCell of a layer of its observations: forcing it computes each observation once, cloning shares the cell, and reading a field of the forced layer implements that observation; the codata package's coinduction makes these observations determine the source value"]) @
         Native_assumptions.corecursion program.source.source @
         Native_assumptions.mappings program.source.mappings}
+
+let serialize ?control _ ~linker program =
+  let control = Search_control.resolve control in
+  match Rust_check.problems ~control program with
+  | [] -> Ok (emit ~control ~linker program)
+  | problems -> Error problems

@@ -59,7 +59,7 @@ let measure ?(nested = false) head =
       let projected = Kernel.transitivity (Conversion.apply_to_term getter equation) projected in
       equation, projected) in
   let allocated = Gc.allocated_bytes () -. allocated in
-  Printf.printf "Compiler allocation (%s, nested=%b): %.0f bytes\n%!"
+  Check.measure "Compiler allocation (%s, nested=%b): %.0f bytes"
     (if head then "head" else "full") nested allocated;
   List.iter (fun proof -> check "every partial and projected result is exact checked constructive evidence"
       (Signature.admits signature proof && closed_constructive proof)) [equation; projected];
@@ -117,7 +117,7 @@ let () =
             Computation.evaluate evaluator input) in
         !work, !collections, proof in
       let ordinary, _, expected = evaluate false and collected, collections, actual = evaluate true in
-      Printf.printf "Shared conversion primitive work: ordinary %d, collected %d (%d collections)\n%!" ordinary collected collections;
+      Check.measure "Shared conversion primitive work: ordinary %d, collected %d (%d collections)" ordinary collected collections;
       check "the fixture collected while a shared conversion was active" (collections > 0);
       check "collection preserves the exact kernel-certified output" (same_theorem expected actual);
       check "collection does not change the work of a shared conversion" (collected = ordinary));
@@ -145,7 +145,7 @@ let () =
             Computation.evaluate evaluator (input ())) in
         !work, proof in
       let kept, expected = charged false and collected, actual = charged true in
-      Printf.printf "Rebuilt input primitive work: first copy kept %d, collected %d\n%!" kept collected;
+      Check.measure "Rebuilt input primitive work: first copy kept %d, collected %d" kept collected;
       check "collection preserves the exact kernel-certified output" (same_theorem expected actual);
       check "collection does not change the work charged" (collected = kept));
 
@@ -156,7 +156,7 @@ let () =
         (not (alpha_equal (right_side (conclusion full)) (right_side (conclusion head))));
       check "the needed projected computation agrees with full evaluation" (same_theorem full_projection head_projection);
       check "head demand lowers actual primitive work" (head_work < full_work);
-      Printf.printf "Compiler projection primitive work: full %d, head demand %d\n%!" full_work head_work);
+      Check.measure "Compiler projection primitive work: full %d, head demand %d" full_work head_work);
   run "nested constructor patterns preserve the checked projection" (fun () ->
       let full_work, _, full_projection = measure ~nested:true false in
       let head_work, _, head_projection = measure ~nested:true true in
@@ -164,7 +164,7 @@ let () =
         (same_theorem full_projection head_projection);
       check "the nested observer computes the actual expected constructor"
         (alpha_equal (right_side (conclusion head_projection)) (parse "Link ⊤ End"));
-      Printf.printf "Nested compiler projection primitive work: full %d, head demand %d\n%!" full_work head_work);
+      Check.measure "Nested compiler projection primitive work: full %d, head demand %d" full_work head_work);
   run "head results cannot acquire full-normal-form promotion eligibility" (fun () ->
       let control = Search_control.start Search_control.default in
       let env = environment control in

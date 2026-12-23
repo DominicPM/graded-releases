@@ -112,7 +112,7 @@ let () =
       for _ = 1 to 1200 do
         match rules.(Random.State.int state (Array.length rules)) () with
         | th -> add th
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> ()
+        | exception Refusal.Refused _ -> ()
       done;
       let frames = [ chain; three_chain; fork; three_fork; diamond; point ] in
       let show = Printer.string_of_thm (Printer.options Logical_syntax.initial) in

@@ -13,7 +13,10 @@ let block = ref None
 
 let qualified name = match !block with None -> name | Some outer -> outer ^ ": " ^ name
 
+let assertions = ref 0
+
 let check name cond =
+  incr assertions;
   if not cond then (
     incr failures;
     Printf.printf "FAIL: %s\n%!" (qualified name))
@@ -25,19 +28,32 @@ let mismatch name ~expected ~actual =
   Printf.printf "FAIL: %s\n  expected: %s\n  actual:   %s\n%!" (qualified name) expected actual
 
 let check_eq ?(equal = ( = )) name ~show expected actual =
+  incr assertions;
   if not (equal expected actual) then mismatch name ~expected:(show expected) ~actual:(show actual)
+
+let verbose = match Sys.getenv_opt "GRADED_TEST_VERBOSE" with None | Some ("" | "0") -> false | Some _ -> true
+
+let measure format = Printf.ksprintf (fun text -> if verbose then Printf.printf "%s\n%!" text) format
+
+(* The names of the blocks that ran, and of those no assertion ran in. *)
+let blocks = ref 0
+
+let unasserted = ref []
 
 (* Every exception is counted and reported, so an unexpected one fails its own
    block rather than aborting the executable and hiding later blocks. *)
 let run name f =
   let outer = !block in
   block := Some (match outer with None -> name | Some outer -> outer ^ ": " ^ name);
+  incr blocks;
+  let before = !assertions in
   (match f () with
    | () -> ()
    | exception error ->
        incr failures;
        Printf.printf "FAIL (exception in %s): %s\n%s%!" (Option.get !block) (Printexc.to_string error)
          (Printexc.get_backtrace ()));
+  if !assertions = before then unasserted := Option.get !block :: !unasserted;
   block := outer
 
 (* The seed every randomised test of this executable mixes into its own,
@@ -68,6 +84,11 @@ let report () =
 
 let finish () =
   finished := true;
+  if !assertions = 0 && !blocks = 0 then (
+    incr failures;
+    print_endline "FAIL: the executable finished without an assertion or a block");
+  measure "%d assertion(s) in %d block(s)" !assertions !blocks;
+  List.iter (measure "no assertion ran in: %s") (List.rev !unasserted);
   if !failures > 0 then (report (); exit 1)
 
 (* An executable that ends without [finish], by returning or by [exit], still
@@ -81,6 +102,27 @@ let () =
         finished := true;
         report ();
         failwith "an assertion failed and the executable ended without Check.finish"))
+
+(* The watchdog counts the processor time of this process alone, so that
+   neither the load of the machine nor a wait on another process, which
+   [patience] bounds, brings it nearer. The handler may interrupt a write to
+   a channel, so it writes to the descriptor and leaves at once. *)
+let watchdog_seconds = match Sys.getenv_opt "GRADED_TEST_TIMEOUT" with
+  | None | Some "" -> 1800.
+  | Some text -> match float_of_string_opt (String.trim text) with
+    | Some seconds when seconds >= 0. && Float.is_finite seconds -> seconds
+    | Some _ | None -> failwith ("GRADED_TEST_TIMEOUT is not a number of seconds: " ^ text)
+
+let () =
+  if watchdog_seconds > 0. then (
+    Sys.set_signal Sys.sigprof (Sys.Signal_handle (fun _ ->
+        let report = Printf.sprintf
+            "FAIL: %s\n  used %g seconds of processor time without finishing; GRADED_TEST_TIMEOUT sets the limit, and 0 removes it\n%s"
+            (Option.value !block ~default:"outside any block") watchdog_seconds
+            (Printexc.raw_backtrace_to_string (Printexc.get_callstack 40)) in
+        (try ignore (Unix.write_substring Unix.stderr report 0 (String.length report)) with Unix.Unix_error _ -> ());
+        Unix._exit 3));
+    ignore (Unix.setitimer Unix.ITIMER_PROF {Unix.it_interval = 0.; it_value = watchdog_seconds}))
 
 let is_constructive th = World.equal (grade th) World.intuitionistic
 
@@ -159,7 +201,21 @@ let work f =
   let result = Work_budget.with_limit ~steps:max_int ~poll:(fun () -> incr charged) f in
   result, !charged
 
+let captured action =
+  let lines = ref [] and lock = Mutex.create () in
+  let result = Stderr_line.with_sink (fun line -> Mutex.protect lock (fun () -> lines := line :: !lines)) action in
+  result, List.rev !lines
+
 let contains = Text.contains
+
+let reporting ?(permitted = []) expected action =
+  let result, lines = captured action in
+  List.iter (fun line ->
+      check_eq "the only diagnostics are those expected" ~show:Fun.id ""
+        (if List.exists (contains line) (expected @ permitted) then "" else line)) lines;
+  List.iter (fun fragment -> check (Printf.sprintf "a diagnostic reports %S" fragment)
+                (List.exists (fun line -> contains line fragment) lines)) expected;
+  result
 
 (* A directory tree, its symbolic links unlinked rather than followed. *)
 let rec remove path =
@@ -170,10 +226,33 @@ let rec remove path =
   | _ -> Sys.remove path
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
 
+let succeeds_in_child ?permitted reports body =
+  match Unix.fork () with
+  | 0 ->
+      let before = !failures in
+      (match reporting ?permitted reports body with
+       | () -> Unix._exit (if !failures > before then 1 else 0)
+       | exception error -> prerr_endline (Printexc.to_string error); Unix._exit 1)
+  | pid ->
+      let deadline = patient_deadline () in
+      let rec wait () = match Unix.waitpid [Unix.WNOHANG] pid with
+        | 0, _ when not (Deadline.expired deadline) -> Unix.sleepf 0.01; wait ()
+        | 0, _ -> Unix.kill pid Sys.sigkill; ignore (Unix.waitpid [] pid); false
+        | _, Unix.WEXITED 0 -> true
+        | _ -> false in
+      wait ()
+
 let temporary_directory prefix =
   let directory = Filename.temp_dir prefix "" |> Unix.realpath in
   at_exit (fun () -> remove directory);
   directory
+
+(* Unix socket paths are bounded at about 100 bytes, which a directory beneath
+   macOS's per-user temporary directory exceeds, so this one is in /tmp. *)
+let private_sockets () =
+  let directory = Filename.temp_dir ~temp_dir:"/tmp" "graded-sockets-" "" in
+  at_exit (fun () -> remove directory);
+  Unix.putenv "XDG_RUNTIME_DIR" directory
 
 (* Read once, before a test can change directory. *)
 let executable_directory =
@@ -188,6 +267,7 @@ let built path = Filename.concat executable_directory path
    that [accepted] holds of, described by [expected]; any other outcome,
    including another exception, is reported beside it. *)
 let raises name ~expected accepted f =
+  incr assertions;
   match f () with
   | _ -> mismatch name ~expected ~actual:"no exception"
   | exception error when accepted error -> ()
@@ -269,7 +349,9 @@ let check_document ?control ?extensions ?(imports = []) ?(uri = "memory:///Examp
       Theory_document.check ~options:{Theory_document.default_check_options with control; extensions = Option.value extensions ~default:[]} (Theory.import ~name:document.name parent imports) document
 
 (* An outcome that must succeed, reporting the diagnostic where it does not. *)
-let check_ok name = function
+let check_ok name outcome =
+  incr assertions;
+  match outcome with
   | Ok _ -> ()
   | Error diagnostic -> check (name ^ ": " ^ Diagnostic.to_string diagnostic) false
 

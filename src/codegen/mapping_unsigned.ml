@@ -30,7 +30,7 @@ let validate (context:Mapping_entry.context) {entry;target} =
     R.admit ~control:context.control ~bound:(context.world) (Theory.signature context.theory) entry;
     if R.admits_target entry target then Ok ()
     else refuse "Unsigned view does not retain one of its requested containers with the derived narrowing"
-  with Kernel.Refused message | Refusal.Refused message -> refuse message
+  with Refusal.Refused message -> refuse message
 let provider = Mapping_entry.provider ~name:"checked-unsigned-view"
     ~subject:(fun {entry;_} -> Mapping_entry.Representation entry.source_type)
     ~validate ~evidence ~protection
@@ -75,7 +75,7 @@ let pack_family ?selection ?capacity ~backend family =
       if List.exists (fun (request:R.request) -> request.backend = backend) (R.family_requests family) then Ok ()
       else Error [Problem.make ?primary:selection Problem.MappingBackend
           ("family " ^ label ^ " has no storage request for backend " ^ backend)]
-    with Kernel.Refused message | Refusal.Refused message -> Error [Problem.make ?primary:selection Problem.MappingUnsigned message] in
+    with Refusal.Refused message -> Error [Problem.make ?primary:selection Problem.MappingUnsigned message] in
   let instantiate (context:Mapping_entry.context) ~contexts ty =
     let refuse code message = Error [Problem.make ?primary:selection
         ~related:(Option.to_list (Option.map (fun source -> source, "view family declared here") declaration)) code
@@ -94,7 +94,7 @@ let pack_family ?selection ?capacity ~backend family =
         | Ok entry ->
             match R.target ?capacity entry ~backend with
             | target -> Ok (pack ?selection entry target)
-            | exception (Kernel.Refused message | Refusal.Refused message) -> refuse Problem.MappingStorage message in
+            | exception Refusal.Refused message -> refuse Problem.MappingStorage message in
   (* A family over one class dictionary presents that dictionary at run time
      by its width, so code generic over the width reads it from there. *)
   let measure = match R.family_dictionaries family with

@@ -36,7 +36,7 @@ let damage text =
   if not (String.is_valid_utf_8 text) then
     match Source.make ~uri:"file:///Damaged.grd" ~version:0 text with
     | _ -> Some "a source is made of text that is not UTF-8"
-    | exception Invalid_argument _ -> None
+    | exception Refusal.Refused _ -> None
   else
   let source = Source.make ~uri:"file:///Damaged.grd" ~version:0 text in
   let outcome description = function

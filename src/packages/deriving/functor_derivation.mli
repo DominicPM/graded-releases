@@ -15,9 +15,16 @@
 
     A parameter is {e live} when every occurrence of it in a field is
     covariant: the field is the parameter, the codomain of a function type
-    whose domain does not mention it, or a component of the Prelude's
-    product. When deriving [map] alone, a parameter may also occur under
-    a chain of unary datatypes whose structural maps have already been
+    whose domain does not mention it, a component of the Prelude's
+    product, or a type with a certified container in the parameter, built
+    from it by types with registered container interfaces, products and
+    function spaces, as [list α] and [list (list α)] are, whose map applies
+    its function to whole stored values. Such a field is mapped, tested and
+    related by the public operations of its container, as [map f l],
+    [member y l], [all P l] and [related R l l'] for a list [l], and the
+    laws are proved through the container's laws, as for a datatype stored
+    in one. When deriving [map] alone, a parameter may also occur under a
+    chain of unary datatypes whose structural maps have already been
     derived or adopted. Their identity and composition laws justify the
     composite map. A parameter occurring in a function's domain or under a
     type constructor without a suitable map stays fixed. A
@@ -66,9 +73,8 @@
     membership and the universal predicate are not adopted.
 
     Once all four operations are made, when the datatype has one live
-    parameter occurring only directly as a field, the last of the four
-    derivations registers them with the codata package as the datatype's
-    container interface. The package recertifies the map and the relator
+    parameter, the last of the four derivations registers them with the
+    codata package as the datatype's container interface. The package recertifies the map and the relator
     from their equations and checks the membership and universal predicate
     against the values the container stores, by induction, so that
     codatatypes may observe the datatype. *)

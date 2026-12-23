@@ -31,6 +31,11 @@ type detail =
     gives the name; a code added here breaks every exhaustive consumer. *)
 type code =
   | Check_timeout
+  | Datatype_non_regular
+      (** A recursive occurrence of a type being declared at arguments other
+          than its declared parameters, as [seq (α × α)] in a declaration of
+          [seq α]: a non-regular datatype, which needs polymorphic recursion
+          and is not supported. *)
   | Declaration_failed
   | Declaration_resource
   | Declaration_unavailable
@@ -103,6 +108,13 @@ type code =
   | Parse_resource
   | Parse_section
   | Parse_translation
+  | Performance_slow_proof
+      (** Information or a warning that a declaration took long to check,
+          with the evidence of where the time went and what to do about it;
+          never raised by the checker, which only measures. *)
+  | Performance_slow_theory
+      (** Information or a warning that a theory as a whole takes long to
+          check, naming the sections it can be split along. *)
   | Pragma_member
   | Pragma_syntax
   | Pragma_unknown
@@ -188,13 +200,17 @@ val code_name : code -> string
 type presentation =
   | Advice  (** About text that is needed but could be written otherwise: a hint. *)
   | Unnecessary  (** About text nothing needs: a hint, its range faded. *)
+  | Performance
+      (** About the cost of checking, not the text: shown with its severity,
+          among an edit's hints, and never refusing it. *)
   | Plain  (** As its severity says. *)
 
 val presentation : code -> presentation
 (** The presentation of a code: {!Advice} for [name.shorter],
     [notation.available], [style.advice] and
     [syntax.redundant_parentheses], {!Unnecessary} for
-    [statement.unused_premise], and {!Plain} for every other. Editors and
+    [statement.unused_premise], {!Performance} for [performance.slow_proof]
+    and [performance.slow_theory], and {!Plain} for every other. Editors and
     research receipts both follow it. *)
 
 val code_of_name : string -> code
@@ -208,6 +224,11 @@ val exhaustion : code:code -> phase:phase -> Source.range -> string -> t
 
 val warning : code:code -> phase:phase -> Source.range -> string -> t
 (** A warning never prevents checking; the checked result stands. *)
+
+val information : code:code -> phase:phase -> Source.range -> string -> t
+(** A hint, as {!warning} but of {!Information} severity: advice about text
+    that is correct as written, which an editor shows without a warning's
+    emphasis. *)
 
 val internal_exception : Source.range -> exn -> t
 (** The error for an exception that escaped the checking of the command or
@@ -232,8 +253,7 @@ exception Rejected of t
 val protect : code:code -> phase:phase -> Source.range -> (unit -> 'a) -> ('a, t) result
 (** Annotate expected errors at a known source boundary. By convention code
     beneath a declaration reports rejected input by raising {!Rejected},
-    which is returned unchanged, or another refusal, {!Refusal.Refused},
-    {!Kernel.Refused} or [Failure], whose message becomes a diagnostic at
+    which is returned unchanged, or another refusal, {!Refusal.Refused}, whose message becomes a diagnostic at
     the boundary. Other exceptions, [Invalid_argument] among them, are
     defects rather than rejected input: they propagate, as does
     cancellation, and are not disguised as ordinary input errors. *)

@@ -35,9 +35,12 @@ type property = string * J.t
 
 let property field = field.name, field.schema
 
-let object_schema ?(required = []) properties =
-  J.Object ["type", J.String "object"; "properties", J.Object properties;
-            "required", J.Array (List.map (fun name -> J.String name) required); "additionalProperties", J.Bool false]
+let object_schema ?(required = []) ?(dependent = []) properties =
+  J.Object (["type", J.String "object"; "properties", J.Object properties;
+             "required", J.Array (List.map (fun name -> J.String name) required); "additionalProperties", J.Bool false]
+            @ if dependent = [] then []
+              else ["dependentRequired", J.Object (List.map (fun (name, names) ->
+                  name, J.Array (List.map (fun name -> J.String name) names)) dependent)])
 
 (* An argument of the type and among the names its schema states. *)
 let conforms name schema value =

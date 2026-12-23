@@ -4,12 +4,23 @@
 module L = Theory_loader
 module J = Graded_wire.Json
 
-(* The store holds this authority, claimed as it initialises.  It lends it
-   only to the image codec's reader for a sealed image's payload.  Whoever
-   can seal an image with the user's secret decides what is admitted. *)
-let authority = Kernel.Image.claim ()
+(* The stores of a process hold one authority, claimed when the first store
+   is created and not when this module loads, so that a program that links
+   the library without opening a store, or claims the authority itself as a
+   test of the codec does, is not shut out.  It lends it only to the image
+   codec's reader for a sealed image's payload.  Whoever can seal an image
+   with the user's secret decides what is admitted. *)
+let authority =
+  let lock = Mutex.create () and held = ref None in
+  fun () -> Mutex.protect lock (fun () ->
+      match !held with
+      | Some authority -> authority
+      | None ->
+          let authority = Kernel.Image.claim () in
+          held := Some authority;
+          authority)
 
-let file_format = 5
+let file_format = 6
 let magic = "GRADED-THEORY-IMAGE\n"
 let suffix = ".gri"
 let temporary_prefix = ".gri-write-"
@@ -107,7 +118,7 @@ let make_root directory =
 let root store =
   match Unix.lstat store.directory with
   | current when current.st_kind = Unix.S_DIR && owned current && same_inode current store.root -> ()
-  | _ -> failwith "theory image store changed identity or ownership"
+  | _ -> Refusal.refuse "theory image store changed identity or ownership"
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> store.root <- make_root store.directory
 
 let filename = function
@@ -161,18 +172,18 @@ let read_bytes store location =
   match Unix.lstat path with
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Missing
   | stat ->
-      if not (regular stat) then failwith "the image is not a private regular file of this user";
-      if stat.st_size > store.limits.max_bytes then failwith "the image exceeds its size bound";
+      if not (regular stat) then Refusal.refuse "the image is not a private regular file of this user";
+      if stat.st_size > store.limits.max_bytes then Refusal.refuse "the image exceeds its size bound";
       if already_refused store location stat then Previously_refused
       else with_descriptor path [Unix.O_RDONLY; O_CLOEXEC] 0 (fun descriptor ->
           let opened = Unix.fstat descriptor in
           if not (same_inode opened stat) || not (regular opened) || opened.st_size <> stat.st_size then
-            failwith "the image changed while it was opened";
+            Refusal.refuse "the image changed while it was opened";
           let bytes = Bytes.create opened.st_size in
           let rec fill offset =
             if offset < opened.st_size then
               match Unix.read descriptor bytes offset (opened.st_size - offset) with
-              | 0 -> failwith "the image ended early"
+              | 0 -> Refusal.refuse "the image ended early"
               | count -> fill (offset + count) in
           fill 0;
           Read (Bytes.unsafe_to_string bytes, opened))
@@ -224,7 +235,7 @@ let secret_path () =
   let state = match absolute "XDG_STATE_HOME", absolute "HOME" with
     | Some state, _ -> state
     | None, Some home -> List.fold_left Filename.concat home [".local"; "state"]
-    | None, None -> failwith "neither XDG_STATE_HOME nor HOME names a place for the theory image secret" in
+    | None, None -> Refusal.refuse "neither XDG_STATE_HOME nor HOME names a place for the theory image secret" in
   List.fold_left Filename.concat state ["graded"; "theory-image-secret"]
 
 (* Hard links are no concern here, and creation holds a second one briefly. *)
@@ -232,7 +243,7 @@ let read_secret path =
   let stat = Unix.lstat path in
   if stat.st_kind <> Unix.S_REG || stat.st_uid <> Unix.getuid () || stat.st_perm land 0o077 <> 0
      || stat.st_size <> secret_length then
-    failwith (path ^ " is not a private secret of this user");
+    Refusal.refuse (path ^ " is not a private secret of this user");
   In_channel.with_open_bin path (fun channel -> really_input_string channel secret_length)
 
 (* Linked into place only once complete, so a racing process reads the winner's. *)
@@ -267,13 +278,21 @@ let write_bytes store location bytes =
 (* {2 The file format}
 
    The magic line and file format, the key, the theory's name, the
-   obligations as (command offset, ordinal, theorem) triples, the kernel
-   image of their theorems, then either the whole theory ({!Theory.write_image}
+   obligations as (command offset, ordinal, theorem, occurrences) tuples,
+   the kernel image of their theorems, then either the whole theory ({!Theory.write_image}
    in {!Image_codec}'s encoding) with the identity of the front end that
    wrote it, or why it could not be recorded, and the BLAKE2b-256 digest of
    everything before it.  A theory recorded whole keeps its obligations too,
    for the readers that check its commands with their proofs from the image
-   instead of installing it, as every reader under another front end must. *)
+   instead of installing it, as every reader under another front end must.
+   Such a reader runs no proof, so each obligation also keeps what its proof
+   reported of the names it reads, the occurrences a page links, as
+   {!Image_codec} bytes of their own, readable in the signature of the
+   lexical theory of the obligation. *)
+
+(* What an obligation stores: its theorem's place in the kernel image and
+   its proof's occurrences, as {!Image_codec.contents} wrote them. *)
+type stored = { index : int; occurrences : string }
 
 type whole = Whole of { frontend : string; contents : string } | Fallback of string
 
@@ -296,7 +315,8 @@ let encode ~secret ~key ~name obligations kernel whole =
   Buffer.add_string buffer key;
   add_string buffer name;
   add_int buffer (List.length obligations);
-  List.iteri (fun index (offset, ordinal) -> add_int buffer offset; add_int buffer ordinal; add_int buffer index) obligations;
+  List.iteri (fun index (offset, ordinal, occurrences) ->
+      add_int buffer offset; add_int buffer ordinal; add_int buffer index; add_string buffer occurrences) obligations;
   add_string buffer kernel;
   (match whole with
    | Whole {frontend; contents} -> add_int buffer 1; add_string buffer frontend; add_string buffer contents
@@ -306,21 +326,21 @@ let encode ~secret ~key ~name obligations kernel whole =
 
 let decode ~secret ~key ~name bytes =
   let length = String.length bytes in
-  if length < digest_length then failwith "the image is truncated";
+  if length < digest_length then Refusal.refuse "the image is truncated";
   let body = String.sub bytes 0 (length - digest_length) in
   if not (String.equal (seal secret body) (String.sub bytes (length - digest_length) digest_length)) then
-    failwith "the image's seal does not match its contents and this user's secret";
+    Refusal.refuse "the image's seal does not match its contents and this user's secret";
   let position = ref 0 and length = String.length body in
-  let fail what = failwith ("the image has a malformed " ^ what) in
+  let fail what = Refusal.refuse ("the image has a malformed " ^ what) in
   let int () = Image_codec.integer body position in
   let raw count =
     if count > length - !position then fail "field";
     let text = String.sub body !position count in
     position := !position + count; text in
   if not (String.equal (raw (String.length magic)) magic) then fail "header";
-  if int () <> file_format then failwith "the image has an unsupported format";
-  if not (String.equal (raw digest_length) key) then failwith "the image belongs to another key";
-  if not (String.equal (raw (int ())) name) then failwith "the image belongs to another theory";
+  if int () <> file_format then Refusal.refuse "the image has an unsupported format";
+  if not (String.equal (raw digest_length) key) then Refusal.refuse "the image belongs to another key";
+  if not (String.equal (raw (int ())) name) then Refusal.refuse "the image belongs to another theory";
   let count = int () in
   if count > length then fail "obligation count";
   let table = Hashtbl.create (max 16 count) in
@@ -328,7 +348,8 @@ let decode ~secret ~key ~name bytes =
     let offset = int () in
     let ordinal = int () in
     let index = int () in
-    Hashtbl.replace table (offset, ordinal) index
+    let occurrences = raw (int ()) in
+    Hashtbl.replace table (offset, ordinal) {index; occurrences}
   done;
   let kernel = Kernel.Image.decode (raw (int ())) in
   let whole = match int () with
@@ -336,7 +357,7 @@ let decode ~secret ~key ~name bytes =
     | 1 -> let frontend = raw (int ()) in Whole {frontend; contents = raw (int ())}
     | _ -> fail "theory record" in
   if !position <> length then fail "trailer";
-  Hashtbl.iter (fun _ index -> if index >= Kernel.Image.size kernel then fail "theorem reference") table;
+  Hashtbl.iter (fun _ {index; _} -> if index >= Kernel.Image.size kernel then fail "theorem reference") table;
   table, kernel, whole
 
 (* {2 Keys} *)
@@ -409,7 +430,7 @@ let key store (input : L.verification_input) =
 let write store job =
   let outcome = match write_bytes store job.job_location job.bytes with
     | () -> Ok ()
-    | exception (Failure reason | Sys_error reason | Invalid_argument reason) -> Error reason
+    | exception (Refusal.Refused reason | Sys_error reason | Invalid_argument reason) -> Error reason
     | exception Unix.Unix_error (error, operation, _) -> Error (operation ^ ": " ^ Unix.error_message error) in
   let housekeep = Mutex.protect store.lock (fun () ->
       store.writing <- false;
@@ -492,7 +513,7 @@ let run_deferred store deferred =
       let reason = match exn with
         | Search_control.Cancelled ->
             Printf.sprintf "it took longer than its allowance of %g seconds" store.limits.max_encode_seconds
-        | Search_control.Resource_limit reason | Failure reason | Kernel.Refused reason | Refusal.Refused reason | Invalid_argument reason -> reason
+        | Search_control.Resource_limit {message = reason; _} | Refusal.Refused reason | Invalid_argument reason -> reason
         | exn -> Printexc.to_string exn in
       change store (fun counts -> {counts with write_failures = counts.write_failures + 1});
       refuse store deferred.deferred_name ("encoding its image: " ^ reason);
@@ -612,6 +633,7 @@ let open_store ~secret ~frontend ?(limits = default_limits) ?(read = true) ?hous
   store
 
 let create ~secret ?limits ?read ?housekeeping ~directory () =
+  ignore (authority ());
   open_store ~secret ~frontend:Frontend_identity.digest ?limits ?read ?housekeeping ~directory ()
 
 let default_cache root =
@@ -648,8 +670,8 @@ let fallback store reason =
    made by the kernel from the image, then everything else read back. *)
 let install ~imported_uri ~imported_theory ~results (document : Theory_syntax.t) contents initial =
   let kernel, payload = Image_codec.kernel contents in
-  let stages = Kernel.Image.stages authority (Theory.signature initial) kernel in
-  let reader = Image_codec.reader ~authority ~source:document.source ~imported_uri ~imported_theory kernel stages payload in
+  let stages = Kernel.Image.stages (authority ()) (Theory.signature initial) kernel in
+  let reader = Image_codec.reader ~authority:(authority ()) ~source:document.source ~imported_uri ~imported_theory kernel stages payload in
   let theory = Theory.read_image reader initial in
   (* What its pages show of each command, for a reader that shows them. *)
   let results = if results then Theory_document.read_presentation reader document theory
@@ -701,7 +723,23 @@ let record store ~imported (checked : Theory_document.checked) =
   with
   | contents -> Whole {frontend = store.frontend; contents}
   | exception Image_codec.Unsupported reason -> Fallback reason
-  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason | Invalid_argument reason) -> Fallback ("recording it failed: " ^ reason)
+  | exception (Refusal.Refused reason | Invalid_argument reason) -> Fallback ("recording it failed: " ^ reason)
+
+(* The occurrences an obligation's proof reported, as bytes of their own:
+   its types are read in the signature of the lexical theory that proves
+   it, whichever theory has the obligation's image. *)
+let write_occurrences ~source ~imported signature occurrences =
+  let writer = Image_codec.writer ~source ~imported () in
+  Theory_document.write_proof_occurrences writer occurrences;
+  Image_codec.contents writer ~origin:signature signature
+
+let read_occurrences ~source ~imported_theory signature bytes =
+  let kernel, payload = Image_codec.kernel bytes in
+  let stages = Kernel.Image.stages (authority ()) signature kernel in
+  let reader = Image_codec.reader ~authority:(authority ()) ~source ~imported_theory kernel stages payload in
+  let occurrences = Theory_document.read_proof_occurrences reader in
+  Image_codec.finish reader;
+  occurrences
 
 let verifier ?(whole = fun _ -> true) ?(results = false) store (input : L.verification_input) =
   if store.read && Kernel.Image.disabled () then None else (
@@ -734,9 +772,9 @@ let verifier ?(whole = fun _ -> true) ?(results = false) store (input : L.verifi
                | (_, _, whole) as image ->
                    if fits_slot whole then Ok (Some (image, String.length bytes))
                    else invalid "the variant does not contain a matching whole record"
-               | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason | Image_codec.Malformed reason) ->
+               | exception (Refusal.Refused reason | Image_codec.Malformed reason) ->
                    invalid reason)
-          | exception (Failure reason | Sys_error reason) -> unusable reason
+          | exception (Refusal.Refused reason | Sys_error reason) -> unusable reason
           | exception Unix.Unix_error (error, operation, _) ->
               unusable (operation ^ ": " ^ Unix.error_message error) in
         let portable_slot = Portable key and variant = frontend_slot store key in
@@ -774,21 +812,28 @@ let verifier ?(whole = fun _ -> true) ?(results = false) store (input : L.verifi
         let superseded = match found with
           | Some (_, _, (Whole _ as whole)) -> not (exact_frontend whole)
           | Some (_, _, Fallback _) | None -> false in
+        let imported_theory = lazy (let by_theory = imported_sources (fun name _ -> name) input in
+                                    fun name -> Option.map snd (by_theory name)) in
         let image = Option.map (fun (table, kernel, _) ->
             {Theory_document.image_theorem = (fun (command : Theory_syntax.command) ordinal signature ->
                  match Hashtbl.find_opt table (command.range.start, ordinal) with
                  | None -> Atomic.incr missing; None
-                 | Some index -> (
-                     match Kernel.Image.theorem authority signature kernel index with
-                     | theorem -> Some theorem
-                     | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> Atomic.incr refused; refuse store name reason; None));
+                 | Some {index; occurrences} -> (
+                     match
+                       let theorem = Kernel.Image.theorem (authority ()) signature kernel index in
+                       theorem, read_occurrences ~source:document.source ~imported_theory:(Lazy.force imported_theory) signature occurrences
+                     with
+                     | theorem, reported -> Some {Theory_document.stored_theorem = theorem; stored_occurrences = reported}
+                     | exception (Refusal.Refused reason | Image_codec.Malformed reason) ->
+                         Atomic.incr refused; refuse store name reason; None));
              image_outcome = (fun _ _ certified ->
                  if certified then Atomic.incr accepted
                  else (Atomic.incr refused; refuse store name "a stored theorem does not certify its obligation"))}) found in
         Some {L.image;
               observe_proved = (fun (obligation : Theory_document.proved_obligation) ->
                   Mutex.protect proved_lock (fun () ->
-                      Hashtbl.replace proved (obligation.command.range.start, obligation.ordinal) obligation.certificate));
+                      Hashtbl.replace proved (obligation.command.range.start, obligation.ordinal)
+                        (obligation.certificate, obligation.proof_occurrences, Theory.signature obligation.language)));
               install = (fun initial ->
                   match found with
                   | Some (_, _, Whole {contents; _}) when whole document.name && not superseded -> (
@@ -806,7 +851,7 @@ let verifier ?(whole = fun _ -> true) ?(results = false) store (input : L.verifi
                           Atomic.set failed_install true;
                           change store (fun counts -> {counts with install_failures = counts.install_failures + 1});
                           refuse store name ("installing its image: " ^ (match exn with
-                              | Failure reason | Kernel.Refused reason | Refusal.Refused reason | Invalid_argument reason | Image_codec.Malformed reason -> reason
+                              | Refusal.Refused reason | Invalid_argument reason | Image_codec.Malformed reason -> reason
                               | exn -> Printexc.to_string exn));
                           None)
                   | Some (_, _, Whole _) when superseded && whole document.name ->
@@ -840,17 +885,20 @@ let verifier ?(whole = fun _ -> true) ?(results = false) store (input : L.verifi
                     let imported source = Option.map fst (by_snapshot (Source.identity source)) in
                     let first = Option.is_none found in
                     let proved = Mutex.protect proved_lock (fun () ->
-                        Hashtbl.fold (fun position theorem found -> (position, theorem) :: found) proved []) in
+                        Hashtbl.fold (fun position proof found -> (position, proof) :: found) proved []) in
                     submit store ~control:input.verification_control ~name (fun () ->
                         let whole = record store ~imported checked in
                         (match whole with Fallback reason when first -> fallback store reason | Fallback _ | Whole _ -> ());
                         if write_slot = variant && not (exact_frontend whole) then None else
                         let signature = Theory.signature checked.theory in
                         let obligations =
-                          List.filter (fun (_, theorem) -> Kernel.Signature.admits signature theorem) proved
+                          List.filter (fun (_, (theorem, _, _)) -> Kernel.Signature.admits signature theorem) proved
                           |> List.sort (fun (left, _) (right, _) -> compare left right) in
-                        match encode ~secret:store.secret ~key ~name (List.map fst obligations)
-                                (Kernel.Image.encode signature (List.map snd obligations)) whole with
+                        let source = checked.document.source in
+                        let positions = List.map (fun ((offset, ordinal), (_, occurrences, language)) ->
+                            offset, ordinal, write_occurrences ~source ~imported language occurrences) obligations in
+                        match encode ~secret:store.secret ~key ~name positions
+                                (Kernel.Image.encode signature (List.map (fun (_, (theorem, _, _)) -> theorem) obligations)) whole with
                         | bytes when String.length bytes <= store.limits.max_bytes ->
                             (* The key binds the exact source checked, so the image is
                                written at once, whether or not the loader goes on to
@@ -860,7 +908,7 @@ let verifier ?(whole = fun _ -> true) ?(results = false) store (input : L.verifi
                         | _ ->
                             change store (fun counts -> {counts with write_failures = counts.write_failures + 1});
                             None
-                        | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason | Invalid_argument reason) ->
+                        | exception (Refusal.Refused reason | Invalid_argument reason) ->
                             change store (fun counts -> {counts with write_failures = counts.write_failures + 1});
                             refuse store name ("encoding its image: " ^ reason);
                             None)));

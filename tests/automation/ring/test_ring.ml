@@ -49,6 +49,11 @@ let proves ?header name body =
   | Error (diagnostic : Diagnostic.t) -> check (name ^ ": " ^ (Diagnostic.code_name diagnostic.code) ^ ": " ^ diagnostic.message) false
 
 let () =
+  run "variables named like the method's own scaffolding are variables of the goal" (fun () ->
+      proves "the names the normaliser uses for its laws" {|lemma scaffolding:
+  fixes ring_x ring_y ring_z ring_k ring_m ring_n : ℕ
+  shows (ring_x + ring_y) ⋅ ring_z + ring_k = ring_z ⋅ ring_y + ring_x ⋅ ring_z + ring_k
+by ring|});
   run "opaque higher-order atoms are canonical up to eta" (fun () ->
       proves "eta-equivalent atoms cancel after commutation" {|lemma eta_atom:
   fixes β : {additive_comm_monoid}
@@ -302,7 +307,7 @@ by ring|} in
         match Theory_document.check ~options:{Theory_document.default_check_options with control = Some control} (Theory.import ~name:document.name theory []) document with
         | Ok _ -> "proved after " ^ string_of_int (Search_control.used control)
         | Error (diagnostic : Diagnostic.t) -> (Diagnostic.code_name diagnostic.code) ^ ": " ^ diagnostic.message
-        | exception Search_control.Resource_limit message -> "exhausted: " ^ message in
+        | exception Search_control.Resource_limit {message; _} -> "exhausted: " ^ message in
       check ("a tiny budget is exhausted, not refused: " ^ outcome 10) (starts_with "proof.resource: " (outcome 10));
       check ("the proof fits the default budget: " ^ outcome 1_000_000) (starts_with "proved after " (outcome 1_000_000));
       check ("the proof is charged for its work: " ^ outcome 1_000_000)

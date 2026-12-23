@@ -13,6 +13,7 @@
 const { messages, states } = require('./media/protocol');
 const { validReply, sameSnapshot, cite } = require('./proof-model');
 const { errorCodes } = require('./session');
+const { requests } = require('./server-protocol');
 const view = require('./proof-view');
 
 /** The declaration kinds the server documents; see docs/editor-protocol.md. */
@@ -102,7 +103,7 @@ function createProofActions({ vscode, sessions, goals, documentation, output, to
     try {
       const session = await sessions.require(document);
       // Each view's tooltip supersedes only that view's previous one.
-      content = await session.client.sendRequest('graded/documentation', {
+      content = await session.client.sendRequest(requests.documentation, {
         textDocument: { uri: snapshot.uri }, kind: message.kind, name: message.name },
       freshToken(tools.documentation[target.id] ??= {}));
     } catch (error) {
@@ -122,7 +123,7 @@ function createProofActions({ vscode, sessions, goals, documentation, output, to
     if (!Number.isSafeInteger(message.id) || !snapshot.observations?.some(item => item.id === message.id)) return;
     let reply;
     try {
-      reply = await session.client.sendRequest('graded/goals', { ...params, observation: message.id });
+      reply = await session.client.sendRequest(requests.goals, { ...params, observation: message.id });
     } catch (error) {
       if (error?.code !== errorCodes.contentModified) throw error;
       outOfDate(messages.observation, message, target);
@@ -156,7 +157,7 @@ function createProofActions({ vscode, sessions, goals, documentation, output, to
     };
     let reply;
     try {
-      reply = await session.client.sendRequest('graded/search',
+      reply = await session.client.sendRequest(requests.search,
         { ...params, query: value, pattern: typeof message.pattern === 'string' ? message.pattern.slice(0, 4096) : '',
           compatibleOnly: message.compatibleOnly === true },
         token);

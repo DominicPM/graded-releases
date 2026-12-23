@@ -188,7 +188,7 @@ let measured mappings term =
       | Kernel.Application (f, x, _), Kernel.Application (f', x', _) -> walk f f'; walk x x'
       | (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _), _ -> raise Exit in
     match walk measure.value term; !dictionary with
-    | exception (Exit | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception (Exit | Refusal.Refused _) -> None
     | None -> None
     | Some found ->
         let rebuilt = substitute [found, to_variable (Kernel.instantiate !types measure.dictionary)] (Kernel.instantiate !types measure.value) in
@@ -260,14 +260,14 @@ let json ?control mappings =
   let nodes = ref 0 in
   let rec source_type depth ty =
     Search_control.step control; incr nodes;
-    if depth > 128 || !nodes > 10_000 then raise (Search_control.Resource_limit "mapping source type report exceeds its size/depth limit");
+    if depth > 128 || !nodes > 10_000 then Search_control.exceeded "mapping source type report exceeds its size/depth limit";
     match ty with
     | Type_variable name -> J.Object ["variable", J.String name]
     | Type_application (symbol, arguments, _) -> J.Object ["constructor", J.String symbol.name;
         "arguments", J.Array (List.map (source_type (depth + 1)) arguments)] in
   let rec source_term depth term =
     Search_control.step control; incr nodes;
-    if depth>128 || !nodes>10_000 then raise (Search_control.Resource_limit "mapping source term report exceeds its size/depth limit");
+    if depth>128 || !nodes>10_000 then Search_control.exceeded "mapping source term report exceeds its size/depth limit";
     let body = match term with
       | Kernel.Constant (symbol,_) -> ["constant",J.String symbol.name]
       | Variable { var_name = name; _ } -> ["variable",J.String name]

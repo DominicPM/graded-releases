@@ -49,6 +49,12 @@ module Presentation : sig
   val of_theory : theory -> t
   (** Capture the theory's current printing and declaration scope. *)
 
+  val only_facts : (Ident.t -> bool) -> t -> t
+  (** The scope with only the visible facts whose names satisfy the
+      predicate. Whatever else it holds is unchanged. A fact table is most of
+      what a scope keeps alive, so a scope that will print only some facts
+      need not hold the rest. *)
+
   val name : t -> Theory_name.t
   val signature : t -> Kernel.Signature.t
   val syntax : t -> Syntax_context.t
@@ -196,6 +202,12 @@ val declared : t -> Documentation.entity list
 (** What the theory declared itself, in declaration order: not what it
     imported, nor the declarations its imports joined. *)
 
+val newly_held : t -> Documentation.entity list
+(** The facts, defined constants and bundles the theory holds beyond what
+    its imports export: those it declares, and the copies it transports
+    that no import holds, as when a fact declared in a locale crosses an
+    interpretation an import made. *)
+
 val declared_by : t -> Documentation.entity -> string -> t
 (** Structure the command keyword that declared an entity, such as [theorem]. *)
 
@@ -219,7 +231,12 @@ val find_fact : t -> Ident.t -> fact option
 val resolve_fact : t -> Ident.t -> fact option
 (** Resolve a fact or declaration member in the current namespace, or else a
     rule set ({!resolve_rule_set}), read as the fact of its members in the
-    order of their first registration. *)
+    order of their first registration. In an open locale, a spelling under
+    which an imported fact is declared reads that fact, not the instance of
+    another fact that the locale has along sublocale edges no import makes
+    visible: such an edge lends the locale only the names no imported fact
+    has ({!label_aliases}). The instance is cited by the chain of its
+    locale's parents. *)
 
 val cite : t -> bound:World.t -> Ident.t -> (fact * Kernel.thm list) option
 (** Resolve a fact as {!resolve_fact} does, for a citation in a proof at
@@ -280,10 +297,13 @@ val dictionaries : t -> Dictionary_matching.dictionaries
     ancestry ({!Dictionary_matching.with_unfoldings}). *)
 
 val fact_simplifier : t -> Simp.simpset
-(** The theory's own simpset, whose dictionaries ground a coercion of an
-    instance by the instance's own superclass equations, as {!dictionaries}
-    does: the simpset with which facts are transformed, as by [OF] and
-    [simplified], and goals are closed up to their dictionaries. *)
+(** The theory's own simpset, whose dictionaries settle a dictionary by
+    class inference and ground a coercion of an instance by the instance's
+    own superclass equations, as {!dictionaries} does: the simpset with
+    which facts are transformed, as by [OF] and [simplified], and goals are
+    closed up to their dictionaries. A fact a structured proof supplies by
+    [OF] is thus settled as one a method's argument supplies, through an
+    instance with a context where no superclass route reaches its class. *)
 
 val algebra : ?support:bool -> t -> control:Search_control.t -> show:(Kernel.term -> string) -> Algebra_laws.environment
 (** What the arithmetic methods compute with: the theory's operations,
@@ -577,9 +597,18 @@ val import : ?control:Search_control.t -> ?workspace:workspace ->
     agree when they are equivalent in the sense of {!publish_values}.
     Sublocale interpretations joined from different theories must not form a
     cycle; one that does is rejected with the interpretations along it.
-    Only declarations and interpretations that meet for the first time are
-    transported: a pair already joined in one imported theory, or carried
-    across by one, whose result is joined here, is not recomputed. [control] is polled throughout.
+    A sublocale belongs to the locale it interprets into, so declarations
+    also cross the sublocale interpretations of the ancestry that no import
+    makes visible: a definition or fact of a locale joined here reaches each
+    instance of it in a locale joined here, along a path of sublocales that
+    theories outside the imports declared. Global interpretations of the
+    ancestry stay invisible.
+    What an import carried across an interpretation and exports is joined,
+    not recomputed. What it carried across for itself, as when it imports
+    the interpretation privately, it does not export, and that is carried
+    across again here. The join carries nothing along a sublocale of the
+    ancestry that leads to no locale joined here. [control] is polled
+    throughout.
     Imported open/alias directives do not escape their original scopes; only
     the imports' public re-exports (see {!Namespace.import}) are joined. When
     the prelude is among the ancestors, a theory outside it opens the prelude
@@ -631,6 +660,26 @@ val local_facts : t -> (string * Kernel.thm list) list
 (** Specialise the target's exported templates in its hypothetical context.
     Each template appears once, under its name relative to the locale; it
     was localised when it was added, not on every call. *)
+
+val restrict_local_facts : t -> citing:string -> t
+(** In an open locale, restrict the facts {!local_facts}, {!local_values} and
+    {!prepare_local_facts} localise to those the text [citing] can cite, so
+    that checking a command does not derive the thousands of facts a locale
+    with many ancestors has, of which a proof cites a few. A fact is cited by
+    its label, which ends in the name it has in its locale, or by its
+    statement in quotation marks; a text with one of those can cite any, and
+    nothing is restricted. A method, as in Isabelle, reads only its goal's
+    premises and the facts chained into it, so a fact that is not cited by
+    name is never read. A theory outside a locale is unchanged. The
+    restriction is that of one command: {!unrestrict_local_facts} lifts it
+    from the theory the command produces. *)
+
+val local_fact_count : t -> int
+(** The facts the open locale holds, whether or not {!restrict_local_facts}
+    leaves them to be localised; none outside a locale. *)
+
+val unrestrict_local_facts : t -> t
+(** The theory with every fact of its open locale again to be localised. *)
 
 val profile_local_values : now:(unit -> float) -> phase:(string -> float -> unit) ->
   count:(string -> int -> unit) -> (unit -> 'a) -> 'a

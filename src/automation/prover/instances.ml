@@ -87,6 +87,28 @@ let matchers env ant asms : (env -> (env * (env -> thm)) option) list =
 let matches env ant asms : (unit -> (env * (env -> thm)) option) list =
   List.map (fun matcher () -> matcher env) (matchers env ant asms)
 
+(** The assumptions of [asms] with each of those equal to an earlier one,
+    under the metavariables fixed so far, left out. *)
+let distinct env asms =
+  List.rev (List.fold_left (fun acc a -> if List.exists (equal env a) acc then acc else a :: acc) [] asms)
+
+(** The ways {!matchers} offers that lead somewhere different, the first
+    [limit] of them: those whose matches leave the metavariables fixed as
+    they were before alike are one way, whichever assumption, or whichever
+    reading of an equation, made them, so that duplicate assumptions and a
+    symmetric equation give one way and not two.  Each polls [control]. *)
+let ways ?(limit = max_int) control env ant asms : (env * (env -> thm)) list =
+  let rec go kept count = function
+    | [] -> List.rev kept
+    | _ when count >= limit -> List.rev kept
+    | matched :: rest -> (
+        Search_control.poll control;
+        match matched () with
+        | Some ((reached, _) as way) when not (List.exists (fun (other, _) -> same_effect env reached other) kept) ->
+            go (way :: kept) (count + 1) rest
+        | Some _ | None -> go kept count rest) in
+  go [] 0 (matches env ant asms)
+
 (** An instance of a universal, [tm] under the metavariables of [env] and
     proved by [proof], taken as far as it goes without a choice: an
     antecedent that exactly one assumption matches, as {!matches} offers
@@ -133,10 +155,10 @@ let matches env ant asms : (unit -> (env * (env -> thm)) option) list =
     budget.  Each universal the chain does take apart costs a search step
     of [control], and each match polls it. *)
 let chain control env ps asms tm proof : env * term * (env -> thm) =
-  let asms = List.rev (List.fold_left (fun acc a -> if List.exists (equal env a) acc then acc else a :: acc) [] asms) in
   let unique env ant =
     scan control;
-    match List.filter_map (fun matched -> matched ()) (matches env ant asms) with
+    (* A third way settles it as the second does. *)
+    match ways ~limit:2 control env ant asms with
     | [ found ] -> Some found
     | _ -> None in
   (* [deferred] are the antecedents passed over so far, newest first, each
@@ -313,6 +335,7 @@ let close_whole control env ~engine ~rules ~asms goal =
   if not (splits (head env goal)) then None
   else
     let scope = goal :: asms in
+    let asms = distinct env asms in
     List.find_map
       (fun a ->
         if not (splitting (head env a)) then None

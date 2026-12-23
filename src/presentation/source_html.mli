@@ -26,7 +26,9 @@ val display : ?alias_expansion:(string -> Graded.Kernel.simple_type list -> stri
   string * Graded.Parser.occurrence list -> t
 (** A display the printer produced, classified and linked by its
     occurrences; [constructor] tells datatype constructors from other
-    constants. *)
+    constants. Raise {!Publication_error.Failed} for a display that does not
+    lex, which the printer never produces, rather than leave it
+    unhighlighted. *)
 
 val tokens : t -> Graded.Lexer.token array
 

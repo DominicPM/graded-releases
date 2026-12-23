@@ -57,7 +57,7 @@ let admit catalog value =
         | None -> refuse "dictionary is not an available actual declared instance" in
       let rec arity count ty =
         Search_control.step catalog.control;
-        if count > 1024 then raise (Search_control.Resource_limit "dictionary instance exceeds 1024 parameters");
+        if count > 1024 then Search_control.exceeded "dictionary instance exceeds 1024 parameters";
         (* Only a function type has a result to descend into. *)
         match[@warning "-4"] ty with
         | Type_application (symbol, [_; output], _) when symbol_equal symbol function_symbol -> arity (count + 1) output
@@ -91,7 +91,7 @@ let computation_conversion catalog =
           | Constant (symbol, _), _ ->
               Symbols.update symbol (fun known -> Some (theorem :: Option.value ~default:[] known)) rules
           | _ -> rules
-          | exception (Kernel.Refused _ | Refusal.Refused _) -> rules) rules instance.computation_equations) catalog.registered Symbols.empty in
+          | exception Refusal.Refused _ -> rules) rules instance.computation_equations) catalog.registered Symbols.empty in
   let top term =
     Search_control.step catalog.control;
     (* Only a constant head has an instance computation. *)
@@ -100,7 +100,7 @@ let computation_conversion catalog =
         let candidates = Option.value ~default:[] (Symbols.find_opt symbol rules) in
         (match List.find_map (fun theorem ->
              try Some (Rewrite.top_rewrite_conversion (Rewrite.types_apart_from [term] theorem) term)
-             with Kernel.Refused _ | Refusal.Refused _ -> None) candidates with
+             with Refusal.Refused _ -> None) candidates with
          | Some rewritten -> rewritten
          | None -> Refusal.refuse "no instance computation applies")
     | _ -> Refusal.refuse "no instance computation applies" in

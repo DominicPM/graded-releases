@@ -40,7 +40,7 @@ let next_session = Atomic.make 0
 let fresh_session () =
   let rec allocate () =
     let old = Atomic.get next_session in
-    if old = max_int then failwith "service: session identity space exhausted";
+    if old = max_int then Internal_error.violated "service: session identity space exhausted";
     if Atomic.compare_and_set next_session old (old + 1) then old + 1 else allocate () in
   allocate ()
 
@@ -106,7 +106,7 @@ let protect ?step f =
   | result -> Ok result
   | exception (Interrupted _ as interrupted) -> raise interrupted
   | exception Reject (code, message) -> Error {code; message; step}
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error {code = "kernel.rejected"; message; step}
+  | exception Refusal.Refused message -> Error {code = "kernel.rejected"; message; step}
   | exception Invalid_argument message -> Error {code = "request.invalid"; message; step}
   | exception Work_budget.Exhausted -> Error {code = "request.resource_limit";
       message = "kernel request work budget exhausted"; step}
@@ -259,15 +259,15 @@ let evaluate service signature results step operation =
     | Axiom_fact name ->
         (match axiom signature (Ident.to_string name) with
          | Some theorem -> [Theorem theorem]
-         | None -> failwith ("unknown axiom " ^ Ident.to_string name))
+         | None -> Refusal.refuse ("unknown axiom " ^ Ident.to_string name))
     | Definition_fact name ->
         (match definition signature (constant_name name) with
          | Some theorem -> [Theorem theorem]
-         | None -> failwith ("unknown definition " ^ constant_name name))
+         | None -> Refusal.refuse ("unknown definition " ^ constant_name name))
     | Comprehension_facts name ->
         (match type_definition signature (Ident.to_string name) with
          | Some (_, injective, range) -> [Theorem injective; Theorem range]
-         | None -> failwith ("unknown comprehension " ^ Ident.to_string name))
+         | None -> Refusal.refuse ("unknown comprehension " ^ Ident.to_string name))
 
 let batch_with ?before_commit before_operation service operations =
   let failed_step = ref None in

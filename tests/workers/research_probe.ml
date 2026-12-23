@@ -106,7 +106,7 @@ let () =
         let dirty = Atomic.make [] in
         let unsaved uris = List.filter (fun uri -> List.mem uri (Atomic.get dirty)) uris in
         let socket = Research_socket.listen ~root ~build ~unsaved (fun () -> Research_service.tools ~wrap service) in
-        print_endline ("listening " ^ Research_socket.path ~root);
+        print_endline ("listening " ^ Research_endpoint.path ~root);
         (try while true do
              let line = input_line stdin in
              (match String.index_opt line ' ' with

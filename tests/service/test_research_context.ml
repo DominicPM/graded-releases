@@ -117,15 +117,20 @@ let () =
           check "the warm import has no lexical command results"
             (Option.fold ~none:false ~some:(fun (checked : Theory_document.checked) -> checked.results = []) entry.checked);
           let uri = "file://" ^ path in
-          let captured, branch = Research_branches.capture_live environment ~uri ~version:0 ~line:3 ~character:0 in
+          let version, captured, branch = Research_branches.capture_live environment ~version:0 ~uri ~line:3 ~character:0 () in
+          check "a closed file is at version 0, whether or not it is asked for" (version = 0);
           check "EOF uses the exact checked nominal signature"
             (Theory.signature captured.theory == Theory.signature entry.theory && branch = None);
           check "EOF retains the theory's declarations"
             ((Theory.fact captured.theory (Ident.of_string "Owned.later.def")).theorems <> []);
-          let refused = match Research_branches.capture_live environment ~uri ~version:0 ~line:1 ~character:0 with
+          let refused = match Research_branches.capture_live environment ~uri ~line:1 ~character:0 () with
             | _ -> false
             | exception Tool_failure.Failed failure ->
-                failure.code = "source.context_unavailable" && String.ends_with ~suffix:uri failure.error in
-          check "an interior capture never substitutes the final or initial scope" refused));
+                failure.code = Source_context_unavailable && String.ends_with ~suffix:uri failure.error in
+          check "an interior capture never substitutes the final or initial scope" refused;
+          let mismatched = match Research_branches.capture_live environment ~version:1 ~uri ~line:3 ~character:0 () with
+            | _ -> false
+            | exception Tool_failure.Failed failure -> failure.code = Source_version in
+          check "any version other than the current one refuses the capture" mismatched));
 
   finish ()

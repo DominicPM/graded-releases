@@ -15,8 +15,10 @@ let scopes = Domain.DLS.new_key (fun () -> [])
 
 (** The number of scopes open in all domains.  While it is zero no domain
     has a scope, so {!step} returns without reading domain-local state; this
-    is the common case, as only the kernel service opens scopes. *)
-let open_scopes = Atomic.make 0
+    is the common case, as only the kernel service opens scopes.  Every
+    kernel step in every domain reads it and each scope opened writes it, so
+    it sits alone in its cache line. *)
+let open_scopes = Atomic.make_contended 0
 
 let active () = not (List.is_empty (Domain.DLS.get scopes))
 

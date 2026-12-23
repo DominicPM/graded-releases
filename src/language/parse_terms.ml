@@ -21,13 +21,17 @@ let final st = Array.length st.lexed.tokens
 
 (** Whether the tokens from [i] up to [e] read as a term. Only the grammar
     is consulted, not elaboration: which bars separate is a question of
-    syntax. *)
+    syntax. Tokens the parser gave up on are no verdict either way, so its
+    refusal is the command's. *)
 let complete session st i e =
   e > i && match Hashtbl.find_opt st.spans (i, e) with
   | Some known -> known
   | None ->
       let range = Source.range st.source (location st i).start (location st (e - 1)).stop in
-      let known = Result.is_ok (Math_syntax.parse_term ~cancelled:session.cancelled (Notation.in_scope st.scope session.notation) range) in
+      let known = match Math_syntax.parse_term ~cancelled:session.cancelled (Notation.in_scope st.scope session.notation) range with
+        | Ok _ -> true
+        | Error diagnostic when diagnostic.exhausted -> raise (Rejected diagnostic)
+        | Error _ -> false in
       Hashtbl.add st.spans (i, e) known;
       known
 
@@ -714,7 +718,7 @@ let parse_term session st ?expected ?(rest = fun _ -> false) ?(stops = []) ?defa
         (index >= e || List.mem (token_at st index) stops) && not (arms && token_at st index = Sym "|")) range;
     let outcome = match term_fragment session st ?expected ?default range with
       | value -> Ok (value, snapshot session st)
-      | exception (Rejected _ | Diagnostic.Rejected _ | Failure _ | Kernel.Refused _ | Refusal.Refused _ as error) -> Error error in
+      | exception (Rejected _ | Diagnostic.Rejected _ | Refusal.Refused _ as error) -> Error error in
     restore session st saved;
     Hashtbl.replace trials (i, e) outcome;
     Result.is_ok outcome in
@@ -741,7 +745,7 @@ let parse_term session st ?expected ?(rest = fun _ -> false) ?(stops = []) ?defa
 (** Declaration framing errors use the cursor; mathematical errors already
     carry the more precise offending syntax range. *)
 let diagnose st action =
-  try action () with Failure message | Kernel.Refused message | Refusal.Refused message ->
+  try action () with Refusal.Refused message ->
     raise (Rejected (Diagnostic.error ~code:Diagnostic.Parse_input ~phase:Diagnostic.Parsing (cursor st) message))
 
 let parse_type_in session ?scope pending s =

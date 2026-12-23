@@ -30,10 +30,15 @@ type loading = Discovering of discovery | Importing of imports
     them, then importing them once all are known. *)
 
 val create : ?authority:Graded.Theory_loader.authority -> ?read:(Graded.Theory_name.t -> (Graded.Source.t, string) result) ->
+  ?dependants:(poll:(unit -> unit) -> Graded.Theory_name.t -> Graded.Theory_name.t list) ->
   ?search_work:int -> name_of_uri:(string -> Graded.Theory_name.t) -> Graded.Theory.t -> t
 (** [authority] is the warm cache checks share, whose outcomes
     [graded/theories] reports; [read] reads a theory's file, so that a closed
     document's outcome keeps describing its file when the two agree.
+    [dependants] names the workspace's theories that import a theory,
+    directly or not, or whose documentation links to it, calling [poll]
+    between files; a rename reads those that are closed, and without it
+    considers only open documents.
     [search_work] is the work limit of [graded/search] (default
     {!Proof_tools.default_work}). [name_of_uri] names a document's theory,
     raising [Invalid_argument] with an explanation for a document that has
@@ -94,8 +99,9 @@ val receive : ?cancelled:(Graded_wire.Json.t -> bool) -> t -> Graded_wire.Json.t
 
 val deferred : t -> Graded_wire.Json.t ->
   (t * (cancelled:(unit -> bool) -> Graded_wire.Json.t list)) option
-(** For a request that replays proofs (hover, definition, completion, code
-    actions, syntax, search and the proof state), the session as receiving
+(** For a request that replays proofs or reads many documents (hover,
+    definition, references, highlights, renames, completion, code actions,
+    syntax, search and the proof state), the session as receiving
     it leaves it, with the document asked the proof state of in view, and
     the computation of the messages {!receive} would send in answer, over
     the session as it was. The computation shares no mutable state with

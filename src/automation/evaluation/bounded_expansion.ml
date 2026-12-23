@@ -37,8 +37,8 @@ let prove_laws env less =
     let goal = { Tactics.ctx = [ x; m ]; asl = []; ambient = []; w; bound = World.intuitionistic } in
     match Linear_arithmetic.omega_prove env [] goal with
     | Ok theorem when World.leq (grade theorem) World.intuitionistic -> theorem
-    | Ok _ -> failwith "bounded_quantifiers: the order laws of the naturals are not intuitionistic here"
-    | Error reason -> failwith reason in
+    | Ok _ -> Refusal.refuse "bounded_quantifiers: the order laws of the naturals are not intuitionistic here"
+    | Error reason -> Refusal.refuse reason in
   let split = prove (make_implication (below x (make_successor m),
                                        make_disjunction (below x m, make_equation (x, m)))) in
   let empty = prove (make_negation (below x zero_term)) in
@@ -147,5 +147,5 @@ let procedure (env : Algebra_laws.environment) =
            Logic.implication_antisymmetry_rule
              (Logic.discharge t (to_instances quantified))
              (Logic.discharge expansion (from_instances instances))
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise Simp.Not_applicable)
+         with Refusal.Refused _ -> raise Simp.Not_applicable)
     | (Some _ | None), _ -> raise Simp.Not_applicable

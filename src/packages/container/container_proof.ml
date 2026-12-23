@@ -34,7 +34,7 @@ let fold_operation (operation,variable) term =
           Option.map (fun (argument,_) -> argument :: arguments)
             (List.find_opt (fun ((_ : term),(bound : var)) -> term_equal binder (var_term bound)) substitution)))
         binders (Some [])
-    | exception (Matching.Match_miss _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | exception (Matching.Match_miss _ | Refusal.Refused _) -> None in
   let rec fold term =
     match instance term with
     | Some arguments -> make_applications (variable,List.map fold arguments)
@@ -112,7 +112,7 @@ let unfolding rules =
   let rules = List.filter (fun rule ->
       let _,equation = strip_forall (conclusion (conversion_rule beta_normalise_conversion rule)) in
       not (alpha_equal (left_side equation) (right_side equation))) rules in
-  let attempt conversion term = try conversion term with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> reflexive term in
+  let attempt conversion term = try conversion term with Refusal.Refused _ -> reflexive term in
   then_conversion (attempt (Rewrite.pure_rewrite_conversion rules))
     (then_conversion (attempt beta_normalise_conversion) (attempt Matching.eta_conversion))
 

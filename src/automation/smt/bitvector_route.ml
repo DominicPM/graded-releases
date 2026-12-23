@@ -50,7 +50,7 @@ let calculate ?limit ?work ?reflect (environment : Computation.environment) (goa
   let attempt conversion =
     match converted conversion with
     | theorem -> Ok theorem
-    | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error message in
+    | exception Refusal.Refused message -> Error message in
   if not (Signature.admits_term algebra.signature goal.w) then
     refuse "the goal uses declarations outside the current signature"
   else match as_equation goal.w with

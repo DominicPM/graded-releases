@@ -121,7 +121,7 @@ let lower program types forms eliminations unsigned_operations =
          | (Constant | Function), _, [] -> call (List.map (expression state) operands)
          | (Constant | Function), _, _ -> partial_call state call operands remaining ~stored:true ~repeated:true ~escaping:true)
     | Operation (operation, operands) when Option.is_some (Functional_operation.array operation) ->
-        let operation = Option.get (Functional_operation.array operation) in
+        let operation = Internal_error.expected "Functional_operation.array" (Functional_operation.array operation) in
         let arity = Array_operation.arity operation in
         if List.length operands > arity then
           refuse Problem.FunctionalOperationArity "a native array operation is applied to more than its operands";
@@ -266,8 +266,8 @@ let lower program types forms eliminations unsigned_operations =
         Call (qualified binding.destination ^ "::new", [Closure {parameters = []; captures = escaping [] layer;
             repeatable = false; escaping = true; result = None; initializers = []; body = layer}])
     | Observe call when Option.is_some (native_codata call.observed.ty) ->
-        let binding, _ = Option.get (native_codata call.observed.ty) in
-        let field = List.nth binding.fields call.observation.position in
+        let binding, _ = Internal_error.expected "native_codata" (native_codata call.observed.ty) in
+        let field = Internal_error.nth binding.fields call.observation.position in
         (* A nested observation reads its layer in place, without a clone. *)
         let observed = match expression state call.observed with
           | Observation (place, outer, _) -> Observation (place, outer, false)
@@ -409,10 +409,10 @@ let lower program types forms eliminations unsigned_operations =
                      | List_constructor false -> List_empty
                      | List_constructor true -> (match arguments, fields with
                          | [head; tail], [head_type; tail_type] -> List_cons (head, tail, fresh_local state head_type, fresh_local state tail_type)
-                         | _ -> assert false)
+                         | _ -> Internal_error.violated "a cons has a head and a tail and two field types")
                      | Array_constructor -> (match arguments with
                          | [list] -> Convert ("::std::vec::Vec::from", false, list)
-                         | _ -> assert false)
+                         | _ -> Internal_error.violated "an array constructor wraps one list")
                      | Named_constructor _ | Record_constructor _ | Tuple_constructor | Option_constructor _ ->
                          Construct (name, List.map2 (fun field argument -> if boxed parent field then Box argument else argument) fields arguments))
                   else begin
@@ -424,7 +424,7 @@ let lower program types forms eliminations unsigned_operations =
                       refuse Problem.FunctionalHigherOrder "Rust partial constructors require unmapped boundaries";
                     (* Bind supplied fields before creating the repeatable closure. *)
                     let supplied = List.length arguments in
-                    let provided = List.mapi (fun index value -> fresh_local state (List.nth expected index), value) arguments in
+                    let provided = List.mapi (fun index value -> fresh_local state (Internal_error.nth expected index), value) arguments in
                     let missing = List.filteri (fun index _ -> index >= supplied) expected |> List.map (fresh_local state) in
                     let args = List.map (fun (local, _) -> Local local) provided @ List.map (fun local -> Local local) missing in
                     let body = match variant, args, fields with
@@ -469,7 +469,7 @@ let lower program types forms eliminations unsigned_operations =
       | Some (arity, _) -> arity
       | None -> List.length expected in
     List.mapi (fun index argument ->
-        if index < arity && is_function (List.nth expected index) then callback_argument state constant index argument
+        if index < arity && is_function (Internal_error.nth expected index) then callback_argument state constant index argument
         else expression state argument) arguments
   (* A call of a placed helper at its translated arguments, at least as
      many as it takes before returning any callable. *)
@@ -538,7 +538,7 @@ let lower program types forms eliminations unsigned_operations =
      successor branch uses it. Only the branch taken is evaluated. *)
   and natural_case state (scrutinee : Functional_ir.expression) zero field successor =
     let {Rust_definition.used; _} = state.Rust_definition.naming in
-    let model = Option.get natural in
+    let model = Internal_error.expected "natural" natural in
     let path role = match Natural_model.path model role with
       | Some path -> natural_path model path
       | None -> refuse Problem.MappingNaturalOperation
@@ -629,7 +629,7 @@ let lower program types forms eliminations unsigned_operations =
            | None when constructor.tuple -> Some (List.mapi (fun index _ -> string_of_int index) fields)
            | _ -> None in
          (match names, List.find_index (fun (field : local) -> field.id = selected.id) fields with
-          | Some names, Some index -> Project (scrutinee, List.nth names index, selected)
+          | Some names, Some index -> Project (scrutinee, Internal_error.nth names index, selected)
           | _ -> Match (scrutinee, branches))
      | _ -> Match (scrutinee, branches))
   and partial_value state constant arguments =
@@ -657,7 +657,7 @@ let lower program types forms eliminations unsigned_operations =
     let bound = ref [] in
     let mode index = Option.bind (Terms.find_opt constant !callable_requirements) (List.assoc_opt index) in
     let supplied_values = List.mapi (fun index (argument : Functional_ir.expression) ->
-        let argument_type = List.nth expected index in
+        let argument_type = Internal_error.nth expected index in
         let callback = is_function argument_type && match Functional_ir.local argument, Functional_ir.global argument with
           | Some binding, _ -> Locals.mem binding.id callable_names
           | None, Some callback -> named_callback callback && Option.is_some (mode index)
@@ -792,7 +792,7 @@ let lower program types forms eliminations unsigned_operations =
          raise (Refused [Problem.make ?primary:selected.contract.source Problem.MappingNamespace
              "A quotient operation cannot delegate to a generated declaration"])
      | _ -> ());
-    let quotient = Option.get (Functional_operation.quotient operation) in
+    let quotient = Internal_error.expected "Functional_operation.quotient" (Functional_operation.quotient operation) in
     let types = Source_quotient_operation.argument_types quotient in
     let remaining = List.filteri (fun index _ -> index >= List.length operands) types in
     selected, remaining, (fun arguments -> decode (Source_quotient_operation.result_type quotient)
@@ -825,7 +825,7 @@ let lower program types forms eliminations unsigned_operations =
       | Length, [array] -> Vector (Vector_length (conversion Natural_model.Of_index "of_index"), [Borrow array])
       | Update, [array; position; entry] ->
           Vector (Vector_set (conversion Natural_model.Index "index", named_local state "updated" array_type,
-                              named_local state "index" Syntax.nat_type, named_local state "slot" (List.nth inputs 2)),
+                              named_local state "index" Syntax.nat_type, named_local state "slot" (Internal_error.nth inputs 2)),
                   [array; Borrow position; entry])
       | Push, [array; entry] -> Vector (Vector_push (named_local state "extended" array_type), [array; entry])
       | Make, [count; entry] -> cloned (); Vector (Vector_make (conversion Natural_model.Index "index"), [Borrow count; entry])
@@ -933,7 +933,7 @@ let lower program types forms eliminations unsigned_operations =
              borrowed (partial_call state call operands remaining
                  ~stored:false ~repeated ~escaping:(Option.is_some escaping))
          | Array _, _ ->
-             let array_operation = Option.get (Functional_operation.array operation) in
+             let array_operation = Internal_error.expected "Functional_operation.array" (Functional_operation.array operation) in
              if List.length operands >= Array_operation.arity array_operation then
                refuse Problem.FunctionalOperationArity "a native array callback must be partially applied";
              borrowed (partial_array state array_operation operands
@@ -1107,13 +1107,13 @@ let lower program types forms eliminations unsigned_operations =
              if List.length arguments <> 1 || List.length expected <> 2 ||
                 List.exists is_function expected || List.exists mapped_boundary (result :: expected) then
                refuse Problem.FunctionalHigherOrder "Rust partial native-list constructors require first-order unmapped boundaries";
-             let element = fresh_local state (List.hd expected) in
-             let tail = fresh_local state (List.nth expected 1) in
+             let element = fresh_local state (Internal_error.head expected) in
+             let tail = fresh_local state (Internal_error.nth expected 1) in
              let temporary_element = fresh_local state element.ty and temporary_tail = fresh_local state tail.ty in
              let body = List_cons (Local element, Local tail, temporary_element, temporary_tail) in
              let closure = Closure {parameters = [tail, ty tail.ty]; captures = [element];
                repeatable = repeated; escaping = false; result = None; initializers = []; body} in
-             borrowed (Let (element, expression state (List.hd arguments), closure))
+             borrowed (Let (element, expression state (Internal_error.head arguments), closure))
          | Some constant, _ when Terms.mem constant constructors ->
              borrowed (constructor_closure (expression state value))
          | Some constant, _ when
@@ -1165,7 +1165,7 @@ let lower program types forms eliminations unsigned_operations =
                 closure, which captures its value. *)
              let evaluated = ref [] in
              let provided = List.mapi (fun index (argument : Functional_ir.expression) ->
-                 if is_function (List.nth expected index) then callback_argument state constant index argument
+                 if is_function (Internal_error.nth expected index) then callback_argument state constant index argument
                  else
                    (* A field the helper borrows is read in place each
                       time the closure runs. *)

@@ -169,7 +169,7 @@ let rec meet first second = match first, second with
       Components (List.map2 meet first second)
   | _ -> Other
 let component index = function
-  | Components values when index < List.length values -> List.nth values index
+  | Components values when index < List.length values -> Internal_error.nth values index
   | Unknown -> Unknown
   | _ -> Other
 (* The locals that a tuple binds, given the identity of the tuple. *)

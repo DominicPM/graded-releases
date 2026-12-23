@@ -9,12 +9,10 @@ for a tour of the views.
 
 [Build Graded](https://github.com/DominicPM/graded-releases/blob/HEAD/docs/installation.md)
 and install VS Code 1.100 or later and Node.js 22.
-Make sure the `code` command is on your `PATH`. Packaging runs the layout
-tests in Chromium. From the repository root, run
+Make sure the `code` command is on your `PATH`. From the repository root, run
 
 ```sh
 npm ci --prefix editors/vscode
-editors/vscode/node_modules/.bin/playwright install chromium
 npm --prefix editors/vscode run package
 code --install-extension editors/vscode/graded-theories.vsix
 ```
@@ -23,9 +21,13 @@ To check this repository's library, open the checkout as the workspace and set
 `"graded.theoryRoot": "src/mathematics"`. The root is the directory containing
 the top-level theory directories.
 
-The extension starts the language server when you open a `.grd` file.
-It looks for `_build/default/bin/graded_lsp.exe` in the workspace or its nearest
-enclosing Dune project, then for `graded_lsp` on your `PATH`.
+The extension activates when the workspace holds a `.grd` file, so the
+commands, the Explorer's folder menu and its checking marks are there before
+you open a theory. It starts a language server for a workspace folder when you
+open one of its theories. It looks for `_build/default/bin/graded_lsp.exe` in
+the workspace or its nearest enclosing Dune project, then for `graded_lsp` on
+your `PATH`. If it cannot start the server, the message names the build command,
+`opam exec -- make build`, run in the Graded checkout.
 The extension is disabled in untrusted workspaces because checking `ML` blocks
 runs their OCaml code with your privileges.
 
@@ -43,6 +45,7 @@ runs their OCaml code with your privileges.
 | `graded.mlSdk` | empty | Dune `src` build directory holding the worker SDK. Leave empty to use the SDK beside the server. |
 | `graded.abbreviations` | `true` | Replace a LaTeX-like abbreviation such as `\forall` by its symbol as you type. |
 | `graded.revealGoals` | `true` | Show the Goals view the first time a theory becomes active in a window. |
+| `graded.autoRestartOnRebuild` | `false` | Restart a folder's server by itself, with a notice, when its executable is rebuilt. Otherwise Graded offers the restart. |
 | `graded.trace.server` | `off` | Log messages in the Graded output channel. Use `messages` for names only or `verbose` for contents as well. |
 | `graded.views.termFont` | `mathematical` | Typeset terms in STIX Two with italic variables. Use `editor` to display terms in the editor's font. |
 
@@ -68,10 +71,15 @@ still inspect the states from the earlier successful commands.
 
 Hover a declaration for its statement and documentation. Printed type aliases
 in proof states show their instantiated expansion on hover. Go to Definition
-opens the alias declaration. Semantic highlighting uses the checked context,
+opens the alias declaration. Find All References (Shift+F12) lists the uses
+of a declaration in the open theories, and Rename Symbol (F2) changes its
+name wherever checking resolved it, or explains why it cannot. Semantic highlighting uses the checked context,
 while the TextMate grammar supplies highlighting before checking completes.
 
-The status bar shows each stage of checking.
+The status bar shows each stage of checking, and turns red when a folder's
+server has stopped or could not start, and yellow when it has not answered
+for half a minute or its executable has been rebuilt since it started. Click it
+to restart the server.
 
 - During discovery, `Graded: finding imports (523 of 1200 read) — Sets.ZFC.Pairs.Basic`
   names the last theory read. The total grows as the server finds more imports.
@@ -84,10 +92,28 @@ active file. To check a folder under the theory root, choose **Check Theories
 in Folder** in the Explorer or the command palette. The server starts queued
 checks when no open document is waiting. The Explorer shows individual
 results. Click the count in the status bar to stop the remaining checks.
+Checking a folder of more than 500 theories, such as the whole library, or
+stopping with as many still to check, asks for confirmation first.
+
+Hover mathematics is typeset on a thread of its own, so that loading the
+typesetter never stalls other extensions, and each formula keeps its TeX as
+alternative text for screen readers. The server also offers a **Fix all** code
+action of kind `source.fixAll`, which applies the fix of every warning and hint
+in the file at once. To run it when saving, set
+`"editor.codeActionsOnSave": { "source.fixAll": "explicit" }`.
+
+Checking states are kept between windows in the workspace's storage directory,
+written without blocking the editor at least once a minute during a long check
+and when the window closes, so that a window that VS Code kills loses little.
 
 ## Rebuilding and agent access
 
-After rebuilding the native tools, restart the language server. MCP servers
+The extension looks at each running server's executable. When a rebuild
+replaces it with another build, it offers **Restart Server** in a notification
+and marks the status bar; with `graded.autoRestartOnRebuild` it restarts the
+server itself and says so. A server that failed to start is started again as
+soon as its executable appears. Otherwise, restart the language server after
+rebuilding the native tools. MCP servers
 reattach automatically if the new server supports their bridge protocol.
 Otherwise they run independently and report the reason on standard error
 and in `graded_status.fallback`. Private proof handles belong to one
@@ -111,15 +137,17 @@ validation receipts, batch recovery and checkpoint details.
 | Graded: Search Theorems | Ctrl/Cmd+Alt+L (Shift+Alt+L on Windows and Linux, where Ctrl+Alt+L locks the screen) |
 | Graded: Clear Search | Library toolbar |
 | Graded: Refresh Notation in Scope | Symbols view |
-| Graded: Pause Checking, Resume Checking, Recheck Theory | |
+| Graded: Pause Checking, Resume Checking | Ctrl/Cmd+Alt+P for whichever applies (Shift+Alt+P on Windows), or the editor's title menu |
+| Graded: Recheck Theory | Ctrl/Cmd+Alt+U (Shift+Alt+U on Windows), or the editor's title menu |
 | Graded: Check Theories in Folder | Explorer folder menu |
-| Graded: Stop Checking Theories | the status bar's theory count |
+| Graded: Stop Checking Theories | Ctrl/Cmd+Alt+X (Shift+Alt+X on Windows) while theories are being checked, or the status bar's theory count |
 | Graded: Restart Server, Show Setup Diagnostics | |
 
 ## Development
 
-In `editors/vscode`, run `npm test` to build the extension, check its scripts
-and run the unit and layout tests. From the repository root, `make editor-host-test` runs
+In `editors/vscode`, run `npm run test:unit` to build the extension, check its
+scripts and run the unit tests. `npm test` also runs the layout tests, which
+need Chromium: install it with `node_modules/.bin/playwright install chromium`. From the repository root, `make editor-host-test` runs
 VS Code against the local language server. Set `GRADED_LSP` or
 `VSCODE_EXECUTABLE` to select a different server or editor. To pass arguments
 to VS Code, run `npm run test:host -- ARGUMENTS` in `editors/vscode`.

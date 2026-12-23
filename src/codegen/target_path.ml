@@ -44,7 +44,7 @@ let ocaml_predefined = function
   | ["Stdlib"; "List"; "t"] -> Some "list"
   | _ -> None
 
-let last segments = List.nth segments (List.length segments - 1)
+let last segments = Graded.Internal_error.nth segments (List.length segments - 1)
 let free scope namespace name = not (Names.mem (namespace, name) scope.declared)
 
 (* Import [segments] under its last segment, unless a generated name or
@@ -80,7 +80,7 @@ let rec rust scope {namespace; segments} =
       (* A value is reached through its parent: a function through its
          module, an associated item through its type or trait. *)
       | Value, _ ->
-          let parent = List.rev (List.tl (List.rev segments)) in
+          let parent = List.rev (Graded.Internal_error.tail (List.rev segments)) in
           (* Rust names types and traits in upper camel case, modules in snake case. *)
           let owner = if upper (last parent) then Type else Module in
           if owner = Module && upper (last segments) then
@@ -95,7 +95,7 @@ let rec rust scope {namespace; segments} =
           match import scope Module segments with
           | Some name -> name
           | None ->
-              let parent = List.rev (List.tl (List.rev segments)) in
+              let parent = List.rev (Graded.Internal_error.tail (List.rev segments)) in
               let spelt = rust scope {namespace = Module; segments = parent} in
               if spelt = absolute_of parent then absolute () else spelt ^ "::" ^ last segments
 

@@ -56,7 +56,7 @@ let induction_cases_term ~predicates:count term =
         | 1, true, [argument] -> (try
             let constructor, _ = Syntax.strip_applications argument in
             Ident.basename (Ident.of_string (fst (Syntax.destruct_constant constructor)))
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> "case" ^ string_of_int (index + 1))
+          with Refusal.Refused _ -> "case" ^ string_of_int (index + 1))
         | _ -> "case" ^ string_of_int (index + 1) in
       Proof_case.{name; premises}) (conjuncts premises) in
   List.map2 (fun (case : Proof_case.t) name -> {case with name})
@@ -94,7 +94,7 @@ let cases ~control theorem =
         let _, value = Syntax.destruct_equation body in
         let head, _ = Syntax.strip_applications value in
         Ident.basename (Ident.of_string (fst (Syntax.destruct_constant head)))
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> "case" ^ string_of_int (index + 1)) branches |> distinct_names in
+      with Refusal.Refused _ -> "case" ^ string_of_int (index + 1)) branches |> distinct_names in
   let tactic (goal : Tactics.goal) =
     Search_control.step control;
     Tactics.admit "cases" goal theorem;

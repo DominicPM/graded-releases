@@ -72,7 +72,7 @@ let source_names (presentation : Match_spec.t) (compiled : Match_tree.t) =
     | When (inner, _) -> pattern value inner
     | Or _ | Literal _ -> () in
   Array.iter (fun (leaf : Match_tree.leaf) ->
-      let clause = List.nth presentation.clauses leaf.equation in
+      let clause = Internal_error.nth presentation.clauses leaf.equation in
       if List.length clause.arguments = List.length leaf.arguments then
         List.iter2 pattern leaf.arguments clause.arguments) compiled.leaves;
   fun variable -> match Term_map.find_opt variable !votes |> Option.map (List.sort_uniq String.compare) with
@@ -141,10 +141,10 @@ let rec correspond control result target leaf path tree expression =
           let child = correspond control result target leaf (path @ [Conversion.assumption selected]) subtree.subtree branch.body in
           Logic.generalise_list branch.fields (Logic.discharge selected child)) split.branches matching.branches in
       let through index witnesses selected =
-        Logic.modus_ponens (Logic.specialise_list witnesses (List.nth children index)) selected in
+        Logic.modus_ponens (Logic.specialise_list witnesses (Internal_error.nth children index)) selected in
       let avoid = free_variables_of_list (target :: disjunction :: List.map conclusion path) in
       let forwards = Logic.disj_elim alternatives (Conversion.assumption disjunction) (fun index alternative ->
-          let fields = List.length (List.nth matching.branches index).fields in
+          let fields = List.length (Internal_error.nth matching.branches index).fields in
           Logic.choose_chain_fresh avoid fields alternative (fun witnesses body ->
               let selected, related = Logic.conjunct_pair body in
               equality_modus_ponens (through index witnesses selected) related)) 0 in
@@ -159,7 +159,7 @@ let rec correspond control result target leaf path tree expression =
                    |> Internal_error.expected "the selected constructor's branch" in
                  let related = equality_modus_ponens (Conversion.sym (through index witnesses selected)) (Conversion.assumption target) in
                  Logic.disj_inject alternatives index
-                   (Logic.exists_chain (List.nth alternatives index) witnesses (Logic.conj selected related)))) 0 in
+                   (Logic.exists_chain (Internal_error.nth alternatives index) witnesses (Logic.conj selected related)))) 0 in
       transitivity reduced (deduction_antisymmetry backwards forwards)
   | (Match_tree.Leaf _ | Split _ | Test _), (Value _ | Match _) ->
       Internal_error.violated "functional correspondence: the decision tree and the recovered expression differ in shape"
@@ -241,7 +241,7 @@ let recover_cases control world syntax mappings resolve emit theory recovered =
               equation_worlds; proof_worlds; problems}) in
         let reject problems = failures := problems; refuse problems in
         notify Case_started [] [];
-        let scrutinee = List.nth arguments (List.length names) in
+        let scrutinee = Internal_error.nth arguments (List.length names) in
         let selected, receipt, newly = try
           let selected = match resolve head with Ok selected -> selected | Error problems -> reject problems in
           if not (term_equal selected.Source_selection.constant head) then
@@ -269,7 +269,7 @@ let recover_cases control world syntax mappings resolve emit theory recovered =
           raise (Refused problem) in
         let branches, trees = Case_operator.branches receipt |> List.mapi (fun index branch ->
             let fields = List.map fresh branch.Case_operator.fields in
-            let handler = List.nth arguments index in
+            let handler = Internal_error.nth arguments index in
             let applied = make_applications (handler, fields) in
             let reduction = Conversion.redepth_conversion ~control Conversion.beta_conversion applied in
             let body, subtree = value clause (right_side (conclusion reduction)) in
@@ -277,7 +277,7 @@ let recover_cases control world syntax mappings resolve emit theory recovered =
             {Match_tree.constructor = branch.constructor; fields; subtree}) |> List.split in
         let context_syntax = { (Theory.syntax (Option.value ~default:theory selected.context))
                                with Syntax_context.signature = signature } in
-        let first = List.hd (Case_operator.branches receipt) in
+        let first = Internal_error.head (Case_operator.branches receipt) in
         let datatype = Datatype_registry.datatype_of_constructor context_syntax.datatypes
             (Ident.of_string (Extraction_proof.constructor_name first.constructor)) in
         let interface = {Match_tree.source = Match_tree.Datatype datatype;
@@ -323,7 +323,7 @@ let recover_cases control world syntax mappings resolve emit theory recovered =
         let proof = try Tactics.prove ~bound guarded
             (Tactics.then_ (Tactics.then_ (Tactics.repeat Tactics.disch_tac) (Simp.assumptions_full_simp_tactic ss []))
                (Simp.simp_tactic oriented []))
-          with Kernel.Refused message | Refusal.Refused message -> refuse [Problem.make Problem.CaseCorrespondence
+          with Refusal.Refused message -> refuse [Problem.make Problem.CaseCorrespondence
               ("source clause " ^ string_of_int (clause + 1) ^ ", recovered case path: " ^ message)] in
         List.fold_left Logic.modus_ponens proof path in
     (* Each recovered leaf is proved to relate a result exactly when it is
@@ -457,7 +457,7 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
        constructor before one for any argument does, and a leaf is reached
        through the first that matches: their disjoint instances rewrite a
        leaf only by its own clause, never by a later, more general one. *)
-    let completed = Extraction_proof.complete_equations syntax equations in
+    let completed = Extraction_proof.complete_equations ~control syntax equations in
     let ss = evidence_simpset control bound distinctness (completed @ datatype_evidence) in
     let tree = Extraction_proof.map_tree actual compiled.tree in
     (* The constructor splits of the decision tree, by which a leaf left
@@ -512,7 +512,7 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
                     (Tactics.then_ (Tactics.then_ (Tactics.repeat Tactics.disch_tac) (Simp.assumptions_full_simp_tactic ss []))
                        (Simp.simp_tactic oriented [])) with
             | proof -> List.fold_left Logic.modus_ponens proof path
-            | exception (Kernel.Refused message | Refusal.Refused message) ->
+            | exception Refusal.Refused message ->
                 let unsplit column = not (List.exists (fun theorem -> term_equal (left_side (conclusion theorem)) column) path) in
                 let split_on = List.find_map (fun column ->
                     if not (unsplit column) then None else
@@ -546,14 +546,14 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
           correspondence = Logic.generalise_list (compiled.columns @ [result])
               (Conversion.reflexive (make_application (body.evaluation_relation, result)));
           equations; datatype_evidence; distinctness; case_evidence = []; self_reference = false; nodes = !nodes} in
-        let expanded = recover_cases control world syntax mappings (Option.get original_selection) emit theory seed in
+        let expanded = recover_cases control world syntax mappings (Internal_error.expected "original_selection" original_selection) emit theory seed in
         if List.is_empty expanded.case_evidence then raise (Refused problem);
         let rec cases expression = match expression.node with
           | Value leaf -> Match_tree.Leaf leaf.clause
           | Match matching ->
               let branches = List.map (fun branch ->
                   {Match_tree.constructor = branch.constructor; fields = branch.fields; subtree = cases branch.body}) matching.branches in
-              let first = List.hd branches in
+              let first = Internal_error.head branches in
               let interface = Match_tree.interface_syntax syntax (type_of matching.scrutinee)
                   (Extraction_proof.constructor_name first.constructor) in
               let split = {Match_tree.scrutinee = matching.scrutinee; interface; branches} in
@@ -583,7 +583,7 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
     Ok result
   with Refused problem -> Error [problem]
      | Event_failure (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
 
 let refine ?control ?(world = World.intuitionistic) ?syntax ?(equations = []) theory recovered proposal =
   let control = Search_control.resolve control in
@@ -621,21 +621,21 @@ let refine ?control ?(world = World.intuitionistic) ?syntax ?(equations = []) th
           if matching.test then Match_tree.Test split else Split split in
     let tree = tree recovered.body in
     let ss = evidence_simpset control bound recovered.distinctness
-        (Extraction_proof.complete_equations syntax recovered.equations @ recovered.datatype_evidence @ recovered.case_evidence @ equations) in
+        (Extraction_proof.complete_equations ~control syntax recovered.equations @ recovered.datatype_evidence @ recovered.case_evidence @ equations) in
     let statement = make_equation (source_application, proposal) in
     let theorem = Extraction_proof.cases_with_equations tree statement (fun clause path ->
         Search_control.step control;
         let guarded = List.fold_right (fun theorem result -> make_implication (conclusion theorem, result)) path statement in
         let proof = try Tactics.prove ~bound guarded
             (Tactics.then_ (Tactics.repeat Tactics.disch_tac) (Simp.assumptions_full_simp_tactic ss []))
-          with Kernel.Refused message | Refusal.Refused message -> refuse Problem.FunctionalCorrespondence
+          with Refusal.Refused message -> refuse Problem.FunctionalCorrespondence
               (Extraction_proof.constructor_name recovered.source ^ ", source clause " ^ string_of_int (clause + 1) ^ ": " ^ message) in
         List.fold_left Logic.modus_ponens proof path)
       |> Logic.generalise_list recovered.parameters in
     evidence theorem;
     Ok theorem
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
 
 let materialize ?control ?(world = World.intuitionistic) ?syntax theory recovered =
   let control = Search_control.resolve control in
@@ -672,7 +672,7 @@ let materialize ?control ?(world = World.intuitionistic) ?syntax theory recovere
     let proposal = term recovered.body in
     Result.map (fun theorem -> proposal, theorem) (refine ~control ~world ~syntax ~equations:(List.map snd (Symbols.bindings !equations)) theory recovered proposal)
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
 
 (* A specification by quotient lifting, recovered without a presentation: one
    single-branch split on each projected parameter, binding its
@@ -712,7 +712,7 @@ let lift ?control ?(world = World.intuitionistic) theory (lift : Source_quotient
         | Source_quotient_lift.Projected (quotient, variable) -> Some (quotient, variable, parameter)
         | Direct _ -> None) (List.combine lift.inputs parameters) in
     let normal term = try Conversion.redepth_conversion ~control Conversion.beta_conversion term
-      with Kernel.Refused _ | Refusal.Refused _ -> reflexivity term in
+      with Refusal.Refused _ -> reflexivity term in
     (* Under [pᵢ = qᵢ xᵢ], the call is the specified result, beta-normal. *)
     let computed equations =
       let congruence = List.fold_left2 (fun congruence input parameter ->
@@ -755,4 +755,4 @@ let lift ?control ?(world = World.intuitionistic) theory (lift : Source_quotient
         body; correspondence; equations = [lift.law]; datatype_evidence = cases; distinctness = []; case_evidence = [];
         self_reference = false; nodes = !nodes}
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.QuotientLift message]
+     | Refusal.Refused message -> Error [Problem.make Problem.QuotientLift message]

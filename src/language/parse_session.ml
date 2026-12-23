@@ -15,7 +15,7 @@ let reraise_callback error backtrace = Printexc.raise_with_backtrace error backt
 module Int_map = Map.Make (Int)
 
 let located ?(code = Diagnostic.Elaboration_failed) range action =
-  try action () with Failure message | Kernel.Refused message | Refusal.Refused message ->
+  try action () with Refusal.Refused message ->
     raise (Rejected (Diagnostic.error ~code ~phase:Diagnostic.Elaboration range message))
 
 (** {2 Lexing} *)
@@ -216,6 +216,8 @@ type state = {
   pending : (string * simple_type list * simple_type) list;
   scope : Namespace.t;
   mutable declaring_type : (string * pretype list) list;
+  mutable declaring_member : string option;
+  mutable nonuniform : bool;
   mutable type_parameters : string list option;
   mutable defining : (string list * string * pretype * (string * pretype) list) list;
   mutable pattern_variables : bool;
@@ -898,64 +900,86 @@ let resembled_constant session st name ty =
 
 (** Elaborate a type syntax tree against the actual signature. Syntax can
     describe an application before constructor arity is known. *)
-let rec elaborate_type session st (syntax : Math_syntax.typ) =
-  if session.cancelled () then raise Control_exception.Cancelled;
-  Work_budget.step ();
-  located ~code:Diagnostic.Elaboration_type syntax.range (fun () -> match syntax.type_node with
-  | Type_notated (name, literals, inner) ->
-      List.iter (fun range -> occurrence session range (Notation name)) literals;
-      elaborate_type session st inner
-  | Type_variable name -> occurrence session syntax.range (Type_variable None); Utv name
-  | Type_sorted (variable, sort) ->
-      if Option.is_some st.type_parameters then Refusal.refuse "a type alias cannot constrain a type variable";
-      let sort = List.map (fun (written, range) -> class_at session st range written) sort in
-      List.iter (sorted_dictionary session st variable) (sort_basis session sort);
-      Utv variable
-  | Type_constructor (name, arguments) -> Ptycon (name, List.map (elaborate_type session st) arguments)
-  | Type_name (written, []) when Option.fold ~none:false ~some:(List.mem (Ident.to_string written)) st.type_parameters ->
-      occurrence session syntax.range (Type_variable None); Utv (Ident.to_string written)
-  | Type_name (written, arguments) ->
-      let name = type_name session st (Ident.to_string written) in
-      if not (Type_alias.mem name session.context.type_aliases) then
-      occurrence session syntax.range (if declared_type st name <> None || pending_type st name <> None || known_arity session name <> None then Type_constructor name
-                               else Type_variable (if arguments = [] then resembled session st name else None));
-      let arguments = List.map (elaborate_type session st) arguments in
-      let arity expected =
-        if List.length arguments <> expected then
-          Refusal.refuse (Printf.sprintf "type constructor %s expects %d arguments, got %d"
-            name expected (List.length arguments)) in
-      match Type_alias.find name session.context.type_aliases with
-      | Some entry ->
-          if List.length arguments <> List.length entry.parameters then
-            Refusal.refuse (Printf.sprintf "type alias %s expects %d arguments, got %d"
-                        name (List.length entry.parameters) (List.length arguments));
-          (* A recursive datatype's own constructor is not in the kernel
-             signature yet. Such an occurrence still links its alias but
-             has only its generic declaration until the type is published. *)
-          session.occurrences := (fun () ->
-              let arguments = try Some (List.map (to_type session (fun n -> "__alias_" ^ string_of_int n)) arguments)
-                with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
-              {range=syntax.range; kind=Type_alias (name, arguments)}) :: !(session.occurrences);
-          let substitution = List.combine entry.parameters arguments in
-          let rec expand ty =
-            Work_budget.step ();
-            match ty with
-            | Kernel.Type_variable parameter -> List.assoc parameter substitution
-            | Type_application (constructor, types, _) -> Ptycon (constructor.name, List.map expand types) in
-          expand entry.body
-      | None -> match declared_type st name, pending_type st name, known_arity session name with
-      | Some parameters, _, _ ->
-          arity (List.length parameters);
-          List.iter2 (unify session) arguments parameters;
-          Ptycon (name, arguments)
-      | None, Some (_, parameters, ty), _ ->
-          arity (List.length parameters);
-          List.iter2 (fun argument parameter -> unify session argument (of_type parameter)) arguments parameters;
-          of_type ty
-      | None, None, Some count -> arity count; Ptycon (name, arguments)
-      | None, None, None ->
-          if arguments <> [] then Refusal.refuse ("unknown type constructor " ^ name);
-          Utv name)
+let elaborate_type session st (syntax : Math_syntax.typ) =
+  (* [root] holds of the whole type, through notation, and not of the
+     types it is built from. *)
+  let rec elaborate ~root (syntax : Math_syntax.typ) =
+    if session.cancelled () then raise Control_exception.Cancelled;
+    Work_budget.step ();
+    located ~code:Diagnostic.Elaboration_type syntax.range (fun () -> match syntax.type_node with
+    | Type_notated (name, literals, inner) ->
+        List.iter (fun range -> occurrence session range (Notation name)) literals;
+        elaborate ~root inner
+    | Type_variable name -> occurrence session syntax.range (Type_variable None); Utv name
+    | Type_sorted (variable, sort) ->
+        if Option.is_some st.type_parameters then Refusal.refuse "a type alias cannot constrain a type variable";
+        let sort = List.map (fun (written, range) -> class_at session st range written) sort in
+        List.iter (sorted_dictionary session st variable) (sort_basis session sort);
+        Utv variable
+    | Type_constructor (name, arguments) -> Ptycon (name, List.map (elaborate ~root:false) arguments)
+    | Type_name (written, []) when Option.fold ~none:false ~some:(List.mem (Ident.to_string written)) st.type_parameters ->
+        occurrence session syntax.range (Type_variable None); Utv (Ident.to_string written)
+    | Type_name (written, arguments) ->
+        let name = type_name session st (Ident.to_string written) in
+        if not (Type_alias.mem name session.context.type_aliases) then
+        occurrence session syntax.range (if declared_type st name <> None || pending_type st name <> None || known_arity session name <> None then Type_constructor name
+                                 else Type_variable (if arguments = [] then resembled session st name else None));
+        let arguments = List.map (elaborate ~root:false) arguments in
+        let arity expected =
+          if List.length arguments <> expected then
+            Refusal.refuse (Printf.sprintf "type constructor %s expects %d arguments, got %d"
+              name expected (List.length arguments)) in
+        match Type_alias.find name session.context.type_aliases with
+        | Some entry ->
+            if List.length arguments <> List.length entry.parameters then
+              Refusal.refuse (Printf.sprintf "type alias %s expects %d arguments, got %d"
+                          name (List.length entry.parameters) (List.length arguments));
+            (* A recursive datatype's own constructor is not in the kernel
+               signature yet. Such an occurrence still links its alias but
+               has only its generic declaration until the type is published. *)
+            session.occurrences := (fun () ->
+                let arguments = try Some (List.map (to_type session (fun n -> "__alias_" ^ string_of_int n)) arguments)
+                  with Refusal.Refused _ -> None in
+                {range=syntax.range; kind=Type_alias (name, arguments)}) :: !(session.occurrences);
+            let substitution = List.combine entry.parameters arguments in
+            let rec expand ty =
+              Work_budget.step ();
+              match ty with
+              | Kernel.Type_variable parameter -> List.assoc parameter substitution
+              | Type_application (constructor, types, _) -> Ptycon (constructor.name, List.map expand types) in
+            expand entry.body
+        | None -> match declared_type st name, pending_type st name, known_arity session name with
+        | Some parameters, _, _ ->
+            arity (List.length parameters);
+            (* Any other argument than a declared parameter, as [α × α] in
+               [seq (α × α)], makes the type nonuniform, which only a
+               datatype's field of exactly that type may be: say so here,
+               where unification would otherwise refuse it as an unrelated
+               type mismatch. *)
+            let regular = not (List.exists2 (fun argument parameter -> match resolve session argument with
+                | Stv _ -> false
+                | (Utv _ | Ptycon _) as resolved -> resolved <> parameter) arguments parameters) in
+            if regular then List.iter2 (unify session) arguments parameters
+            else if not (st.nonuniform && root) then begin
+              let member = Option.fold ~none:"" ~some:(fun member -> member ^ ": ") st.declaring_member in
+              let reason = if st.nonuniform
+                then "a nonuniform occurrence is supported only as a field of its own, not inside another type"
+                else "a non-regular type, which needs polymorphic recursion, is supported only as a datatype" in
+              raise (Rejected (Diagnostic.error ~code:Diagnostic.Datatype_non_regular ~phase:Diagnostic.Declaration syntax.range
+                (Printf.sprintf "%sthe recursive occurrence %s must use the declared parameters, as %s: %s"
+                   member (show_pretype session (Ptycon (name, arguments)))
+                   (show_pretype session (Ptycon (name, parameters))) reason)))
+            end;
+            Ptycon (name, arguments)
+        | None, Some (_, parameters, ty), _ ->
+            arity (List.length parameters);
+            List.iter2 (fun argument parameter -> unify session argument (of_type parameter)) arguments parameters;
+            of_type ty
+        | None, None, Some count -> arity count; Ptycon (name, arguments)
+        | None, None, None ->
+            if arguments <> [] then Refusal.refuse ("unknown type constructor " ^ name);
+            Utv name) in
+  elaborate ~root:true syntax
 
 (** Resolve an identifier: a bound variable, else a declared constant, else
     a free variable sharing its type with its other occurrences. *)
@@ -1036,7 +1060,7 @@ let identifier session st ~range x =
    in it, which costs more than the application itself. *)
 let application session function_range argument_range f x =
   let before = !(session.bindings) in
-  try pcomb session f x with Failure message | Kernel.Refused message | Refusal.Refused message ->
+  try pcomb session f x with Refusal.Refused message ->
     let after = !(session.bindings) in
     session.bindings := before;
     let expected = match resolve session (pretype_of f) with

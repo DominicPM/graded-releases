@@ -72,7 +72,7 @@ let compute reader proposition =
       let theorem = from_equals_truth equation in
       if admissible reader theorem then Some theorem else None
   | _ -> None
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
 
 (* The truth value [r c] computes to, with its evidence. *)
 let decide reader observation value =
@@ -287,7 +287,7 @@ let unfold reader term =
        | theorem when not (alpha_equal (right_side (conclusion theorem)) term)
                       && admissible reader theorem -> Some theorem
        | _ -> None
-       | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+       | exception Refusal.Refused _ -> None
        | exception Search_control.Resource_limit _ when Computation.exhausted evaluator -> None)
   | Variable _ | Application _ | Abstraction _ -> None
 

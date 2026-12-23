@@ -42,6 +42,8 @@ let import_goal connection (goal : Protocol.goal) =
 
 exception Stopped
 
+(* A method is the author's own OCaml, which may fail with [Failure message]
+   as readily as with a refusal; its message is the invocation's failure. *)
 let describe = function
   | Failure message | Graded.Refusal.Refused message | Connection.Error message -> message
   | error -> Printexc.to_string error
@@ -64,7 +66,7 @@ let listen connection registry stage =
                 let key = Graded.Ident.to_string method_name in
                 let method_ = match Names.find_opt key registry.methods with
                   | Some method_ -> method_
-                  | None -> failwith ("unknown extension method " ^ key) in
+                  | None -> Graded.Refusal.refuse ("unknown extension method " ^ key) in
                 let theorem = method_ connection (import_goal connection goal) in
                 Protocol.Returned (id, Kernel.theorem_reference theorem)
               with

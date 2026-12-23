@@ -54,9 +54,9 @@ measure() {
   } >> "$measurements"
 }
 
-whole=(SAIL_ROOTS=all SAIL_REQUIRE_COMPLETE=true SAIL_REGISTER_INITIALIZERS=true
+whole=(SAIL_ROOTS=all SAIL_REGISTER_INITIALIZERS=true
        SAIL_SQRT_PROFILE="${SAIL_SQRT_PROFILE:-ocaml-rational}")
-measure roots SAIL_COLD= SAIL_ROOTS=
+measure roots SAIL_COLD= SAIL_ROOTS= SAIL_ALLOW_PARTIAL=true
 measure whole SAIL_COLD= "${whole[@]}"
 if [ -n "${SAIL_COLD:-}" ]; then
   measure whole-cold SAIL_COLD=1 SAIL_SAVE_SNAPSHOT=false "${whole[@]}"

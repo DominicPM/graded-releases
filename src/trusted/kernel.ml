@@ -138,7 +138,8 @@ let refuse rule condition = raise (Refused (rule ^ ": " ^ condition))
 
 (** {2 Declaration identities and certificates} *)
 
-let next_stamp = Atomic.make 0
+(* Every domain that declares reads and increments the counter. *)
+let next_stamp = Atomic.make_contended 0
 
 (** Stamps are issued from 1 upwards.  An allocation past [max_int] wraps
     the counter to negative values, which are refused like [max_int]
@@ -479,10 +480,15 @@ let sequent rule ?(premises = []) ?(dependencies = Certificate.empty) ?(introduc
 
 (** {2 Types} *)
 
-let declarations index = Names.bindings index
+let type_arity_of symbol = match symbol.declaration with Type_declaration (arity, _) -> arity
 
-let types signature = declarations signature.type_index |> List.map (fun (name, symbol) ->
-    match symbol.declaration with Type_declaration (arity, _) -> name, arity)
+let fold_types visit signature accumulator =
+  Names.fold (fun name symbol accumulator -> visit name (type_arity_of symbol) accumulator) signature.type_index accumulator
+
+let exists_type predicate signature =
+  Names.exists (fun name symbol -> predicate name (type_arity_of symbol)) signature.type_index
+
+let types signature = List.rev (fold_types (fun name arity found -> (name, arity) :: found) signature [])
 
 let get_type_decl rule signature name =
   match Names.find_opt name signature.type_index with
@@ -651,8 +657,13 @@ let get_const_decl rule signature name =
   | Some symbol -> symbol
   | None -> refuse rule ("constant " ^ name ^ " is not declared")
 
-let constants signature = declarations signature.const_index
-    |> List.map (fun (name, symbol) -> name, fst (const_info symbol))
+let fold_constants visit signature accumulator =
+  Names.fold (fun name symbol accumulator -> visit name (fst (const_info symbol)) accumulator) signature.const_index accumulator
+
+let exists_constant predicate signature =
+  Names.exists (fun name symbol -> predicate name (fst (const_info symbol))) signature.const_index
+
+let constants signature = List.rev (fold_constants (fun name ty found -> (name, ty) :: found) signature [])
 
 let constant_type signature name = fst (const_info (get_const_decl "constant_type" signature name))
 
@@ -1401,7 +1412,7 @@ let substitution =
   fun (theta : (term * var) list) ->
     List.iter (fun (t, x) ->
         if not (type_equal (type_of t) x.var_ty) then
-          refuse "substitute" "a replacement's type differs from its variable's") theta;
+          refuse "substitute" (Printf.sprintf "the replacement for the variable %s does not have the variable's type" x.var_name)) theta;
     match theta with
     | [] -> fun tm -> ignore (term_certificate "substitute" tm); tm
     | _ ->
@@ -1829,7 +1840,10 @@ let instantiate_variables ?context theta th =
     refuse "instantiate_variables" "a replacement has a free variable outside the new context"
   (* Each entry of the old context is kept in the new one or replaced. *)
   else if not (Variables.subset kept ctx') then
-    refuse "instantiate_variables" "a context variable is neither replaced nor kept in the new context"
+    refuse "instantiate_variables"
+      (Printf.sprintf "the context variable %s is neither replaced nor kept in the new context"
+         (String.concat ", " (List.map (fun dropped -> dropped.var_name)
+                                (List.sort var_compare (Variables.difference kept ctx')))))
   else
     let inst_fn = substitution theta in
     sequent "instantiate_variables" ~premises:[th] ~introduced
@@ -2285,7 +2299,9 @@ let share th = share_with (fresh_interning ()) th
 let make_sharer () =
   let types = Type_nodes.create 64 and terms = Term_nodes.create 256 in
   let intern = interning types terms in
+  let owner = Domain.self () in
   fun th ->
+    if Domain.self () != owner then invalid_arg "Kernel.make_sharer: used on a domain other than its creator's";
     let shared = share_with intern th in
     (* A large theorem keeps the same memo throughout its traversal.
        Between theorems, keep only a bounded set of earlier nodes. *)

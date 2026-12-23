@@ -20,7 +20,10 @@ let () =
       | Some (problem, certificate) ->
           let verdict problem = Solver_control.unbudgeted (fun () ->
               (Smt_independent.check problem certificate).verdict) in
-          check "the refutation is accepted for its problem" (verdict problem = Smt_independent.Accepted);
-          check "and refused for the problem without its assertions"
-            (verdict {problem with assertions = []} = Smt_independent.Refused));
+          match verdict problem with
+          | Stale reason -> check reason false
+          | Accepted | Refused | Failed _ as judged ->
+              check "the refutation is accepted for its problem" (judged = Smt_independent.Accepted);
+              check "and refused for the problem without its assertions"
+                (verdict {problem with assertions = []} = Smt_independent.Refused));
   finish ()

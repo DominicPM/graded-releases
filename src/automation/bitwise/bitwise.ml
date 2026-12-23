@@ -217,10 +217,10 @@ let structure (env : environment) (goal : Tactics.goal) ty canonical =
   let and_f, xor_f = match op "bitwise_and", op "bitwise_xor" with
     | Some a, Some x -> (a, x)
     | _ -> fail "%s has no bitwise conjunction and exclusive disjunction here" (env.show_type ty) in
-  let canonically th = try Some (conversion_rule canonical th) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+  let canonically th = try Some (conversion_rule canonical th) with Refusal.Refused _ -> None in
   let bound = goal.bound in
   let equation th =
-    match destruct_equation (snd (strip_forall (conclusion th))) with _ -> true | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false in
+    match destruct_equation (snd (strip_forall (conclusion th))) with _ -> true | exception Refusal.Refused _ -> false in
   let assumed = List.filter_map (fun (_, th) -> if equation th then canonically th else None) goal.asl in
   let candidates =
     List.filter_map (fun (used, th) ->
@@ -617,8 +617,8 @@ let normalise_sides (env : environment) (goal : Tactics.goal) =
 let prove env goal =
   match normalise_sides env goal with
   | th -> Ok th
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) when String.starts_with ~prefix:"bitwise: " message -> Error message
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error ("bitwise: internal inference failed: " ^ message)
+  | exception Refusal.Refused message when String.starts_with ~prefix:"bitwise: " message -> Error message
+  | exception Refusal.Refused message -> Error ("bitwise: internal inference failed: " ^ message)
 
 let bitwise_tactic env goal =
   Proof_trace.span Proof_trace.Engine "bitwise" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->

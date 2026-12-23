@@ -1,6 +1,17 @@
 (** Engines default to the proof cache, batch commands to source checking, and cold mode dominates. *)
 open Check
 
+(* The child of the interrupt test: [Runtime_options.main] around a run that
+   registers an exit handler and interrupts itself. *)
+let () =
+  if Array.length Sys.argv = 3 && Sys.argv.(1) = "interrupt-child" then (
+    let marker = Sys.argv.(2) in
+    Runtime_options.main ~program:"interrupted" ~workload:Solving ~usage:"interrupted" (fun () ->
+        at_exit (fun () -> Out_channel.with_open_bin marker (fun channel -> output_string channel "flushed"));
+        Unix.kill (Unix.getpid ()) Sys.sigint;
+        Unix.sleepf 10.;
+        0))
+
 let parse ?(research = false) arguments =
   Runtime_options.parse ~research ~argv:(Array.of_list ("options" :: arguments)) ~usage:"options" () |> fst
 
@@ -54,6 +65,19 @@ let () =
           Runtime_options.collect_for Checking;
           check "an overhead that OCAMLRUNPARAM gives stands"
             ((Gc.get ()).space_overhead = started.space_overhead)));
+  run "an unusable GRADED_CORES is a usage error, and linking the library never raises it" (fun () ->
+      let saved = Sys.getenv_opt "GRADED_CORES" in
+      Fun.protect ~finally:(fun () ->
+          (* The environment cannot be unset: leave a setting that is valid, as the cores were read at load. *)
+          Unix.putenv "GRADED_CORES" (Option.value saved ~default:"1")) (fun () ->
+          check "the cores are a positive count whatever the setting at load" (Graded.Domain_budget.cores >= 1);
+          List.iter (fun setting ->
+              Unix.putenv "GRADED_CORES" setting;
+              check ("GRADED_CORES=" ^ setting ^ " is refused by the entry point's setup with the usage message")
+                (match Runtime_options.tune_runtime ~workload:Checking () with
+                 | () -> false
+                 | exception Runtime_options.Usage reason -> String.starts_with ~prefix:"GRADED_CORES must be a positive integer" reason))
+            [""; "0"; "-2"; "many"; "1.5"]));
   run "an audit reads command by command what its theories re-export, and nothing else" (fun () ->
       let root, _ = fixture "graded-options-reexports-"
           ["Top", "theory Top where\nimport Shown public\nimport Hidden\n";
@@ -137,7 +161,7 @@ let () =
          && Graded_wire.Json.member "mode" (Runtime_options.artefact_status setup) = Graded_wire.Json.String "off");
       check "an explicitly requested cache that cannot be opened is an error"
         (match Runtime_options.setup (parse ~research:true ["--root"; project; "--artefacts"; "cache"]) with
-         | _ -> false | exception (Invalid_argument _ | Failure _ | Sys_error _ | Unix.Unix_error _) -> true));
+         | _ -> false | exception (Graded.Refusal.Refused _ | Sys_error _ | Unix.Unix_error _) -> true));
 
   run "a user's image secret is private, created once and then stable" (fun () ->
       let first = Graded.Theory_image.user_secret () in
@@ -146,7 +170,7 @@ let () =
       check "the secret has its length and is reused"
         (String.length first = 32 && String.equal first (Graded.Theory_image.user_secret ()));
       Unix.chmod path 0o644;
-      fails_reporting "a secret others can read is refused" "theory-image-secret is not a private secret of this user"
+      refused_reporting "a secret others can read is refused" "theory-image-secret is not a private secret of this user"
         (fun () -> Graded.Theory_image.user_secret ());
       Unix.chmod path 0o600);
 
@@ -196,5 +220,17 @@ let () =
              && J.member "sourceProofsExecuted" status = J.Bool true
              && J.member "hits" status = J.integer 0 && J.member "writes" status = J.integer 0
              && J.member "fromImage" status = J.integer 0)));
+
+  run "an interrupt unwinds to the exit handlers and exits 130" (fun () ->
+      let marker = Filename.concat (temporary_directory "graded-options-interrupt-") "flushed" in
+      (* The program is this one, re-run to interrupt itself: a process that
+         has spawned domains cannot fork. *)
+      let null = Unix.openfile "/dev/null" [Unix.O_RDWR] 0 in
+      let pid = Unix.create_process_env Sys.executable_name [| Sys.executable_name; "interrupt-child"; marker |]
+          (Array.append [| "GRADED_INTERRUPT_CHILD=1" |] (Unix.environment ())) null null null in
+      Unix.close null;
+      let _, status = Unix.waitpid [] pid in
+      check "the process exits 130, as an interrupted command does" (status = Unix.WEXITED 130);
+      check "the exit handlers ran" (Sys.file_exists marker));
 
   finish ()

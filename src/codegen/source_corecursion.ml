@@ -56,7 +56,7 @@ let read theory constant equations =
   | found when List.exists Option.is_none found -> None
   | found ->
       let found = List.filter_map Fun.id found in
-      let (codata : Source_codata.t), _, parameters, _, _, _ = List.hd found in
+      let (codata : Source_codata.t), _, parameters, _, _, _ = Internal_error.head found in
       let same ((other : Source_codata.t), _, others, _, _, _) =
         type_equal other.ty codata.ty && List.compare_lengths others parameters = 0 &&
         List.for_all2 (fun left right -> type_equal (type_of left) (type_of right)) others parameters in
@@ -69,7 +69,7 @@ let read theory constant equations =
           Some (malformed (Printf.sprintf "corecursive equations must state the observation %s exactly once" observation.name))
       | None ->
           let fields = List.map (fun observation ->
-              let _, observation, others, indices, _, equation = List.hd (covered observation) in
+              let _, observation, others, indices, _, equation = Internal_error.head (covered observation) in
               let avoid = ref parameters in
               let fresh index =
                 let name, ty = Syntax.destruct_variable index in

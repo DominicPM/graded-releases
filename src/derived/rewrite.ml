@@ -269,9 +269,9 @@ let match_mp_closed ?control ?(flexible = []) ?(scope = []) ~dictionaries ith th
         let normal t = alpha_equal (beta_norm t) t in
         let created = not (normal instantiated) || (normal (conclusion sth) && not (normal (conclusion instance))) in
         if normal (conclusion th) && created then beta_rule instance else instance
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure) ->
+    | exception (Refusal.Refused _ as failure) ->
         if not (is_higher_pattern lconsts ant) then raise failure;
-        let substitution = try higher_match ~dictionaries lconsts ant (conclusion th) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise failure in
+        let substitution = try higher_match ~dictionaries lconsts ant (conclusion th) with Refusal.Refused _ -> raise failure in
         substitution, beta_rule (instantiate_substitution substitution sth) in
   (* A fact quantifying a dictionary of its own meets an antecedent whose
      dictionary is projected from a stronger one only once its dictionary
@@ -292,7 +292,7 @@ let match_mp_closed ?control ?(flexible = []) ?(scope = []) ~dictionaries ith th
      without them. *)
   let ((tmi, tyi), instance), th, settled_types =
     try meet th, th, [] with
-    | Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure ->
+    | Refusal.Refused _ as failure ->
         let fixed = hypothesis_types th
                     @ List.concat_map (fun v -> if term_member v flexible then [] else type_variables (type_of v)) (context th) in
         let rec first choices = match choices () with
@@ -301,14 +301,22 @@ let match_mp_closed ?control ?(flexible = []) ?(scope = []) ~dictionaries ith th
               (try
                 let settled = instantiate_substitution settlement th in
                 try meet settled, settled, snd settlement
-                with Failure _ | Kernel.Refused _ | Refusal.Refused _ as mismatch ->
+                with Refusal.Refused _ as mismatch ->
                   match without_coherence dictionaries settled with
                   | Some cohered -> meet cohered, cohered, snd settlement
-                  | None -> raise mismatch
-               with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> first rest) in
-        let settle roots = first (settlements ?control dictionaries ~fixed ~flexible roots) in
+                  | None ->
+                      (* Settled at an instance over the antecedent's
+                         dictionary, the fact reaches its operations
+                         through that instance's superclass projections,
+                         which its own equations take to the antecedent's
+                         routes, as a rule's settled instance is reduced. *)
+                      let grounded = conversion_rule (ground_dictionaries_conversion dictionaries) settled in
+                      if alpha_equal (conclusion grounded) (conclusion settled) then raise mismatch
+                      else meet grounded, grounded, snd settlement
+               with Refusal.Refused _ -> first rest) in
+        let settle roots = first (settlements ?control ~aligned:(ant, conclusion th) dictionaries ~fixed ~flexible roots) in
         try settle (roots ?control dictionaries ant) with
-        | Failure _ | Kernel.Refused _ | Refusal.Refused _ when scope <> [] ->
+        | Refusal.Refused _ when scope <> [] ->
             settle (roots ?control ~scope dictionaries ant) in
   (* A match through the dictionaries leaves an antecedent that is the fact
      only once both have their dictionaries normalised.  The instance has its
@@ -340,7 +348,7 @@ let match_mp_closed ?control ?(flexible = []) ?(scope = []) ~dictionaries ith th
    dictionaries it quantifies first as variables. *)
 let match_mp ?control ?(dictionaries = no_dictionaries) ?scope ith th =
   try fst (match_mp_closed ?control ~dictionaries ith th) with
-  | Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure when is_forall (conclusion th) ->
+  | Refusal.Refused _ as failure when is_forall (conclusion th) ->
       let outer, _ = specialise_all_variables (free_variables (conclusion ith) @ Option.value ~default:[] scope) th in
       let opened variables = match_mp_closed ?control ~flexible:variables ?scope ~dictionaries ith
           (List.fold_left (fun th v -> specialise v th) th variables) in
@@ -348,11 +356,11 @@ let match_mp ?control ?(dictionaries = no_dictionaries) ?scope ith th =
         | v :: rest when is_dictionary dictionaries v -> v :: leading rest
         | _ :: _ | [] -> [] in
       let variables, (result, settled) =
-        try outer, opened outer with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+        try outer, opened outer with Refusal.Refused _ ->
           match leading outer with
           | [] -> raise failure
           | prefix when List.compare_lengths prefix outer = 0 -> raise failure
-          | prefix -> try prefix, opened prefix with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise failure in
+          | prefix -> try prefix, opened prefix with Refusal.Refused _ -> raise failure in
       (* Those the settlement gave a type of the antecedent's are at that
          type in the result. *)
       let variables = List.map (instantiate settled) variables in

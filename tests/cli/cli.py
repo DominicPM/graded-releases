@@ -2099,7 +2099,7 @@ class CheckTests(Fixture):
         self.assertEqual(run.stderr.splitlines(), [
             "graded_cli: check requires at least one theory name",
             "usage: graded_cli check [--root DIRECTORY] [--jobs N] [--ml-sdk DIRECTORY] [--ocamlc PROGRAM] "
-            "[--ml-timeout SECONDS] [--require-documentation] [--trace[=spans|events]] [--profile] "
+            "[--ml-timeout SECONDS] [--require-documentation] [--format text|json] [--trace[=spans|events]] [--profile] "
             "[--lemma NAME | --lemma-basename NAME | --at THEORY.NAME:LINE] [--json FILE] [--trace-nodes N] "
             "[--live SECONDS] [--timeout SECONDS] THEORY.NAME..."])
         run = self.run_cli("html", "--root", str(self.root), "Top")
@@ -2135,7 +2135,7 @@ class CheckTests(Fixture):
 
     def test_each_command_lists_only_its_own_options(self):
         for command, own, others in [
-                ("check", ["--lemma-basename", "--require-documentation", "--trace[=LEVEL]"], ["--output", "--against"]),
+                ("check", ["--lemma-basename", "--require-documentation", "--format", "--trace[=LEVEL]"], ["--output", "--against"]),
                 ("html", ["--output", "--render-jobs", "--tikz-jobs", "--require-documentation", "--validate-library"],
                  ["--trace[=LEVEL]", "--lemma", "--against"]),
                 ("audit", ["--against"], ["--output", "--trace[=LEVEL]", "--require-documentation"]),
@@ -2193,6 +2193,52 @@ class ReportTests(Fixture):
         self.assertIn("2 | lemma x: shows ⊥ by truth", run.stderr)
         self.assertIn("^", run.stderr)
         self.assertIn("error[proof.failed]: truth: the goal is not ⊤", run.stderr)
+
+    def test_a_machine_readable_report_lists_every_diagnostic_and_what_was_not_checked(self):
+        self.write("A.grd", "theory A where\nlemma a: shows ⊥ by (truth)\n")
+        self.write("B.grd", "theory B where\nimport A\n")
+        self.write("D.grd", "theory D where\ndef plus : prop → prop → prop where plus p q = (p ∨ q)\n")
+        run = self.check("--format", "json", "B")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        report = json.loads(run.stdout)
+        self.assertEqual(report["format"], 1)
+        self.assertEqual((report["theories"], report["exitStatus"], report["checked"]), (["B"], 1, 0))
+        [failure] = report["diagnostics"]
+        self.assertEqual((failure["file"], failure["code"], failure["severity"]), ("A.grd", "proof.failed", 1))
+        self.assertEqual(failure["range"]["start"], {"line": 1, "character": 20})
+        self.assertEqual(report["notChecked"], [{"file": "B.grd", "importFailed": "A.grd"}])
+        # Nothing but the document is on standard output, and no text report is on standard error.
+        self.assertNotIn("-->", run.stderr)
+        run = self.check("--format", "json", "D")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(run.stdout)
+        self.assertEqual((report["checked"], report["exitStatus"], report["notChecked"]), (1, 0, []))
+        [hint] = report["diagnostics"]
+        self.assertEqual((hint["file"], hint["code"], hint["severity"]), ("D.grd", "syntax.redundant_parentheses", 4))
+        run = self.check("--format", "json", "--require-documentation", "D")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["exitStatus"], 1)
+        self.assertIn("documentation.missing", {each["code"] for each in json.loads(run.stdout)["diagnostics"]})
+
+    def test_a_format_is_one_of_those_offered_and_leaves_the_traces_their_own_reports(self):
+        self.write("A.grd", "theory A where\n")
+        run = self.check("--format", "yaml", "A")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn('--format takes text or json, not "yaml"', run.stderr)
+        run = self.check("--format", "json", "--profile", "A")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--format json cannot be combined with --trace", run.stderr)
+        self.assertEqual(self.check("--format", "text", "A").stdout, "Checked A: 1 theory checked.\n")
+
+    def test_no_color_disables_colour_only_when_it_is_not_empty(self):
+        self.write("C.grd", "theory C where\nlemma x: shows ⊥ by truth\n\n")
+        def check(**environment):
+            return subprocess.run([CLI, "check", "--root", str(self.root), "C"], capture_output=True, text=True, timeout=PATIENCE,
+                                  env={**PLAIN, **environment})
+        self.assertIn("\x1b[", check(CLICOLOR_FORCE="1").stderr)
+        self.assertNotIn("\x1b[", check(CLICOLOR_FORCE="1", NO_COLOR="1").stderr)
+        # A variable set to nothing is not set.
+        self.assertIn("\x1b[", check(CLICOLOR_FORCE="1", NO_COLOR="").stderr)
 
     def test_documentation_is_required_only_on_request(self):
         self.write("B.grd", "theory B where\nlemma x: shows ⊤ by truth\n\n")
@@ -2864,8 +2910,7 @@ class SiteSearchTermsTests(SiteFixture):
         # and the browser looks queries up there with site.js's own: they
         # must agree on every character, the library sources' among them.
         node = shutil.which("node")
-        if node is None:
-            self.skipTest("node is not on the PATH")
+        self.assertIsNotNone(node, "node is not on the PATH: install Node.js, as docs/installation.md says")
         library = pathlib.Path(__file__).resolve().parents[2] / "src" / "mathematics"
         used = set()
         for source in library.rglob("*.grd"):
@@ -3453,7 +3498,10 @@ class ExportFixture(Fixture):
     # code, and the outcome of every native check, differential comparison and
     # stress workload. A change to the generator or to those theories changes
     # these files with it; GRADED_UPDATE_EXPECTED=1 rewrites them instead of
-    # comparing. Timings are printed, never compared.
+    # comparing, but a root that is newly refused or a native check that newly
+    # fails is recorded only with GRADED_ACCEPT_REFUSALS=1 as well, since the
+    # size of the generated files would hide it in review. Timings are
+    # printed, never compared.
     CORPUS = pathlib.Path(__file__).resolve().parent / "codegen-corpus"
     CORPUS_MAPPINGS = ["Boolean.boolean", "List.list", "Maybe.option", "Natural.natural", "Product.tuple",
                        "UnsignedWord.word_view"]
@@ -3483,6 +3531,7 @@ class ExportFixture(Fixture):
                                    ("divrem", "divide_remainder_natural")):
                 text += f"{role} = ['{module}', '{function}']\n"
             if target in self.CORPUS_HYBRID:
+                text += f"is_small = ['{module}', 'natural_is_small']\nto_small = ['{module}', 'natural_to_small']\n"
                 text += "representation = 'hybrid'\n"
             text += (f"contract = '{description} implement exact nonnegative arithmetic; subtraction and "
                      "predecessor saturate at zero; division by zero returns quotient zero and the dividend as "
@@ -3490,9 +3539,23 @@ class ExportFixture(Fixture):
         self.copy_library_theories("Data.Data", "Codata.Codata", "Language.Extraction.Extraction")
         return self.write("corpus.toml", text)
 
+    @staticmethod
+    def corpus_losses(name, recorded, actual):
+        # What the new ledger loses: a refused root, or a native check that
+        # does not pass, that the recorded one does not have.
+        def losses(text):
+            return {line for line in text.splitlines()
+                    if (name == "refusals" and "\t" in line)
+                    or (name == "outcomes" and line.startswith("native ") and not line.endswith(": pass"))}
+        return sorted(losses(actual) - losses(recorded))
+
     def corpus_expect(self, name, actual, details=""):
         path = self.CORPUS / f"{name}.expected"
         if os.environ.get("GRADED_UPDATE_EXPECTED") == "1":
+            losses = self.corpus_losses(name, path.read_text() if path.exists() else "", actual)
+            if losses and os.environ.get("GRADED_ACCEPT_REFUSALS") != "1":
+                self.fail(f"codegen-corpus/{name}.expected would record new losses; GRADED_ACCEPT_REFUSALS=1 "
+                          "with GRADED_UPDATE_EXPECTED=1 accepts them\n" + "\n".join(losses) + f"\n{details}")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(actual)
         self.assertEqual(actual, path.read_text(), f"codegen-corpus/{name}.expected differs; "
@@ -3928,6 +3991,50 @@ struct NoClone(u32);
 fn main() { assert_eq!(identity(NoClone(42)).0, 42); }
 """)
 
+    def test_generate_validates_by_default_and_warns_loudly_without_a_compiler(self):
+        self.write("Demo.grd", """theory Demo where
+/// Return the supplied value.
+def identity : α → α where identity value = value
+""")
+        profile = self.write("validated-by-default.toml", """version = 1
+theories = ['Demo']
+roots = ['Demo.identity']
+[targets.ml]
+profile = 'ocaml-5.5-v1'
+""")
+        def generate(name, *options, path=None):
+            package, report = self.root / name, self.root / (name + ".json")
+            arguments = ["export", "generate", "--root", str(self.root), "--profile", str(profile),
+                         "--external-contract", "--output", str(package), "--json", str(report), "--jobs", "1", *options]
+            if path is None:
+                run = self.run_cli(*arguments)
+            else:
+                run = subprocess.run([CLI, *arguments], capture_output=True, text=True, timeout=PATIENCE,
+                                     env=dict(PLAIN, PATH=str(path)))
+            return run, package, json.loads(report.read_text()) if report.exists() else None
+        run, package, report = generate("found")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        validation = json.loads((package / "graded-manifest.json").read_text())["validation"]
+        self.assertTrue(validation["requested"] and validation["validated"], validation)
+        self.assertEqual(validation["skipped"], [])
+        self.assertTrue(all(row["validation"]["validated"] for row in report["validation"]))
+        none = self.root / "no-compilers"
+        none.mkdir()
+        run, package, report = generate("missing", path=none)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("published WITHOUT being compiled or validated", run.stderr)
+        validation = json.loads((package / "graded-manifest.json").read_text())["validation"]
+        self.assertFalse(validation["validated"])
+        self.assertEqual([entry["target"] for entry in validation["skipped"]], ["ml"])
+        self.assertEqual([entry["target"] for entry in report["validationSkipped"]], ["ml"])
+        run, package, report = generate("demanded", "--validate", path=none)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertFalse(package.exists())
+        run, package, report = generate("declined", "--no-validate", path=none)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("WITHOUT", run.stderr)
+        self.assertFalse(json.loads((package / "graded-manifest.json").read_text())["validation"]["requested"])
+
     def test_functional_whole_case_leaves_use_original_selected_equations(self):
         self.copy_library_theories()
         self.write("CaseClient.grd", """theory CaseClient where
@@ -3950,7 +4057,7 @@ profile = 'rust-2024-v1'
 """)
         package, report = self.root / "cases", self.root / "cases.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(package),
+                           "--external-contract", "--no-validate", "--output", str(package),
                            "--json", str(report), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         for target in json.loads(report.read_text())["targets"]:
@@ -3987,7 +4094,7 @@ implementations = ['self_case']
 """).replace("[targets.rs]", "[targets.rs]\nimplementations = ['self_case']"))
         rejected, rejected_report = self.root / "rejected", self.root / "rejected.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(rejected),
+                           "--external-contract", "--no-validate", "--output", str(rejected),
                            "--json", str(rejected_report), "--jobs", "1")
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertIn("export.case.coverage", rejected_report.read_text())
@@ -4008,7 +4115,7 @@ mappings = ['Language.Extraction.Mappings.Product.tuple']
 """)
         package, report = self.root / "default-swap", self.root / "default-swap.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(package),
+                           "--external-contract", "--no-validate", "--output", str(package),
                            "--json", str(report), "--jobs", "1", "--artefacts", "cache")
         self.assertEqual(run.returncode, 0, run.stderr)
         targets = json.loads(report.read_text())["targets"]
@@ -4064,7 +4171,7 @@ profile = "rust-2024-v1"
         output = self.root / "private-docs"
         report = self.root / "inputs.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output),
+                           "--external-contract", "--no-validate", "--output", str(output),
                            "--json", str(report), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         inventories = [target["generation"]["plan"]["inputs"] for target in json.loads(report.read_text())["targets"]]
@@ -4132,7 +4239,7 @@ constructors = [["Example.Zero", "Off"], ["Example.One", "On"]]
 """)
         output, report, events = (self.root / name for name in ("generated", "generation.json", "events.jsonl"))
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output),
+                           "--external-contract", "--no-validate", "--output", str(output),
                            "--json", str(report), "--events", str(events), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         ocaml = (output / "ml" / "graded.ml").read_text()
@@ -4197,7 +4304,7 @@ modules = ["Api"]
             report = self.root / (directory + ".json")
             events = self.root / (directory + ".jsonl")
             run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                               "--external-contract", "--output", str(output),
+                               "--external-contract", "--no-validate", "--output", str(output),
                                "--json", str(report), "--events", str(events), "--jobs", "1", "--artefacts", "cache")
             return run, output, json.loads(report.read_text()), events
 
@@ -4385,7 +4492,7 @@ profile = "ocaml-5.5-v1"
 """)
         output, report = (self.root / name for name in ("generated", "generation.json"))
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output),
+                           "--external-contract", "--no-validate", "--output", str(output),
                            "--json", str(report), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         implementation = (output / "ml" / "graded.ml").read_text()
@@ -4409,7 +4516,7 @@ constructors = [["Example.Box", "Pack"]]
 """)
         configured = self.root / "configured"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(configured),
+                           "--external-contract", "--no-validate", "--output", str(configured),
                            "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         implementation = (configured / "ml" / "graded.ml").read_text()
@@ -4445,7 +4552,7 @@ modules = ["Api", "Bits"]
             output = self.root / directory
             report = self.root / (directory + ".json")
             run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                               "--external-contract", "--output", str(output),
+                               "--external-contract", "--no-validate", "--output", str(output),
                                "--json", str(report), "--jobs", "1")
             return run, output, json.loads(report.read_text())
         run, output, report = generate("modules")
@@ -4474,7 +4581,7 @@ modules = ["Api", "Bits"]
         implementation = (output / "ml" / "graded.ml").read_text()
         self.assertLess(implementation.index("type bit = Zero | One"), implementation.index("module Operations"))
         self.assertLess(implementation.index("module Operations"), implementation.index("module Api = struct"))
-        self.assertRegex(implementation, r"module Api = struct\n  include Api\d+\n")
+        self.assertRegex(implementation, r"module Api = struct\n  include Api_part_\d+\n")
         self.assertIn("Operations.flip (Operations.flip value)", implementation)
 
     def test_functional_ocaml_preserves_separate_type_and_value_namespaces(self):
@@ -4493,7 +4600,7 @@ parameters = ["value"]
 """)
         output = self.root / "generated"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output),
+                           "--external-contract", "--no-validate", "--output", str(output),
                            "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         interface = (output / "ml" / "graded.mli").read_text()
@@ -4504,7 +4611,7 @@ parameters = ["value"]
     def generate_rust_library(self, profile, directory):
         output = self.root / directory
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output), "--jobs", "1")
+                           "--external-contract", "--no-validate", "--output", str(output), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         return (output / "rs" / "lib.rs").read_text()
 
@@ -4629,7 +4736,7 @@ modules = ["api"]
 """)
         output = self.root / "callbacks"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output),
+                           "--external-contract", "--no-validate", "--output", str(output),
                            "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         rust = (output / "rs" / "lib.rs").read_text()
@@ -4660,7 +4767,7 @@ profile = "rust-2024-v1"
 """)
         output = self.root / "closures"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output),
+                           "--external-contract", "--no-validate", "--output", str(output),
                            "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         rust = (output / "rs" / "lib.rs").read_text()
@@ -4686,7 +4793,7 @@ profile = "rust-2024-v1"
 """)
         output = self.root / "callbacks"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(output),
+                           "--external-contract", "--no-validate", "--output", str(output),
                            "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         rust = (output / "rs" / "lib.rs").read_text()
@@ -4726,7 +4833,7 @@ profile = "rust-2024-v1"
                              "[targets.rs]\nprofile = 'rust-2024-v1'\n" + presentation)
         package, report = self.root / "hold", self.root / "hold.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--output", str(package), "--external-contract", "--json", str(report), "--jobs", "1")
+                           "--output", str(package), "--external-contract", "--no-validate", "--json", str(report), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         for target in json.loads(report.read_text())["targets"]:
             self.assertTrue(all(root["state"] == "serialized" for root in target["generation"]["roots"]))
@@ -4743,7 +4850,7 @@ profile = "rust-2024-v1"
                              "[targets.rs]\nprofile = 'rust-2024-v1'\n")
         package, report, events = self.root / "library", self.root / "library.json", self.root / "library.jsonl"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--output", str(package), "--external-contract", "--json", str(report),
+                           "--output", str(package), "--external-contract", "--no-validate", "--json", str(report),
                            "--events", str(events), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         targets = json.loads(report.read_text())["targets"]
@@ -4795,7 +4902,7 @@ profile = "rust-2024-v1"
                              "[targets.rs]\nprofile = 'rust-2024-v1'\nmappings = ['Language.Extraction.Mappings.Boolean.boolean']\n")
         package, report, events = self.root / "cases", self.root / "cases.json", self.root / "cases.jsonl"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--output", str(package), "--external-contract", "--json", str(report),
+                           "--output", str(package), "--external-contract", "--no-validate", "--json", str(report),
                            "--events", str(events), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         outputs = json.loads(report.read_text())["targets"]
@@ -4822,7 +4929,7 @@ profile = "rust-2024-v1"
         profile = self.prepare_boolean()
         package, report, events = self.root / "package", self.root / "native.json", self.root / "native.jsonl"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--output", str(package), "--external-contract", "--json", str(report), "--events", str(events), "--jobs", "1")
+                           "--output", str(package), "--external-contract", "--no-validate", "--json", str(report), "--events", str(events), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue(package.is_symlink())
         self.assertRegex((package / "ml/graded.ml").read_text(), r"let both left right =\s+left && right")
@@ -4857,7 +4964,7 @@ fn main() {
             self.assertEqual(artifact["digest"], hashlib.blake2b((package / artifact["path"]).read_bytes(), digest_size=32).hexdigest())
         original = (package / "graded-manifest.json").read_bytes()
         again = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                            "--output", str(package), "--external-contract")
+                            "--output", str(package), "--external-contract", "--no-validate")
         self.assertEqual(again.returncode, 2)
         self.assertEqual((package / "graded-manifest.json").read_bytes(), original)
 
@@ -5021,6 +5128,54 @@ fn main() {
 }
 """)
 
+    def test_publication_removes_the_staging_of_dead_processes_and_of_a_terminated_run(self):
+        profile = self.prepare_boolean()
+        # A process that has ended leaves a pid that no process holds.
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        stale = self.root / f".graded-generation-pending-{ended.pid}-stale"
+        stale.mkdir()
+        (stale / "half-written").write_text("left by a killed run")
+        running = self.root / f".graded-generation-pending-{os.getpid()}-running"
+        running.mkdir()
+        unrelated = self.root / ".graded-generation-pending-notapid"
+        unrelated.mkdir()
+        arguments = ["export", "generate", "--root", str(self.root), "--profile", str(profile), "--target", "rs",
+                     "--external-contract", "--jobs", "1"]
+        run = self.run_cli(*arguments, "--no-validate", "--output", str(self.root / "first"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse(stale.exists(), "the staging of a process that ended is removed")
+        self.assertTrue(running.exists(), "the staging of a process that still runs is kept")
+        self.assertTrue(unrelated.exists(), "a directory not named for a process is kept")
+        # A run that a signal ends while its build is under way removes its stage.
+        compiler = self.write("slow compiler", '#!/bin/sh\n'
+                              'if [ "$1" = "--version" ]; then\n'
+                              '  printf "rustc 1.92.0 (test)\\nrelease: 1.92.0\\nhost: test-host\\n"; exit 0\n'
+                              'fi\n'
+                              'sleep 5\n')
+        compiler.chmod(0o700)
+        before = set(self.root.glob(".graded-generation-*"))
+        child = subprocess.Popen([CLI, *arguments, "--validate", "--compiler", str(compiler),
+                                  "--output", str(self.root / "second")],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=PLAIN)
+        try:
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and child.poll() is None and not set(
+                    self.root.glob(f".graded-generation-pending-{child.pid}-*")):
+                time.sleep(0.05)
+            self.assertTrue(set(self.root.glob(f".graded-generation-pending-{child.pid}-*")),
+                            "the run staged its output: " + (child.stderr.read() if child.poll() is not None else ""))
+            time.sleep(0.5)
+            child.send_signal(signal.SIGTERM)
+            self.assertEqual(child.wait(timeout=60), -signal.SIGTERM)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stderr.close()
+        self.assertEqual(set(self.root.glob(".graded-generation-*")), before)
+        self.assertFalse((self.root / "second").exists())
+
     def test_native_validation_records_actual_edition_and_refuses_failed_builds(self):
         profile = self.prepare_boolean()
         compiler = self.write("fake compiler;literal", '#!/bin/sh\n'
@@ -5083,7 +5238,6 @@ fn main() {
             self.assertFalse(target["plan"]["certified"])
             self.assertTrue(target["plan"]["successful"])
             self.assertIsNone(target["plan"]["semanticModel"])
-            self.assertEqual(target["plan"]["testedCompilers"], [])
         transitions = [json.loads(line) for line in events.read_text().splitlines()]
         self.assertEqual({event["target"] for event in transitions}, {"ml", "rs"})
         for target in ("ml", "rs"):
@@ -5120,7 +5274,7 @@ fn main() {
         profile.write_text(profile.read_text().replace("version = 1\n", "version = 1\npartial = true\n"))
         package, report = self.root / "package", self.root / "unknown.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(package), "--json", str(report), "--jobs", "1")
+                           "--external-contract", "--no-validate", "--output", str(package), "--json", str(report), "--jobs", "1")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertTrue(package.exists())
         targets = json.loads(report.read_text())["targets"]
@@ -5189,7 +5343,7 @@ fn main() {
         self.assertEqual(probe["arguments"], ["--version", "--verbose"])
         self.assertEqual(probe["invocation"], str(compiler))
         self.assertTrue(probe["versionCompatible"])
-        for field in ("exactVersionTested", "editionChecked", "buildValidated", "certified"):
+        for field in ("editionChecked", "buildValidated", "certified"):
             self.assertFalse(probe[field], field)
 
     def test_named_equations_replace_dependencies_only_for_selected_targets(self):
@@ -5284,7 +5438,7 @@ mappings = ['Language.Extraction.Mappings.Product.tuple']
 """)
         package, report = self.root / "selected", self.root / "selected.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(package),
+                           "--external-contract", "--no-validate", "--output", str(package),
                            "--json", str(report), "--jobs", "1", "--artefacts", "cache")
         self.assertEqual(run.returncode, 0, run.stderr)
         targets = json.loads(report.read_text())["targets"]
@@ -5321,7 +5475,7 @@ fn main() {
                                      "[targets.rs]\nprofile = 'rust-2024-v1'\n")
                 package, report = self.root / f"list-{admitted}", self.root / f"list-{admitted}.json"
                 run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                                   "--external-contract", "--output", str(package),
+                                   "--external-contract", "--no-validate", "--output", str(package),
                                    "--json", str(report), "--jobs", "1", "--artefacts", "cache")
                 self.assertEqual(run.returncode, 0 if admitted else 1, run.stderr)
                 self.assertEqual(package.exists(), admitted)
@@ -5386,7 +5540,7 @@ fn main() {
                              "[targets.rs]\nprofile = 'rust-2024-v1'\nmappings = ['Language.Extraction.Mappings.Product.tuple']\n")
         package, report = self.root / "corpus", self.root / "corpus.json"
         run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(package),
+                           "--external-contract", "--no-validate", "--output", str(package),
                            "--json", str(report), "--jobs", "1", "--artefacts", "cache")
         self.assertEqual(run.returncode, 0, run.stderr)
         targets = json.loads(report.read_text())["targets"]
@@ -5467,7 +5621,7 @@ fn main() {
                                      "[targets.ml]\nprofile = 'ocaml-5.5-v1'\n[targets.rs]\nprofile = 'rust-2024-v1'\n")
                 package, report = self.root / f"tree-{partial}", self.root / f"tree-{partial}.json"
                 run = self.run_cli("export", "generate", "--root", str(self.root), "--profile", str(profile),
-                                   "--external-contract", "--output", str(package), "--json", str(report), "--jobs", "1")
+                                   "--external-contract", "--no-validate", "--output", str(package), "--json", str(report), "--jobs", "1")
                 self.assertEqual(run.returncode, 0 if partial else 1, run.stdout + run.stderr)
                 self.assertEqual(package.exists(), partial)
                 targets = json.loads(report.read_text())["targets"]
@@ -5603,7 +5757,7 @@ class CorpusTests(ExportFixture):
         started = time.monotonic()
         try:
             run = watched([CLI, "export", "generate", "--root", str(self.root), "--profile", str(profile),
-                           "--external-contract", "--output", str(package), "--json", str(report)],
+                           "--external-contract", "--no-validate", "--output", str(package), "--json", str(report)],
                           self.CORPUS_SILENCE_SECONDS, env=PLAIN)
         except subprocess.TimeoutExpired as stopped:
             self.fail(f"the export printed nothing for {self.CORPUS_SILENCE_SECONDS} s after:\n"

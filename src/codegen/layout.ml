@@ -15,7 +15,7 @@ let portable_path path =
   not (String.equal path "") && Filename.is_relative path
   && String.for_all (function 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' | '.' | '/' -> true | _ -> false) path
   && List.for_all (fun part ->
-      let base = List.hd (String.split_on_char '.' (String.uppercase_ascii part)) in
+      let base = Internal_error.head (String.split_on_char '.' (String.uppercase_ascii part)) in
       part <> "" && part <> "." && part <> ".." && not (String.ends_with ~suffix:"." part)
       && not (List.mem base ["CON"; "PRN"; "AUX"; "NUL"; "COM1"; "COM2"; "COM3"; "COM4"; "COM5";
         "COM6"; "COM7"; "COM8"; "COM9"; "LPT1"; "LPT2"; "LPT3"; "LPT4"; "LPT5"; "LPT6"; "LPT7"; "LPT8"; "LPT9"]))
@@ -70,7 +70,7 @@ let declaration term =
   let head, fixed = Syntax.strip_applications term in
   Syntax.is_constant head && List.for_all (fun argument -> free_variables argument = []) fixed
 let basename term = match fst (Syntax.strip_applications term) with
-  | Constant (symbol, _) when declaration term -> List.hd (List.rev (String.split_on_char '.' symbol.name))
+  | Constant (symbol, _) when declaration term -> Internal_error.head (List.rev (String.split_on_char '.' symbol.name))
   | Variable _ | Constant _ | Application _ | Abstraction _ -> invalid_arg "layout requires a constant declaration"
 let find bindings constant = List.find_map (fun binding ->
     if term_equal binding.constant constant then Some binding.destination else None) bindings

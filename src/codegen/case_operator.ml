@@ -28,7 +28,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax theory
     Retained_size.charge control (List.map conclusion selection.equations);
     (match Equation_bundle.entry signature ~constant:selection.constant
         ~equations:selection.equations ~origin:selection.origin with
-     | Ok _ -> () | Error problems -> raise (Refused (List.hd problems)));
+     | Ok _ -> () | Error problems -> raise (Refused (Internal_error.head problems)));
     let evidence theorem =
       Search_control.step control;
       if not (Signature.admits signature theorem) then
@@ -61,7 +61,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax theory
     if not (term_equal named selection.constant) then
       refuse Problem.CaseIdentity "the declared case interface names a different nominal operator";
     let datatype = Datatype_registry.datatype_of_constructor syntax.datatypes
-        (Ident.of_string (List.hd names)) in
+        (Ident.of_string (Internal_error.head names)) in
     let renaming = rename_type_variables_apart
         ~avoid:(List.concat_map type_variables [input; result; type_of selection.constant])
         (type_variables datatype.ty) in
@@ -99,7 +99,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax theory
     let coverage = match Source_constructor_coverage.make ~control ~world theory ~source_type:input
         ~constructors:identities ~exhaustion with
       | Ok coverage -> coverage
-      | Error problems -> raise (Refused (List.hd problems)) in
+      | Error problems -> raise (Refused (Internal_error.head problems)) in
     (* Restore every quantifier when splitting a group: dropping a vacuous
        binder could otherwise lose an empty-type obligation. *)
     let rec split theorem =
@@ -124,18 +124,18 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax theory
         if not (term_equal head selection.constant) || List.length arguments <> count + 1 then
           refuse Problem.CaseShape "selected case rules must fully apply the actual operator";
         let handler_variables = List.filteri (fun index _ -> index < count) arguments in
-        let constructor, fields = strip_applications (List.nth arguments count) in
+        let constructor, fields = strip_applications (Internal_error.nth arguments count) in
         let index = match List.find_index (fun (expected, _) -> term_equal expected constructor) constructors with
           | Some index -> index
           | None -> refuse Problem.CaseShape "selected case rules require a declared constructor pattern" in
-        let expected_fields = snd (List.nth constructors index) in
+        let expected_fields = snd (Internal_error.nth constructors index) in
         let all = handler_variables @ fields in
         if List.length fields <> List.length expected_fields
            || not (List.for_all is_variable all)
            || List.length (List.sort_uniq term_compare all) <> List.length all
            || List.length variables <> List.length all
            || not (List.for_all (fun variable -> List.exists (term_equal variable) all) variables)
-           || not (term_equal right (make_applications (List.nth handler_variables index, fields))) then
+           || not (term_equal right (make_applications (Internal_error.nth handler_variables index, fields))) then
           refuse Problem.CaseShape "selected case rules need distinct handlers and fields with the exact corresponding handler body";
         if List.exists (fun (covered, _) -> covered = index) !covered then
           refuse Problem.CaseCoverage "selected case equations overlap at a constructor";
@@ -150,13 +150,13 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax theory
         let statement = make_iterated_forall (arguments @ values,
             make_equation (make_applications (selection.constant,
                 arguments @ [make_applications (constructor, values)]),
-              make_applications (List.nth arguments index, values))) in
+              make_applications (Internal_error.nth arguments index, values))) in
         (* The rule at the fresh handlers and fields, quantified again over
            the handlers and then the fields, is this constructor's
            contraction itself. *)
         let rule, variables, all = List.assoc index !covered in
         let at variable = match List.find_index (term_equal variable) all with
-          | Some position -> List.nth (arguments @ values) position
+          | Some position -> Internal_error.nth (arguments @ values) position
           | None -> refuse Problem.CaseShape "a selected case rule quantifies a variable it does not apply" in
         let contraction = Logic.generalise_list (arguments @ values)
             (Logic.specialise_list (List.map at variables) rule) in
@@ -167,7 +167,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax theory
     Ok {operator = selection.constant; equations = selection.equations; input; result; branches; exhaustion;
         coverage; datatype_evidence; distinctness}
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make ?primary:selection.origin.source Problem.CaseProof message]
+     | Refusal.Refused message -> Error [Problem.make ?primary:selection.origin.source Problem.CaseProof message]
 
 let validate ?control ?(world = World.intuitionistic) ?context ?syntax theory
     (selection : Equation_bundle.entry) receipt =

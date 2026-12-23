@@ -13,9 +13,9 @@ module Simplex = Linear_simplex.Make (Linear_lra_backend)
 
 let relaxation control (variables, inputs) =
   let limits = Linear_simplex.default_limits in
-  if Linear_simplex.admissible ~control ~limits ~variables ~inputs then
-    Simplex.proposal ~control ~limits ~variables ~inputs
-  else None
+  match Linear_simplex.admissible ~control ~limits ~variables ~inputs with
+  | Ok () -> Simplex.proposal ~control ~limits ~variables ~inputs
+  | Error _ -> None
 
 (* The constraint [Σ a x + constant ≥ 0], from machine integers. *)
 let form terms constant =

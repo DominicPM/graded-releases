@@ -129,14 +129,22 @@ let select_parallel ~control ~limits ~variables ~inputs =
   | exception Big_natural.Limit_exceeded ->
       raise (Linear_weights.Beyond_allowance "generated LRA parallel-row selection exceeds its exact arithmetic allowance")
 
-let tableau_fits limits variables count =
+(* Why the tableau of [variables] variables and [count] rows is not within
+   the limits, if it is not. *)
+let tableau_excess limits variables count =
   let width value =
     let rec loop bits value = if value = 0 then bits else loop (bits + 1) (value lsr 1) in
     loop 0 value in
   if variables > max_int - count
-     || width (max limits.fuel (max variables count)) > limits.weights.max_bits then false
-  else let slots = variables + count in
-    slots <= limits.max_tableau_variables && (slots = 0 || count <= limits.max_fill_terms / slots)
+     || width (max limits.fuel (max variables count)) > limits.weights.max_bits
+  then Some "its fuel or dimensions need more bits than its coefficient allowance"
+  else
+    let slots = variables + count in
+    if slots > limits.max_tableau_variables then
+      Some (Printf.sprintf "its tableau of %d variables and rows exceeds the limit of %d" slots limits.max_tableau_variables)
+    else if slots <> 0 && count > limits.max_fill_terms / slots then
+      Some (Printf.sprintf "its tableau may fill more than %d entries" limits.max_fill_terms)
+    else None
 
 let admissible ~control ~limits ~variables ~inputs =
   controlled control @@ fun control ->
@@ -144,27 +152,38 @@ let admissible ~control ~limits ~variables ~inputs =
   require (variables >= 0) "negative variable count";
   Search_control.step control;
   let count = Array.length inputs in
-  if variables > limits.weights.max_variables || count > limits.weights.max_inputs
-     || variables > max_int - count then false
+  if variables > limits.weights.max_variables then
+    Error (Printf.sprintf "%d variables exceed its limit of %d" variables limits.weights.max_variables)
+  else if count > limits.weights.max_inputs then
+    Error (Printf.sprintf "%d rows exceed its limit of %d" count limits.weights.max_inputs)
+  else if variables > max_int - count then Error "its dimensions overflow"
   else
     let terms = ref 0 in
     let fits value = Big_natural.bit_length (Big_integer.magnitude value) <= limits.weights.max_bits in
+    let wide = Error (Printf.sprintf "a coefficient exceeds %d bits" limits.weights.max_bits) in
     let rec sparse = function
-      | [] -> true
+      | [] -> Ok ()
       | (_, coefficient) :: rest ->
           Search_control.step control;
-          if !terms = limits.weights.max_terms then false
-          else (incr terms; fits coefficient && sparse rest) in
+          if !terms = limits.weights.max_terms then
+            Error (Printf.sprintf "the rows have more than %d terms" limits.weights.max_terms)
+          else (incr terms; if fits coefficient then sparse rest else wide) in
     let rec scan index =
-      if index = count then true
+      if index = count then Ok ()
       else begin
         Search_control.step control;
         let input : Linear_form.constraint_ = inputs.(index) in
-        fits input.form.constant && sparse input.form.terms && scan (index + 1)
+        if not (fits input.form.constant) then wide
+        else Result.bind (sparse input.form.terms) (fun () -> scan (index + 1))
       end in
-    scan 0 && (tableau_fits limits variables count ||
-      let selected = select_parallel ~control ~limits:limits.weights ~variables ~inputs in
-      tableau_fits limits variables (Array.length selected.rows))
+    Result.bind (scan 0) (fun () ->
+        match tableau_excess limits variables count with
+        | None -> Ok ()
+        | Some _ ->
+            let selected = select_parallel ~control ~limits:limits.weights ~variables ~inputs in
+            match tableau_excess limits variables (Array.length selected.rows) with
+            | None -> Ok ()
+            | Some excess -> Error excess)
 
 module Make (Native : Backend) = struct
   let proposal ~control ~limits ~variables ~inputs =

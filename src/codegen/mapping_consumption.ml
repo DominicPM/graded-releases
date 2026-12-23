@@ -25,7 +25,7 @@ let require_external_entries ?control ~backend ~consumer entries =
       let message = consumer ^ " for backend " ^ backend ^ " does not support mapping provider " ^
         Mapping_entry.provider_name entry ^ " for " ^ subject_text (Mapping_entry.subject entry) in
       if String.length message > 131_072 - !bytes then
-        raise (Search_control.Resource_limit "mapping consumption diagnostics exceed 128 KiB");
+        Search_control.exceeded "mapping consumption diagnostics exceed 128 KiB";
       bytes := !bytes + String.length message;
       Some (Problem.make ?primary ~related Problem.MappingUnsupported message)) entries in
   if List.is_empty problems then Ok () else Error problems
@@ -42,7 +42,7 @@ let require_supported_entries ?control ~support entries =
   let bytes = ref 0 in
   let charge text =
     if String.length text > 131_072 - !bytes then
-      raise (Search_control.Resource_limit "mapping consumption diagnostics exceed 128 KiB");
+      Search_control.exceeded "mapping consumption diagnostics exceed 128 KiB";
     bytes := !bytes + String.length text in
   let problems = List.fold_left (fun found entry ->
       Search_control.step control;

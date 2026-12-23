@@ -356,6 +356,32 @@ calculation, and `smt (work n)` raises it for the SMT engine's search. Before ra
 needs to be: a long proof split into lemmas gives each solver call a smaller
 problem, and [Investigate a slow proof](profiling.md) shows where the steps go.
 
+### When `arith` or `omega` refuses
+
+`arith` and `omega` read linear facts, and the facts' linear abstraction is
+what their messages speak of: a product of unknowns, such as `x ⋅ y`, is an
+unknown of its own, so `they have an integer solution` is a statement about
+that abstraction and not about the products. A refusal lists the first six
+facts it searched, as the goal prints them, and `arith`, which tries the omega
+test after its own search, gives both reasons where they differ. A refusal
+that ends in `limits reached:` names a bound that a search met and that a
+smaller or split problem may stay under. These are the bounds, and none is
+raised by a method option:
+
+| Search | Bound |
+| --- | --- |
+| Fourier–Motzkin elimination | 4,000 constraints at any stage |
+| Generated simplex, tried on dense rational systems | 64 variables, 256 rows, 4,096 coefficient terms, 256 weights, a tableau of 320 variables and rows |
+| Omega test | 256 cases of the grey shadow, 20,000 constraints |
+| Generated integer driver | 100,000 steps of its own, 256 cases, 20,000 rows |
+| Case splitting on a goal's disjunctions | depth 12 and 64 atoms in a branch |
+
+A problem beyond them is smaller after splitting the proof into lemmas, each
+citing only the facts it needs. A refusal that names no bound found no
+contradiction by the means above: the facts do have a solution of the
+abstraction, or a carrier lacks the laws the method reads, which the message
+says.
+
 ## DIMACS files from the command line
 
 Run the same Boolean solver as the `sat` method on a file in DIMACS CNF

@@ -42,10 +42,11 @@ val default_limits : limits
     rational relaxation of integer constraints. *)
 
 val admissible : control:Search_control.t -> limits:limits -> variables:int ->
-  inputs:Linear_form.constraint_ array -> bool
+  inputs:Linear_form.constraint_ array -> (unit, string) result
 (** A bounded routing preflight for the explicit generated LRA resource profile.
-    Returns [false] on count, scalar or possible-fill excess before invoking
-    the backend. It is not an input-correctness check or a failed generated
+    [Error reason] on count, scalar or possible-fill excess, before invoking
+    the backend, saying which limit the problem exceeds. It is not an
+    input-correctness check or a failed generated
     attempt: {!Make.proposal} still validates the exact input map itself.
     A raw dimension excess may be admitted after bounded parallel-row selection.
     Caller faults, cancellation and actual work exhaustion propagate; no

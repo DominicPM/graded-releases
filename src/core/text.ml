@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** UTF-8 text helpers; see the interface. *)
 
 let invalid_offset text =

@@ -5,9 +5,7 @@
 
     Two invariants hold throughout, and the module depends on both.
 
-    A refusal raised while a step is being {e offered} ({!Refusal.Refused},
-    {!Kernel.Refused}, or the [Failure] of a rule that does not yet refuse
-    with a typed exception) means the step does not apply, and the search
+    A refusal raised while a step is being {e offered} ({!Refusal.Refused}) means the step does not apply, and the search
     moves on; that is the only thing {!attempt} catches.  A grade above the goal's bound arrives this way, which is what
     lets the ladder fall back on its intuitionistic part under a constructive
     bound instead of failing outright.  Anything that is a mistake in this
@@ -72,7 +70,7 @@ let rec split_at n l =
 (** Offer a tactic as a step.  An ordinary failure — a rule that does not
     match, or one the goal's bound refuses — means it does not apply. *)
 let attempt (t : tactic) (g : goal) : goalstate option =
-  match t g with state -> Some state | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  match t g with state -> Some state | exception Refusal.Refused _ -> None
 
 (** {2 Witnesses by unification}
 
@@ -107,7 +105,7 @@ let witness_close control : tactic =
     match (exists_tacs ws >> repeat conj_tac >> (first_assum accept_tac <|> refl_tac)) g with
     | ([], _) as state -> Some state
     | _ -> None
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | exception Refusal.Refused _ -> None in
   match List.find_map closes (witness_choices control (fun _ -> []) g) with
   | Some state -> state
   | None -> Refusal.refuse "reasoner: no witness closes the goal"
@@ -156,7 +154,7 @@ let tautological control a g =
   match witness_close control { g with w = conclusion a; asl = [] } with
   | [], _ -> true
   | _ -> false
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false
+  | exception Refusal.Refused _ -> false
 
 let decompose_asm control ~split : tactic =
   let step a g =
@@ -643,10 +641,10 @@ let ( <||> ) (t1 : tactic) (t2 : tactic) : tactic =
  fun g ->
   match t1 g with
   | state -> state
-  | exception (Failure first | Kernel.Refused first | Refusal.Refused first) -> (
+  | exception Refusal.Refused first -> (
       match t2 g with
       | state -> state
-      | exception (Failure second | Kernel.Refused second | Refusal.Refused second) when is_grade_refusal first && not (is_grade_refusal second) -> Refusal.refuse first)
+      | exception Refusal.Refused second when is_grade_refusal first && not (is_grade_refusal second) -> Refusal.refuse first)
 
 (** Name a refusal for grade under the user's [name] for the tactic that
     reports it. *)
@@ -659,8 +657,8 @@ let progress name (t : tactic) : tactic =
  fun g ->
   match changed t g with
   | state -> state
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) when is_grade_refusal message -> Refusal.refuse (refusal_under name message)
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> Refusal.refuse (name ^ ": no step applies")
+  | exception Refusal.Refused message when is_grade_refusal message -> Refusal.refuse (refusal_under name message)
+  | exception Refusal.Refused _ -> Refusal.refuse (name ^ ": no step applies")
   | exception Gave_up why -> Refusal.refuse (name ^ ": " ^ why)
 
 let safe ?rs ?(limits = default_limits) ?control ths : tactic =
@@ -753,7 +751,7 @@ let remembered (t : tactic) : tactic =
         | state ->
             table := Goals.add g (Ok state) !table;
             state
-        | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+        | exception Refusal.Refused message ->
             table := Goals.add g (Error message) !table;
             Refusal.refuse message)
 
@@ -773,11 +771,57 @@ let best ?rs ?(depth = 8) ?(limits = default_limits) ?control ths : tactic =
   let rs = working_rs rs ths in
   searched "best" (best_search control limits rs depth) g
 
+(** {2 The intuitionistic search beside others}
+
+    The intuitionistic search is one stage among several, tried at every
+    node of the simplifying search and again as a last resort of {!auto} and
+    {!force}.  Where it has a proof it is quick; where it has none, its cost
+    depends on the facts in scope more than on the goal, and it may use
+    every step the request has.  Exhaustion is not a refusal, so it would
+    end the whole tactic, though the simplifier, the classical search or the
+    tableau might have closed the goal.  So each attempt is limited
+    ({!Search_control.limited}) to {!nested_steps} steps, which it spends
+    from the request's own, and a spent allowance refuses the attempt as a
+    search without a proof does.  The attempts at the nodes of one
+    simplifying search share {!nested_pool} steps between them: a search
+    that was hopeless at one node usually is at its neighbours. *)
+let nested_steps = 2_000
+
+let nested_pool = 20_000
+
+(** The steps an intuitionistic search may spend as the last resort of
+    {!auto} and {!force}, which run no later search to fall back on. *)
+let fallback_steps = 20_000
+
+(** [search] limited to [steps] search steps: refused, as a search that found
+    no proof is, when they are spent. *)
+let limited_iprover ~steps search : tactic =
+ fun g ->
+  match Search_control.limited ~steps (fun () -> search g) with
+  | Some state -> state
+  | None ->
+      Refusal.refuse
+        (Printf.sprintf
+           "iprover: no proof found within %d search steps beside the other searches; cite the facts it needs, or call iprover on its own"
+           steps)
+
+(** The intuitionistic search of a simplifying search, limited as
+    {!nested_steps} says, its attempts together as {!nested_pool} says. *)
+let pooled_iprover control search : tactic =
+  let pool = ref nested_pool in
+  fun g ->
+    if !pool <= 0 then Refusal.refuse "iprover: the steps allowed for it beside the other searches are spent"
+    else
+      let before = Search_control.used control in
+      Fun.protect
+        ~finally:(fun () -> pool := !pool - (Search_control.used control - before))
+        (fun () -> limited_iprover ~steps:(min nested_steps !pool) search g)
+
 (** Introduction rules can expose new redexes. Simplify inside search, not
     only before it; recursive datatype splitting remains outside this search
     so a newly introduced recursive field cannot trigger unbounded unfolding. *)
 let simplifying_search control limits rs ss depth =
-  let finish = keeps limits [] (Iprover.iprover ~control ~depth:(min depth 4) []) in
+  let finish = keeps limits [] (pooled_iprover control (Iprover.iprover ~control ~depth:(min depth 4) [])) in
   (* What simplification and the shallow intuitionistic search make of a
      goal is the same at every depth of the deepening, so it is worked out
      once per goal. *)
@@ -838,7 +882,10 @@ let force ?rs ?ss ?arith ?(depth = 8) ?(limits = default_limits) ?control ths : 
        <||> arithmetic
        <||> keeps limits [Steps] (fast ?rs ~control ~limits ~depth:(2 * depth) ths)
        <||> keeps limits [Nodes] (best ?rs ~control ~limits ~depth:(2 * depth) ths)
-       <||> keeps limits [] (fun g -> Iprover.iprover ~control ~depth ~inhabitant:(Rules.inhabitant rsv g) ths g)
+       <||> keeps limits []
+              (fun g ->
+                limited_iprover ~steps:fallback_steps
+                  (Iprover.iprover ~control ~depth ~inhabitant:(Rules.inhabitant rsv g) ths) g)
        <||> keeps limits [] (classically (fun g -> Blast.blast ~control ~depth ~inhabitant:(Rules.inhabitant rsv g) ths g))
        <||> fun _ -> Refusal.refuse "force: no proof found")
   in
@@ -852,7 +899,7 @@ let force ?rs ?ss ?arith ?(depth = 8) ?(limits = default_limits) ?control ths : 
       (solved (try_ (clarsimp ?rs ?ss ~control ~limits ths) >> searches)) in
   match passes g with
   | state -> state
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) when is_grade_refusal message -> Refusal.refuse (refusal_under "force" message)
+  | exception Refusal.Refused message when is_grade_refusal message -> Refusal.refuse (refusal_under "force" message)
 
 let auto ?rs ?ss ?arith ?(depth = 3) ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "auto" @@ fun g ->
@@ -872,7 +919,7 @@ let auto ?rs ?ss ?arith ?(depth = 3) ?(limits = default_limits) ?control ths : t
       (closes (simplifying_search control limits rsv ss depth)
        <|> arithmetic
        <|> closes (fast ?rs ~depth ~control ~limits ths)
-       <|> keeps limits [] (Iprover.iprover ~depth ~control ths)) in
+       <|> keeps limits [] (limited_iprover ~steps:fallback_steps (Iprover.iprover ~depth ~control ths))) in
   let pass ss = try_ (simplify_safe "auto" control limits ~split:true rsv ss) >> try_ search in
   (* Splitting a datatype variable rewrites every term built on it, and a
      supplied rule stated about that term no longer matches its unfolded
@@ -884,4 +931,4 @@ let auto ?rs ?ss ?arith ?(depth = 3) ?(limits = default_limits) ?control ths : t
   | [], _ as closed -> closed
   | residual ->
       (try closes (traced Proof_trace.Phase "pass without datatype splits" (pass (Simp.clear_splits ss))) g
-       with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> residual)
+       with Refusal.Refused _ -> residual)

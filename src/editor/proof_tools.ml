@@ -162,7 +162,7 @@ let search_context ?(cancelled = fun () -> false) ?(work = default_work) renderi
     poll ();
     (not compatible_only || compatible c = Some true) && (match pattern with None -> true | Some pattern ->
         (try ignore (Dictionary_matching.term_match ~dictionaries fixed pattern (snd (Syntax.strip_forall (Kernel.conclusion c.theorem)))); true
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+         with Refusal.Refused _ ->
            (* A concrete query can also be an instance of a polymorphic
               class law. Freshen its quantified parameters before matching
               towards the query; hypotheses and contextual types stay rigid.
@@ -170,7 +170,7 @@ let search_context ?(cancelled = fun () -> false) ?(work = default_work) renderi
            let _, instance = Logic.specialise_all_variables fixed c.theorem in
            try ignore (Dictionary_matching.term_match ~dictionaries ~fixed:(Rewrite.hypothesis_types c.theorem)
                (Kernel.context c.theorem @ Kernel.free_variables_of_list (Kernel.hypotheses c.theorem)) (Kernel.conclusion instance) pattern); true
-           with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false)) in
+           with Refusal.Refused _ -> false)) in
   let named c = List.for_all (Text.contains (String.lowercase_ascii c.name)) words in
   let last = if request.offset > max_int - request.limit then max_int else request.offset + request.limit in
   let count = ref 0 and page = ref [] in

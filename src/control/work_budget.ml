@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Trusted cooperative counters with an untrusted poll-callback boundary. *)
 
 include Graded_trusted.Work_budget

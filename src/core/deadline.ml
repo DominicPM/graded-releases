@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Monotonic deadlines over [Mtime_clock]; see the interface. *)
 
 type t = At of Mtime.t | Never

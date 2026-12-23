@@ -23,7 +23,38 @@ type registered = {export : string; generated : string; equations : (string * st
 let table : (string, registered list) Hashtbl.t = Hashtbl.create 16
 let lock = Mutex.create ()
 
+(* What an export was generated for: each constant it reaches with the
+   digest of its equations then. [settled] keeps, for a constant compared
+   with the library, the declaration it was compared as and whether its
+   equations had changed; [last] the signature last compared, with the
+   answer. *)
+type exported = {
+  recorded : (string, string) Hashtbl.t;
+  settled : (string, constant symbol * bool) Hashtbl.t;
+  mutable last : (signature, string list) Ephemeron.K1.t option;
+}
+
+let exported equations =
+  let recorded = Hashtbl.create (List.length equations) in
+  List.iter (fun (name, digest) -> Hashtbl.replace recorded name digest) equations;
+  {recorded; settled = Hashtbl.create 64; last = None}
+
+(* The table of each export: that beside the generated module, for an
+   export called directly, or the one its registered providers carry. *)
+let exports : (string, (string * string) list * exported) Hashtbl.t =
+  let tables = Hashtbl.create 16 in
+  List.iter (fun (export, equations) -> Hashtbl.replace tables export (equations, exported equations))
+    Graded_solvers.Export_equations.tables;
+  tables
+
+let record ~export equations =
+  Mutex.protect lock (fun () ->
+      match Hashtbl.find_opt exports export with
+      | Some (known, _) when known == equations -> ()
+      | Some _ | None -> Hashtbl.replace exports export (equations, exported equations))
+
 let register ~export ~search ~digest ~equations provider =
+  record ~export equations;
   Mutex.protect lock (fun () ->
       let others = Option.value ~default:[] (Hashtbl.find_opt table search) in
       Hashtbl.replace table search
@@ -87,6 +118,19 @@ let encoding theorem =
    them. The closure is a function of the theorems it reads, not of the
    request that wants it, so it charges no budget: a request pays alike
    whether its equations were written before or not. *)
+let written_suffixes suffixes ~mention definitions name =
+  let buffer = Buffer.create 256 in
+  List.iter (fun suffix ->
+      List.iter (fun theorem ->
+          Buffer.add_char buffer 'e'; field buffer (name ^ suffix);
+          let encoded, mentioned = encoding theorem in
+          Buffer.add_string buffer encoded;
+          List.iter mention mentioned) (definitions (name ^ suffix)))
+    suffixes;
+  Buffer.contents buffer
+
+let written_equations = written_suffixes Computation.equation_suffixes
+
 let closure definitions search =
   Work_budget.uncharged @@ fun () ->
   let visited = Hashtbl.create 64 and pending = Queue.create () in
@@ -96,15 +140,7 @@ let closure definitions search =
   let constants = ref [] in
   while not (Queue.is_empty pending) do
     let name = Queue.pop pending in
-    let buffer = Buffer.create 256 in
-    List.iter (fun suffix ->
-        List.iter (fun theorem ->
-            Buffer.add_char buffer 'e'; field buffer (name ^ suffix);
-            let encoded, mentioned = encoding theorem in
-            Buffer.add_string buffer encoded;
-            List.iter mention mentioned) (definitions (name ^ suffix)))
-      Computation.equation_suffixes;
-    constants := (name, Buffer.contents buffer) :: !constants
+    constants := (name, written_equations ~mention definitions name) :: !constants
   done;
   Buffer.contents term, List.rev !constants
 
@@ -114,10 +150,23 @@ let digest definitions search =
   let term, constants = closure definitions search in
   hex (String.concat "" (term :: List.map snd constants))
 
+(* The entry of a constant that has code equations, for the equations of its
+   declaration alone: a theory between the declaration and the code equations
+   has only those. No qualified name contains a space. *)
+let without_code name = name ^ " (without code equations)"
+let is_constant name = not (String.contains name ' ')
+
+let code_suffixes, declared_suffixes =
+  List.partition (fun suffix -> suffix = ".code" || suffix = ".instance_code") Computation.equation_suffixes
+
 (* A constant without equations, as a primitive, contributes nothing to
    the digest and has none of its own. *)
 let equation_digests definitions search =
-  List.filter_map (fun (name, written) -> if written = "" then None else Some (name, hex written))
+  List.concat_map (fun (name, written) ->
+      if written = "" then [] else
+        (name, hex written) ::
+        (if written_suffixes code_suffixes ~mention:ignore definitions name = "" then []
+         else [without_code name, hex (written_suffixes declared_suffixes ~mention:ignore definitions name)]))
     (snd (closure definitions search))
 
 type 'a outcome =
@@ -161,18 +210,89 @@ let staleness environment search (provider : registered) =
   let current = equation_digests environment.Computation.definitions search in
   let changed =
     List.filter_map (fun (name, digest) ->
-        if List.assoc_opt name provider.equations = Some digest then None else Some name) current
+        if not (is_constant name) || List.assoc_opt name provider.equations = Some digest then None else Some name) current
     |> List.sort_uniq compare in
   let theories = List.sort_uniq compare (List.map owner changed) in
   let changed = match changed with
     | [] -> "the search term, or which constants it reaches, changed"
     | names -> Printf.sprintf "the equations of %s changed, in %s" (String.concat ", " names)
                  (String.concat ", " theories) in
-  Printf.sprintf "the %s export was generated for other equations of %s: %s; regenerate the %s export and rebuild the prover"
+  Printf.sprintf "the %s export was generated for other equations of %s: %s; regenerate the %s export with `make regenerate-exports EXPORT=%s` and rebuild the prover"
     provider.export (match fst (Syntax.strip_applications search) with
         | Constant (symbol, _) -> symbol.name
         | Variable _ | Application _ | Abstraction _ -> "the search")
-    changed provider.export
+    changed provider.export provider.export
+
+let tolerated = Atomic.make false
+let tolerate_stale_exports () = Atomic.set tolerated true
+
+(* Whether a constant's equations changed since an export recorded them, and
+   whether the answer holds for every theory with this declaration of it. A
+   constant's code equations may be registered after its declaration, so a
+   theory without them is compared on the declaration's alone, and says
+   nothing of the others; nor does one without any of its equations. *)
+let compare_equations definitions recorded name digest =
+  let written suffixes = written_suffixes suffixes ~mention:ignore definitions name in
+  let code = written code_suffixes and declared = written declared_suffixes in
+  if code = "" && declared = "" then None
+  else match Hashtbl.find_opt recorded (without_code name) with
+    | Some _ when code <> "" -> Some (hex (written Computation.equation_suffixes) <> digest, true)
+    | Some alone -> let changed = hex declared <> alone in Some (changed, changed)
+    | None ->
+        (* The digest may be of code equations that this theory lacks. *)
+        let changed = hex declared <> digest && (code = "" || hex (written Computation.equation_suffixes) <> digest) in
+        Some (changed, not changed || code <> "")
+
+(* The constants of an export's table whose equations the environment's
+   theory gives otherwise. A declaration's equations never change, so each is
+   compared once; a search costs one lookup for each constant of the table,
+   and nothing where the signature is the one last asked about. *)
+let changed_constants (environment : Algebra_laws.environment) exported =
+  let signature = environment.signature in
+  let last = Mutex.protect lock (fun () -> exported.last) in
+  match Option.bind last (fun last -> Ephemeron.K1.query last signature) with
+  | Some changed -> changed
+  | None ->
+      let settled, pending = Mutex.protect lock (fun () ->
+          Hashtbl.fold (fun name digest (settled, pending) ->
+              match if is_constant name then constant_symbol_opt signature name else None with
+              | None -> settled, pending
+              | Some symbol ->
+                  match Hashtbl.find_opt exported.settled name with
+                  | Some (compared, changed) when symbol_equal compared symbol ->
+                      (if changed then name :: settled else settled), pending
+                  | Some _ | None -> settled, (name, digest, symbol) :: pending)
+            exported.recorded ([], [])) in
+      let compared = if pending = [] then [] else Work_budget.uncharged (fun () ->
+          (* The ancestry's facts are each constant's own equations, whether
+             or not an import makes them visible. *)
+          let definitions = (Algebra_laws.with_ancestry environment).facts in
+          List.filter_map (fun (name, digest, symbol) ->
+              Option.map (fun (changed, settles) -> name, symbol, changed, settles)
+                (compare_equations definitions exported.recorded name digest)) pending) in
+      let changed = List.sort String.compare
+          (settled @ List.filter_map (fun (name, _, changed, _) -> if changed then Some name else None) compared) in
+      Mutex.protect lock (fun () ->
+          List.iter (fun (name, symbol, changed, settles) ->
+              if settles then Hashtbl.replace exported.settled name (symbol, changed)) compared;
+          exported.last <- Some (Ephemeron.K1.make signature changed));
+      changed
+
+let export_staleness environment ~export =
+  if Atomic.get tolerated then None else
+  match Mutex.protect lock (fun () -> Hashtbl.find_opt exports export) with
+  | None -> None
+  | Some (_, exported) ->
+      match changed_constants environment exported with
+      | [] -> None
+      | names ->
+          let shown = List.filteri (fun at _ -> at < 5) names in
+          let more = List.length names - List.length shown in
+          Some (Printf.sprintf "the %s export was generated for other equations: the equations of %s%s changed, in %s; \
+                                 regenerate the %s export with `make regenerate-exports EXPORT=%s` and rebuild the prover"
+                  export (String.concat ", " shown)
+                  (if more > 0 then Printf.sprintf " and %d more" more else "")
+                  (String.concat ", " (List.sort_uniq compare (List.map owner names))) export export)
 
 let stale environment ~search = match candidates environment search with
   | Some {current; providers = provider :: _; _} when provider.generated <> current ->
@@ -221,13 +341,13 @@ let run ~allowance ~accept environment goal ~search arguments =
                      Proof_trace.event Proof_trace.Engine "native certificate accepted" (fun () ->
                          Proof_trace.summary (Trace_printing.term value));
                      Proposed (accepted, reading)
-                 | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+                 | exception Refusal.Refused message ->
                      Proof_trace.event Proof_trace.Engine "native certificate refused" (fun () -> message);
                      if generated = current && Option.is_none !refused then
                        refused := Some (Printf.sprintf "%s computed %s, which is refused: %s"
                                           name (Proof_trace.summary (Trace_printing.term value)) message);
                      attempt ((described ^ " proposed a certificate the checker refuses: " ^ message) :: reasons) rest)
-            | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> attempt ((described ^ " refused: " ^ reason) :: reasons) rest
+            | exception Refusal.Refused reason -> attempt ((described ^ " refused: " ^ reason) :: reasons) rest
             (* A provider is generated native code outside the kernel's
                trust, so a runtime fault of its own is a refusal; control
                exceptions and Graded's own faults pass. *)

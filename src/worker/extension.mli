@@ -27,8 +27,8 @@ val register : t -> Graded.Ident.t -> method_ -> unit
 val serve : Connection.t -> t -> unit
 (** Advertise the registered methods, then serve invocations until stopped.
     Any exception a method raises becomes that invocation's failure, reported
-    by its message ([Printexc.to_string] for exceptions other than [Failure]
-    and {!Connection.Error}); the worker keeps serving.
+    by its message ([Printexc.to_string] for exceptions other than [Failure],
+    {!Refusal.Refused} and {!Connection.Error}); the worker keeps serving.
     A result is only a reference: the host independently checks the actual
     theorem against the original proposition, context, assumptions and grade. *)
 

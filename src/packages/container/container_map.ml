@@ -384,15 +384,35 @@ let injectivity g =
   make_iterated_forall ([a;b],make_implication (
     make_equation (make_application (g,a),make_application (g,b)),make_equation (a,b)))
 
-let injective_law = Deferred.defer (fun () ->
-  let g = source_function "g" in
+(* [∀a b. P a ⇒ P b ⇒ g a = g b ⇒ a = b]: [g] is injective on the values
+   [predicate] holds of. *)
+let injectivity_on predicate g =
+  let a = make_variable ("a",source.parameter) and b = make_variable ("b",source.parameter) in
+  make_iterated_forall ([a;b],make_implication (make_application (predicate,a),make_implication (
+    make_application (predicate,b),make_implication (
+      make_equation (make_application (g,a),make_application (g,b)),make_equation (a,b)))))
+
+(* [∀position x. contents value position x ⇒ P x]: everything [value]
+   stores satisfies [predicate]. *)
+let stored_satisfy predicate value =
+  make_iterated_forall ([position;x],make_implication (source_at value x,make_application (predicate,x)))
+
+let source_predicate = make_variable ("P",make_function_type (source.parameter,prop_type))
+
+let injective_on_assuming = Deferred.defer (fun () ->
+  let g = source_function "g" and predicate = source_predicate in
   let left = make_variable ("left",source.value_type) and right = make_variable ("right",source.value_type) in
-  let injective = injectivity g and same = make_equation (mapped g left,mapped g right) in
+  let injective = injectivity_on predicate g and same = make_equation (mapped g left,mapped g right) in
+  let left_stored = stored_satisfy predicate left and right_stored = stored_satisfy predicate right in
   let shapes = transitivity (sym (mapped_shape g left))
       (transitivity (apply_to_term target.shape (assumption same)) (mapped_shape g right)) in
   let same_contents = apply_to_term target.contents (assumption same) in
+  let satisfied value element stored =
+    beta_rule (modus_ponens (specialise_list [position;element]
+      (assumption (if alpha_equal value left then left_stored else right_stored))) stored) in
   (* A value stored in one source has its image stored in the common image,
-     which the other source stores at an equal, hence the same, value. *)
+     which the other source stores at an equal value; both satisfy the
+     predicate, on which [g] is injective, so they are the same. *)
   let included first second =
     let moved = if alpha_equal first left then same_contents else sym same_contents in
     let present = assumption (source_at first x) in
@@ -403,38 +423,47 @@ let injective_law = Deferred.defer (fun () ->
     let stored = equality_modus_ponens (apply_to_theorem (apply_to_theorem moved position) image) stored in
     let pair = make_conjunction (source_at second x',make_equation (image,make_application (g,x'))) in
     let other,equal = conjunct_pair (assumption pair) in
-    let same = modus_ponens (specialise_list [x;x'] (assumption injective)) equal in
+    let injective_at = beta_rule (specialise_list [x;x'] (assumption injective)) in
+    let same = modus_ponens (modus_ponens (modus_ponens injective_at (satisfied first x present))
+        (satisfied second x' other)) equal in
     let moved = choose x' (modus_ponens (specialise_list [position;image] preimage) stored)
         (substitution_rule [sym same] other) in
     generalise_list [position;x] (discharge (source_at first x) moved) in
   let contents = contents_equal x left right included in
   let equal = modus_ponens (specialise_list [left;right] (Container.separating Container.generic_certificate))
       (conj shapes contents) in
-  map_law (generalise_list [g;left;right] (discharge injective (discharge same equal))))
+  generalise_list [predicate;g;left;right]
+    (discharge injective (discharge left_stored (discharge right_stored (discharge same equal)))))
 
-let injective container mapping = instantiate_map_law container mapping (Deferred.force injective_law)
+let injective_on_law = Deferred.defer (fun () -> map_law (Deferred.force injective_on_assuming))
 
-let lift_law = Deferred.defer (fun () ->
-  let g = source_function "g" and value = make_variable ("value",target.value_type) in
-  let injective = injectivity g in
+let injective_on container mapping = instantiate_map_law container mapping (Deferred.force injective_on_law)
+
+let lift_on_assuming = Deferred.defer (fun () ->
+  let g = source_function "g" and predicate = source_predicate and value = make_variable ("value",target.value_type) in
+  let injective = injectivity_on predicate g in
   let covered = make_iterated_forall ([position;y],make_implication (target_at value y,
-    make_exists (x,make_equation (make_application (g,x),y)))) in
+    make_exists (x,make_conjunction (make_application (predicate,x),make_equation (make_application (g,x),y))))) in
   (* The preimage graph is admissible at the target shape: positions with
-     contents have exactly one preimage, and other positions have none. *)
-  let preimage_of element = make_exists (y,make_conjunction (target_at value y,make_equation (make_application (g,element),y))) in
+     contents have exactly one preimage satisfying the predicate, and other
+     positions have none. *)
+  let preimage_of element = make_conjunction (make_application (predicate,element),
+      make_exists (y,make_conjunction (target_at value y,make_equation (make_application (g,element),y)))) in
   let graph = make_abstractions ([position;x],preimage_of x) in
   let shape = make_application (target.shape,value) in
   let into,onto,stored_unique = Container.admissibility_rules Container.generic_target_certificate value in
   let functional =
     let both = make_conjunction (preimage_of x,preimage_of x') in
     let first,second = conjunct_pair (assumption both) in
+    let satisfied,first = conjunct_pair first and satisfied',second = conjunct_pair second in
     let y' = variant [y] y in
     let pair = make_conjunction (target_at value y,make_equation (make_application (g,x),y))
     and pair' = make_conjunction (target_at value y',make_equation (make_application (g,x'),y')) in
     let stored,image = conjunct_pair (assumption pair) and stored',image' = conjunct_pair (assumption pair') in
     let same = modus_ponens (specialise_list [position;y;y'] stored_unique) (conj stored stored') in
     let images = transitivity image (transitivity same (sym image')) in
-    let equal = modus_ponens (specialise_list [x;x'] (assumption injective)) images in
+    let injective_at = beta_rule (specialise_list [x;x'] (assumption injective)) in
+    let equal = modus_ponens (modus_ponens (modus_ponens injective_at satisfied) satisfied') images in
     generalise_list [position;x;x'] (discharge both (choose y first (choose y' second equal))) in
   let graph_admissible = Container.admissible_by source shape graph
       ~domain:[into;onto;assumption covered] ~functional in
@@ -451,10 +480,41 @@ let lift_law = Deferred.defer (fun () ->
   let contents = contents_equal y (mapped g preimage) value included in
   let equal = modus_ponens (specialise_list [mapped g preimage;value] (Container.separating Container.generic_target_certificate))
       (conj shapes contents) in
-  let image = make_equation (mapped g preimage,value) in
+  let stored = Container_proof.derive [preimage_contents] (stored_satisfy predicate preimage) in
+  let image = make_conjunction (make_equation (mapped g preimage,value),stored_satisfy predicate preimage) in
   let lifted = choose preimage (existence realised)
-      (exists (make_exists (preimage,image)) preimage equal) in
-  map_law (generalise_list [g;value] (discharge injective (discharge covered lifted))))
+      (exists (make_exists (preimage,image)) preimage (conj equal stored)) in
+  generalise_list [predicate;g;value] (discharge injective (discharge covered lifted)))
+
+let lift_on_law = Deferred.defer (fun () -> map_law (Deferred.force lift_on_assuming))
+
+let lift_on container mapping = instantiate_map_law container mapping (Deferred.force lift_on_law)
+
+(* The laws for a function injective everywhere: the restricted laws at the
+   predicate that holds of everything, whose premises about it hold
+   trivially. *)
+let everywhere = make_abstraction (x,truth_term)
+
+let injective_law = Deferred.defer (fun () ->
+  let g = source_function "g" in
+  let left = make_variable ("left",source.value_type) and right = make_variable ("right",source.value_type) in
+  let injective = injectivity g and same = make_equation (mapped g left,mapped g right) in
+  let restricted = beta_rule (specialise_list [everywhere;g;left;right] (Deferred.force injective_on_assuming)) in
+  map_law (generalise_list [g;left;right] (discharge injective (discharge same
+    (Container_proof.derive [restricted;assumption injective;assumption same] (make_equation (left,right)))))))
+
+let injective container mapping = instantiate_map_law container mapping (Deferred.force injective_law)
+
+let lift_law = Deferred.defer (fun () ->
+  let g = source_function "g" and value = make_variable ("value",target.value_type) in
+  let injective = injectivity g in
+  let covered = make_iterated_forall ([position;y],make_implication (target_at value y,
+    make_exists (x,make_equation (make_application (g,x),y)))) in
+  let restricted = beta_rule (specialise_list [everywhere;g;value] (Deferred.force lift_on_assuming)) in
+  let preimage = make_variable ("source",source.value_type) in
+  map_law (generalise_list [g;value] (discharge injective (discharge covered
+    (Container_proof.derive [restricted;assumption injective;assumption covered]
+       (make_exists (preimage,make_equation (mapped g preimage,value))))))))
 
 let lift container mapping = instantiate_map_law container mapping (Deferred.force lift_law)
 

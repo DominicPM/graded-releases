@@ -88,7 +88,11 @@ let occurrence_links ?(alias_expansion = fun _ _ -> None) ~type_entity tokens oc
 
 let display ?alias_expansion ~type_entity ~constructor (text, occurrences) =
   let source = Source.make ~uri:"display" ~version:0 text in
-  let tokens = try Lexer.scan (Source.whole source) with Lexer.Error _ -> [||] in
+  (* A display the printer produced reads as tokens; one that does not is a
+     defect to publish nothing for, not text to leave unhighlighted. *)
+  let tokens = try Lexer.scan (Source.whole source) with Lexer.Error diagnostic ->
+    Publication_error.fail (Printf.sprintf "a displayed statement does not lex (%s): %s"
+                              (Diagnostic.to_string diagnostic) (Syntax_error.quoted text)) in
   let classes = Array.make (Array.length tokens) None in
   (* The innermost occurrence classifies the tokens it covers. *)
   let by_width = List.sort (fun (a : Parser.occurrence) (b : Parser.occurrence) ->
@@ -101,12 +105,15 @@ let display ?alias_expansion ~type_entity ~constructor (text, occurrences) =
         | Notation _ -> Some Operator
         | Fact _ | Application _ | Lambda _ | Notated _ | Qualified _ | Parentheses _ -> None in
       (* The tokens it covers begin at or after its start, found by binary
-         search, and before its stop. *)
-      let index = ref (token_at tokens occurrence.range.start) in
-      while !index < Array.length tokens && tokens.(!index).range.start < occurrence.range.stop do
-        if classes.(!index) = None && tokens.(!index).range.stop <= occurrence.range.stop then classes.(!index) <- kind;
-        incr index
-      done) by_width;
+         search, and before its stop. An occurrence that classes nothing, as
+         an application spanning the display does, covers none of them. *)
+      if Option.is_some kind then begin
+        let index = ref (token_at tokens occurrence.range.start) in
+        while !index < Array.length tokens && tokens.(!index).range.start < occurrence.range.stop do
+          if classes.(!index) = None && tokens.(!index).range.stop <= occurrence.range.stop then classes.(!index) <- kind;
+          incr index
+        done
+      end) by_width;
   Array.iteri (fun index (token : Lexer.token) -> if classes.(index) = None then
       (* Only a literal is classed by its token kind. *)
       classes.(index) <- (match[@warning "-4"] token.kind with

@@ -177,6 +177,24 @@ by simp
       check "beta normalisation spends the request's steps" (try
           ignore (Conversion.beta_normalise_within control nested); false
         with Search_control.Resource_limit _ -> true));
+  run "the traversals differ in whether they revisit what a rewrite produced" (fun () ->
+      (* [p] rewrites to [f ((λx. x) q)], whose redex lies below the root where the rewrite fired. *)
+      let p = make_variable ("p", prop_type) and q = make_variable ("q", prop_type)
+      and f = make_variable ("f", make_function_type (prop_type, prop_type)) in
+      let x = make_variable ("x", prop_type) in
+      let redex = make_application (make_abstraction (x, x), q) in
+      let rule = assume ~context:(Context.of_terms [p; q; f]) (make_equation (p, make_application (f, redex))) in
+      let conversion = Conversion.first_conversion [Rewrite.top_rewrite_conversion rule; Conversion.beta_conversion] in
+      let outcome traversal = right_side (conclusion (traversal conversion p)) in
+      let left = make_application (f, redex) and normal = make_application (f, q) in
+      check "depth_conversion leaves the redex the rewrite created below its root"
+        (alpha_equal (outcome (fun c -> Conversion.depth_conversion c)) left);
+      check "once_depth_conversion does not look inside what a rewrite produced"
+        (alpha_equal (outcome (fun c -> Conversion.once_depth_conversion c)) left);
+      check "redepth_conversion goes back over what a rewrite produced"
+        (alpha_equal (outcome (fun c -> Conversion.redepth_conversion c)) normal);
+      check "top_depth_conversion rewrites until nothing changes"
+        (alpha_equal (outcome (fun c -> Conversion.top_depth_conversion c)) normal));
   run "beta normalisation handles shared and deeply nested terms" (fun () ->
       let binary = make_variable ("f", make_function_type (prop_type, make_function_type (prop_type, prop_type))) in
       let shared = List.fold_left (fun term _ -> make_applications (binary, [term; term])) pv (List.init 18 Fun.id) in
@@ -200,6 +218,35 @@ by simp
                        ~poll:(fun () -> incr polls; if !polls = 8 then raise Search_control.Cancelled)
                        (fun () -> Conversion.beta_normalise_conversion shared)); false
          with Search_control.Cancelled -> !polls = 8));
+  run "sharing unites structurally equal copies and changes no term" (fun () ->
+      let copy () =
+        let a = make_variable ("a", prop_type) and b = make_variable ("b", prop_type) in
+        make_conjunction (make_implication (a, b), make_implication (a, b)) in
+      let first = copy () and second = copy () in
+      check "separately built copies are distinct nodes" (first != second);
+      let table = Term_sharing.create () in
+      let shared = Term_sharing.term table first in
+      check "sharing is term_equal to its input" (term_equal shared first);
+      check "a later copy of the structure becomes the same node" (Term_sharing.term table second == shared);
+      check "and so do the copies of the structure within a term"
+        (match shared with
+         | Application (Application (_, left, _), right, _) -> left == right
+         | Variable _ | Constant _ | Application _ | Abstraction _ -> false);
+      check "a term that is already canonical is returned as it is" (Term_sharing.term table shared == shared));
+  run "a theorem table keys by identity and hashes grades and hypotheses apart" (fun () ->
+      let base = Kernel.reflexivity pv in
+      let lifted = List.map (fun grade -> Kernel.lift grade base) World.all in
+      check "restating a fact at another grade is a different key"
+        (List.for_all (fun theorem -> theorem == base || not (Theorem_identity.membership [base] theorem)) lifted);
+      let table = Theorem_identity.create 16 in
+      List.iter (fun theorem -> Theorem_identity.replace table theorem (grade theorem)) lifted;
+      check "each of the lifted theorems has its own entry, found again by identity"
+        (Theorem_identity.length table = List.length lifted
+         && List.for_all (fun theorem -> Theorem_identity.find_opt table theorem = Some (grade theorem)) lifted);
+      let a = make_variable ("a", prop_type) in
+      let first = Kernel.assume ~context:(Context.of_terms [a; pv]) a and second = Kernel.assume ~context:(Context.of_terms [a; pv]) a in
+      check "equal statements with different provenance are different keys"
+        (Theorem_identity.membership [first] first && not (Theorem_identity.membership [first] second)));
   run "term sizes retain occurrence counts for shared terms" (fun () ->
       let binary = make_variable ("f", make_function_type (prop_type, make_function_type (prop_type, prop_type))) in
       let grow n = List.fold_left (fun term _ -> make_applications (binary, [term; term])) pv (List.init n Fun.id) in

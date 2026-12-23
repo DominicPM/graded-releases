@@ -57,7 +57,7 @@ let laws_at lookup projection =
             (match projection with Constant (symbol, _) -> symbol_equal symbol generic_symbol | _ -> false) ->
             let theta = type_match (type_of generic) (type_of projection) [] in
             Some { eq_iff = instantiate_type_variables theta laws.eq_iff; represented = instantiate_type_variables theta laws.represented }
-        | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+        | _ | exception Refusal.Refused _ -> None
 
 (** [R a b] as the law [eq_iff] states it, with [(q a = q b) = R a b]. *)
 let related_law (laws : laws) a b = specialise_list [ a; b ] laws.eq_iff

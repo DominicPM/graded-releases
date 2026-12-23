@@ -123,6 +123,23 @@ lemma zip2_empty:
   shows zip2 xs ys = [] ⇔ xs = [] ∨ ys = []
 by (induct xs ys rule: zip2.induct) auto
 
+lemma zip2_shorter:
+  shows length (zip2 xs ys) ≤ length xs
+proof (induct xs ys rule: zip2.induct)
+  case (eq1 x xs y ys)
+  show ?case
+    using eq1.IH
+    by simp
+next
+  case (eq2 ys)
+  show ?case
+    by simp
+next
+  case (eq2 x xs)
+  show ?case
+    by simp
+qed
+
 fun swap : α × β → β × α where
   swap (a, b) = (b, a)
 
@@ -161,10 +178,10 @@ let () =
           check_eq "a nested pattern in a well-founded definition" ~show:(String.concat "\n")
             ["∀x y rest. pairs (x # y # rest) = (x, y) # pairs rest"; "pairs [] = []"; "∀x. pairs [x] = []"]
             (shown theory "pairs.simps");
-          check_eq "cases are named by equation, instances numbered" ~show:(String.concat " ")
-            ["eq1"; "eq2_1"; "eq2_2"] (names theory "zip2.induct");
+          check_eq "cases are named by equation, its instances alike" ~show:(String.concat " ")
+            ["eq1"; "eq2"; "eq2"] (names theory "zip2.induct");
           check_eq "the case rule is named alike" ~show:(String.concat " ")
-            ["eq1"; "eq2_1"; "eq2_2"] (names theory "zip2.cases"));
+            ["eq1"; "eq2"; "eq2"] (names theory "zip2.cases"));
   run "well-founded recursion on several arguments and functional induction" (fun () ->
       match checked merge with
       | Error diagnostic -> check (Diagnostic.to_string diagnostic) false
@@ -312,4 +329,71 @@ qed
       rejected "a repeated variable is not a pattern" ~code:"declaration.failed"
         ~message:"define: equation 1 binds x more than once in its patterns"
         (checked "fun same : ℕ → ℕ → prop where\n  same (Suc x) x = ⊤"));
+
+  run "the completed instances of an equation share its case and readable names" (fun () ->
+      let source = {|
+fun probe : tree colour → tree colour → tree colour where
+  probe (Node t₁ Red t₂) t₃ = Node (Node t₁ Black t₂) Red t₃ |
+  probe t₁ (Node (Node t₂ Black t₃) Red t₄) = Node (Node t₁ Black t₂) Red (Node t₃ Black t₄) |
+  probe t₁ t₂ = Node t₁ Red t₂
+
+lemma probe_node:
+  shows probe l r ≠ Leaf
+proof (induct l r rule: probe.induct)
+  case (eq1 a b c)
+  show ?case
+    by simp
+next
+  case (eq2 u v w)
+  show ?case
+    by simp
+next
+  case (eq2 a b u v w)
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+next
+  case eq3
+  show ?case
+    by simp
+qed
+|} in
+      match checked source with
+      | Error diagnostic -> check (Diagnostic.to_string diagnostic) false
+      | Ok checked ->
+          let theory = checked.theory in
+          let grouped = ["eq1"; "eq2"; "eq2"] @ List.init 8 (fun _ -> "eq3") in
+          check_eq "every instance is named after its equation" ~show:(String.concat " ") grouped (names theory "probe.induct");
+          check_eq "the case rule is named alike" ~show:(String.concat " ") grouped (names theory "probe.cases");
+          let rule = String.concat "\n" (shown theory "probe.induct") in
+          check ("no variable the completion introduces is primed: " ^ rule) (not (String.contains rule '\''));
+          check ("a completion's variables are numbered apart from the clause's own: " ^ rule)
+            (contains rule "P (Node t₁ Black t₂) (Node (Node t₃ Red t₄) c t₅)"));
   finish ()

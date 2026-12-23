@@ -2,6 +2,9 @@
 
 (** MCP protocol dispatch over newline-delimited JSON-RPC; see the interface. *)
 module J = Graded_wire.Json
+open Call_pool
+
+type handoff = Call_pool.handoff = Register_call | Enqueue_task | Take_task | Run_task
 
 type tool = {
   name : string;
@@ -39,15 +42,24 @@ let result_limit = max_bytes / 3 - 1024
 
 (* A result carries its value twice, as structured content and as its text,
    inside the response's three levels of nesting. Escaping the text can
-   double its size, so each copy is held to one third of the message limit and to the depth left beneath that
-   nesting. A value
-   beyond them becomes the call's error, and the response always encodes. *)
+   double its size, so each copy is held to one third of the message limit and
+   to the depth left beneath that nesting. A value beyond them is first sent
+   with its largest strings and arrays cut short and a note of what was cut;
+   only if that cannot make it fit does it become the call's error, and the
+   response always encodes. *)
 let result ?(structured = true) ~failed value =
-  let text, failed, value = match J.encode ~max_bytes:result_limit ~max_depth:120 value with
+  let encode value = J.encode ~max_bytes:result_limit ~max_depth:120 value in
+  let encodable value = match J.encoded_size ~max_bytes:result_limit ~max_depth:120 value with
+    | (_ : int) -> true
+    | exception J.Unencodable _ -> false in
+  let text, failed, value = match encode value with
     | text -> text, failed, value
     | exception J.Unencodable reason ->
-        let value = Tool_failure.to_json (Tool_failure.make "response.unencodable" ("the result could not be sent: " ^ reason)) in
-        J.encode value, true, value in
+        match Research_truncate.fit ~encodable value with
+        | Some shrunk -> encode shrunk, failed, shrunk
+        | None ->
+            let value = Tool_failure.to_json (Tool_failure.make Response_unencodable ("the result could not be sent: " ^ reason)) in
+            J.encode value, true, value in
   obj (["isError", J.Bool failed; "content", J.Array [obj ["type", str "text"; "text", str text]]]
        @ if structured then ["structuredContent", value] else [])
 
@@ -110,7 +122,7 @@ let receive state message =
           (* A bridged session can move to an authority of another build,
              whose tools may differ; the bridge then says so. *)
           answer (obj ["protocolVersion", str version;
-            "capabilities", obj ["tools", obj ["listChanged", J.Bool true]];
+            "capabilities", obj ["tools", obj ["listChanged", J.Bool true]; "logging", obj []];
             "serverInfo", obj ["name", str "graded"; "version", str state.version];
             "instructions", str instructions]))
         else if state.phase <> Ready then Some (error id (-32002) "Initialize this connection first")
@@ -150,155 +162,6 @@ let request_waited () = Domain.DLS.get request_wait
 let request_progress = Domain.DLS.new_key (fun () -> fun (_ : string) -> ())
 let report_progress message = Domain.DLS.get request_progress message
 
-(* The fixed pool of call workers, shared by every connection of the
-   process, and the calls queued for them. A worker is spawned when a call
-   finds none free, up to the budget, and never ends, so that a call pays
-   neither for creating a domain nor for setting its minor heap, which
-   stops every domain for a collection. A call that finds every worker busy
-   waits in the queue, in the order calls arrived, up to
-   [Graded.Domain_budget.queued_calls] of them. The prompt workers are a
-   second such pool, without a queue. *)
-type handoff = Register_call | Enqueue_task | Take_task | Run_task
-
-(* Handoff callbacks are fixed constructor failpoints, never MCP inputs. *)
-type task = { run : (unit -> unit) -> unit; fail : exn -> unit; finish : unit -> unit; interrupt : unit -> unit;
-              bytes : int; resident_bytes : int; before_handoff : handoff -> unit }
-
-let byte_limit = 64 * 1024 * 1024
-
-let create_task ~before_handoff ~fail ~finish ~interrupt ~bytes ~resident_bytes run =
-  {run; fail; finish; interrupt; bytes; resident_bytes; before_handoff}
-
-type submission = Accepted | Full | No_workers
-
-(* A pool of [Size.workers] domains, spawned as calls first need them, and
-   the calls queued for them, at most [Size.queued]. *)
-module Pool (Size : sig val workers : int val queued : int end) = struct
-  type queue = { front : task list; back : task list; count : int; bytes : int; resident_bytes : int }
-
-  let lock = Mutex.create ()
-  let ready = Condition.create ()
-  let tasks = ref {front = []; back = []; count = 0; bytes = 0; resident_bytes = 0}
-  let spawned = ref 0
-
-  (* Free workers include those spawned but not yet waiting, and those whose
-     completed task released them before reporting its response. *)
-  let waiting = ref 0
-
-  let cycle () =
-    (* All ownership state and protection exist before taking a task. Idle's
-       cache/GC restoration also completes before removing anything queued. *)
-    let owned = ref false in
-    let release_locked () = if !owned then (owned := false; incr waiting) in
-    let release () = Mutex.protect lock release_locked in
-    let wait () = Graded.Domain_budget.idle (fun () -> Mutex.protect lock (fun () ->
-        while (!tasks).count = 0 do Condition.wait ready lock done)) in
-    let take_locked () =
-      let queue = !tasks in
-      if queue.count = 0 then None else
-      let front, back = match queue.front with
-        | [] -> List.rev queue.back, []
-        | front -> front, queue.back in
-      match front with
-      | [] -> assert false
-      | task :: front ->
-          let result = Some task in
-          let next = {front; back; count = queue.count - 1; bytes = queue.bytes - task.bytes;
-                      resident_bytes = queue.resident_bytes - task.resident_bytes} in
-          task.before_handoff Take_task;
-          tasks := next;
-          decr waiting;
-          owned := true;
-          result in
-    let rec take () =
-      wait ();
-      match Mutex.protect lock take_locked with Some task -> task | None -> take () in
-    let run () =
-      let task = take () in
-      (* The producer supplied this finalizer before queue publication. A
-         stack handler also covers entry into the task's setup function. *)
-      match task.run release with
-      | () -> task.finish ()
-      | exception Sys.Break -> release (); task.interrupt (); task.finish ()
-      | exception exn ->
-          release ();
-          (match task.fail exn with
-           | () -> task.finish ()
-           | exception Sys.Break -> task.interrupt (); task.finish ()
-           | exception error -> task.finish (); raise error) in
-    Graded.Control_exception.cleanup_first ~finally:release run
-
-  let retire_locked () = decr waiting; decr spawned; Condition.broadcast ready
-  let retire () = Mutex.protect lock retire_locked
-
-  let rec serve reported =
-    (* The cycle releases/advertises its slot before raising. Guard reporting
-       and backoff too: neither may silently remove permanent capacity. *)
-    let reported = match cycle () with
-      | () -> false
-      | exception Sys.Break -> retire (); raise Sys.Break
-      | exception error ->
-          let unexpected = not (Graded.Control_exception.is_control error) in
-          if unexpected && not reported then (
-            try Graded.Stderr_line.print ("graded_mcp: a call worker failed: " ^ Printexc.to_string error) with
-            | Sys.Break -> retire (); raise Sys.Break
-            | _ -> ());
-          (try Unix.sleepf 0.001 with
-           | Sys.Break -> retire (); raise Sys.Break
-           | _ -> ());
-          reported || unexpected in
-    serve reported
-
-  (* Prepare every queue node and return value before publication. A failed
-     allocation or failpoint leaves both the queue and its byte count intact. *)
-  let submit (task : task) = Mutex.protect lock (fun () ->
-      let queue = !tasks in
-      if task.bytes > byte_limit - queue.bytes
-         || task.resident_bytes > byte_limit - queue.resident_bytes then Full
-      else
-      let next = {queue with back = task :: queue.back; count = queue.count + 1; bytes = queue.bytes + task.bytes;
-                             resident_bytes = queue.resident_bytes + task.resident_bytes} in
-      let accept () =
-        task.before_handoff Enqueue_task;
-        tasks := next;
-        Condition.signal ready;
-        Accepted in
-      let spawn () = !spawned < Size.workers
-                     && (match Graded.Domain_budget.spawn (fun () -> serve false) with
-                         | (_ : unit Domain.t) -> incr spawned; incr waiting; true
-                         | exception exn when not (Graded.Control_exception.is_control exn) -> false) in
-      if queue.count < !waiting || spawn () then accept ()
-      else if !spawned = 0 then No_workers
-      else if queue.count - !waiting < Size.queued then accept ()
-      else Full)
-
-  let withdraw task = Mutex.protect lock (fun () ->
-      let queue = !tasks in
-      let front = List.filter (fun queued -> queued != task) queue.front
-      and back = List.filter (fun queued -> queued != task) queue.back in
-      let count = List.length front + List.length back in
-      let removed = count <> queue.count in
-      if removed then (
-        let next = {front; back; count; bytes = queue.bytes - task.bytes;
-                    resident_bytes = queue.resident_bytes - task.resident_bytes} in
-        tasks := next);
-      removed)
-end
-
-module Workers = Pool (struct
-    let workers = Graded.Domain_budget.call_workers
-    let queued = Graded.Domain_budget.queued_calls
-  end)
-
-(* The calls that must answer promptly run apart from those the call
-   workers run and queue for: a poll waiting for a job, a cancellation or a
-   release must not wait behind the very work it watches or stops. None
-   waits for a prompt worker. *)
-module Prompt = Pool (struct
-    let workers = Graded.Domain_budget.prompt_workers
-    let queued = 0
-  end)
-
 (* A tool call, queued for or running on a call worker. [cancelled] is set
    by the client's cancellation notification, or by the connection closing;
    either way the client no longer awaits the response. [task] is the call's
@@ -333,7 +196,7 @@ let max_calls () =
 (* A call beyond what the server takes is a failed tool result that the
    client may retry, not a protocol error, with the server's load. *)
 let capacity state id message =
-  let failure = Tool_failure.make ~retryable:true "capacity" message in
+  let failure = Tool_failure.make ~retryable:true Capacity message in
   let load = Option.map (fun load -> load ()) state.load in
   response id (result ~structured:state.structured ~failed:true (Tool_failure.to_json {failure with load}))
 
@@ -354,13 +217,27 @@ type connection = {
   calls_lock : Mutex.t;
   call_finished : Condition.t;
   closed : bool Atomic.t;
+  write_failed : bool Atomic.t;  (* Whether a response that could not be written has been reported. *)
 }
 
 let connect ?(before_handoff = fun _ -> ()) state send =
   let connection = {state; send; before_handoff; calls = Hashtbl.create 16; calls_lock = Mutex.create (); call_finished = Condition.create ();
-                    closed = Atomic.make false} in
+                    closed = Atomic.make false; write_failed = Atomic.make false} in
   Atomic.incr open_connections;
   connection
+
+(* Why a response could not be written, which ends its connection: said once
+   for the connection, whatever the number of calls still outstanding on it,
+   each of which finds the same closed output. *)
+let report_write_failure connection exn =
+  if not (Atomic.exchange connection.write_failed true) then
+    let reason = match exn with
+      | Sys_error reason -> reason
+      | Unix.Unix_error (error, _, _) -> Unix.error_message error
+      | exn -> Printexc.to_string exn in
+    Graded.Stderr_line.print
+      ("graded_mcp: a response could not be written, so the client's connection is closed and its other \
+        outstanding responses are dropped: " ^ reason)
 
 let idle connection = Mutex.protect connection.calls_lock (fun () -> Hashtbl.length connection.calls = 0)
 
@@ -524,7 +401,7 @@ let dispatch ~bytes ({state; send; _} as connection) message =
                   match response with
                   | Some response when not (Atomic.get call.cancelled) ->
                       (try send response; Atomic.set call.answered true with exn when not (Graded.Control_exception.is_control exn) ->
-                         Graded.Stderr_line.print ("graded_mcp: the response could not be written: " ^ Printexc.to_string exn))
+                         report_write_failure connection exn)
                   | _ -> () in
                 (* This boundary includes response construction and sending.
                    An exhausted encoder gets one compact failure attempt; a
@@ -592,175 +469,33 @@ let handle connection line =
 let oversized connection = connection.send (error J.Null (-32700) "Message exceeds 16 MiB")
 
 (* A closed connection awaits no response: every queued call is withdrawn,
-   and every running call is cancelled and joined, which its operation's own
-   grace period bounds. The connection no longer counts as open. *)
-let disconnect connection =
+   and every running call is cancelled and awaited, which its operation's own
+   grace period normally bounds. A call that has not stopped within
+   [disconnect_seconds] is left to end on its own, so that one operation that
+   ignores its cancellation cannot hold the shutdown of the process. The
+   connection no longer counts as open. *)
+let disconnect_seconds = 45.
+
+let disconnect ?(seconds = disconnect_seconds) connection =
   if not (Atomic.exchange connection.closed true) then Atomic.decr open_connections;
-  with_calls connection (fun () ->
-      Hashtbl.iter (fun _ call -> cancel connection call) connection.calls;
-      while Hashtbl.fold (fun _ call running -> running || not (Atomic.get call.finished)) connection.calls false do
-        Condition.wait connection.call_finished connection.calls_lock
-      done);
+  with_calls connection (fun () -> Hashtbl.iter (fun _ call -> cancel connection call) connection.calls);
+  let deadline = Deadline.after seconds in
+  let running () = with_calls connection (fun () ->
+      Hashtbl.fold (fun _ call running -> if Atomic.get call.finished then running else running + 1) connection.calls 0) in
+  let rec await () =
+    let count = running () in
+    if count = 0 then ()
+    else if Deadline.expired deadline then
+      (try Graded.Stderr_line.print (Printf.sprintf
+         "graded_mcp: %d tool call%s did not stop within %g s of the connection closing and %s left to end on %s own"
+         count (if count = 1 then "" else "s") seconds (if count = 1 then "is" else "are") (if count = 1 then "its" else "their"))
+       with _ -> ())
+    else (Unix.sleepf 0.002; await ()) in
+  await ();
   reap connection
 
-type line = Line of string | Oversized
-
-let never_stopped () = false
-
-(* The line reader shared by both transports. [wait] blocks briefly until the
-   descriptor may be readable; [stopping] drops undelivered input. *)
-let read_lines_using ~stopping ~wait channel deliver =
-  let buffer = Buffer.create 4096 and chunk = Bytes.create 8192 in
-  let oversized = ref false in
-  let clear () = if Buffer.length buffer > 65536 then Buffer.reset buffer else Buffer.clear buffer in
-  let consume () =
-    if stopping () then (oversized := false; clear ())
-    else if !oversized then (oversized := false; clear (); deliver Oversized)
-    else (let line = Buffer.contents buffer in clear (); deliver (Line line)) in
-  let append start length =
-    if not (stopping ()) && not !oversized then
-      if length > max_bytes - Buffer.length buffer then (clear (); oversized := true)
-      else Buffer.add_subbytes buffer chunk start length in
-  let rec read () = if not (stopping ()) then (
-    let count = try input channel chunk 0 (Bytes.length chunk) with
-      | Sys_blocked_io -> wait (); -1
-      | Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) -> wait (); -1
-      | Unix.Unix_error (Unix.EINTR, _, _) -> -1 in
-    if count < 0 then read ()
-    else if count = 0 then (if Buffer.length buffer > 0 || !oversized then consume ())
-    else (
-      let start = ref 0 in
-      for index = 0 to count - 1 do
-        if Bytes.get chunk index = '\n' then (
-          append !start (index - !start); consume (); start := index + 1)
-      done;
-      append !start (count - !start);
-      read ())) in
-  read ()
-
-let read_lines ?stopped channel deliver =
-  let descriptor = Unix.descr_of_in_channel channel in
-  (* Try the channel before waiting on its descriptor: input may already be
-     buffered even when the underlying descriptor is not readable. *)
-  let stopping = match stopped with
-    | None -> never_stopped
-    | Some stopped -> Unix.set_nonblock descriptor; stopped in
-  let readable = [descriptor] in
-  let wait () =
-    try ignore (Unix.select readable [] [] 0.05)
-    with Unix.Unix_error (Unix.EINTR, _, _) -> () in
-  read_lines_using ~stopping ~wait channel deliver
-
-let write_before deadline descriptor text =
-  let rec loop offset =
-    if offset < String.length text then (
-      if Deadline.expired deadline then raise (Unix.Unix_error (Unix.ETIMEDOUT, "protocol write", ""));
-      try
-        let _, writable, _ = Unix.select [] [descriptor] [] (min 0.05 (Deadline.remaining deadline)) in
-        if writable = [] then loop offset
-        else match Unix.write_substring descriptor text offset (String.length text - offset) with
-          | 0 -> raise (Unix.Unix_error (Unix.EPIPE, "protocol write", ""))
-          | count -> loop (offset + count)
-      with Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.EINTR), _, _) -> loop offset) in
-  loop 0
-
-let write_all ?(seconds = 10.) descriptor text =
-  if Float.is_nan seconds || seconds <= 0. then invalid_arg "writer deadline must be positive";
-  Unix.set_nonblock descriptor;
-  write_before (Deadline.after seconds) descriptor text
-
-let writer output =
-  let lock = Mutex.create () in
-  let descriptor = Unix.descr_of_out_channel output in
-  Unix.set_nonblock descriptor;
-  let failed = ref false in
-  fun text -> Mutex.protect lock (fun () ->
-      if !failed then raise (Sys_error "the protocol output is closed");
-      (* A reader that is slow, or stops reading for a while, only delays its
-         own output. Only a write error, as when it has closed its end, ends
-         the stream, whose framing a partial line would otherwise corrupt. *)
-      let write = write_before Deadline.never descriptor in
-      try write text; write "\n" with exn ->
-        failed := true;
-        (* A socket shutdown wakes its reader and starts connection cleanup.
-           Pipes have no shutdown; the failed writer still releases its worker. *)
-        (try Unix.shutdown descriptor Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ());
-        (match exn with Unix.Unix_error (error, _, _) -> raise (Sys_error (Unix.error_message error)) | _ -> raise exn))
-
-(* A served connection's output. Call workers are shared by every connection
-   of the process, so none may wait for one client to read: a message is
-   queued and written as far as the descriptor accepts it at once, and the
-   connection's own reading domain writes the rest as the client drains it.
-   A client that has left more than [output_limit] bytes unread has stopped
-   reading altogether, and its connection is shut down; a slow one only
-   waits for its own replies. *)
-let output_limit = 4 * max_bytes
-
-module Output = struct
-  type t = { descriptor : Unix.file_descr; lock : Mutex.t; lines : string Queue.t;
-             mutable offset : int; mutable bytes : int; mutable failure : string option }
-
-  let create descriptor =
-    Unix.set_nonblock descriptor;
-    {descriptor; lock = Mutex.create (); lines = Queue.create (); offset = 0; bytes = 0; failure = None}
-
-  let fail_locked output reason =
-    if Option.is_none output.failure then (
-      output.failure <- Some reason;
-      Queue.clear output.lines;
-      output.offset <- 0;
-      output.bytes <- 0;
-      (try Unix.shutdown output.descriptor Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ()))
-
-  (* Write what the descriptor accepts now, never waiting. *)
-  let rec flush_locked output =
-    match Queue.peek_opt output.lines with
-    | None -> ()
-    | Some line ->
-        match Unix.write_substring output.descriptor line output.offset (String.length line - output.offset) with
-        | 0 -> fail_locked output "the client closed the connection"
-        | count ->
-            output.bytes <- output.bytes - count;
-            if output.offset + count = String.length line then (ignore (Queue.pop output.lines); output.offset <- 0)
-            else output.offset <- output.offset + count;
-            flush_locked output
-        | exception Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) -> ()
-        | exception Unix.Unix_error (Unix.EINTR, _, _) -> flush_locked output
-        | exception Unix.Unix_error (error, _, _) -> fail_locked output (Unix.error_message error)
-
-  let check_locked output = match output.failure with
-    | Some reason -> raise (Sys_error ("the protocol output is closed: " ^ reason))
-    | None -> ()
-
-  let send output text = Mutex.protect output.lock (fun () ->
-      check_locked output;
-      let size = String.length text + 1 in
-      if size > output_limit - output.bytes then
-        fail_locked output (Printf.sprintf "the client left %d bytes of protocol output unread" output.bytes)
-      else (
-        Queue.push text output.lines;
-        Queue.push "\n" output.lines;
-        output.bytes <- output.bytes + size;
-        flush_locked output);
-      check_locked output)
-
-  let pending output = Mutex.protect output.lock (fun () -> output.bytes > 0 && Option.is_none output.failure)
-  let flush output = Mutex.protect output.lock (fun () -> flush_locked output)
-
-  let wait output timeout =
-    try ignore (Unix.select [] [output.descriptor] [] timeout) with Unix.Unix_error (Unix.EINTR, _, _) -> ()
-
-  let drain output deadline =
-    while pending output && not (Deadline.expired deadline) do
-      wait output (min 0.05 (Deadline.remaining deadline));
-      flush output
-    done
-end
-
-(* What a closed input's client still reads of the output queued for it. *)
-let drain_seconds = 10.
-
 let serve state input output =
+  let module Output = Mcp_transport.Output in
   let destination = Unix.descr_of_out_channel output in
   let queue = Output.create destination in
   let descriptor = Unix.descr_of_in_channel input in
@@ -776,12 +511,13 @@ let serve state input output =
   (* Build the connection action before registration. Its stack handler then
      covers allocation of the line decoder, callbacks and buffers. *)
   let run connection =
-    read_lines_using ~stopping:never_stopped ~wait input
-      (function Line line -> handle connection line | Oversized -> oversized connection) in
+    Mcp_transport.read_lines_using ~stopping:(fun () -> false) ~wait input
+      (function Mcp_transport.Line line -> handle connection line | Oversized -> oversized connection) in
   let connection = connect state (fun message -> Output.send queue (encoded message)) in
   match run connection with
-  | () -> disconnect connection; Output.drain queue (Deadline.after drain_seconds)
+  | () -> disconnect connection; Output.drain queue (Deadline.after Mcp_transport.drain_seconds); Output.close queue
   | exception exn ->
       disconnect connection;
       let backtrace = Printexc.get_raw_backtrace () in
+      Output.close queue;
       Printexc.raise_with_backtrace exn backtrace

@@ -18,7 +18,7 @@ val order : ?control:Graded.Search_control.t -> ?split:bool -> 'a item list -> (
     between its children are ordered recursively. With [split], a module that
     the scope needs part of before the rest, as a theory module [Arithmetic]
     needs [Data.Boolean] while [Data.Word] needs [Arithmetic], is placed in
-    {!Part}s at the level of its children, each part named after the module
-    with a number unused at that level. A cycle that remains, or any cycle
+    {!Part}s at the level of its children, each part named [<module>_part_<n>] for
+    a number unused at that level. A cycle that remains, or any cycle
     without [split], is refused, even when the underlying declarations are
     acyclic; no recursive modules are introduced. *)

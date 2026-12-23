@@ -49,8 +49,7 @@ val nth : 'a list -> int -> 'a
 (** [nth list index] is the element at [index], which an invariant guarantees
     is within [list]. A position that is computed from another list of the
     same shape is the usual case; a failure names the broken invariant
-    rather than raising the [Failure] that handlers of ordinary refusals
-    catch. *)
+    rather than raising the bare [Failure] that [List.nth] does. *)
 
 val code : string
 (** ["internal.exception"]: the stable code under which every boundary

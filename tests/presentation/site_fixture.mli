@@ -70,3 +70,7 @@ val write :
   base:Graded.Theory.t -> output:string ->
   roots:Graded.Theory_name.t list -> (Graded.Theory_name.t * Graded.Theory_document.Presentation.t) list -> report
 (** {!freeze} followed by {!render}. *)
+
+val files : string -> (string * string) list
+(** Every file below a directory, by its path below it, in order, with its
+    contents: what two renderings of one site are compared by. *)

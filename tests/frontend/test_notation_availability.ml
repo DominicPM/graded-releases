@@ -356,4 +356,16 @@ notation released : "⟪" g:0 ";" h:0 "⟫" "(" x:0 ")" at 1001 = release (g ⇒
       check "a binder that would capture the spelling keeps the qualified name"
         (named "lemma bound: shows (λother. Hints.other other) = (λother. Hints.other other) by refl\n" = []);
       check "the shortest spelling is not hinted" (named "lemma short: shows other p ⇒ other p by (intro; assumption)\n" = []));
+    run "a hint that cannot be computed is dropped and cancellation still propagates" (fun () ->
+      let source = Source.make ~uri:"memory:///advisory.grd" ~version:0 "x" in
+      let failure = Diagnostic.error ~code:Diagnostic.Declaration_failed ~phase:Diagnostic.Parsing (Source.range source 0 1) "too large to lex" in
+      check "a lexer failure leaves no hint" (Theory_document.advisory (fun () -> raise (Lexer.Error failure)) = []);
+      check "any other failure leaves no hint" (Theory_document.advisory (fun () -> invalid_arg "String.sub") = []);
+      check "hints computed are kept" (Theory_document.advisory (fun () -> [failure]) = [failure]);
+      check "cancellation propagates"
+        (match Theory_document.advisory (fun () -> raise Control_exception.Cancelled) with
+         | _ -> false | exception Control_exception.Cancelled -> true);
+      check "an exhausted budget propagates"
+        (match Theory_document.advisory (fun () -> Control_exception.exceeded "steps") with
+         | _ -> false | exception Control_exception.Resource_limit _ -> true));
   finish ()

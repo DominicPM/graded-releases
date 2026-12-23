@@ -24,7 +24,7 @@ let () =
     let run entries =
       write names ("# curated names\n" ^ entries);
       let command = Filename.quote_command "sail" ~stdout:log ~stderr:log
-        ["--no-memo-z3"; "--plugin"; plugin; "--graded"; "--graded-library"; library;
+        ["--no-memo-z3"; "--plugin"; plugin; "--graded"; "--graded-allow-partial"; "--graded-library"; library;
          "--graded-names"; names; "--graded-output-dir"; output;
          "--graded-theory-prefix"; "Test.Specification"; source] in
       Sys.command command in

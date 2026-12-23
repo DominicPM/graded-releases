@@ -107,7 +107,9 @@ exception Refused of string
     bytes were malformed or did not match the signature.  The message reads
     ["<operation>: <condition>"], naming the kernel operation and the
     condition that did not hold.  Clients that try a rule and fall back
-    when it does not apply catch exactly this exception. *)
+    when it does not apply catch exactly this exception.  It is also the
+    refusal of every layer above the kernel, where it is named
+    [Refusal.Refused]. *)
 
 type signature
 (** Immutable declaration environment. Operations return extensions without
@@ -225,8 +227,20 @@ type thm
 
 (** {1 Types} *)
 
-(** The declared type constructors with their arities, in canonical name order. *)
+(** The declared type constructors with their arities, in canonical name order.
+    This builds the whole list: to look one constructor up use
+    {!type_arity_opt}, and to search or accumulate use {!exists_type} and
+    {!fold_types}, which build nothing. *)
 val types : signature -> (string * int) list
+
+(** [exists_type predicate signature] is whether [predicate name arity] holds
+    of some declared type constructor.  It visits them in no particular order
+    and stops at the first that satisfies it. *)
+val exists_type : (string -> int -> bool) -> signature -> bool
+
+(** [fold_types visit signature initial] folds [visit] over the declared type
+    constructors in canonical name order, without listing them. *)
+val fold_types : (string -> int -> 'a -> 'a) -> signature -> 'a -> 'a
 
 (** The arity of a declared type constructor; fails if it is undeclared. *)
 val type_arity : signature -> string -> int
@@ -293,8 +307,20 @@ val beta_type : simple_type
 
 (** {1 Terms} *)
 
-(** The declared constants with their generic types, in canonical name order. *)
+(** The declared constants with their generic types, in canonical name order.
+    This builds the whole list: to look one constant up use
+    {!constant_type_opt}, and to search or accumulate use {!exists_constant}
+    and {!fold_constants}, which build nothing. *)
 val constants : signature -> (string * simple_type) list
+
+(** [exists_constant predicate signature] is whether [predicate name ty]
+    holds of some declared constant.  It visits them in no particular order
+    and stops at the first that satisfies it. *)
+val exists_constant : (string -> simple_type -> bool) -> signature -> bool
+
+(** [fold_constants visit signature initial] folds [visit] over the declared
+    constants in canonical name order, without listing them. *)
+val fold_constants : (string -> simple_type -> 'a -> 'a) -> signature -> 'a -> 'a
 
 (** The generic type of a declared constant. *)
 val constant_type : signature -> string -> simple_type
@@ -616,7 +642,8 @@ val share : thm -> thm
 val make_sharer : unit -> thm -> thm
 (** As {!share}, using a bounded traversal memo across successive
     theorems with common subterms. Use the returned function on its
-    creating domain and only for the batch that needs it. *)
+    creating domain and only for the batch that needs it: its memo is not
+    synchronised, so a call from any other domain raises [Invalid_argument]. *)
 
 val forget_caches : unit -> unit
 (** Drop the calling domain's memos of certificate unions and of constant

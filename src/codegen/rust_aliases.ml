@@ -62,7 +62,9 @@ let name ~control ~reserved datatypes definitions =
             if named = [] then None
             else Some (absolute_path modules datatype.destination.name, (datatype, named))
         | _ -> None) datatypes in
-    let declarations = Hashtbl.create 16 in
+    let declarations = Hashtbl.create 16 and shared = Hashtbl.create 16 in
+    (* Fields of two datatypes in one module, of the same name and the same
+       type over the same parameters, share one alias. *)
     let alias (datatype : datatype) (selector, field) =
       let key = datatype.destination, selector in
       match Hashtbl.find_opt declarations key with
@@ -70,8 +72,14 @@ let name ~control ~reserved datatypes definitions =
       | None ->
           let destination = datatype.destination in
           let used = List.filter (fun name -> List.exists (( = ) (Parameter name)) (types_in field)) datatype.parameters in
-          let name = fresh destination.file destination.modules (Rust_backend.camel selector) in
-          let found = ({destination with name}, used, field) in
+          let sharing = destination.file, destination.modules, selector, used, field in
+          let found = match Hashtbl.find_opt shared sharing with
+            | Some found -> found
+            | None ->
+                let name = fresh destination.file destination.modules (Rust_backend.camel selector) in
+                let found = ({destination with name}, used, field) in
+                Hashtbl.replace shared sharing found;
+                found in
           Hashtbl.replace declarations key found;
           found in
     let renamings = List.filter_map (fun (definition : definition) ->

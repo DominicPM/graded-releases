@@ -24,7 +24,7 @@ let with_domains_exhausted action =
 
 let code_of = function
   | Tool_failure.Failed failure -> failure.code
-  | exn -> Printexc.to_string exn
+  | exn -> Tool_failure.Code.Diagnostic (Printexc.to_string exn)
 
 (* Wait, without sleeping, until the condition holds. *)
 let await description predicate =
@@ -53,7 +53,7 @@ let finished job =
 let refused_for_capacity name action =
   match action () with
   | _ -> check (name ^ " is refused") false
-  | exception exn -> check_eq name ~show:Fun.id "capacity" (code_of exn)
+  | exception exn -> check_eq name ~show:Tool_failure.Code.to_string Capacity (code_of exn)
 
 let run_operation scheduler ?(seconds = 600) ?(cancelled = fun () -> false) ?(discard = ignore) ?indeterminate work =
   Research_scheduler.run scheduler ?indeterminate ~owner:1 ~tool:"probe" ~steps:1 ~seconds ~cancelled ~discard work
@@ -184,7 +184,7 @@ let () =
           check "all detached live children count against the normal tolerance"
             (load.active = 0 && load.abandoned = Graded.Domain_budget.abandoned);
           let rejected = try ignore (run_operation scheduler (fun _ -> ())); false
-            with Tool_failure.Failed failure -> failure.code = "research.unavailable" in
+            with Tool_failure.Failed failure -> failure.code = Research_unavailable in
           check "the next request is refused before starting another child" rejected;
           open_gate held;
           await "every detached worker ending" (fun () -> (R.load scheduler ~owner:1).abandoned = 0);
@@ -284,7 +284,7 @@ let () =
       let before = R.For_test.attempt_domains () and held = gate () in
       (match run_operation scheduler ~seconds:0 (fun _ -> pass held) with
        | () -> check "an operation ignoring its stop is abandoned" false
-       | exception Tool_failure.Failed failure -> check_eq "it times out" ~show:Fun.id "research.timeout" failure.code);
+       | exception Tool_failure.Failed failure -> check_eq "it times out" ~show:Tool_failure.Code.to_string Research_timeout failure.code);
       let abandoned = R.For_test.attempt_domains () in
       check "its domain has left the pool and still runs"
         (abandoned.members = 0 && abandoned.retired = before.retired + 1);
@@ -304,9 +304,9 @@ let () =
       let gate = gate () in
       let jobs = List.init Research_scheduler.max_jobs (fun _ ->
           Research_scheduler.start_job scheduler (fun _ -> pass gate; Ok J.Null)) in
-      check_eq "one job beyond the limit is refused, retryably" ~show:Fun.id "job.limit"
+      check_eq "one job beyond the limit is refused, retryably" ~show:Tool_failure.Code.to_string Job_limit
         (match Research_scheduler.start_job scheduler (fun _ -> Ok J.Null) with
-         | _ -> "accepted"
+         | _ -> Tool_failure.Code.Diagnostic "accepted"
          | exception (Tool_failure.Failed failure as exn) when failure.retryable -> code_of exn);
       open_gate gate;
       Research_scheduler.stop_jobs jobs;
@@ -353,7 +353,7 @@ let () =
           done;
           let refused = match Research_scheduler.start_job scheduler (fun _ -> pass held; Ok J.Null) with
             | job -> jobs := job :: !jobs; false
-            | exception Tool_failure.Failed failure -> failure.code = "job.limit" in
+            | exception Tool_failure.Failed failure -> failure.code = Job_limit in
           check "the full quota recovers with neither leaked nor negative job counts" refused));
 
   run "an owner ending before the start handoff leaves no running work or retained handle" (fun () ->
@@ -409,10 +409,11 @@ let () =
           check "terminal failure clears its progress callback" (J.member "progress" status = J.Null);
           Gc.full_major (); Gc.full_major ();
           check "a refused payload is collectible while its compact failure remains" (not (Weak.check weak 0)))
-        [Tool_failure.Failed (Tool_failure.make "handle.memory_limit" "full"), "handle.memory_limit";
+        [Tool_failure.Failed (Tool_failure.make Handle_memory_limit "full"), "handle.memory_limit";
          Out_of_memory, "resource.memory_exhausted";
          Graded.Search_control.Cancelled, "research.cancelled";
-         Failure "foreign callback fault", "operation.failed"]);
+         Graded.Refusal.Refused "a refused retention", "operation.failed";
+         Failure "foreign callback fault", "internal.exception"]);
 
   run "a completed payload cannot exceed its owner's existing reservations" (fun () ->
       let table = Research_handles.create ~kind:(fun _ -> "reservation") ~weight:Fun.id () in
@@ -505,7 +506,7 @@ let () =
                ~discard:(fun _ -> ignore (Atomic.fetch_and_add discarded 1)) (fun _ -> pass held) with
        | _ -> check "an operation past its limit does not return" false
        | exception Tool_failure.Failed failure ->
-           check_eq "the abandoned operation times out" ~show:Fun.id "research.timeout" failure.code);
+           check_eq "the abandoned operation times out" ~show:Tool_failure.Code.to_string Research_timeout failure.code);
       check_eq "the caller discards the abandoned attempt" ~show:string_of_int 1 (Atomic.get discarded);
       open_gate held;
       await "the late worker closed its wake pipe and discarded its result"
@@ -571,7 +572,7 @@ let () =
       let load () = Research_scheduler.load scheduler ~owner:1 in
       let refusal action = match action () with
         | () -> None
-        | exception Tool_failure.Failed failure when failure.code = "capacity.saturated" && failure.retryable ->
+        | exception Tool_failure.Failed failure when failure.code = Capacity_saturated && failure.retryable ->
             failure.retry_after in
       (* The one place is taken by an operation of a tool none of whose
          operations has ended: it is taken to run a call's default limit. *)
@@ -590,10 +591,10 @@ let () =
       let stop = Atomic.make false in
       let hopeful = Domain.spawn (fun () -> match operation ~cancelled:(fun () -> Atomic.get stop)
                                                  ~tool:"unknown" ~seconds:600 held with
-        | () -> "admitted" | exception Tool_failure.Failed failure -> failure.code) in
+        | () -> Tool_failure.Code.Diagnostic "admitted" | exception Tool_failure.Failed failure -> failure.code) in
       await "the call whose limit covers its wait queued" (fun () -> (load ()).queued = 1);
       Atomic.set stop true;
-      check_eq "it waits for its limit or cancellation instead" ~show:Fun.id "research.cancelled" (Domain.join hopeful);
+      check_eq "it waits for its limit or cancellation instead" ~show:Tool_failure.Code.to_string Research_cancelled (Domain.join hopeful);
       open_gate held;
       Domain.join unknown;
       (* Operations of this tool have run 10000 s, and one has just begun. *)
@@ -610,14 +611,14 @@ let () =
       let cancelled () = Atomic.get stop in
       let call = Domain.spawn (fun () ->
           match operation ~cancelled ~tool:"quick" ~seconds:20_000 held with
-          | () -> "admitted" | exception Tool_failure.Failed failure -> failure.code) in
+          | () -> Tool_failure.Code.Diagnostic "admitted" | exception Tool_failure.Failed failure -> failure.code) in
       let job = Research_scheduler.start_job scheduler (fun job ->
           of_outcome (fun () -> operation ~job ~cancelled ~tool:"quick" ~seconds:60 held)) in
       await "a call whose limit covers the wait, and a job, both queued" (fun () -> (load ()).queued = 2);
       check_eq "the job's poll says it is queued" ~show:(fun value -> J.encode value) (J.String "queued")
         (J.member "state" (Research_scheduler.job_status "test" job));
       Atomic.set stop true;
-      check_eq "the call waited its turn until cancelled" ~show:Fun.id "research.cancelled" (Domain.join call);
+      check_eq "the call waited its turn until cancelled" ~show:Tool_failure.Code.to_string Research_cancelled (Domain.join call);
       let status = finished job in
       check "and so did the job"
         (field "status" status = Some (J.String "cancelled") && failure_code status = Some (J.String "research.cancelled"));
@@ -718,7 +719,7 @@ let () =
                ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> ()) with
        | () -> check "a call that would wait for its own operations beyond its limit is refused" false
        | exception Tool_failure.Failed failure ->
-           check_eq "it is refused as saturated" ~show:Fun.id "capacity.saturated" failure.code);
+           check_eq "it is refused as saturated" ~show:Tool_failure.Code.to_string Capacity_saturated failure.code);
       check_eq "another connection's call is admitted at once" ~show:string_of_int 7
         (Research_scheduler.run scheduler ~owner:2 ~tool:"graded_inspect" ~steps:1 ~seconds:5
            ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> 7));
@@ -732,7 +733,7 @@ let () =
       (match Research_scheduler.run scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:0 ~cancelled:(fun () -> false)
                ~discard:ignore (fun _ -> pass runaway) with
        | () -> check "an operation ignoring its stop is abandoned" false
-       | exception Tool_failure.Failed failure -> check_eq "it times out" ~show:Fun.id "research.timeout" failure.code);
+       | exception Tool_failure.Failed failure -> check_eq "it times out" ~show:Tool_failure.Code.to_string Research_timeout failure.code);
       let load owner = Research_scheduler.load scheduler ~owner in
       check "the abandoned operation is no longer active, but still runs"
         ((load 1).active = 0 && (load 1).abandoned = 1);

@@ -34,16 +34,15 @@ let version_string v = Printf.sprintf "%d.%d.%d%s" v.major v.minor v.patch v.qua
 
 type t = {
   id : string; backend : string; semantic_model : string option; edition : string option;
-  minimum : version; tested : version list; capabilities : string list;
+  minimum : version; capabilities : string list;
 }
 
-let make ~id ~backend ~semantic_model ~edition ~minimum ~tested ~capabilities =
+let make ~id ~backend ~semantic_model ~edition ~minimum ~capabilities =
   if String.equal id "" || String.equal backend "" then invalid_arg "a compatibility profile needs an identity and backend";
   if Option.fold ~none:false ~some:(String.equal "") semantic_model || Option.fold ~none:false ~some:(String.equal "") edition then
     invalid_arg "empty semantic model or edition";
-  let minimum = version minimum and tested = List.map version tested in
-  if List.exists (fun v -> compare_version v minimum < 0) tested then invalid_arg "tested compiler below minimum";
-  {id; backend; semantic_model; edition; minimum; tested;
+  let minimum = version minimum in
+  {id; backend; semantic_model; edition; minimum;
    capabilities = List.sort_uniq String.compare capabilities}
 
 let require profile requested =
@@ -53,9 +52,9 @@ let require profile requested =
 let compiler profile actual =
   if compare_version actual profile.minimum < 0 then
     Error (Printf.sprintf "%s requires compiler >= %s; found %s" profile.id (version_string profile.minimum) (version_string actual))
-  else Ok (List.exists (fun tested -> compare_version actual tested = 0 && String.equal actual.qualifier tested.qualifier) profile.tested)
+  else Ok ()
 
 let ocaml = make ~id:"ocaml-5.5-v1" ~backend:"ocaml" ~semantic_model:None ~edition:None
-    ~minimum:"5.5.1" ~tested:[] ~capabilities:["algebraic-data"; "polymorphism"; "closures"; "modules"; "odoc"]
+    ~minimum:"5.5.1" ~capabilities:["algebraic-data"; "polymorphism"; "closures"; "modules"; "odoc"]
 let rust = make ~id:"rust-2024-v1" ~backend:"rust" ~semantic_model:None ~edition:(Some "2024")
-    ~minimum:"1.92.0" ~tested:[] ~capabilities:["algebraic-data"; "generics"; "ownership"; "modules"; "rustdoc"]
+    ~minimum:"1.92.0" ~capabilities:["algebraic-data"; "generics"; "ownership"; "modules"; "rustdoc"]

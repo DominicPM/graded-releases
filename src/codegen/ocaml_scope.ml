@@ -4,6 +4,8 @@ type 'a item = {modules : string list; name : string; dependencies : int list; v
 type 'a node = Declaration of 'a | Module of string * 'a node list | Part of string * string * 'a node list
 type cycle = {problem : Problem.t; closing : int list}
 module Integers = Set.Make (Int)
+(* Ready members, ordered by when they became ready: a stamp, then the member. *)
+module Stamped = Set.Make (struct type t = int * int let compare = compare end)
 exception Refused of cycle
 
 let order ?control ?(split = false) items =
@@ -15,11 +17,14 @@ let order ?control ?(split = false) items =
     let depth = List.length prefix in
     (* A member's group: the expanded modules it lies within, then its own
        declaration or the unexpanded module that holds it. *)
-    let keyof expanded index =
-      let rec descend depth path = match key depth index with
-        | `Module name when List.mem (path @ [name]) expanded -> descend (depth + 1) (path @ [name])
-        | whole -> path, whole in
-      descend depth [] in
+    let keyof expanded =
+      let expanded_paths = Hashtbl.create 16 in
+      List.iter (fun path -> Hashtbl.replace expanded_paths path ()) expanded;
+      fun index ->
+        let rec descend depth path = match key depth index with
+          | `Module name when Hashtbl.mem expanded_paths (path @ [name]) -> descend (depth + 1) (path @ [name])
+          | whole -> path, whole in
+        descend depth [] in
     (* A module whose parts the surrounding scope needs at different times
        is placed in parts: its children join the scope, and so on down while
        a cycle remains through a module that is not yet expanded. *)
@@ -61,8 +66,6 @@ let order ?control ?(split = false) items =
     Array.iteri (fun owner targets -> Integers.iter (fun target ->
         Graded.Search_control.step control;
         reverse.(target) <- owner :: reverse.(target)) targets) dependencies;
-    let ready = ref [] in
-    Array.iteri (fun index remaining -> if remaining = 0 then ready := !ready @ [index]) pending;
     let ordered = ref [] and placed = Array.make count false in
     (* A module named like the first component of an outer path that a
        sibling's contents refer to, as a module [Order] beside one that
@@ -94,27 +97,43 @@ let order ?control ?(split = false) items =
                 (Hashtbl.find_all lookups name))
         | _, `Item _ -> []) in
     let awaited index = List.exists (fun owner -> not placed.(owner)) shadowed.(index) in
+    (* The members ready to be placed, in the order they became ready, and
+       those of each module separately, so that the next to place is found
+       and removed in logarithmic time. *)
+    let parent index = fst keys.(index) in
+    let ready = ref Stamped.empty and ready_in = Hashtbl.create 16 and stamps = Array.make count 0 and clock = ref 0 in
+    let make_ready index =
+      incr clock; stamps.(index) <- !clock;
+      ready := Stamped.add (!clock, index) !ready;
+      let siblings = Option.value ~default:Stamped.empty (Hashtbl.find_opt ready_in (parent index)) in
+      Hashtbl.replace ready_in (parent index) (Stamped.add (!clock, index) siblings) in
+    let make_placed index =
+      ready := Stamped.remove (stamps.(index), index) !ready;
+      Hashtbl.replace ready_in (parent index) (Stamped.remove (stamps.(index), index) (Hashtbl.find ready_in (parent index))) in
+    Array.iteri (fun index remaining -> if remaining = 0 then make_ready index) pending;
+    let first ready allowed = Option.map snd (Seq.find (fun (_, index) -> allowed index) (Stamped.to_seq ready)) in
     (* In order of readiness, except that a module's children stay together
        while any is ready, so that it is placed in as few parts as may be. *)
-    let parent index = fst keys.(index) in
     let take () =
-      let candidates = match List.filter (fun index -> not (awaited index)) !ready with
-        | [] -> !ready
-        | unshadowing -> unshadowing in
+      let unshadowing = first !ready (fun index -> not (awaited index)) in
+      (* Every ready member awaits a sibling only when none is free to place. *)
+      let allowed = if Option.is_some unshadowing then (fun index -> not (awaited index)) else (fun _ -> true) in
       let preferred = match !ordered with
         | last :: _ when parent last <> [] ->
-            List.find_opt (fun index -> parent index = parent last) candidates
+            Option.bind (Hashtbl.find_opt ready_in (parent last)) (fun siblings -> first siblings allowed)
         | _ -> None in
-      let index = match preferred with Some index -> index | None -> List.hd candidates in
-      ready := List.filter (fun other -> other <> index) !ready; index in
-    while !ready <> [] do
+      let index = match preferred, unshadowing with
+        | Some index, _ | None, Some index -> index
+        | None, None -> snd (Stamped.min_elt !ready) in
+      make_placed index; index in
+    while not (Stamped.is_empty !ready) do
       Graded.Search_control.step control;
       let index = take () in
       ordered := index :: !ordered;
       placed.(index) <- true;
       List.iter (fun dependent ->
           pending.(dependent) <- pending.(dependent) - 1;
-          if pending.(dependent) = 0 then ready := !ready @ [dependent]) (List.rev reverse.(index))
+          if pending.(dependent) = 0 then make_ready dependent) (List.rev reverse.(index))
     done;
     if List.length !ordered <> count then
       let cyclic = List.filter_map (fun index -> match keys.(index) with
@@ -144,7 +163,7 @@ let order ?control ?(split = false) items =
           Integers.elements dependencies.(owner) |> List.filter_map (fun target ->
               if blocked target && reaches target owner then Some (owner, target, witnesses owner target) else None))) in
       let owner, target, closing = List.fold_left (fun ((_, _, least) as best) ((_, _, found) as edge) ->
-          if List.length found < List.length least then edge else best) (List.hd edges) (List.tl edges) in
+          if List.length found < List.length least then edge else best) (Graded.Internal_error.head edges) (Graded.Internal_error.tail edges) in
       let blocked = List.filter_map (fun index -> if blocked index then Some (describe keys.(index)) else None)
           (List.init count Fun.id) in
       let location = if prefix = [] then "the compilation unit" else "module " ^ String.concat "." prefix in
@@ -164,15 +183,15 @@ let order ?control ?(split = false) items =
         | name :: _, _ ->
             let rec take found = function
               | next :: rest when (match keys.(next) with other :: _, _ -> other = name | [], _ -> false) ->
-                  take (found @ members_of keys.(next)) rest
-              | rest -> found, rest in
+                  take (members_of keys.(next) :: found) rest
+              | rest -> List.concat (List.rev found), rest in
             let found, rest = take [] (index :: rest) in
             `Run (name, found) :: runs rest in
     let runs = runs (List.rev !ordered) in
     let siblings = List.filter_map (function `Run (name, _) -> Some name | `Declaration _ -> None) runs in
     let taken = ref siblings in
     let rec part name index =
-      let candidate = Layout.numbered name index in
+      let candidate = name ^ "_part_" ^ string_of_int index in
       if List.mem candidate !taken then part name (index + 1) else (taken := candidate :: !taken; candidate) in
     let rec place = function
       | [] -> []

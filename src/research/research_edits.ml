@@ -6,6 +6,7 @@ module J = Graded_wire.Json
 module Codec = Graded_wire.Codec
 module Schemas = Research_schemas
 module Environment = Research_environment
+open Research_edit_checks
 
 type publication = Standalone | Batch_member
 
@@ -27,6 +28,7 @@ type verdict = {
   diagnostic : Diagnostic.t option;
   warnings : Diagnostic.t list;
   hints : Diagnostic.t list;
+  slow : J.t list;
   joined : joined option;
 }
 
@@ -140,7 +142,7 @@ let text_file_roots () =
       try Some (Unix.realpath directory) with Unix.Unix_error _ -> None) ["/tmp"; Filename.get_temp_dir_name ()])
 
 let read_text_file (environment : Environment.t) path =
-  let refused reason = refuse "commit.text_file" (Printf.sprintf "textFile %s %s" path reason) in
+  let refused reason = refuse Commit_text_file (Printf.sprintf "textFile %s %s" path reason) in
   if Filename.is_relative path then refused "is not an absolute path";
   let real = try Unix.realpath path with Unix.Unix_error (error, _, _) -> refused ("cannot be read: " ^ Unix.error_message error) in
   let beneath directory = String.starts_with ~prefix:(if directory = "/" then "/" else directory ^ "/") real in
@@ -159,9 +161,9 @@ let read_text_file (environment : Environment.t) path =
 let text_file_unchanged environment (path, digest) =
   match read_text_file environment path with
   | text when Workspace.digest text = digest -> ()
-  | _ -> refuse "commit.text_file_changed" ("textFile changed since preparation: " ^ path)
+  | _ -> refuse Commit_text_file_changed ("textFile changed since preparation: " ^ path)
   | exception Tool_failure.Failed failure ->
-      refuse "commit.text_file_changed" ("textFile changed since preparation: " ^ failure.error)
+      refuse Commit_text_file_changed ("textFile changed since preparation: " ^ failure.error)
 
 (* What a prepared edit checked is determined by theory names and source
    text. An editor opening or closing a dependency, or a file read through a
@@ -171,7 +173,7 @@ let same_text (a : Source.t) (b : Source.t) = Source.text a = Source.text b
 
 (* A destination that is no longer the text an edit was prepared from, or
    was asked to be prepared from. *)
-let destination_changed message = refuse "commit.destination_changed" message
+let destination_changed message = refuse Commit_destination_changed message
 
 (* Applying always replaces the file on disk, and an open editor reloads it as
    an external change. A buffer whose text differs from the file holds unsaved
@@ -191,7 +193,7 @@ let unsaved (environment : Environment.t) uris =
       | exception Invalid_argument _ -> false) uris
 
 let refuse_unsaved uris =
-  refuse "commit.unsaved" ("the destination has unsaved changes in the editor: " ^
+  refuse Commit_unsaved ("the destination has unsaved changes in the editor: " ^
     String.concat ", " uris ^ "; save or revert them, then prepare a fresh edit")
 
 let writable environment name =
@@ -207,329 +209,36 @@ let writable environment name =
    refuses. *)
 let editor_writable ~applying (environment : Environment.t) uris =
   if uris <> [] then
-    match Research_socket.unsaved ~editor:(not (Atomic.get environment.editor)) ~root:environment.root uris with
-    | Research_socket.No_editor | Unsaved [] -> ()
+    match Research_buffers.unsaved ~editor:(not (Atomic.get environment.editor)) ~root:environment.root uris with
+    | Research_buffers.No_editor | Unsaved [] -> ()
     | Unsaved uris -> refuse_unsaved uris
     | Unknown _ when not applying -> ()
     | Unknown reason ->
-        Tool_failure.fail ~retryable:true "commit.editor"
+        Tool_failure.fail ~retryable:true Commit_editor
           ("a language server for this root could not say whether the destination has unsaved changes (" ^ reason
            ^ "); apply again shortly, and if it persists, restart that language server")
 
-(* A theory's own failure, at a command of its own. *)
-(* Only a failure in the theory's own prefix counts. *)
-let[@warning "-4"] own_failure name = function
-  | Error (diagnostic, Some (prefix : Theory_document.prefix))
-    when Theory_name.components prefix.document.name = Theory_name.components name -> Some (diagnostic, prefix)
-  | _ -> None
-
-(* Whether a failure is the one the theory already had before the edit: the
-   same message at a command of the same text. *)
-let already_failing previous name (diagnostic : Diagnostic.t) (prefix : Theory_document.prefix) =
-  match Option.bind (List.find_opt (fun (other, _) -> Theory_name.components other = Theory_name.components name) previous)
-          (fun (_, outcome) -> own_failure name outcome) with
-  | Some ((earlier : Diagnostic.t), earlier_prefix) ->
-      earlier.message = diagnostic.message
-      && Source.slice earlier_prefix.failed_command = Source.slice prefix.failed_command
-  | None -> false
-
-(* Every theory an edit breaks, each with its diagnostic and why it counts,
-   and the importers left unchecked beneath them; the failure is located at
-   the first break. One wave of a large change thus shows its whole
-   frontier, not one theory at a time. *)
-let breaks broken blocked =
-  let line (name, diagnostic, reason) =
-    Printf.sprintf "%s %s: %s" reason (Theory_name.to_string name) (Research_diagnostic.text diagnostic) in
-  let first = match broken with (_, diagnostic, _) :: _ -> diagnostic | [] -> invalid_arg "breaks: nothing broken" in
-  let listed = match broken with
-    | [single] -> line single
-    | _ -> Printf.sprintf "the edit breaks %d theories:\n%s" (List.length broken)
-             (String.concat "\n" (List.map (fun broken -> "- " ^ line broken) broken)) in
-  let unchecked = match blocked with
-    | [] -> ""
-    | _ -> Printf.sprintf "\n%d importing %s blocked beneath a broken one, so not checked: %s" (List.length blocked)
-             (if List.length blocked = 1 then "theory is" else "theories are")
-             (String.concat ", " (List.map Theory_name.to_string blocked)) in
-  Tool_failure.Failed (Tool_failure.make "commit.breaks" ~diagnostic:(Research_diagnostic.render first) (listed ^ unchecked))
-
-(* Every failure of the edited files, asked for in place of the first: each
-   theory that failed of itself is checked past each failed command
-   (Theory_document.survey), and one blocked beneath a failed import is
-   named with the import's failure. *)
-let errors surveyed blocked =
-  let entry name status needs diagnostic =
-    obj ["theory", str (Theory_name.to_string name); "status", str status; "needs", strings needs;
-         "diagnostic", Research_diagnostic.render diagnostic] in
-  let entries = List.concat_map (fun (name, failures) ->
-      List.map (fun (failure : Theory_document.failure) ->
-          entry name (if failure.dependencies = [] then "failed" else "unavailable")
-            (List.map fst failure.dependencies) failure.diagnostic) failures) surveyed
-    @ List.map (fun (name, diagnostic) -> entry name "blocked" [] diagnostic) blocked in
-  let lines = List.concat_map (fun (name, failures) ->
-      List.map (fun (failure : Theory_document.failure) ->
-          Printf.sprintf "- %s: %s" (Theory_name.to_string name) (Research_diagnostic.text failure.diagnostic)) failures) surveyed
-    @ List.map (fun (name, diagnostic) ->
-        Printf.sprintf "- %s, blocked beneath a failed import: %s" (Theory_name.to_string name) (Research_diagnostic.text diagnostic))
-      blocked in
-  let failed = List.fold_left (fun count (_, failures) -> count + List.length (List.filter (fun (failure : Theory_document.failure) ->
-      failure.dependencies = []) failures)) 0 surveyed in
-  let unavailable = List.fold_left (fun count (_, failures) -> count + List.length failures) 0 surveyed - failed in
-  let first = match surveyed, blocked with
-    | (_, (failure : Theory_document.failure) :: _) :: _, _ -> failure.diagnostic
-    | _, (_, diagnostic) :: _ -> diagnostic
-    | _ -> invalid_arg "errors: nothing failed" in
-  let counted count one many = Printf.sprintf "%d %s" count (if count = 1 then one else many) in
-  let parts = List.filter_map Fun.id [
-      (if failed = 0 then None else Some (counted failed "failing command" "failing commands"));
-      (if unavailable = 0 then None
-       else Some (counted unavailable "command not checked since it needs what failed"
-                    "commands not checked since they need what failed"));
-      (if blocked = [] then None
-       else Some (counted (List.length blocked) "file blocked beneath a failed import" "files blocked beneath a failed import"))] in
-  Tool_failure.Failed (Tool_failure.make "commit.errors" ~diagnostic:(Research_diagnostic.render first) ~errors:entries
-    (Printf.sprintf "the edited files have %s:\n%s" (String.concat ", " parts) (String.concat "\n" lines)))
-
-(* Every edited theory that failed of itself, checked past each failure
-   (Theory_document.survey) once the load has ended: what a check stopped
-   at its first failure never reached. A survey may take as long as the
-   check, so each theory is surveyed under an allowance of its own, as a
-   load checks it, the theories at once on as many processors as the load
-   may use, and each reports how far it has come ({!Theory_loader.Surveying}),
-   so that a long survey is seen as one. The caller surveys too, and waits
-   for its helpers before it returns, as {!Theory_scheduler.assist} asks. *)
-let survey (environment : Environment.t) failed =
-  let report = Domain.DLS.get Environment.activity_sink and on_steps = Environment.count_theory_steps () in
-  let control = Search_control.resolve (Environment.active_control ()) in
-  let failed = Array.of_list failed in
-  let surveyed = Array.make (Array.length failed) None in
-  let next = Atomic.make 0 and finished = Atomic.make 0 in
-  let one control index =
-    let name, (prefix : Theory_document.prefix), diagnostic = failed.(index) in
-    let used = ref 0 in
-    let outcome = match
-        let allowance = Theory_resources.source_steps ~control prefix.document in
-        let budget = Search_control.start {Search_control.default with max_steps = allowance} in
-        Search_control.quiet budget;
-        let local = Search_control.worker budget ~cancelled:(fun () -> Search_control.poll control; false) ~trace:None in
-        Fun.protect ~finally:(fun () -> used := Search_control.used local) (fun () ->
-            Theory_document.survey ~control:local prefix diagnostic
-              ~on_progress:(fun count command -> report (Theory_loader.Surveying (name, count, command))))
-      with
-      | failures -> Ok failures
-      | exception error -> Error (error, Printexc.get_raw_backtrace ()) in
-    report (Theory_loader.Finished name);
-    surveyed.(index) <- Some (outcome, !used);
-    Atomic.incr finished in
-  let rec work control =
-    let index = Atomic.fetch_and_add next 1 in
-    if index < Array.length failed then (one control index; work control) in
-  Theory_scheduler.assist ~jobs:(max 1 (min environment.jobs (Array.length failed))) ~control (fun control ->
-      work control;
-      while Atomic.get finished < Array.length failed do Search_control.poll control; Unix.sleepf 0.01 done);
-  let outcomes = Array.map (function Some outcome -> outcome | None -> invalid_arg "survey: a theory was not surveyed") surveyed in
-  Option.iter (fun count -> count (Array.fold_left (fun total (_, used) -> total + used) 0 outcomes)) on_steps;
-  Array.to_list (Array.map2 (fun (name, _, _) (outcome, _) -> match outcome with
-      | Ok failures -> name, failures
-      | Error (error, backtrace) -> Printexc.raise_with_backtrace error backtrace) failed outcomes)
-
-(* The documentation warnings of the edited files, each with its theory:
-   a reference naming no kind of declaration, no declaration or several,
-   and prose the documentation would not show as written. They are found
-   by the check itself, with the theory's links to theories it does not
-   import, so the edit that writes them is refused here rather than by a
-   later documentation build. *)
-let documentation_failure warnings =
-  let first = match warnings with (_, warning) :: _ -> warning | [] -> invalid_arg "documentation_failure: no warning" in
-  let entries = List.map (fun (name, warning) ->
-      obj ["theory", str (Theory_name.to_string name); "status", str "documentation"; "needs", strings [];
-           "diagnostic", Research_diagnostic.render warning]) warnings in
-  let lines = List.map (fun (name, warning) ->
-      Printf.sprintf "- %s: %s" (Theory_name.to_string name) (Research_diagnostic.text warning)) warnings in
-  Tool_failure.Failed (Tool_failure.make "commit.documentation" ~diagnostic:(Research_diagnostic.render first) ~errors:entries
-    (Printf.sprintf "the edited files' documentation has %d %s:\n%s" (List.length warnings)
-       (if List.length warnings = 1 then "warning" else "warnings") (String.concat "\n" lines)))
-
-(* The warnings the check of an edited file reported in its new text. *)
-let file_warnings (proposed : Source.t) = function
-  | Ok (entry : Theory_loader.entry) ->
-      (match entry.checked with
-       | Some checked ->
-           checked.warnings @ List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
-           |> List.filter (fun (warning : Diagnostic.t) ->
-               warning.severity = Diagnostic.Warning && Source.uri warning.primary.source = Source.uri proposed)
-       | None -> [])
-  | Error _ -> []
-
-let documentation_warnings name proposed outcome =
-  List.filter_map (fun warning -> if Documentation.analysed warning then Some (name, warning) else None)
-    (file_warnings proposed outcome)
-
-(* The documentation warnings of a checked theory's own text. *)
-let own_documentation_warnings name = function
-  | Ok ({checked = Some checked; _} : Theory_loader.entry) as outcome ->
-      List.map snd (documentation_warnings name checked.document.source outcome)
-  | Ok _ | Error _ -> []
-
-(* The documentation warnings an edit gives an importer that it did not have
-   before: its text is unchanged, so a warning it had stands at the same
-   place with the same message. *)
-let new_documentation_warnings ~before after =
-  List.filter (fun (warning : Diagnostic.t) ->
-      not (List.exists (fun (earlier : Diagnostic.t) ->
-          earlier.code = warning.code && String.equal earlier.message warning.message
-          && Source.same_extent earlier.primary warning.primary) before)) after
-
-(* A theory joined over only some of its imports resolves its documentation
-   among those alone, so a reference to a declaration that it could not
-   resolve may name one of an import left out. Such a reference is reported
-   as unchecked instead of refusing the edit; a misspelt kind, an ambiguity
-   and a link to a theory, which reads only that theory's header, are judged
-   as a full check judges them. *)
-let partial_documentation (checked : Theory_document.checked) warnings =
-  let documentation =
-    Option.to_list (Theory.documentation checked.theory (Documentation.theory_entity (Theory.name checked.theory)))
-    @ List.concat_map (fun (result : Theory_document.result) -> List.map snd result.documented) checked.results in
-  let unresolved = List.concat_map (fun documentation ->
-      List.filter (fun (reference : Documentation.reference) ->
-          Option.is_none reference.target && reference.kind <> Some Documentation.Theory
-          && not (String.contains reference.written '@')) (Documentation.references documentation)) documentation in
-  let unchecked (reference : Documentation.reference) (_, (warning : Diagnostic.t)) =
-    warning.code = Diagnostic.Documentation_link && Source.same_extent reference.label warning.primary in
-  List.filter (fun warning -> not (List.exists (fun reference -> unchecked reference warning) unresolved)) warnings,
-  List.filter_map (fun (reference : Documentation.reference) ->
-      if List.exists (unchecked reference) warnings then
-        Some (Option.fold ~none:"" ~some:(fun kind -> Documentation.kind_name kind ^ "@") reference.kind ^ reference.written)
-      else None) unresolved
-
-(* The hints of an edited file, the warnings a client presents as hints
-   ({!Diagnostic.presentation}): advice that never refuses it. *)
-let hints (proposed : Source.t) = function
-  | Ok (entry : Theory_loader.entry) ->
-      (match entry.checked with
-       | Some checked ->
-           List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
-           |> List.filter (fun (hint : Diagnostic.t) ->
-               Diagnostic.presentation hint.code <> Diagnostic.Plain
-               && Source.uri hint.primary.source = Source.uri proposed)
-       | None -> [])
-  | Error _ -> []
-
-(* The style advice an edit introduces ({!Style.advice}), each at its line
-   of the new text: advice the original text has on a line of the same
-   text is not the edit's. Like hints, it never refuses the edit. *)
-let style_advice ~original (proposed : Source.t) =
-  let text = Source.text proposed in
-  let keyed text = let lines = Array.of_list (String.split_on_char '\n' text) in
-    List.map (fun (line, message) ->
-        (line, message), (message, if line >= 1 && line <= Array.length lines then String.trim lines.(line - 1) else ""))
-      (Style.advice text) in
-  let remaining = Hashtbl.create 16 in
-  List.iter (fun (_, key) -> Hashtbl.replace remaining key (1 + Option.value ~default:0 (Hashtbl.find_opt remaining key)))
-    (keyed original);
-  List.filter_map (fun ((line, message), key) ->
-      match Hashtbl.find_opt remaining key with
-      | Some count when count > 0 -> Hashtbl.replace remaining key (count - 1); None
-      | Some _ | None ->
-          let start = Source.offset proposed {Source.line = line - 1; character = 0} in
-          let range = Source.range proposed start (start + String.length (Source.line proposed (line - 1))) in
-          Some {(Diagnostic.warning ~code:Diagnostic.Style_advice ~phase:Diagnostic.Parsing range message)
-                with severity = Diagnostic.Information}) (keyed text)
-
-(* In a library, the edit keeps every directory's owner complete where it
-   acts, which is found from headers alone, before any theory is checked. A
-   proposal that does not parse is refused by its check instead. *)
-let check_structure ~root ~touched ~removed parsed =
-  if Library_wiring.is_library root then (
-    let parsed = List.map (fun (name, header) -> Theory_name.to_string name, header) parsed in
-    if List.for_all (fun (_, header) -> Result.is_ok header) parsed then (
-      let changes = List.filter_map (fun (name, header) -> Result.to_option header |> Option.map (fun header -> name, Some header)) parsed
-        @ List.map (fun name -> name, None) removed in
-      match Library_wiring.audit_change ~before:(Library_wiring.disk root) ~after:(Library_wiring.disk ~changes root) touched with
-      | [] -> ()
-      | defects ->
-          refuse "commit.structure" (Printf.sprintf
-            "the edit breaks the library's structure: each directory's owner publicly imports exactly its other \
-             theories and its subdirectories' owners, in order, and the theories it changes keep the library's \
-             placement and naming conventions:\n%s"
-            (String.concat "\n" (List.map (fun defect -> "- " ^ defect) defects)))))
-
-(* The style findings of a text, each with the trimmed text of its line,
-   except a failure to parse, which the text's check reports. *)
-let style_findings text =
-  let lines = Array.of_list (String.split_on_char '\n' text) in
-  List.filter_map (fun (line, message) ->
-      if String.starts_with ~prefix:"cannot parse" message then None
-      else Some (line, message, if line >= 1 && line <= Array.length lines then String.trim lines.(line - 1) else ""))
-    (Style.check_file text)
-
-(* The findings of [after] that [before] does not have. A finding of the
-   whole text ({!Style.whole_text_measures}) answers for itself by its
-   message and measure, wherever its first occurrence moves: it is the
-   edit's when [before] lacks it or the edit raises its measure. Otherwise
-   each of [before] answers for one of [after] with the same message on a
-   line of the same text, wherever the edit moved it, and a finding on a
-   line the edit changed is the edit's own. *)
-let introduced_style ~before ~after =
-  match style_findings after with
-  | [] -> []
-  | found ->
-      let measured = Style.whole_text_measures after and was = Style.whole_text_measures before in
-      let remaining = Hashtbl.create 16 in
-      List.iter (fun (_, message, text) ->
-          if not (List.mem_assoc message was) then
-            Hashtbl.replace remaining (message, text) (1 + Option.value ~default:0 (Hashtbl.find_opt remaining (message, text))))
-        (style_findings before);
-      List.filter (fun (_, message, text) ->
-          match List.assoc_opt message measured with
-          | Some measure -> (match List.assoc_opt message was with Some before -> measure > before | None -> true)
-          | None ->
-              match Hashtbl.find_opt remaining (message, text) with
-              | Some count when count > 0 -> Hashtbl.replace remaining (message, text) (count - 1); false
-              | Some _ | None -> true) found
-
-(* In a library, an edited file gains no style finding: each one the new
-   text has and its original lacks refuses the batch, with the replacements
-   that correct those the source determines ({!Style.fix}) when applied
-   after the edit. Findings the file already had never refuse it. *)
-let check_style ~root proposals =
-  if Library_wiring.is_library root then (
-    let found = List.filter_map (fun (name, (before, existed, after, _, relocation)) ->
-        let original = match relocation with
-          | Some (_, source) -> Source.text source
-          | None -> if existed then Source.text before else "" in
-        match introduced_style ~before:original ~after with
-        | [] -> None
-        | findings ->
-            let fixed = match Style.fix after with Ok fixed -> fixed | Error _ -> after in
-            let left = introduced_style ~before:original ~after:fixed in
-            let corrected (_, message, text) = not (List.exists (fun (_, message', text') -> message = message' && text = text') left) in
-            Some (name, Source.uri before, findings, corrected, Research_commit.replacements after fixed)) proposals in
-    if found <> [] then (
-      let lines = List.concat_map (fun (name, _, findings, corrected, _) ->
-          List.map (fun ((line, message, _) as finding) ->
-              Printf.sprintf "- %s:%d: %s%s" (Theory_name.to_string name) line message
-                (if corrected finding then " (corrected by the replacements)" else "")) findings) found in
-      let entries = List.map (fun (name, uri, findings, corrected, replacements) ->
-          obj ["theory", str (Theory_name.to_string name); "uri", str uri; "status", str "style";
-               "findings", J.Array (List.map (fun ((line, message, _) as finding) ->
-                   obj ["line", J.integer line; "message", str message; "corrected", J.Bool (corrected finding)]) findings);
-               "replacements", J.Array (List.map (fun (old, next) -> obj ["old", str old; "new", str next]) replacements)])
-          found in
-      let count = List.fold_left (fun count (_, _, findings, _, _) -> count + List.length findings) 0 found in
-      raise (Tool_failure.Failed (Tool_failure.make "commit.style" ~errors:entries (Printf.sprintf
-          "the edit introduces %d style %s:\n%s\nEach file's replacements, applied after the edit's own, correct \
-           those marked; the rest need judgement." count (if count = 1 then "finding" else "findings")
-          (String.concat "\n" lines))))))
-
 (* A file to delete: its theory and its digest-checked text. *)
+(* Removing a theory's file removes the file its name resolves to. A symbolic
+   link is another path to that file, so removing it would leave the theory
+   in place while the edit's check assumed it gone; the link is not deleted
+   or moved through its theory, and the target file is named instead. *)
+let refuse_link uri =
+  match[@warning "-4"] Unix.lstat (Workspace.path_of_uri uri) with
+  | {Unix.st_kind = Unix.S_LNK; _} ->
+      Tool_failure.invalid_argument (Printf.sprintf
+        "%s is a symbolic link; delete or move the file it links to, which holds the theory" uri)
+  | _ | exception Unix.Unix_error _ -> ()
+
 let propose_deletion (environment : Environment.t) read_disk (file : file) expected =
   if Option.is_some file.version || Option.is_some file.base_digest || Option.is_some file.move_from then
     Tool_failure.invalid_argument "a deletion takes only uri and delete {baseDigest}";
   let name = Environment.theory_of_uri environment file.uri in
   writable environment name;
+  refuse_link file.uri;
   let source = match read_disk name with
     | Ok source -> source
-    | Error message -> refuse "source.unavailable" message in
+    | Error message -> refuse Source_unavailable message in
   let digest = Workspace.digest (Source.text source) in
   if digest <> expected then
     destination_changed (Printf.sprintf "%s has changed since its delete base %s: its content digest is now %s"
@@ -546,9 +255,10 @@ let propose (environment : Environment.t) read_disk file =
       if Theory_name.components source_name = Theory_name.components name then
         Tool_failure.invalid_argument "moveFrom source and destination must differ";
       writable environment source_name;
+      refuse_link move.uri;
       let source = match read_disk source_name with
         | Ok source -> source
-        | Error message -> refuse "source.unavailable" message in
+        | Error message -> refuse Source_unavailable message in
       let digest = Workspace.digest (Source.text source) in
       if digest <> move.base_digest then
         destination_changed (Printf.sprintf "%s has changed since its moveFrom base %s: its content digest is now %s"
@@ -557,7 +267,7 @@ let propose (environment : Environment.t) read_disk file =
   let before, existed = match read_disk name with
     | Ok source -> source, true
     | Error message ->
-        if Sys.file_exists (Workspace.path_of_uri file.uri) then refuse "source.unavailable" message;
+        if Sys.file_exists (Workspace.path_of_uri file.uri) then refuse Source_unavailable message;
         Source.make ~uri:file.uri ~version:0 "", false in
   (match file.version with
    | Some version when version <> Environment.editor_version environment before ->
@@ -591,8 +301,9 @@ let propose (environment : Environment.t) read_disk file =
         Research_commit.apply_replacements (Source.text before) replacements
     | Delete _, _ -> Tool_failure.invalid_argument "a deletion is proposed as one" in
   if String.length after > Document_engine.default_limits.max_document_bytes then
-    refuse "commit.source_limit" "the proposed theory exceeds the 8 MiB source limit";
-  let proposed = Source.make ~uri:(Source.uri before) ~version:(Source.version before + 1) after in
+    refuse Commit_source_limit "the proposed theory exceeds the 8 MiB source limit";
+  let proposed = try Source.make ~uri:(Source.uri before) ~version:(Source.version before + 1) after
+    with Refusal.Refused reason -> refuse Commit_source_encoding ("the proposed theory is not valid text: " ^ reason) in
   name, (before, existed, after, proposed, relocation)
 
 let poll () = Option.iter Search_control.poll (Environment.active_control ())
@@ -618,7 +329,7 @@ let ensure_no_stranded_importers index ~removed ~touched =
           |> List.filter (fun name -> not (List.mem (Theory_name.to_string name) touched)) with
     | [] -> ()
     | stranded ->
-        refuse "commit.importers"
+        refuse Commit_importers
           (Printf.sprintf "%s still imported by %s; edit or delete each importer in the same batch"
              (String.concat ", " (List.map Theory_name.to_string removed)
               ^ if List.length removed = 1 then " is" else " are")
@@ -633,7 +344,7 @@ let ensure_no_stranded_links index ~removed ~touched =
           |> List.filter (fun name -> not (List.mem (Theory_name.to_string name) touched)) with
     | [] -> ()
     | stranded ->
-        refuse "commit.links"
+        refuse Commit_links
           (Printf.sprintf "%s still linked to by the documentation of %s; edit each link in the same batch"
              (String.concat ", " (List.map Theory_name.to_string removed)
               ^ if List.length removed = 1 then " is" else " are")
@@ -671,7 +382,7 @@ let verdict_observations (environment : Environment.t) ~root ~captured ~proposed
       List.iter (fun (digest, text) ->
           List.iter (fun imported -> match Theory_name.of_string imported with
               | imported -> visit imported
-              | exception (Failure _ | Graded.Kernel.Refused _ | Graded.Refusal.Refused _) -> ()) (imports name digest text)) texts) in
+              | exception Graded.Refusal.Refused _ -> ()) (imports name digest text)) texts) in
   let observed = Hashtbl.fold (fun key (_, observation) observed -> (key, observation) :: observed) captured [] in
   match List.iter visit (Namespace.prelude :: Theory.name environment.base :: names) with
   | () -> List.filter (fun (key, _) -> Hashtbl.mem reached key) observed
@@ -709,7 +420,7 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
   let bytes = ref 0 in
   let account size =
     if size > environment.commit_source_limit - !bytes then
-      refuse "commit.source_limit"
+      refuse Commit_source_limit
         (Printf.sprintf "the batch's original and proposed sources exceed %d MiB; prepare smaller batches"
            (environment.commit_source_limit / (1024 * 1024)));
     bytes := !bytes + size in
@@ -903,18 +614,19 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
           let original = match move_from with
             | Some (_, source) -> Source.text source
             | None -> if existed then Source.text before else "" in
-          let hints = hints proposed (outcome name) @ style_advice ~original proposed in
+          let slow, slow_hints = slow_advice name proposed (outcome name) in
+          let hints = slow_hints @ hints proposed (outcome name) @ style_advice ~original proposed in
           let warnings = List.filter (fun warning -> not (Documentation.analysed warning)) (file_warnings proposed (outcome name)) in
           let joined = Option.map (fun (unjoined, _) ->
               {unjoined; unchecked_references = snd (documentation name proposed)}) (joined_edit name) in
           {existed; after; text_file; move_from; deletes = false; publication;
-           verdict = {dependencies; importer_guard; complete; diagnostic; warnings; hints; joined};
+           verdict = {dependencies; importer_guard; complete; diagnostic; warnings; hints; slow; joined};
            destination_installed = false; destination_sync = None; removal = Source_present;
            state = Prepared {base = before}; applications = Atomic.make 0}
       | Either.Right (_, source) ->
           {existed = true; after = ""; text_file = None; move_from = None; deletes = true; publication;
            verdict = {dependencies; importer_guard; complete = false; diagnostic = None; warnings = []; hints = [];
-                      joined = None};
+                      slow = []; joined = None};
            destination_installed = false; destination_sync = None; removal = Source_present;
            state = Prepared {base = source}; applications = Atomic.make 0}) files entries in
   let documentation_broken name =
@@ -982,9 +694,9 @@ let refresh ?every_error (environment : Environment.t) ~dependants edits =
       let before, state, started = Mutex.protect environment.state_lock (fun () ->
           base edit, edit.state, edit.destination_installed || edit.removal <> Source_present) in
       (match state with
-       | Applied _ -> refuse "commit.applied" "this token was applied; prepare a fresh edit against the file as it is now"
+       | Applied _ -> refuse Commit_applied "this token was applied; prepare a fresh edit against the file as it is now"
        | Prepared _ | Refused _ when started ->
-           refuse "commit.applied"
+           refuse Commit_applied
              "this token was applied in part; apply it again to resume it, or prepare a fresh edit against the files as they are now"
        | Prepared _ | Refused _ -> ());
       if edit.deletes then
@@ -1063,7 +775,8 @@ let prepared_receipt ?(hint_limit = listed_hints) token edit =
        "moveFrom", move_json edit; "textFile", text_file_json edit; "delete", J.Bool edit.deletes;
        "beforeBytes", J.integer (String.length (Source.text before)); "afterBytes", J.integer (String.length edit.after);
        "importable", J.Bool edit.verdict.complete; "diagnostic", diagnostic_json edit; "joined", joined_json edit;
-       "warnings", J.Array (List.map Research_diagnostic.render edit.verdict.warnings); "status", str "prepared"]
+       "warnings", J.Array (List.map Research_diagnostic.render edit.verdict.warnings); "slow", J.Array edit.verdict.slow;
+       "status", str "prepared"]
        @ hints_fields ~offset:0 ~limit:hint_limit edit.verdict.hints)
 
 module Status = struct
@@ -1090,7 +803,7 @@ let status ?(hint_limit = listed_hints) token edit =
        "message", (match edit.state with Refused {reason; _} -> str reason | Prepared _ | Applied _ -> J.Null);
        "uri", str (Source.uri (base edit)); "importable", J.Bool edit.verdict.complete;
        "moveFrom", move_json edit; "delete", J.Bool edit.deletes; "sourceRemoved", J.Bool (edit.removal <> Source_present);
-       "diagnostic", diagnostic_json edit; "saved", J.Bool (applied edit)]
+       "diagnostic", diagnostic_json edit; "saved", J.Bool (applied edit); "slow", J.Array edit.verdict.slow]
        @ hints_fields ~offset:0 ~limit:hint_limit edit.verdict.hints)
 
 let status_with_source ?hint_limit (environment : Environment.t) token ~include_source edit =
@@ -1108,407 +821,5 @@ let batch_status edits =
 
 let batch_receipt token members =
   obj ["token", str token; "status", str (batch_status (List.map fst members));
-       "edits", J.Array (List.map snd members); "atomic", J.Bool false]
-
-(* An application changes a prepared edit's state, which status and refresh
-   read. Applications of an edit are serialised by the workspace's commit
-   lock (Research_commit.with_application); each change is made under the
-   environment's state mutex, held only for the change, so that a reader
-   never waits for an application's I/O. *)
-let update (environment : Environment.t) change = Mutex.protect environment.state_lock change
-
-(* Whether an application has begun to change the edit's files. *)
-let started edit = edit.destination_installed || edit.removal <> Source_present
-
-(* The verdicts the edits now rest on, read together, so that an application
-   guards one verdict per edit even while another adopts a recheck's. *)
-let current_verdicts environment edits = update environment (fun () -> List.map (fun edit -> edit.verdict) edits)
-
-(* The members of a batch share one dependency list, the observations its
-   whole check made, so each distinct list is verified once. *)
-let distinct_dependencies verdicts =
-  List.rev (List.fold_left (fun lists verdict ->
-      if List.memq verdict.dependencies lists then lists else verdict.dependencies :: lists) [] verdicts)
-
-let verify_dependencies (environment : Environment.t) lists =
-  List.map (Research_observation.verify ~poll environment.workspace) lists
-
-(* The base of an edit about to be applied, once its dependencies are
-   checked: its destination is as prepared, and no editor holds unsaved work
-   in the destination. The destination's current URI and version address
-   it. *)
-let current_base (environment : Environment.t) (edit : edit) ~refusal =
-  let read, _ = Environment.disk_read environment in
-  (* The text a textFile named is written as it was checked; a file that
-     has changed since names other text, which was never checked. *)
-  if not edit.destination_installed then Option.iter (text_file_unchanged environment) edit.text_file;
-  let before = base edit in
-  let name = Workspace.name_of_uri environment.workspace (Source.uri before) in
-  if not (edit.deletes && edit.removal <> Source_present) then writable environment name;
-  Option.iter (fun (source_name, source) ->
-      match edit.removal with
-      | Source_present ->
-          writable environment source_name;
-          (* Anything else means the source changed. *)
-          (match[@warning "-4"] read source_name with
-           | Ok actual when same_text source actual -> ()
-           | _ -> refuse "commit.source_changed"
-                    ("move source changed since preparation: " ^ Source.uri source))
-      | Source_removed | Source_removal_synced ->
-          (* Only a file that has gone is still consistent. *)
-          (match[@warning "-4"] read source_name with
-           | Error _ when not (Sys.file_exists (Workspace.path_of_uri (Source.uri source))) -> ()
-           | _ -> refuse "commit.source_changed"
-                    ("move source changed since preparation: " ^ Source.uri source))) edit.move_from;
-  (* Anything else means the destination changed. *)
-  match[@warning "-4"] read name with
-  | Ok actual when edit.existed && same_text before actual -> actual
-  | Error _ when edit.deletes && edit.removal <> Source_present
-                 && not (Sys.file_exists (Workspace.path_of_uri (Source.uri before))) -> before
-  | Error _ when not edit.existed && not (Sys.file_exists (Workspace.path_of_uri (Source.uri before))) -> before
-  | Ok actual when (edit.destination_installed || Option.is_some edit.move_from) && Source.text actual = edit.after ->
-      update environment (fun () -> edit.destination_installed <- true);
-      before
-  | _ -> destination_changed refusal
-
-(* A staged edit's new text is durable in a temporary file beside its
-   destination; installing it is one rename. *)
-type staged = { staged_edit : edit; file : Research_commit.staged }
-
-let stage (environment : Environment.t) edit =
-  {staged_edit = edit;
-   file = Research_commit.stage environment.workspace ~uri:(Source.uri (base edit)) ~existed:edit.existed edit.after}
-let discard_staged staged = Research_commit.discard staged.file
-let install (environment : Environment.t) staged =
-  let edit = staged.staged_edit in
-  let before = base edit in
-  environment.before_install (Source.uri before);
-  Research_commit.install environment.workspace staged.file ~before:(if edit.existed then Some (Source.text before) else None)
-    ~after_install:(fun () ->
-      update environment (fun () -> edit.destination_installed <- true; edit.destination_sync <- Some staged.file);
-      environment.after_install (Source.uri before));
-  update environment (fun () -> edit.destination_sync <- None)
-
-let sync_destination environment edit =
-  Option.iter (fun staged ->
-      Research_commit.sync_install staged;
-      update environment (fun () -> edit.destination_sync <- None)) edit.destination_sync
-
-(* The file the edit removes: a move's source, or the file it deletes. *)
-let removed_source (edit : edit) =
-  match edit.move_from with
-  | Some (_, source) -> Some source
-  | None -> if edit.deletes then Some (base edit) else None
-
-(* The importer guards of the edits about to be applied, from one scan of
-   the root. Before the first change, the importer closure checked must still
-   be the one beneath the root; after a partial application the batch itself
-   may have changed that closure, so a resumed application keeps only the
-   guards of the files it still changes. A theory that a pending move or
-   deletion removes must still have no importer the batch leaves unchanged,
-   since one may have appeared since preparation. The scan reads only the
-   files changed since the last one; external writers do not take the lock,
-   so they can still race it. *)
-let guard_importers (environment : Environment.t) ~guard edits =
-  let name source = Workspace.name_of_uri environment.workspace (Source.uri source) in
-  let removed = List.filter_map (fun edit ->
-      if edit.removal = Source_present then Option.map name (removed_source edit) else None) edits in
-  let touched = List.concat_map (fun edit ->
-      Theory_name.to_string (name (base edit)) ::
-      Option.fold ~none:[] ~some:(fun source -> [Theory_name.to_string (name source)]) (removed_source edit)) edits in
-  if removed <> [] || Option.is_some guard then (
-    let index = Research_dependants.index ~poll environment.dependants ~root:(Unix.realpath environment.root) in
-    Option.iter (fun guard ->
-        if List.map Theory_name.to_string (Research_dependants.closure index guard.roots) <> guard.importers then
-          refuse "commit.dependency_changed" "the importing theory set changed since preparation")
-      guard;
-    ensure_no_stranded_importers index ~removed ~touched)
-
-(* The importer closure the verdicts were checked with, which an application
-   that has begun to change files no longer guards. *)
-let importer_guard edits verdicts =
-  if List.exists started edits then None else List.find_map (fun verdict -> verdict.importer_guard) verdicts
-
-(* A stale token's edits checked again against the workspace as it is now,
-   as refreshing them checks them, with their importers when they were
-   checked before: the verdict each edit would now rest on and the report
-   on its importers. *)
-type recheck = { verdicts : verdict list; report : J.t list; dependants : bool }
-
-let recheck (environment : Environment.t) edits verdicts =
-  let dependants = List.exists (fun verdict -> Option.is_some verdict.importer_guard) verdicts in
-  let refreshed, report = refresh environment ~dependants edits in
-  {verdicts = List.map (fun (edit : edit) -> edit.verdict) refreshed; report; dependants}
-
-(* Whether a refusal says only that the token is stale. *)
-let[@warning "-4"] stale = function
-  | Tool_failure.Failed {code = "commit.dependency_changed"; _} -> true
-  | _ -> false
-
-(* What an application verified before waiting for the lock. *)
-type prechecked =
-  | Unverified  (* Nothing: the application resumes, or the lock decides. *)
-  | Verified of Research_observation.t list list  (* The dependency lists, verified. *)
-  | Rechecked of recheck  (* The edits, found stale, checked again. *)
-
-(* Before waiting for the lock, the dependencies of edits that no
-   application has begun are verified, reading the files changed since
-   preparation, and the importer index is brought up to date, so that the
-   same checks under the lock read only what changes meanwhile. A stale
-   token applied alone is checked again here, without holding the lock, so
-   that under the lock only what changes meanwhile need be checked once
-   more. While another application of the token is running or waiting, whose
-   outcome a retry must report, the checks under the lock decide. *)
-let precheck (environment : Environment.t) edits =
-  let pending, begun, verdicts = update environment (fun () ->
-      List.filter (fun edit -> not (applied edit)) edits, List.exists started edits,
-      List.map (fun edit -> edit.verdict) edits) in
-  if pending = [] || begun then Unverified
-  else
-    let alone () = List.for_all (fun edit -> Atomic.get edit.applications = 1) edits in
-    match
-      let verified = verify_dependencies environment (distinct_dependencies verdicts) in
-      guard_importers environment ~guard:(importer_guard edits verdicts) edits;
-      verified
-    with
-    | verified -> Verified verified
-    | exception failure when stale failure && alone () -> Rechecked (recheck environment edits verdicts)
-    | exception Tool_failure.Failed _ when not (alone ()) -> Unverified
-
-(* Under the lock, the guards of an application that has not begun to change
-   files: what the edits' verdicts rest on must still hold on disk, and the
-   importer closure must be the one checked. A stale token is checked again
-   here, holding the lock, so that no other application changes what the
-   check reads before the edits are published on it; the new verdicts are
-   adopted, and a check that fails refuses the application as preparing
-   would, leaving the token stale. A recheck made before the lock is
-   published on while it still holds. A resumed application guards only
-   that no pending removal strands an importer. Returns the recheck the
-   application publishes on, if any. *)
-let hold (environment : Environment.t) prechecked edits =
-  if List.exists started edits then (guard_importers environment ~guard:None edits; None)
-  else (
-    let guard verdicts verified =
-      ignore (verify_dependencies environment (Option.value verified ~default:(distinct_dependencies verdicts)));
-      guard_importers environment ~guard:(importer_guard edits verdicts) edits in
-    let again () =
-      let rechecked = recheck environment edits (current_verdicts environment edits) in
-      guard rechecked.verdicts None;
-      rechecked in
-    let rechecked = match prechecked with
-      | Rechecked rechecked ->
-          (match guard rechecked.verdicts None with
-           | () -> Some rechecked
-           | exception failure when stale failure -> Some (again ()))
-      | Verified _ | Unverified ->
-          let verified = match prechecked with Verified verified -> Some verified | Unverified | Rechecked _ -> None in
-          match guard (current_verdicts environment edits) verified with
-          | () -> None
-          | exception failure when stale failure -> Some (again ()) in
-    Option.iter (fun rechecked -> update environment (fun () ->
-        List.iter2 (fun edit verdict -> edit.verdict <- verdict) edits rechecked.verdicts)) rechecked;
-    rechecked)
-
-(* What a fresh application's receipt says of the recheck it published on. *)
-let rechecked_fields = function
-  | None -> ["refreshed", J.Bool false]
-  | Some rechecked ->
-      ["refreshed", J.Bool true; "dependantsChecked", J.Bool rechecked.dependants; "dependants", J.Array rechecked.report]
-
-(* Waiting for another application's lock observes the call's control, and
-   tells a client awaiting the call that it is still alive. *)
-let waiting () =
-  let since = Deadline.start () and reported = ref 0 in
-  fun () ->
-    poll ();
-    let elapsed = int_of_float (Deadline.elapsed since) in
-    if elapsed >= !reported + 5 then (
-      reported := elapsed;
-      Mcp_server.report_progress
-        (Printf.sprintf "graded_apply: waiting %d s for another application to this workspace" elapsed))
-
-(* Every edit an application names counts it while it runs or waits. *)
-let applying edits action =
-  List.iter (fun edit -> Atomic.incr edit.applications) edits;
-  Fun.protect ~finally:(fun () -> List.iter (fun edit -> Atomic.decr edit.applications) edits) action
-
-let remove_source (environment : Environment.t) (edit : edit) = match removed_source edit with
-  | None -> []
-  | Some source ->
-      (match edit.removal with
-       | Source_removal_synced -> []
-       | Source_removed ->
-           Research_commit.sync_removal ~uri:(Source.uri source);
-           update environment (fun () -> edit.removal <- Source_removal_synced);
-           []
-       | Source_present ->
-           environment.before_install (Source.uri source);
-           Research_commit.remove environment.workspace ~uri:(Source.uri source) ~before:(Source.text source)
-             ~after_remove:(fun () ->
-               update environment (fun () -> edit.removal <- Source_removed);
-               environment.after_remove (Source.uri source));
-           update environment (fun () -> edit.removal <- Source_removal_synced);
-           [Source.uri source])
-
-let edit_uris (edit : edit) =
-  (if edit.deletes && edit.removal <> Source_present then [] else [Source.uri (base edit)]) @
-  (match edit.move_from, edit.removal with
-   | Some (_, source), Source_present -> [Source.uri source]
-   | None, _ | Some _, (Source_removed | Source_removal_synced) -> [])
-
-let recorded_files (edit : edit) =
-  (if edit.destination_installed then [Source.uri (base edit), Some edit.after] else []) @
-  (if edit.removal <> Source_present then
-     Option.fold ~none:[] ~some:(fun source -> [Source.uri source, None]) (removed_source edit)
-   else [])
-
-let eventual_files (edit : edit) =
-  (if edit.deletes then [] else [Source.uri (base edit), Some edit.after]) @
-  Option.fold ~none:[] ~some:(fun source -> [Source.uri source, None]) (removed_source edit)
-
-(* Failure to record is reported: a successful response promises a durable
-   receipt. A retry with a live token attempts the record again. *)
-let record (environment : Environment.t) ~key ~token ~status files =
-  Research_commit.record environment.workspace ~key ~token ~status files
-
-(* Only a successful application is replayed under its key. A refusal records
-   the last attempt, and applying again attempts the write anew. *)
-let apply (environment : Environment.t) ~token ~key edit =
-  Research_commit.validate_record ~key ~token (eventual_files edit);
-  applying [edit] @@ fun () ->
-  let prechecked = precheck environment [edit] in
-  Research_commit.with_application ~poll:(waiting ()) environment.workspace ~key ~token (fun () ->
-      match edit.state with
-      | Applied {key = previous; _} when previous <> key ->
-          refuse "commit.key_conflict" "this token was already used with a different idempotency key"
-      | Applied _ ->
-          record environment ~key ~token ~status:"applied" (recorded_files edit);
-          status token edit
-      | Prepared _ | Refused _ ->
-          (* A resumed application guards only the files it still changes. *)
-          let rechecked = hold environment prechecked [edit] in
-          let base = current_base environment edit ~refusal:"destination changed since preparation; prepare a fresh edit" in
-          editor_writable ~applying:true environment (edit_uris edit);
-          update environment (fun () -> edit.state <- Prepared {base});
-          let staged = if edit.destination_installed || edit.deletes then None else Some (stage environment edit) in
-          (try
-             poll ();
-             record environment ~key ~token ~status:"in_progress" (eventual_files edit);
-             Option.iter (install environment) staged;
-             sync_destination environment edit;
-             ignore (remove_source environment edit)
-           with exn ->
-             Option.iter discard_staged staged;
-             if started edit then record environment ~key ~token ~status:"partial" (recorded_files edit)
-             else Research_commit.clear_record environment.workspace ~key;
-             raise exn);
-          update environment (fun () -> edit.state <- Applied {base; key});
-          record environment ~key ~token ~status:"applied" (recorded_files edit);
-          promote environment;
-          obj (J.as_object (status token edit) @ rechecked_fields rechecked))
-
-let apply_batch (environment : Environment.t) ~token ~key children =
-  Research_commit.validate_record ~key ~token (List.concat_map (fun (_, edit) -> eventual_files edit) children);
-  let edits = List.mapi (fun index (_, edit) -> edit, key ^ ":" ^ string_of_int index) children in
-  (* Staging and installing a file write the file system, which can refuse
-     them; any other exception there is a fault, never a member's refusal. *)
-  let describe = function
-    | Sys_error message -> Some message
-    | Unix.Unix_error (error, operation, argument) ->
-        Some ((if argument = "" then operation else argument ^ ": " ^ operation) ^ ": " ^ Unix.error_message error)
-    | _ -> None in
-  let refuse_member edit reason = update environment (fun () -> edit.state <- Refused {base = base edit; reason}) in
-  (* Directories one staged file created may hold another's, so staged files
-     are discarded latest first. *)
-  let discard entries = List.iter (fun (_, _, staged) -> Option.iter discard_staged staged) (List.rev entries) in
-  applying (List.map snd children) @@ fun () ->
-  let prechecked = precheck environment (List.map snd children) in
-  let rechecked = ref None in
-  Research_commit.with_application ~poll:(waiting ()) environment.workspace ~key ~token (fun () ->
-  let replaced, fault = begin
-      List.iter (fun (edit, member_key) -> match applied_key edit with
-          | Some previous when previous <> member_key ->
-              refuse "commit.key_conflict" "this batch was already used with a different idempotency key"
-          | _ -> ()) edits;
-      let pending = List.filter (fun (edit, _) -> not (applied edit)) edits in
-      (* A resumed batch guards only the files it still changes. *)
-      if pending <> [] then rechecked := hold environment prechecked (List.map fst edits);
-      let bases = List.map (fun (edit, _) ->
-          current_base environment edit ~refusal:"batch destination changed; prepare a fresh batch") pending in
-      editor_writable ~applying:true environment (List.concat_map (fun (edit, _) -> edit_uris edit) pending);
-      List.iter2 (fun (edit, _) base -> update environment (fun () -> edit.state <- Prepared {base})) pending bases;
-      let rec stage_all staged = function
-        | [] -> Ok (List.rev staged)
-        | (edit, member_key) :: rest ->
-            match if edit.destination_installed || edit.deletes then None else Some (stage environment edit) with
-            | entry -> stage_all ((edit, member_key, entry) :: staged) rest
-            | exception exn ->
-                discard (List.rev staged);
-                match describe exn with Some message -> Error (edit, message) | None -> raise exn in
-      match stage_all [] pending with
-      | Error (edit, message) -> refuse_member edit message; [], None
-      | Ok staged ->
-          (try poll () with exn -> discard staged; raise exn);
-          (try if staged <> [] then (
-                 record environment ~key ~token ~status:"in_progress"
-                   (List.concat_map (fun (edit, _) -> eventual_files edit) edits))
-           with exn -> discard staged; raise exn);
-          (* A refusal stops the batch at that file; any other exception is
-             a fault, reported at the call's boundary once the files already
-             replaced are recorded, and never as a refusal. *)
-          let rec install_all replaced = function
-            | [] -> List.rev replaced, None
-            | ((edit, member_key, staged) :: _) as remaining ->
-                let before = List.map fst (recorded_files edit) in
-                let changed () = List.filter (fun uri -> not (List.mem uri before))
-                    (List.map fst (recorded_files edit)) in
-                match (Option.iter (install environment) staged;
-                  sync_destination environment edit;
-                  ignore (remove_source environment edit)) with
-                | () -> update environment (fun () -> edit.state <- Applied {base = base edit; key = member_key});
-                    install_all (List.rev_append (changed ()) replaced) (List.tl remaining)
-                | exception exn ->
-                    let backtrace = Printexc.get_raw_backtrace () in
-                    discard remaining;
-                    match describe exn with
-                    | Some message ->
-                        refuse_member edit message;
-                        List.rev_append replaced (changed ()), None
-                    | None ->
-                        List.rev_append replaced (changed ()), Some (exn, backtrace) in
-          install_all [] staged
-  end in
-  (* An in-flight application owns its captured edits even if the connection
-     releases their handles meanwhile. Its receipt must still be recorded. *)
-  let hint_limit = batch_hint_limit (List.length children) in
-  let receipt = batch_receipt token (List.map (fun (member, edit) -> edit, status ~hint_limit member edit) children) in
-  let files = List.concat_map (fun (edit, _) -> recorded_files edit) edits in
-  if files <> [] then
-    record environment ~key ~token ~status:(batch_status (List.map snd children)) files
-  else Research_commit.clear_record environment.workspace ~key;
-  promote environment;
-  Option.iter (fun (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace) fault;
-  (* A refused member fails the call, so that a client reading only whether
-     it failed learns of the refusal; the members' receipts say which were
-     applied and which refused. *)
-  match List.filter_map (fun (_, edit) -> match edit.state with
-      | Refused {reason; _} -> Some (Source.uri (base edit) ^ ": " ^ reason)
-      | Prepared _ | Applied _ -> None) children with
-  | [] -> obj (J.as_object receipt @ ["replaced", strings replaced] @ rechecked_fields !rechecked)
-  | refusals ->
-      let changed = match replaced with
-        | [] -> "no file was changed"
-        | uris -> "the files already changed stay so: " ^ String.concat ", " uris in
-      raise (Tool_failure.Failed (Tool_failure.make ~retryable:true
-        ~errors:(J.field "edits" J.as_array receipt) "commit.refused"
-        (Printf.sprintf "the batch was refused at %s; %s; once the cause is removed, apply again with the \
-                         same idempotency key, which resumes the batch at the refused member"
-           (String.concat "; " refusals) changed))))
-
-let replay (environment : Environment.t) ~token ~key ~unknown =
-  match Research_commit.recorded environment.workspace ~key with
-  | Some (recorded, status, files) when recorded = token ->
-      obj ["token", str token; "status", str status; "replayed", J.Bool true; "replaced", J.Array [];
-           "edits", J.Array files]
-  | Some _ -> refuse "commit.key_conflict" "this idempotency key was already used to apply another edit"
-  | None -> raise unknown
+       "edits", J.Array (List.map snd members); "atomic", J.Bool false;
+       "slow", J.Array (Research_slow.of_receipts (List.map snd members))]

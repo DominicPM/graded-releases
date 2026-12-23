@@ -17,7 +17,7 @@ let () =
     let args = ["--no-memo-z3"; "--plugin"; Sys.argv.(1); "--graded";
       "--graded-output-dir"; destination; "--graded-theory-prefix"; "Test.Sail";
       "--graded-library"; "../library.tsv"] @
-      (if complete then ["--graded-require-complete"] else []) @
+      (if complete then [] else ["--graded-allow-partial"]) @
       ["prelude.sail"; fragment ^ ".sail"] in
     let status = Sys.command (Filename.quote_command "sail" ~stdout:log ~stderr:log args) in
     status, read log, destination in

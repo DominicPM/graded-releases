@@ -101,7 +101,7 @@ let () =
               then incr replays)} in
           Search_control.quiet control;
           let checked = check_document ~control theory source in
-          Printf.printf "generated LRA %s source: %d steps, %d attempts, %d replays\n%!"
+          measure "generated LRA %s source: %d steps, %d attempts, %d replays"
             method_ (Search_control.used control) !attempts !replays;
           check_ok (method_ ^ " ordinary symbolic envelope contract") checked;
           if require_lra_replay then
@@ -113,7 +113,7 @@ let () =
               check "ordinary source produces one closed constructive theorem"
                 (match theorems with [theorem] -> closed_constructive theorem &&
                     Kernel.Signature.admits (Theory.signature checked.theory) theorem | _ -> false);
-              Printf.printf "generated LRA %s envelope source work: %d steps\n%!" method_ (Search_control.used control))
+              measure "generated LRA %s envelope source work: %d steps" method_ (Search_control.used control))
         ["arith", hard_source "arith", "incompatible_envelopes", true;
          "smt", dense_source "smt", "incompatible_resources", false]);
   run "actual emitted simplex weights prove an ordinary two-variable rational goal" (fun () ->
@@ -135,7 +135,7 @@ let () =
          Kernel.Signature.admits env.signature theorem);
       let false_target = Tactics.mk_goal ~bound:World.intuitionistic (parse "∀x : ℚ. 0 < x ⇒ ⊥") in
       refused_reporting "a generated LRA feasible answer cannot prove a missing-bound goal"
-        "arith: found no contradiction among 1 linear fact; ℚ has no law Prelude.Order.less x y ⇔"
+        "); ℚ has no law Prelude.Order.less x y ⇔"
         (fun () -> Linear_arithmetic.arithmetic_proposal_tactic
            (S.proposal ~control ~limits) env [] false_target));
   run "parallel-row lifting replays an ordinary strict resource contradiction" (fun () ->

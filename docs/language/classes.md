@@ -163,6 +163,20 @@ take one function or relation per parameter; membership and universal
 operations are indexed by parameter position. A request with no live parameter
 is refused.
 
+A field may also store a live parameter in a type with a registered
+container interface, such as `list σ` or `list (list σ)`. All four
+operations then pass through that container's operations: in
+`data two_lists σ = TwoLists (list σ) (list σ)`, membership is
+`member y l ∨ member y r` and the relation lift is `List.related R`
+on each list. The laws follow from the container's laws, and the four
+operations register `two_lists` as a container in turn, so another
+datatype may be stored in it. So is a datatype that also stores itself
+in a container, such as `data skew_tree σ = Node σ (list σ) (list
+(skew_tree σ))`: its positions run through the lists of trees and end at
+the element or at a position of the first list, and a bootstrapped heap
+`data boot σ = Empty | Boot σ (skew_tree (boot σ))` may then be stored in
+it.
+
 When deriving `map` alone, Graded can also follow a parameter through one
 or more single-parameter datatypes whose maps have already been derived or
 adopted. For example, a field of type `list (assignment σ)` is mapped by

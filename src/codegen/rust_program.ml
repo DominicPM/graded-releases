@@ -54,7 +54,7 @@ let valid_path path = List.mapi (fun index name -> policy.identifier name &&
 let absolute path = match path with "crate" :: _ -> String.concat "::" path | _ -> "::" ^ String.concat "::" path
 
 let natural_path (model : Natural_model.t) path =
-  if List.length path < 2 || List.hd path = "crate" || not (valid_path path) then
+  if List.length path < 2 || Internal_error.head path = "crate" || not (valid_path path) then
     raise (Refused [Problem.make ?primary:model.contract.source Problem.MappingPath
         (model.contract.label ^ ": Rust natural model paths require qualified external crate identifiers")]);
   absolute path

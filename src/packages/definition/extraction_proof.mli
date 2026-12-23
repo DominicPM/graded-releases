@@ -27,8 +27,9 @@ val cases_with_equations : Match_tree.tree -> term ->
     actual path equations to each leaf. A client must still certify its exact
     final statement, signature, assumptions and world through Proof_state. *)
 
-val complete_equations : Syntax_context.t -> thm list -> thm list
-(** Selected equations read in order, each applying where no earlier one
-    matches, as their disjoint instances: every rewrite with one of them
-    agrees with the first equation that matches. Equations without
-    overlaps are returned unchanged. *)
+val complete_equations : ?control:Search_control.t -> ?limit:int -> Syntax_context.t -> thm list -> thm list
+(** Selected equations taken in priority order, as their disjoint instances:
+    every rewrite with one of them agrees with the earlier equation that
+    applies. Equations without overlaps are returned unchanged. Spends [control]'s
+    steps and refuses, with {!Refusal.Refused}, an expansion beyond [limit]
+    instances; see {!Pattern_match.complete_equations}. *)

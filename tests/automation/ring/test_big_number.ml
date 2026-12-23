@@ -201,6 +201,25 @@ let () =
             signed)
         signed;
       check "min_int" (Z.to_int (Z.of_int min_int) = Some min_int));
+  run "products around the machine fast path's bound are exact" (fun () ->
+      let edge = (1 lsl 31) - 1 in
+      List.iter (fun (a, b, expected) ->
+          let product = Z.mul (Z.of_int a) (Z.of_int b) in
+          check (Printf.sprintf "%d times %d" a b) (Z.to_string product = expected);
+          check (Printf.sprintf "%d times %d is the product's equal" a b)
+            (Z.equal product (Z.mul (Z.of_int b) (Z.of_int a))))
+        [edge, edge, string_of_int (edge * edge);
+         edge, - edge, string_of_int (- (edge * edge));
+         1 lsl 30, 1 lsl 30, string_of_int (1 lsl 60);
+         1 lsl 31, 1 lsl 30, string_of_int (1 lsl 61);
+         1 lsl 31, 1 lsl 31, "4611686018427387904";
+         - (1 lsl 31), 1 lsl 31, "-4611686018427387904";
+         1 lsl 31, 1 lsl 32, "9223372036854775808"];
+      check "equal compares by value across the small and large forms"
+        (Z.equal (Z.mul (Z.of_int (1 lsl 31)) (Z.of_int (1 lsl 31))) (Z.add (Z.of_int max_int) Z.one)
+         && not (Z.equal (Z.of_int max_int) (Z.add (Z.of_int max_int) Z.one))
+         && not (Z.equal (Z.of_int 1) (Z.of_int (-1)))
+         && not (Z.is_zero (Z.add (Z.of_int max_int) Z.one))));
   run "integers have one form" (fun () ->
       check "negative zero" (Z.equal (Z.neg Z.zero) Z.zero && Z.equal (Z.of_int 0) (Z.sub Z.one Z.one));
       check "cancelling" (Z.equal (Z.add (Z.of_int (-7)) (Z.of_int 7)) Z.zero);
@@ -223,6 +242,15 @@ let () =
           check ("to Zarith charges each limb of " ^ decimal) (!charges = expected);
           let back = Z.of_z ~step:ignore converted in
           check ("from Zarith restores " ^ decimal) (Z.equal back value && back = value)) values;
+      (* A limb starts at any of four offsets within a byte. *)
+      for bits = 1 to 250 do
+        List.iter (fun value ->
+            let natural = N.of_z ~step:ignore value in
+            check (Printf.sprintf "%d bits survive the conversion both ways" bits)
+              (N.to_string natural = Gmp.to_string value && Gmp.equal (N.to_z ~step:ignore natural) value))
+          [Gmp.pred (Gmp.shift_left Gmp.one bits); Gmp.shift_left Gmp.one (bits - 1);
+           Gmp.div (Gmp.shift_left Gmp.one bits) (Gmp.of_int 3)]
+      done;
       invalid_with "a negative Zarith number is no natural"
         "Big_natural.of_z: negative"
         (fun () -> N.of_z ~step:ignore (Gmp.of_int (-1)));

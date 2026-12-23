@@ -181,7 +181,7 @@ let () =
       if not (Generation.successful generated) then
         failwith (String.concat "\n" (List.map Problem.text generated.problems));
       let candidate = Option.get generated.candidate in
-      Printf.printf "the exported arithmetic solver copies %d values, %d of them holding an array\n%!"
+      measure "the exported arithmetic solver copies %d values, %d of them holding an array"
         (List.length candidate.clones)
         (List.length (List.filter (fun (clone : Native.clone) -> clone.array) candidate.clones));
       (* The comparison atoms of the library's examples over the variables x

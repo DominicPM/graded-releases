@@ -11,8 +11,13 @@ let write path text =
       Sys.mkdir directory 0o755)
   in
   make (Filename.dirname path);
-  let channel = open_out_bin path in
-  Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text)
+  (* Written beside the destination and renamed over it, so that an
+     interrupted run leaves each theory whole or untouched. *)
+  let temporary = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
+  Fun.protect ~finally:(fun () -> try Sys.remove temporary with Sys_error _ -> ()) (fun () ->
+      let channel = open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] 0o644 temporary in
+      Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text);
+      Sys.rename temporary path)
 
 let () =
   let cmly = ref "" and token_table = ref "" and type_table = ref "" and libraries = ref [] in

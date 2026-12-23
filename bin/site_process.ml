@@ -96,10 +96,10 @@ let rec wait child =
 let status phase = function
   | Unix.WEXITED code -> code
   | Unix.WSIGNALED signal | Unix.WSTOPPED signal ->
-      Printf.eprintf "graded_cli html: the %s process was stopped by %s%s\n%!"
+      Graded.Stderr_line.print (Printf.sprintf "graded_cli html: the %s process was stopped by %s%s"
         (match phase with Check -> "checking" | Render -> "rendering")
         (Sys.signal_to_string signal)
-        (if signal = Sys.sigkill then ", which is how the operating system ends a process when memory runs out" else "");
+        (if signal = Sys.sigkill then ", which is how the operating system ends a process when memory runs out" else ""));
       128 + Sys.signal_to_int signal
 
 (* The signals that end the public process politely. It passes each to the

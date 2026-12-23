@@ -40,26 +40,21 @@ type t
     an ordinary failure, and no tactic alternative catches it. *)
 exception Cancelled
 
-(** Raised, with a description of the budget, when work exhausts a budget:
-    the control's own steps, or a guard an engine keeps against
-    nontermination, such as the simplifier's per-conversion visit limit.
-    It is not an ordinary failure, and no tactic alternative catches it.  A
-    search that merely gives up at a limit of its own, such as the
-    reasoner's node limit, fails ordinarily instead. *)
-exception Resource_limit of string
+(** Raised, with the kind of the budget and a description of it
+    ({!Control_exception.limit}), when work exhausts a budget: the control's
+    own steps ({!Control_exception.Steps}), the process's memory
+    ({!Control_exception.Memory}), or a guard an engine keeps against
+    nontermination, such as the simplifier's per-conversion visit limit
+    ({!Control_exception.Allowance}).  A handler acts on the cause, never on
+    the wording of the message.  It is not an ordinary failure, and no
+    tactic alternative catches it.  A search that merely gives up at a limit
+    of its own, such as the reasoner's node limit, fails ordinarily
+    instead. *)
+exception Resource_limit of Control_exception.limit
 
-val step_budget_exhausted : string
-(** The message of the {!Resource_limit} that a charge raises when the
-    control's own steps are spent. Each surface adds what its user can do. *)
-
-val memory_budget_reached : string
-(** How the message of the {!Resource_limit} that a poll raises when the
-    process has reached its memory budget begins; it goes on to say which
-    measure was reached and its numbers ({!memory_budget_message}). Each
-    surface adds what its user can do. *)
-
-val memory_budget_message : Runtime_memory.exhaustion -> string
-(** That message for a measure that was reached. *)
+val exceeded : ?cause:Control_exception.cause -> string -> 'a
+(** {!Control_exception.exceeded}: raise {!Resource_limit} with the message,
+    of cause {!Control_exception.Allowance} unless another is given. *)
 
 (** Allocate a fresh counter. The supplied immutable configuration may be
     shared.  A budget below one step raises [Invalid_argument], and a
@@ -167,8 +162,8 @@ val detached : steps:int -> (unit -> 'a) -> 'a option
     of the request's, while the request's cancellation, trace and memory
     polling apply as before. A request started within [action] keeps its
     own count. [None] means the count ran out, also where a search that ran
-    out added what it had done to the message, keeping
-    {!step_budget_exhausted} as its beginning. It is for work whose result
+    out added what it had done to the message, keeping its cause
+    {!Control_exception.Steps}. It is for work whose result
     outlives the request, such as a law cached for later proofs: a request
     then spends the same steps whether it finds the result made or makes
     it, and so succeeds or fails alike. It is also for an optional attempt
@@ -176,6 +171,20 @@ val detached : steps:int -> (unit -> 'a) -> 'a option
     than one found, which then neither spends the request's steps nor fails
     for want of them. Cancellation, other limits and faults propagate
     unchanged. [steps] must be positive. *)
+
+val limited : steps:int -> (unit -> 'a) -> 'a option
+(** [limited ~steps action] runs [action] as an optional attempt that may
+    spend no more than [steps] of the request's search steps.  Its steps are
+    charged to the request as any are, and also to an allowance of its own,
+    so that the request's budget still bounds the work of every attempt
+    together, where {!detached} would let attempts run free of it.  [None]
+    means the allowance ran out, also where a search that ran out added what
+    it had done to the message; the steps spent stay spent.  Where the
+    request's own steps run out first, {!Resource_limit} propagates, as do
+    cancellation, other limits and faults.  Scopes nest, each with its own
+    allowance.  It is for an attempt that another way of proceeding may
+    replace, such as a search tried beside others, whose exhaustion should
+    refuse that attempt and not end the request.  [steps] must be positive. *)
 
 (** {1 Tracing} *)
 

@@ -16,7 +16,7 @@ val save : Workspace.t -> Graded_wire.Json.t -> Graded_wire.Json.t
 val read : string -> Graded_wire.Json.t
 (** Read the recipe at an absolute path naming a regular file within the
     limit. Raises [Invalid_argument] for any other path or for invalid JSON,
-    and [Failure] when the file changes while it is read. *)
+    and {!Graded.Refusal.Refused} when the file changes while it is read. *)
 
 val collect : Workspace.t -> older_than_days:int -> int
 (** Explicitly remove generated, regular checkpoint files owned by this user

@@ -1,5 +1,14 @@
 [@@@warning "+4"]
 
+(* Where a document is placed: its indentation, column and margin. *)
+module Places = Map.Make (struct
+    type t = int * int * int
+    let compare (indent, column, margin) (indent', column', margin') =
+      match Int.compare column column' with
+      | 0 -> (match Int.compare indent indent' with 0 -> Int.compare margin margin' | order -> order)
+      | order -> order
+  end)
+
 type t =
   | Empty
   | Text of string * int
@@ -22,7 +31,7 @@ type t =
    be measured many times at one place while enclosing choices measure their
    candidates, so each place's layout is kept. *)
 and choice = {layout : indent:int -> column:int -> margin:int -> t;
-              mutable chosen : ((int * int * int) * t) list}
+              mutable chosen : t Places.t}
 
 let rec hard = function
   | Hard -> true
@@ -84,13 +93,13 @@ let[@warning "-4"] narrow columns = function
 let[@warning "-4"] slack columns = function
   | Empty -> Empty
   | document -> if columns < 0 then invalid_arg "Pretty.slack" else if columns = 0 then document else Slack (columns, document)
-let choose layout = Choose {layout; chosen = []}
+let choose layout = Choose {layout; chosen = Places.empty}
 let place choice ~indent ~column ~margin =
   let key = indent, column, margin in
-  match List.assoc_opt key choice.chosen with
+  match Places.find_opt key choice.chosen with
   | Some document -> document
   | None -> let document = choice.layout ~indent ~column ~margin in
-      choice.chosen <- (key, document) :: choice.chosen; document
+      choice.chosen <- Places.add key document choice.chosen; document
 let fill = function
   | [] -> Empty
   | first :: rest -> List.fold_left (fun document word -> document ^^ group (space ^^ word)) first rest

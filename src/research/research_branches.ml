@@ -95,7 +95,7 @@ let retained_text_bytes branch =
       Work_budget.step (); size + String.length text + entry_bytes) size values in
   let rec ancestry depth size branch =
     Work_budget.step ();
-    if depth > claim_limit then refuse "branch.claim_limit" "scoped claim nesting exceeds 128";
+    if depth > claim_limit then refuse Branch_claim_limit "scoped claim nesting exceeds 128";
     let size = texts (size + String.length branch.declaration + entry_bytes) branch.commands in
     let size = Option.fold ~none:size ~some:(fun (_, prefix) -> size + String.length prefix) branch.resume in
     match branch.local_claim with
@@ -132,7 +132,7 @@ let checked_source_size texts =
   let remaining = ref (1024 * 1024) in
   List.iter (fun text ->
       if String.length text + 2 > !remaining then
-        refuse "response.unencodable" "the materialized source exceeds 1 MiB; publish smaller declarations";
+        refuse Response_unencodable "the materialized source exceeds 1 MiB; publish smaller declarations";
       remaining := !remaining - String.length text - 2) texts
 
 let proof_source branch =
@@ -164,8 +164,8 @@ let extend_with ?(argument = "declarations") ~reading ~load context text =
             | Some old when old.digest <> fresh.digest -> Some (Theory_name.to_string fresh.name)
             | _ -> None) read in
         let theory = try Theory.join ?control context.theory theories with
-          | Failure message | Graded.Kernel.Refused message | Graded.Refusal.Refused message when changed <> [] ->
-              refuse "context.stale" (message ^ "; this context was opened before " ^ String.concat ", " changed
+          | Graded.Refusal.Refused message when changed <> [] ->
+              refuse Context_stale (message ^ "; this context was opened before " ^ String.concat ", " changed
                         ^ " changed, so open a new context to import " ^ String.concat ", "
                           (List.map (fun (import : Theory_syntax.import) -> Theory_name.to_string import.path) imports)) in
         (* The join's own indexes, for each fact it adds. *)
@@ -237,9 +237,9 @@ let formulate ?(argument = "declaration") context declaration =
    prepared = Some prepared; warnings = Theory_document.warnings prepared; lineage = Theory_document.warnings prepared}
 
 let formulate_local ?(argument = "declaration") ?handle parent declaration =
-  if Option.is_some parent.theorem then refuse "branch.proved" "cannot fork a completed proof";
+  if Option.is_some parent.theorem then refuse Branch_proved "cannot fork a completed proof";
   if claim_depth parent >= claim_limit then
-    refuse "branch.claim_limit" "scoped claim nesting exceeds 128; finish or compose an existing claim before opening another";
+    refuse Branch_claim_limit "scoped claim nesting exceeds 128; finish or compose an existing claim before opening another";
   let theory = (outcome parent).theory in
   let on_occurrences, warnings = Theory_document.watch ~on_warning:Environment.warn theory in
   List.iter Environment.warn parent.lineage;
@@ -303,7 +303,7 @@ let capture ?(configured = true) (environment : Environment.t) ~read ~sources na
     | Error diagnostic -> (match !prefix with
         | Some prefix when Theory_name.to_string prefix.document.name = Theory_name.to_string name -> Queries.prefix prefix, None
         | _ -> raise (Diagnostic.Rejected diagnostic)) in
-  let source = match read name with Ok source -> source | Error message -> refuse "source.unavailable" message in
+  let source = match read name with Ok source -> source | Error message -> refuse Source_unavailable message in
   let cursor = Queries.at_offset (Document_text.make source) offset in
   let theory = match final with
     | Some {checked = Some checked; theory; _} ->
@@ -313,7 +313,7 @@ let capture ?(configured = true) (environment : Environment.t) ~read ~sources na
         let stop = List.fold_left (fun stop (command : Theory_syntax.command) -> max stop command.range.stop)
             0 checked.document.commands in
         if offset >= stop then theory
-        else refuse "source.context_unavailable"
+        else refuse Source_context_unavailable
             ("the checked source has no retained command contexts at this position: " ^ Source.uri source)
     | Some {checked = None; _} | None -> Queries.context ?control:(Environment.active_control ()) view cursor in
   let context = {kind = Captured; theory; anchor = theory; imports = []; sources = List.map pin (sources ());
@@ -329,12 +329,16 @@ let capture ?(configured = true) (environment : Environment.t) ~read ~sources na
     | _ -> None in
   context, branch
 
-let capture_live (environment : Environment.t) ~uri ~version ~line ~character =
+let capture_live (environment : Environment.t) ?version ~uri ~line ~character () =
   let name = Environment.theory_of_uri environment uri in
   let read, sources = Environment.captured_read environment in
-  let source = match read name with Ok source -> source | Error message -> refuse "source.unavailable" message in
-  if Environment.editor_version environment source <> version then refuse "source.version" "the requested document version is no longer current";
-  capture environment ~read ~sources name (Source.offset source {line; character})
+  let source = match read name with Ok source -> source | Error message -> refuse Source_unavailable message in
+  let current = Environment.editor_version environment source in
+  Option.iter (fun requested ->
+      if requested <> current then
+        refuse Source_version (Printf.sprintf "the document is at version %d, not the requested %d" current requested)) version;
+  let context, branch = capture environment ~read ~sources name (Source.offset source {line; character}) in
+  current, context, branch
 
 let complete_state ?control branch state commands =
   let branch = {branch with state; commands = branch.commands @ [commands]; warnings = []} in
@@ -352,7 +356,7 @@ let complete_state ?control branch state commands =
 let execute ?control branch (commands : Research_diagnostic.input) =
   let control = match control with Some _ -> control | None -> Environment.active_control () in
   if Option.is_some branch.theorem then
-    refuse "branch.proved" "this branch is already proved; formulate another goal in its result context";
+    refuse Branch_proved "this branch is already proved; formulate another goal in its result context";
   let on_occurrences, warnings = Theory_document.watch ~on_warning:Environment.warn (language branch) in
   let proof = proof commands in
   let (state, _), proof_warnings = Theory_document.collect_proof_warnings ~on_warning:Environment.warn ~at:proof.range
@@ -382,10 +386,10 @@ type composition = Show | Have of string
 let compose ?mode ?parent ~proof:child destination =
   let theorem = match child.theorem with
     | Some theorem -> theorem
-    | None -> refuse "branch.open" "composition requires a completed proof" in
+    | None -> refuse Branch_open "composition requires a completed proof" in
   if not (Kernel.Signature.admits (Theory.signature (language destination)) theorem) then
-    refuse "branch.foreign" "the helper uses declarations outside this branch's nominal signature";
-  if Option.is_some destination.theorem then refuse "branch.proved" "destination branch is already proved";
+    refuse Branch_foreign "the helper uses declarations outside this branch's nominal signature";
+  if Option.is_some destination.theorem then refuse Branch_proved "destination branch is already proved";
   List.iter Environment.warn destination.lineage;
   derived ?parent ~from:destination (fun control -> match child.local_claim with
   | Some (claim, _, _) ->
@@ -446,7 +450,7 @@ let relocate branch destination text =
 type format = Source | Document
 
 let materialize ?theory format branch =
-  if Option.is_none branch.theorem then refuse "branch.open" "finish every obligation before materializing a declaration";
+  if Option.is_none branch.theorem then refuse Branch_open "finish every obligation before materializing a declaration";
   let original = Theory_name.to_string (Theory.name branch.context.theory) in
   let destination = Option.value ~default:original theory |> Theory_name.of_string |> Theory_name.namespace |> Theory_name.to_string in
   checked_source_size (branch.context.declarations @ branch.commands @ [branch.declaration]);
@@ -475,7 +479,7 @@ let materialize ?theory format branch =
 let checkpoint_format = "graded-research-2"
 
 let rec checkpoint_at ~depth branch =
-  if depth > claim_limit then failwith "checkpoint claim nesting exceeds 128";
+  if depth > claim_limit then Graded.Refusal.refuse "checkpoint claim nesting exceeds 128";
   obj ["parentCheckpoint", Option.fold ~none:J.Null ~some:(fun (_, _, parent) -> checkpoint_at ~depth:(depth + 1) parent) branch.local_claim;
     "format", str checkpoint_format;
     "origin", Option.fold ~none:J.Null ~some:(fun (source, offset) -> obj ["uri", str (Source.uri source); "offset", J.integer offset]) branch.context.origin;
@@ -496,7 +500,7 @@ let checkpoint branch = checkpoint_at ~depth:0 branch
 let pinned_sources environment pinned =
   let read, _ = Environment.captured_read environment in
   List.map (fun (name, uri, digest) ->
-      let refuse reason = refuse "checkpoint.source_changed" (Printf.sprintf
+      let refuse reason = refuse Checkpoint_source_changed (Printf.sprintf
           "the checkpoint was saved against %s (%s), which %s; a checkpoint is restored only against the sources \
            it was saved against, so restore it before changing them, or open a new context"
           (Theory_name.to_string name) (Workspace.display uri) reason) in
@@ -509,7 +513,7 @@ let rec restore_at ~depth (environment : Environment.t) recipe =
   let string key json = J.field key J.as_string json in
   if depth > claim_limit then Tool_failure.invalid_argument "checkpoint claim nesting exceeds 128";
   if string "format" recipe <> checkpoint_format then
-    refuse "checkpoint.format" ("unsupported checkpoint format; this server restores " ^ checkpoint_format);
+    refuse Checkpoint_format ("unsupported checkpoint format; this server restores " ^ checkpoint_format);
   (* Only an object is a parent checkpoint. *)
   let[@warning "-4"] initial = match J.member_opt "parentCheckpoint" recipe with
     | Some (J.Object _ as parent) ->
@@ -532,7 +536,7 @@ let rec restore_at ~depth (environment : Environment.t) recipe =
     | Some (J.String "pinned"), _ -> Pinned (string "theory" recipe)
     | Some (J.String "combined"), _ -> Combined
     | Some (J.String "captured"), _ -> Captured
-    | Some (J.String other), _ -> refuse "checkpoint.format" ("unknown checkpoint context kind " ^ other)
+    | Some (J.String other), _ -> refuse Checkpoint_format ("unknown checkpoint context kind " ^ other)
     | _, _ when Option.is_some origin -> Captured
     | _, [] -> Foundation
     | _, [name] -> Pinned name
@@ -541,7 +545,7 @@ let rec restore_at ~depth (environment : Environment.t) recipe =
     | Captured, Some origin ->
         let name = Environment.theory_of_uri environment (string "uri" origin) in
         capture ~configured:false environment ~read ~sources:(fun () -> sources) name (J.field "offset" J.as_integer origin)
-    | Captured, None -> refuse "checkpoint.format" "a checkpoint of a captured context must give its origin"
+    | Captured, None -> refuse Checkpoint_format "a checkpoint of a captured context must give its origin"
     | (Foundation | Pinned _ | Combined), _ ->
         let theory, _, footprint = opened environment reading kind imports in
         {kind; theory; anchor = theory; imports; sources = List.map pin sources; declarations = []; origin = None;
@@ -552,7 +556,7 @@ let rec restore_at ~depth (environment : Environment.t) recipe =
   if J.member_opt "resumed" recipe = Some (J.Bool true) then
     match captured with
     | Some branch -> branch
-    | None -> refuse "checkpoint.unresumable" "checkpoint no longer identifies a resumable command boundary"
+    | None -> refuse Checkpoint_unresumable "checkpoint no longer identifies a resumable command boundary"
   else formulate ~argument:"checkpoint" context (string "declaration" recipe) in
   List.fold_left (fun branch text -> execute branch (Research_diagnostic.agent_text "checkpoint" text)) initial
     (J.field "commands" (J.elements J.as_string) recipe)

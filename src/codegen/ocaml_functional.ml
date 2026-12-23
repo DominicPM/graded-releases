@@ -41,7 +41,12 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
     let unsigned_refusal = Ocaml_views.refusal in
     let conversions = Mapping.representations input.mappings in
     let parameter_bindings = match Functional_native.parameter_bindings ~control ~separate_type_namespace:true ~policy input with
-      | Ok bindings -> List.fold_left (fun found (constant, names) -> Terms.add constant names found) Terms.empty bindings
+      | Ok bindings ->
+          List.iter (fun (_, names) -> List.iter (fun (_, name) ->
+              if List.mem name Ocaml_backend.stdlib_values then
+                refuse Problem.LayoutParameters
+                  ("explicit parameter name " ^ name ^ " would capture the standard-library value of that name")) names) bindings;
+          List.fold_left (fun found (constant, names) -> Terms.add constant names found) Terms.empty bindings
       | Error problems -> raise (Refused problems) in
     if List.is_empty input.values then refuse Problem.FunctionalLayout "functional output needs an explicitly placed declaration";
     let datatype_layout = datatype_layout context in
@@ -419,7 +424,7 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
     let unsigned_bindings = Ocaml_views.used views ~instance:(Mapping.instance input.mappings) in
     let type_indices = ref Native_names.empty and value_indices = ref Native_names.empty in
     List.iteri (fun index (group : datatype list) ->
-        let modules = module_scope (List.hd group).destination in
+        let modules = module_scope (Internal_error.head group).destination in
         if List.exists (fun (datatype : datatype) -> module_scope datatype.destination <> modules) group then
           refuse Problem.FunctionalLayoutRecursiveTypes
             "mutually recursive OCaml datatypes must be placed in the same compilation unit and module";
@@ -460,13 +465,13 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
             Hashtbl.replace taken (destination.file, destination.modules, name) ();
             [index, {destination with name; visibility = Layout.Private}]) (List.combine runtime_order definitions)) in
     let renamed = List.fold_left (fun found (index, body) ->
-        Native_names.add (qualified (List.nth definitions index).destination) (qualified body) found) Native_names.empty bodies in
+        Native_names.add (qualified (Internal_error.nth definitions index).destination) (qualified body) found) Native_names.empty bodies in
     let rec redirect = function
       | Global name when Native_names.mem name renamed -> Global (Native_names.find name renamed)
       | value -> map_children redirect value in
     let owning_path = Ocaml_array.path array_representation "owning" in
     let root_entries = List.mapi (fun position (index, (body : Layout.destination)) ->
-        let (definition : definition) = List.nth entries index in
+        let (definition : definition) = Internal_error.nth entries index in
         let name = qualified definition.destination in
         let target = Global (qualified body) in
         let target = if Names.mem name threaded then
@@ -531,13 +536,13 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
       | Record_constructor (_, annotation) -> type_dependencies annotation
       | Tuple_constructor | Option_constructor _ | List_constructor _ -> [] in
     let items = List.map (fun group ->
-        let first : datatype = List.hd group in
+        let first : datatype = Internal_error.head group in
         {Ocaml_scope.modules = module_scope first.destination; name = qualified first.destination;
          dependencies = List.concat_map (fun (datatype : datatype) -> List.concat_map (fun (_, fields, _) ->
              List.concat_map type_dependencies fields) datatype.constructors) group; value = Datatypes group}) datatypes @
       List.map (fun members ->
           let members = List.map (fun index -> definitions.(index)) members in
-          let first : definition = List.hd members in
+          let first : definition = Internal_error.head members in
           if List.exists (fun (definition : definition) -> module_scope definition.destination <> module_scope first.destination) members then
             refuse Problem.FunctionalLayoutRecursiveFunctions
               "OCaml functions that call one another must be placed in the same compilation unit and module";
@@ -554,12 +559,12 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
           List.iter (fun index -> if index >= offset then
               List.iter (fun member ->
                   on_event {Functional_native.constant = runtime_order.(member).code.source; state = Failed;
-                            problems = [problem]; cause = None}) (List.nth groups (index - offset))) closing;
+                            problems = [problem]; cause = None}) (Internal_error.nth groups (index - offset))) closing;
           raise (Refused [problem]) in
     let units = if multiple then List.map (function
         | Ocaml_scope.Module (name, declarations) -> {file = Ocaml_program.unit_file program name; prefix = [name]; declarations}
-        | Declaration _ | Part _ -> assert false) declarations
-      else [{file = List.hd (Ocaml_program.files program); prefix = []; declarations}] in
+        | Declaration _ | Part _ -> Internal_error.violated "a multi-unit program places only modules at its top level") declarations
+      else [{file = Internal_error.head (Ocaml_program.files program); prefix = []; declarations}] in
     (* Each source constructor's name and its target spelling; a tuple or a
        record has no constructor to name. *)
     let constructor_links = Terms.bindings constructors |> List.filter_map (fun (constant, (form, _)) ->

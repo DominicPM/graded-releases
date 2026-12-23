@@ -146,9 +146,9 @@ let fits ~parameters theorem shape =
     let main = List.filteri (fun index _ -> index >= List.length premises - count) premises in
     if List.length main <> count then theorem
     else match Matching.first_order (free_variables (conclusion theorem)) (Syntax.make_conjunctions (main @ [final])) pattern with
-      | exception (Matching.Match_miss _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> theorem
+      | exception (Matching.Match_miss _ | Refusal.Refused _) -> theorem
       | _, [] -> theorem
-      | _, types -> (try instantiate_type_variables types theorem with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> theorem) in
+      | _, types -> (try instantiate_type_variables types theorem with Refusal.Refused _ -> theorem) in
   let theorem = Rewrite.types_apart_from [pattern] theorem in
   let bound, body = Syntax.strip_forall (conclusion theorem) in
   let premises, final = Syntax.strip_implications body in
@@ -157,7 +157,7 @@ let fits ~parameters theorem shape =
   else
     let target = Syntax.make_conjunctions (main @ [final]) in
     match Matching.first_order [] pattern target with
-    | exception (Matching.Match_miss _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception (Matching.Match_miss _ | Refusal.Refused _) -> None
     | terms, types ->
         let type_images = List.map fst types in
         if not (List.for_all is_type_variable type_images
@@ -167,7 +167,7 @@ let fits ~parameters theorem shape =
               if type_equal image (variable :> simple_type) then None
               else Some ((variable :> simple_type), to_type_variable image)) types in
           match instantiate_type_variables inverse theorem with
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+          | exception Refusal.Refused _ -> None
           | theorem ->
               let at = instantiate inverse in
               let image variable = Option.map (fun (image, _) -> Matching.eta_norm (at image))

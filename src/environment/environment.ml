@@ -75,7 +75,7 @@ type 'validity state = {
 
 type snapshot = checked state
 
-type t = { mutable state : snapshot; owner : Domain.id }
+type t = { mutable state : snapshot; owner : Domain.id; supporting : Container_interface_registry.entry list Lazy.t }
 
 module type S = sig val environment : t end
 
@@ -110,7 +110,7 @@ let with_registries ?target_mappings ?reflections ?container_interfaces state =
 
 let with_signature signature state = {state with syntax = {state.syntax with signature}}
 
-let create state = { state; owner = Domain.self () }
+let create ?(supporting = lazy []) state = { state; owner = Domain.self (); supporting }
 
 let check_owner environment =
   if Domain.self () <> environment.owner then invalid_arg "environment: operation outside the owning domain"
@@ -248,8 +248,10 @@ let head_name term =
 
 (* A law registered [recursion] is a naturality law of an operation at a
    registered container's map, or a membership law between registered
-   containers' memberships; anything else is refused when registered, so a
-   recursive definition never meets a law it cannot read. *)
+   containers' memberships, whose conclusion may be a disjunction, as a
+   member of [xs ++ ys] is a member of [xs] or of [ys]; anything else is
+   refused when registered, so a recursive definition never meets a law it
+   cannot read. *)
 let register_recursion_laws environment theorems =
   let entries = Container_interface_registry.entries environment.state.container_interfaces in
   let names terms = List.filter_map head_name terms in
@@ -279,14 +281,17 @@ let register_recursion_laws environment theorems =
     | _ -> false in
   let member_law body =
     match Syntax.as_implication body with
-    | Some (premise, conclusion) -> membership premise && List.for_all membership (Syntax.strip_conjunctions conclusion)
+    | Some (premise, conclusion) ->
+        membership premise
+        && List.for_all (fun alternative -> List.for_all membership (Syntax.strip_conjunctions alternative))
+          (Syntax.strip_disjunctions conclusion)
     | None -> false in
   List.iter (fun theorem ->
       let _, body = Syntax.strip_forall (Kernel.conclusion theorem) in
       if not (naturality body || member_law body) then
         Refusal.refuse "recursion: expected the naturality of an operation in a registered container's map, \
                   op ⋯ G ⋯ (map f v) ⋯ = op ⋯ E ⋯ v ⋯ with E mentioning G and f, or a membership law, \
-                  member y w ⇒ member a v, between registered containers") theorems;
+                  member y w ⇒ member a v, or a disjunction of such conclusions, between registered containers") theorems;
   let recursion = add_laws environment.state.recursion theorems in
   if recursion != environment.state.recursion then environment.state <- {environment.state with recursion}
 
@@ -507,6 +512,25 @@ let register_target_mapping environment entry = apply environment (Target_mappin
 
 let container_interfaces environment = environment.state.container_interfaces
 
+(* The supporting interfaces join the registry for the call alone, each
+   rechecked against this signature, and only where the registry has none
+   for their type and parameter; the registry is then restored, as nothing
+   the call does registers one. *)
+let with_supporting_interfaces environment f =
+  check_owner environment;
+  let registry = environment.state.container_interfaces in
+  let extended = List.fold_left (fun extended (entry : Container_interface_registry.entry) ->
+      match Container_interface_registry.find extended ~value_type:entry.value_type ~parameter:entry.parameter with
+      | Some _ -> extended
+      | None ->
+          Container_interface_registry.validate environment.state.syntax.signature entry;
+          Container_interface_registry.register extended entry) registry (Lazy.force environment.supporting) in
+  if extended == registry then f () else begin
+    environment.state <- {environment.state with container_interfaces = extended};
+    Fun.protect f ~finally:(fun () ->
+        environment.state <- {environment.state with container_interfaces = registry})
+  end
+
 let reconstructed environment find = List.find_map find environment.state.reconstructions
 
 let record_reconstruction environment reconstruction =
@@ -649,7 +673,7 @@ let merge ?whole = function
         | Some whole ->
             match join whole with
             | merged -> merged
-            | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+            | exception Refusal.Refused reason ->
                 ignore (join snapshots);
                 Internal_error.violated
                   ("Environment.merge: joining the whole snapshots refused what joining every snapshot accepts: " ^ reason) in

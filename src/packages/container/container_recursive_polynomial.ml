@@ -102,7 +102,7 @@ let separating (prepared : prepared) =
       let i = List.find_index (fun (candidate : Datatype.constructor) -> term_equal constructor candidate.constant) source.constructors |> Internal_error.expected "the constructor's position" in
       let shapes = if lefts = [] then [] else
         let injective = List.find_map (fun theorem -> try Some (Rewrite.part_match left_side theorem (conclusion shape_equal))
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) positions.shape.datatype.injective |> Internal_error.expected "the constructor's position" in
+          with Refusal.Refused _ -> None) positions.shape.datatype.injective |> Internal_error.expected "the constructor's position" in
         conjuncts (equality_modus_ponens injective shape_equal) in
       let kinds = Internal_error.nth positions.shape.fields i in
       let count = List.length (List.filter Option.is_some kinds) in
@@ -125,7 +125,7 @@ let separating (prepared : prepared) =
           | None -> List.find_map (fun theorem -> try
               let theorem = specialise r theorem in
               let _,conclusion = destruct_implication (conclusion theorem) in
-              if alpha_equal conclusion (make_equation (l,r)) then Some theorem else None with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) assumptions |> Internal_error.expected "the matching fact" in
+              if alpha_equal conclusion (make_equation (l,r)) then Some theorem else None with Refusal.Refused _ -> None) assumptions |> Internal_error.expected "the matching fact" in
         let expected,_ = destruct_implication (conclusion separation) in
         modus_ponens separation (by_normal expected (conj (Internal_error.nth shapes j) graphs))) (Internal_error.nth positions.shape.fields i) in
       List.fold_left application_congruence (reflexive constructor) fields in
@@ -243,7 +243,7 @@ let relation_preserves signature (prepared : prepared) (relator : relator) ~fiel
         let expected = make_iterated_forall ([relation;left;right],make_implication (
           make_applications (lifting,[relation;left;right]),Container.related field.presentation relation left right)) in
         if not (admitted proof) then invalid_arg "recursive polynomial: field relation proofs must be closed and in the current signature";
-        Some (try by_normal expected proof with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+        Some (try by_normal expected proof with Refusal.Refused _ ->
           invalid_arg "recursive polynomial: a field relation proof has the wrong conclusion")
     | _ -> invalid_arg "recursive polynomial: only ordinary fields need supplied relation proofs") proofs) fields in
   let semantic = constructor_related prepared and source = prepared.positions.shape.source in

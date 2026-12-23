@@ -148,7 +148,11 @@ function load(vscode, trace = () => {}) {
     return vscode.workspace.getConfiguration(section).get(key);
   }, kind, name => find(name)?.contributed.uiTheme === baseThemes[kind]);
   const found = find(name);
-  if (!found) return {};
+  if (!found) {
+    // A remote window runs this extension beside the workspace, where a theme installed only on the local side is not.
+    if (name) trace(`Theme colours: the theme "${name}" is not installed where this extension runs, so terms keep the default colours.`);
+    return {};
+  }
   try {
     const theme = readTheme(path.join(found.extension.extensionPath, found.contributed.path));
     return resolve(theme, name, editor.get('tokenColorCustomizations') || {},

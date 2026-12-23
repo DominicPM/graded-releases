@@ -3,12 +3,13 @@ module Program = Smt_solve.Generated
 
 let synopsis = "graded_cli sat [--steps N] [--lrat FILE] INPUT.cnf"
 
+(* The refutation is written whole to a new file, so that a run killed while
+   writing leaves no partial proof to block the next. *)
 let write_proof path bytes =
-  let flags = [Open_wronly; Open_creat; Open_excl; Open_binary] in
-  Out_channel.with_open_gen flags 0o666 path (fun channel ->
-      List.iter (fun n -> output_byte channel (Graded_rational.natural_slot n))
-        (Program.Data.Bytes.Basic.to_list bytes);
-      flush channel)
+  let text = Buffer.create 65536 in
+  List.iter (fun n -> Buffer.add_char text (Char.chr (Graded_rational.natural_slot n)))
+    (Program.Data.Bytes.Basic.to_list bytes);
+  Atomic_file.write ~exclusive:true path (Buffer.contents text)
 
 let run () =
   let steps = ref 1_000_000_000 and proof = ref None in

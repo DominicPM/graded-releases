@@ -43,12 +43,18 @@ let at_offset text offset =
   ignore (Source.range source offset offset);
   {text; source; offset}
 
+(* What the check measured as slow, as the hints that say what to do. They
+   are information and warnings of a check's cost, never of its text. *)
+let slow_checking source (report : Slow_proof.report) =
+  if report.declarations = [] && Option.is_none report.theory then [] else Slow_proof.diagnostics source report
+
 let document (checked : Theory_document.checked) =
   {initial = checked.initial; theory = checked.theory;
    commands = checked.document.commands; results = checked.results; failed_proof = Theory_document.no_observations;
    failed_occurrences = []; checked_source = Some checked.document.source;
    imports = checked.document.imports; completion_index = None;
-   warnings = checked.warnings @ List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results}
+   warnings = checked.warnings @ List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
+              @ slow_checking checked.document.source (Slow_proof.of_checked checked)}
 
 let checked (entry : Theory_loader.entry) = match entry.checked with
   | None -> {initial = entry.theory; theory = entry.theory; commands = []; results = []; failed_proof = Theory_document.no_observations;
@@ -60,7 +66,8 @@ let prefix (prefix : Theory_document.prefix) =
    commands = prefix.document.commands; results = prefix.results; failed_proof = prefix.failed_proof;
    failed_occurrences = prefix.failed_occurrences; checked_source = Some prefix.document.source;
    imports = prefix.document.imports; completion_index = None;
-   warnings = List.concat_map (fun (result : Theory_document.result) -> result.warnings) prefix.results}
+   warnings = List.concat_map (fun (result : Theory_document.result) -> result.warnings) prefix.results
+              @ slow_checking prefix.document.source (Slow_proof.of_prefix prefix)}
 
 let warnings view = view.warnings
 
@@ -450,10 +457,30 @@ let occurrence entry range =
   |> List.sort (fun (a : Parser.occurrence) b -> compare (a.range.stop - a.range.start) (b.range.stop - b.range.start))
   |> function [] -> None | first :: _ -> Some first.kind
 
+(* The declaration a kind of occurrence names, where that has a name a
+   source could write: the logic's own symbolic constants have none. *)
+let named_by theory kind : Documentation.entity option =
+  Option.bind (snd (occurrence_token theory kind)) (fun (kind, name) ->
+      match Documentation.kind_of_name kind, Ident.of_string_opt name with
+      | Some kind, Some name -> Some {Documentation.kind; name}
+      | _ -> None)
+
+let uses view = List.filter_map (fun (occurrence : Parser.occurrence) ->
+    Option.map (fun entity -> entity, occurrence.range) (named_by view.theory occurrence.kind)) (occurrences view)
+
+let variable_occurrences view = List.filter_map (fun (occurrence : Parser.occurrence) ->
+    if is_variable occurrence.kind then Some occurrence.range else None) (occurrences view)
+
+let commands view =
+  let rec pair commands results = match commands, results with
+    | command :: commands, (result : Theory_document.result) :: results -> (command, result) :: pair commands results
+    | _ -> [] in
+  pair view.commands view.results
+
 (* A fact whose values cannot be derived, as an imported fact carried from
    a theory whose own check failed may be, is refused when it is asked
    for; a query shows nothing of it, and the theory's check reports why. *)
-let fact theory name = try Some (Theory.fact theory name) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+let fact theory name = try Some (Theory.fact theory name) with Refusal.Refused _ -> None
 
 let find_fact theory name = try Theory.find_fact theory name with Refusal.Refused _ -> None
 
@@ -462,7 +489,7 @@ let find_fact theory name = try Theory.find_fact theory name with Refusal.Refuse
 let fact_entity theory (fact : Theory.fact) =
   {Documentation.kind = (if Theory.is_rule_set_name theory fact.name then Rule_set else Fact); name = fact.name}
 
-let bundle_info theory name = try Theory.find_bundle theory name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+let bundle_info theory name = try Theory.find_bundle theory name with Refusal.Refused _ -> None
 
 let describe_bundle theory (info : Theory.bundle_info) =
   let scope = match info.bundle_scope with
@@ -483,7 +510,7 @@ let describe_bundle theory (info : Theory.bundle_info) =
 let constructor_origins theory name =
   let syntax = Theory.syntax theory in
   let exists = Datatype_registry.is_constructor syntax.datatypes in
-  match (try Namespace.resolve (Theory.scope theory) ~exists name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) with
+  match (try Namespace.resolve (Theory.scope theory) ~exists name with Refusal.Refused _ -> None) with
   | None -> []
   | Some canonical ->
       let datatype = Datatype_registry.datatype_of_constructor syntax.datatypes canonical in
@@ -525,6 +552,15 @@ let notation_at entry ({text; offset; _} : cursor) =
               | Some name when o.range.source == range.source && o.range.start = range.start
                                    && o.range.stop = range.stop -> Some (name, token.range)
               | _ -> None) (occurrences entry)))
+
+let word_at = identifier
+
+let named entry ({text; offset; _} as cursor : cursor) =
+  let named kind = named_by entry.theory kind in
+  match Option.bind (identifier text offset) (fun (_, range) -> occurrence entry range), notation_at entry cursor with
+  | Some kind, _ -> named kind
+  | None, Some (name, _) -> named (Notation name)
+  | None, None -> None
 
 let declaration_of theory name = Notation.find (Theory.syntax theory).notation name
 
@@ -808,7 +844,7 @@ let hover ?control entry ({text; source; offset} as cursor) =
         | None ->
             let constants = Kernel.constants (Theory.signature theory) in
             let exists key = Term_alias.mem key syntax.aliases || List.mem_assoc key constants in
-            match (try Namespace.resolve (Theory.scope theory) ~exists name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) with
+            match (try Namespace.resolve (Theory.scope theory) ~exists name with Refusal.Refused _ -> None) with
             | Some name -> Some (Some {kind = Constant; name},
                                  Entity_signature.text (Option.get (Entity_signature.constant theory (Ident.to_string name))))
             | None ->
@@ -941,7 +977,7 @@ let completion ?control entry ({text; source; offset} as cursor) =
             data = Option.map (fun kind ->
                 {Query_result.uri = Source.uri source; kind = Documentation.kind_name kind; name}) entity;
             range}
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+    with Refusal.Refused _ -> None in
   (* Only the first 500 items in rank order are sent; one more shows the list
      is incomplete. *)
   let rec collect count acc = function
@@ -1039,3 +1075,5 @@ let workspace_symbols views query =
         | _ -> List.rev acc in
       checked [] entry.commands entry.results) views in
   List.filteri (fun index _ -> index < 500) symbols
+
+let theory view = view.theory

@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Strict JSON parsing and encoding with explicit input and recursion limits. *)
 type t =
   | Null
@@ -179,7 +181,7 @@ let members ?(max_bytes = 1_048_576) ?(max_depth = 128) ?(max_nodes = 100_000) n
     | _ -> true in
   match read ~max_bytes ~max_depth ~max_nodes ~build text with
   | Object members -> members
-  | _ -> []
+  | Null | Bool _ | Number _ | String _ | Array _ -> []
 
 let write_encoded ?output ~max_bytes ~max_depth json =
   let bytes = ref 0 in
@@ -287,13 +289,19 @@ let as_integer = function
       (match int_of_string_opt spelling with
        | Some number when spelling = string_of_int number -> number
        | _ -> schema "expected an integer in canonical decimal spelling within the native range")
-  | _ -> schema "expected an integer"
+  | Null | Bool _ | String _ | Array _ | Object _ -> schema "expected an integer"
 
-let as_string = function String text -> text | _ -> schema "expected a string"
+let as_string = function
+  | String text -> text
+  | Null | Bool _ | Number _ | Array _ | Object _ -> schema "expected a string"
 
-let as_array = function Array values -> values | _ -> schema "expected an array"
+let as_array = function
+  | Array values -> values
+  | Null | Bool _ | Number _ | String _ | Object _ -> schema "expected an array"
 
-let as_object = function Object members -> members | _ -> schema "expected an object"
+let as_object = function
+  | Object members -> members
+  | Null | Bool _ | Number _ | String _ | Array _ -> schema "expected an object"
 
 let member_opt name json =
   match List.filter (fun (key, _) -> key = name) (as_object json) with

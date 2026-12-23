@@ -10,9 +10,11 @@ type site = {
   base : Theory.t;
   tagged : Tag_index.t;
   lock : Mutex.t;
-  cited : (string, Documentation.entity * Theory_name.t) Hashtbl.t;
+  scopes : Entity_scope.t;
+  cited : (string, Documentation.entity * Theory_name.t * View.t option) Hashtbl.t;
   (** Each declaration a page links that no theory owns, by key, with the
-      first, by name, of the theories whose pages link it. *)
+      first, by name, of the theories whose pages link it and its scope, if
+      the declaration can be displayed in no other. *)
   store : Documentation_snapshot.Bodies.writer;
   notations : (string * int * int, Documentation_snapshot.Bodies.body) Hashtbl.t;
   (** Where each notation declaration as its theory's cards wrote it is in
@@ -21,19 +23,28 @@ type site = {
       ever shown so, so none is kept in memory. *)
 }
 
-let site index ~base ~tags ~store =
-  {index; base; tagged = tags; lock = Mutex.create (); cited = Hashtbl.create 64; store; notations = Hashtbl.create 256}
+let site index ~base ~tags ~store ~scopes =
+  {index; base; tagged = tags; scopes; lock = Mutex.create (); cited = Hashtbl.create 64; store; notations = Hashtbl.create 256}
 
 let range_key (range : Source.range) = Source.uri range.source, range.start, range.stop
 
 let unowned site entity = Option.is_none (Entity_index.owner site.index entity)
 
+(* Whether a card is displayed in the citing theory's scope when no other
+   serves: the declaration has a home no scope serves, and neither the
+   logic nor the bootstrap supplies it. *)
+let displayed_where_cited site entity =
+  Option.is_none (Entity_scope.home site.scopes site.index entity)
+  && (Option.is_some (Entity_index.command site.index entity)
+      || Option.is_none (Foundation.provenance ~base:site.base entity))
+
 let note site ~fallback entity =
-  let key = Entity_index.key entity in
+  let key = Entity_index.key entity and name = View.name fallback in
   Mutex.protect site.lock (fun () ->
       match Hashtbl.find_opt site.cited key with
-      | Some (_, kept) when String.compare (Theory_name.to_string kept) (Theory_name.to_string fallback) <= 0 -> ()
-      | Some _ | None -> Hashtbl.replace site.cited key (entity, fallback))
+      | Some (_, kept, _) when String.compare (Theory_name.to_string kept) (Theory_name.to_string name) <= 0 -> ()
+      | Some _ | None ->
+          Hashtbl.replace site.cited key (entity, name, if displayed_where_cited site entity then Some fallback else None))
 
 let cite site ~fallback entity = if unowned site entity then note site ~fallback entity
 
@@ -83,7 +94,7 @@ let tags cards = cards.site.tagged
 let cites cards entity =
   if unowned cards.site entity then begin
     cards.cited_here <- entity :: cards.cited_here;
-    note cards.site ~fallback:cards.owner entity
+    note cards.site ~fallback:cards.theory entity
   end
 
 type contribution = {
@@ -95,8 +106,8 @@ let contribution cards = {
   cited = List.sort_uniq Documentation.compare_entity cards.cited_here;
   notations = List.sort_uniq compare cards.notations_here}
 
-let contribute site owner contribution =
-  List.iter (fun entity -> cite site ~fallback:owner entity) contribution.cited;
+let contribute site fallback contribution =
+  List.iter (fun entity -> cite site ~fallback entity) contribution.cited;
   List.iter (fun (key, html) -> keep_notation site key html) contribution.notations
 
 let parsed cards documentation =
@@ -346,7 +357,7 @@ let asset_files path cards =
             (Graded_wire.Json.Array [String key; String (Html.to_string html)]) with
     | json -> json
     | exception Graded_wire.Json.Unencodable reason ->
-        failwith (Printf.sprintf "%s: the popup of %s could not be written: %s" path key reason) in
+        Publication_error.fail (Printf.sprintf "%s: the popup of %s could not be written: %s" path key reason) in
   Site_content.script_asset ~path ~before:"window.gradedCards=window.gradedCards||new Map();for(const [key,html] of "
     ~after:")window.gradedCards.set(key,html);\n"
     (List.map item (List.sort (fun (left, _) (right, _) -> String.compare left right) cards))
@@ -361,21 +372,24 @@ let asset cards =
    bootstrap supplies, or, where the prelude theory that names a bootstrap
    declaration is a page, that theory, whose notation displays it best;
    failing all of these, the first theory whose page cites it. *)
-let scope scopes site ~base ~fallback (entity : Documentation.entity) origin =
+let scope site ~base ~fallback (entity : Documentation.entity) origin =
+  let scopes = site.scopes in
   match Entity_scope.home scopes site.index entity, origin with
   | Some theory, _ -> theory
   | None, Bootstrap (Some prelude) ->
       Option.value ~default:base (Entity_scope.home scopes site.index (Documentation.theory_entity prelude))
   | None, (Logic | Bootstrap None) -> base
   | None, (Declared _ | Unattributed) ->
-      Option.value ~default:base (Entity_scope.theory scopes fallback)
+      match fallback with
+      | Some fallback -> fallback
+      | None -> base
 
-let cited site ~scopes =
+let cited site =
   (* What a theory declared after the page citing it was written has its
      card in that theory's own asset. *)
   let cited = Mutex.protect site.lock (fun () ->
       Hashtbl.fold (fun key cited found -> (key, cited) :: found) site.cited [])
-    |> List.filter (fun (_, (entity, _)) -> Option.is_none (Entity_index.owner site.index entity))
+    |> List.filter (fun (_, (entity, _, _)) -> Option.is_none (Entity_index.owner site.index entity))
     |> List.sort (fun (left, _) (right, _) -> String.compare left right) in
   let written = Mutex.protect site.lock (fun () -> Hashtbl.copy site.notations) in
   Documentation_snapshot.Bodies.flush site.store;
@@ -394,12 +408,12 @@ let cited site ~scopes =
         Hashtbl.add contexts name cards;
         cards in
   let grouped = Hashtbl.create 16 and unattributed = ref [] in
-  List.iter (fun (key, ((entity : Documentation.entity), fallback)) ->
+  List.iter (fun (key, ((entity : Documentation.entity), _, fallback)) ->
       let origin = origin site entity in
       (match origin with
        | Unattributed when entity.kind <> Theory -> unattributed := entity :: !unattributed
        | Unattributed | Declared _ | Logic | Bootstrap _ -> ());
-      let card = build (context (scope scopes site ~base ~fallback entity origin)) entity origin in
+      let card = build (context (scope site ~base ~fallback entity origin)) entity origin in
       (* What an interpretation transported is linked through it, to the
          page holding the interpretation; anything else no page holds. *)
       let path = match Entity_index.href site.index entity with

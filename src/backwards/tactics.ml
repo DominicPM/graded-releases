@@ -24,7 +24,7 @@ let goal_scope goal =
   List.filter_map (fun v ->
       match destruct_variable v with
       | named -> Some named
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) goal.ctx
+      | exception Refusal.Refused _ -> None) goal.ctx
 
 let compare_goal g h =
   let fact (label, th) (label', th') =
@@ -211,7 +211,7 @@ let then_ (t1 : tactic) (t2 : tactic) : tactic =
 
 let thenl (t1 : tactic) (tacs : tactic list) : tactic = fun g -> apply_each tacs (t1 g)
 
-let orelse (t1 : tactic) (t2 : tactic) : tactic = fun g -> try t1 g with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> t2 g
+let orelse (t1 : tactic) (t2 : tactic) : tactic = fun g -> try t1 g with Refusal.Refused _ -> t2 g
 
 let ( >> ) = then_
 
@@ -277,7 +277,7 @@ let repeat t g =
                | [] -> tasks
                | task :: pending -> Work_budget.step (); schedule pending (task :: tasks) in
              build (schedule pending (Finish_repetition (justify, count) :: rest)) trees goals
-         | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> build rest ((Repetition_leaf, 1) :: trees) (goal :: goals))
+         | exception Refusal.Refused _ -> build rest ((Repetition_leaf, 1) :: trees) (goal :: goals))
     | Finish_repetition (justify, count) :: rest ->
         Work_budget.step ();
         let children, trees = take count [] trees in
@@ -327,7 +327,7 @@ let first tacs goal =
         Work_budget.step ();
         match tac goal with
         | state -> state
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> choose rest in
+        | exception Refusal.Refused _ -> choose rest in
   choose tacs
 
 let map_every f l = every (List.map (fun value -> Work_budget.step (); f value) l)
@@ -391,7 +391,7 @@ let fun_ext_tac (g : goal) =
 let induction_tac principle (g : goal) =
   let variable, body = destruct_forall g.w in
   let theorem = try beta_rule (specialise_matching (make_abstraction (variable, body)) principle)
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse "induct: the principle's predicate cannot be instantiated at this goal" in
+    with Refusal.Refused _ -> Refusal.refuse "induct: the principle's predicate cannot be instantiated at this goal" in
   admit "induct" g theorem;
   let premise, conclusion = destruct_implication (conclusion theorem) in
   if not (alpha_equal conclusion g.w) then Refusal.refuse "induct: the principle does not conclude the goal";
@@ -636,7 +636,7 @@ let first_assum ttac g =
         Work_budget.step ();
         match ttac th g with
         | state -> state
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> choose rest in
+        | exception Refusal.Refused _ -> choose rest in
   choose g.asl
 
 (** {2 Working with the assumptions} *)
@@ -658,7 +658,7 @@ let first_x_assum (ttac : thm_tactic) : tactic =
         Work_budget.step ();
         match ttac th g with
         | state -> drop th state
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> go rest
+        | exception Refusal.Refused _ -> go rest
   in
   go g.asl
 

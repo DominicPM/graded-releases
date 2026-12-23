@@ -37,7 +37,7 @@ let make signature ~parameters ~assumptions =
   {parameters; assumptions}
 
 let opened locale theorem =
-  try Logic.specialise_list locale.parameters theorem with Kernel.Refused _ | Refusal.Refused _ ->
+  try Logic.specialise_list locale.parameters theorem with Refusal.Refused _ ->
     Refusal.refuse "the theorem does not quantify over the locale's parameters"
 
 let assume_all locale th =
@@ -169,7 +169,7 @@ let build_bridge instance premises ~variables ~assumed =
         instance.arguments instance.locale.parameters in
     let typed = instance.types <> [] || List.exists (fun term -> Kernel.term_type_variables term <> []) brought in
     if only [chain] exporting && only (chain :: assumptions) localising then Some {hole; exporting; localising; shared; brought; typed; substitution} else None
-  with Kernel.Refused _ | Refusal.Refused _ -> None
+  with Refusal.Refused _ -> None
 
 let certify signature (goal : Tactics.goal) instance theorem =
   if not (Kernel.alpha_equal goal.w instance.obligation) then Refusal.refuse "interpretation has a different proof obligation";

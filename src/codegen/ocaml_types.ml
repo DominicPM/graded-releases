@@ -83,8 +83,8 @@ let rec ty types source =
   | None, Some host -> ty types host
   | None, None ->
   if type_equal source prop_type then External_type ["Stdlib"; "Unit"; "t"]
-  else if native_natural context source then External_type (Option.get types.natural).target_type
-  else if opaque_quotient context source then External_type (Option.get (Mapping.representation input.mappings source)).target
+  else if native_natural context source then External_type (Internal_error.expected "types.natural" types.natural).target_type
+  else if opaque_quotient context source then External_type (Internal_error.expected "Mapping.representation" (Mapping.representation input.mappings source)).target
   else match native_codata context source, codata context source with
   | Some (binding, arguments), _ -> Named (qualified binding.destination, List.map (ty types) arguments)
   | None, Some view ->

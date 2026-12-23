@@ -364,6 +364,63 @@ qed
         (is_constructive (none (Printf.sprintf "¬%s ⇒ ¬%s" ex ex)));
       check "a biconditional"
         (is_constructive (none (Printf.sprintf "∀q. (q ⇒ %s) ⇒ (%s ⇒ q) ⇒ (q ⇔ %s)" ex ex ex))));
+  run "a thesis concluded only by clauses is the disjunction of their cases" (fun () ->
+      (* With the clauses' existentials for the thesis, the proof goes
+         back through the clauses: by cases on the disjunction, and with
+         no clause at all, from falsity. *)
+      check "one clause per case of a disjunction"
+        (is_constructive (ip "∀(P:α → prop) (Q:α → prop) a b thesis. P a ∨ Q b ⇒ \
+            (∀x. P x ⇒ thesis) ⇒ (∀y z. Q y ⇒ Q z ⇒ thesis) ⇒ thesis"));
+      check "no clause"
+        (is_constructive (ip "∀(P:α → prop) a thesis. (∀x. ¬P x) ⇒ P a ⇒ thesis"));
+      check "a conjunct closed by a universal assumption"
+        (is_constructive (prove ~bound:World.intuitionistic
+           (prop "∀(r:α → prop) (f:β → α → α) (D:β → prop) s thesis. \
+              (∀s. (∀i. ¬r i ⇒ f s i = i) ∧ D s ⇒ thesis) ⇒ (∀i. ¬r i ⇒ f s i = i) ⇒ D s ⇒ thesis")
+           (Iprover.iprover ~depth:1 []))));
+  run "an equation between propositions is proved by reflexivity at its witness" (fun () ->
+      (* Taken apart into its two implications, [?x = ⊤] left the witness
+         with nothing to settle it, since [⊤ ⇒ ?x] has no proof of its own:
+         the existential, and the thesis of an obtain whose condition says
+         it, had none. *)
+      check "an existential"
+        (is_constructive (ip "∃x:prop. x = ⊤"));
+      check "the thesis of an obtain, one condition"
+        (is_constructive (ip "∀thesis. (∀x:prop. x = ⊤ ⇒ thesis) ⇒ thesis"));
+      check "and two conditions on one witness"
+        (is_constructive (ip "∀thesis. (∀x:prop. x = ⊤ ⇒ x = ⊤ ⇒ thesis) ⇒ thesis"));
+      check "or an equivalence"
+        (is_constructive (ip "∀thesis. (∀x:prop. (x ⇔ ⊤) ⇒ thesis) ⇒ thesis"));
+      within_budget "a thesis stated in a document" {|
+lemma witnessed_thesis:
+  fixes thesis : prop
+  assumes that: ∀x : prop. x = ⊤ ⇒ x = ⊤ ⇒ thesis
+  shows thesis
+  using that
+  by iprover
+|});
+  run "an obtain passing on the witnesses of an assumed existential" (fun () ->
+      (* The plainest obtain: one assumed existential, opened, and its six
+         witnesses passed on to the continuation, whose conditions are the
+         existential's own, renamed.  One of them is itself an existential,
+         which the opened assumption has already taken apart, and one a
+         universal.  Matched whole, that existential condition met no
+         assumption, and the six witnesses were left to the witness rule,
+         a choice each, with the assumed universal instantiated at every
+         one: some 650 steps here, and with a theory's rules in scope more
+         than a hundred thousand. *)
+      let control = Search_control.start { Search_control.default with max_steps = 200 } in
+      let goal = prop "∀(layout : β → γ → ρ → prop) (es : σ → β) (ed : δ → γ) (mem : ν → γ → prop) (zero : τ) \
+          (positive : κ → prop) (p : δ → ω → (ν → τ) → π) (placed : β → ρ → μ → ω) (position : ζ → μ) \
+          (price : κ → κ → κ → π) (f : ζ → κ) thesis. \
+          (∃S D R T k h. layout (es S) (ed D) R ∧ (∃x. mem x (ed D) ∧ ¬T x = zero) ∧ positive k ∧ \
+             (∀z. p D (placed (es S) R (position z)) T = price k (f z) h)) ⇒ \
+          (∀E D Q T k h. layout (es E) (ed D) Q ⇒ (∃x. mem x (ed D) ∧ ¬T x = zero) ⇒ positive k ⇒ \
+             (∀z. p D (placed (es E) Q (position z)) T = price k (f z) h) ⇒ thesis) ⇒ thesis" in
+      let proved =
+        try is_constructive (prove ~bound:World.intuitionistic goal (Iprover.iprover ~control []))
+        with Search_control.Resource_limit _ -> false in
+      check (Printf.sprintf "proved within a small budget: %d search steps" (Search_control.used control)) proved);
   run "an antecedent of any shape that one assumption matches is discharged with the instance" (fun () ->
       (* The premise [obtain] proves its thesis from, beside the obtained
          facts, and a fact whose antecedent is a negation: each is used in
@@ -524,10 +581,22 @@ lemma approximation:
           ⇒ Rep u c r o k f t b w s ⇒ In p c ⇒ Bel u p w ⇒ (∃x y. In x c ∧ In y c ∧ Q u c x y p)" in
       let control = Search_control.start { Search_control.default with max_steps = 300 } in
       (match prove ~bound:World.intuitionistic (prop unprovable) (Iprover.iprover ~control []) with
-       | exception Search_control.Resource_limit message ->
+       | exception Search_control.Resource_limit {message; _} ->
            check "the failure names the search and the work it did"
              (contains message "iprover used" && contains message "instances of universal facts"
               && contains message "search step budget exhausted")
+           ;
+           check "and what to try" (contains message "name the facts the proof needs, or give a smaller depth")
+       | _ -> check "the goal is not proved" false);
+      (* A search that gives up after as many steps says so in its refusal, which a
+         user sees where no trace is taken. *)
+      (let facts = String.concat " ⇒ " (List.map (fun x -> "P " ^ x) [ "a"; "b"; "c" ]) in
+       let goal =
+         "∀(P:α → prop) (R:α → α → α → prop) (G:α → prop) a b c. (∀x y z. P x ⇒ P y ⇒ P z ⇒ R x y z ⇒ G x) ⇒ " ^ facts ^ " ⇒ G a" in
+       match prove ~bound:World.intuitionistic (prop goal) (Iprover.iprover ~depth:3 []) with
+       | exception Refusal.Refused message ->
+           check "a long search without a proof says how far it went and what to try"
+             (contains message "iprover: no proof found after iprover used" && contains message "smaller depth")
        | _ -> check "the goal is not proved" false);
       (* After many steps without a proof the trace carries a warning, once. *)
       let warnings = ref 0 in
@@ -573,6 +642,62 @@ lemma approximation:
   run "a polymorphic rule is used at two types in one proof" (fun () ->
       let theorem = prove ~bound:World.intuitionistic (prop at_two_types) (Iprover.iprover [ identity_rule ]) in
       check "each instance is discharged at its own types" (List.is_empty (hypotheses theorem)));
+  run "an obtain restating the conditions of an assumed existential, beside rules of a theory" (fun () ->
+      (* The conditions of the obtained facts are the existential's own, and
+         the left rules have taken the assumed existential apart before the
+         goal [thesis] is met: an equivalence into its two implications, an
+         implication from a conjunction into a curried one, [⊤] away.  The
+         conditions still match the assumptions all at once, as the formulas
+         they restate, within a small budget.  Matched only as the left rules
+         left them they matched nothing, and the witnesses were left to the
+         witness rule, each a choice with every rule in scope tried at each:
+         thousands of steps here, with a few dozen rules in scope. *)
+      let facts = [ "R t s m"; "A t m"; "B t m"; "E t m"; "F t m" ] in
+      let binders =
+        "∀(R:τ → σ → μ → prop) (A:τ → μ → prop) (B:τ → μ → prop) (C:τ → prop) (D:μ → prop) (E:τ → μ → prop) \
+         (F:τ → μ → prop) (G:π → ρ → ν → τ → prop) (d:σ) (o:σ) (t:τ) (s:σ) (m:μ)" in
+      (* Closed theorems, as a theory's rules are: equality, and each fact
+         beside another, which connect to any goal that mentions them. *)
+      let rules =
+        List.map (fun rule -> prove ~bound:World.intuitionistic (prop rule) (Iprover.iprover []))
+          ([ "∀(x:ι) y. x = y ⇒ y = x"; "∀(x:ι) y z. x = y ⇒ y = z ⇒ x = z"; "∀(f:ι → κ) x y. x = y ⇒ f x = f y" ]
+           @ List.concat_map (fun fact ->
+               List.filter_map (fun other ->
+                   if fact = other then None else Some (Printf.sprintf "%s. %s ⇒ %s ⇒ %s" binders fact other fact)) facts)
+               facts) in
+      let proves name conditions =
+        let control = Search_control.start { Search_control.default with max_steps = 500 } in
+        let curried = String.concat " ⇒ " (List.map (fun c -> "(" ^ c ^ ")") conditions) in
+        let conjoined = String.concat " ∧ " (List.map (fun c -> "(" ^ c ^ ")") conditions) in
+        let goal =
+          prop ("∀(R:τ → σ → μ → prop) (A:τ → μ → prop) (B:τ → μ → prop) (C:τ → prop) (D:μ → prop) (E:τ → μ → prop) \
+                 (F:τ → μ → prop) (G:π → ρ → ν → τ → prop) (d:σ) (o:σ) thesis. \
+                 (∃(t:τ) (s:σ) (m:μ). " ^ conjoined ^ ") ⇒ (∀(t:τ) (s:σ) (m:μ). " ^ curried ^ " ⇒ thesis) ⇒ thesis") in
+        let proved =
+          try is_constructive (prove ~bound:World.intuitionistic goal (Iprover.iprover ~control rules))
+          with Search_control.Resource_limit _ -> false in
+        check (Printf.sprintf "%s: proved within a small budget: %d search steps" name (Search_control.used control)) proved in
+      proves "an equivalence" [ "R t s m"; "s = d ⇔ A t m"; "s = o ⇔ B t m" ];
+      proves "an implication from a conjunction" [ "R t s m"; "C t ∧ D m ⇒ E t m" ];
+      proves "a truth" [ "R t s m"; "⊤"; "A t m" ];
+      proves "an implication to three witnesses" [ "R t s m"; "s = o ⇒ ∃(p:π) (r:ρ) (v:ν). G p r v t" ];
+      proves "all of them"
+        [ "R t s m"; "s = d ⇔ A t m"; "s = o ⇔ B t m"; "C t ∧ D m ⇒ E t m"; "⊤"; "s = d ⇒ F t m";
+          "s = o ⇒ ∃(p:π) (r:ρ) (v:ν). G p r v t" ]);
+  run "duplicate assumptions are not matched as different ways" (fun () ->
+      (* Each of three antecedents [P x], [P y], [P z] of an instance is
+         matched by each of three facts, and every fact is assumed twice
+         over: with every combination a search of its own, six matches an
+         antecedent made 216 searches where 27 differ in anything, and the
+         goal, which has no proof, went past its budget instead of
+         being refused. *)
+      let control = Search_control.start { Search_control.default with max_steps = 5_000 } in
+      let facts = String.concat " ⇒ " (List.concat_map (fun x -> [ "P " ^ x; "P " ^ x ]) [ "a"; "b"; "c" ]) in
+      let goal =
+        "∀(P:α → prop) (R:α → α → α → prop) (G:α → prop) a b c. (∀x y z. P x ⇒ P y ⇒ P z ⇒ R x y z ⇒ G x) ⇒ " ^ facts ^ " ⇒ G a" in
+      refused_with "refused within the budget" "iprover: no proof found" (fun () ->
+          prove ~bound:World.intuitionistic (prop goal) (Iprover.iprover ~control ~depth:2 []));
+      check (Printf.sprintf "in %d search steps" (Search_control.used control)) (Search_control.used control < 5_000));
   within_budget "a supplied equation connects to the antecedent needing its reverse" {|
 /// The second of two arguments.
 def second : α → α → α where

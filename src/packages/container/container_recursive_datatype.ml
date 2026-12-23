@@ -19,6 +19,31 @@ type positions = {
   here : term;
   descend : term;
   into : term option list list;
+  within : term option list list;
+}
+
+type field = {
+  container : Container.t;
+  mapping : Container_map.t;
+  lifting : term;
+  preserves : thm;
+  relation : target:simple_type -> (term * thm,string) result;
+}
+
+(* A field holding the live parameter inside another type, with its
+   container [erased] at the shapes' singleton type, its erasure [erase],
+   the field's map of the constant function onto the singleton, the
+   singleton's law [unit_unique], [⊢ ∀x. x = unit], and the laws that read
+   its erased value's contents ([reading], [⊢ ∀u i. (∃x. contents (erase
+   u) i x) = (∃y. contents u i y)]) and that a position of the field stores
+   one value ([functional]), beta-normal. *)
+type contained = {
+  field : field;
+  erased : Container.t;
+  erase : term;
+  unit_unique : thm;
+  reading : thm;
+  functional : thm;
 }
 
 type prepared = {
@@ -27,6 +52,7 @@ type prepared = {
   presentation : Container.presentation;
   obligations : Container.prepared;
   equations : thm list;
+  contained : contained option list list;
 }
 
 type relator = { constant : term; equations : thm list }
@@ -125,6 +151,185 @@ let nested_laws prepared =
 
 let nested_readings prepared = List.map (fun laws -> Internal_error.head laws.readings) (nested_laws prepared)
 
+(* {2 Fields holding the live parameter inside other types}
+
+   A field of a type such as [list α] holds the live parameter in a
+   container of its own. Its positions are paths of the datatype's
+   container, ending there; its erasure is its map of the constant function
+   onto the singleton, so that its container's positions survive in the
+   shape while its values do not. *)
+
+(* The field's map at the singleton type of [unit], of the constant
+   function onto it. *)
+let erasing ~unit (field : field) =
+  let f = field.container.presentation in
+  let map = instantiate [type_of unit,to_type_variable field.mapping.target_parameter] field.mapping.constant in
+  make_application (map,make_abstraction (make_variable ("x",f.parameter),unit))
+
+let singleton (laws : contained) = right_side (snd (strip_forall (conclusion laws.unit_unique)))
+
+(* The field's container at the element type [element], with its erasure
+   there, its map's computation law and its contents law
+   ({!Container_map.contents_map}), both at the singleton target. *)
+let contained_at (laws : contained) element =
+  let fp = laws.field.container.presentation in
+  let substitution = [element,to_type_variable fp.parameter] in
+  let at_unit = substitution @ [type_of (singleton laws),to_type_variable laws.field.mapping.target_parameter] in
+  Container.instantiate substitution laws.field.container,instantiate substitution laws.erase,
+  instantiate_type_variables at_unit laws.field.mapping.computation,
+  instantiate_type_variables at_unit (Container_map.contents_map laws.field.container laws.field.mapping)
+
+(* [⊢ shape (erase value) = shape value]: an erasure keeps its shape. *)
+let erased_shape erase computation value =
+  let _,constant = destruct_application erase in
+  Logic.left_conjunct (Logic.specialise_list [constant;value] computation)
+
+let contained ~unit_unique (field : field) =
+  let unit = right_side (snd (strip_forall (conclusion unit_unique))) in
+  let unit_type = type_of unit in
+  let f = field.container in
+  let fp = f.presentation in
+  let erased = Container.instantiate [unit_type,to_type_variable fp.parameter] f in
+  let erase = erasing ~unit field in
+  let u = make_variable ("u",fp.value_type) and i = make_variable ("i",fp.position_type) in
+  let x = make_variable ("x",unit_type) and y = make_variable ("y",fp.parameter) in
+  let contents_map = instantiate_type_variables [unit_type,to_type_variable field.mapping.target_parameter]
+      (Container_map.contents_map f field.mapping) in
+  let goal = make_iterated_forall ([u;i],make_equation (
+    make_exists (x,make_applications (erased.presentation.contents,[make_application (erase,u);i;x])),
+    make_exists (y,make_applications (fp.contents,[u;i;y])))) in
+  let reading = normal (Container_proof.derive_law [contents_map;reflexive unit] goal) in
+  let _,_,functional = Container.admissibility_rules f u in
+  {field;erased;erase;unit_unique;reading;functional=normal (Logic.generalise u functional)}
+
+let all_contained prepared = List.concat_map (List.filter_map Fun.id) prepared.contained
+
+let contained_argument prepared i j = Internal_error.nth (Internal_error.nth prepared.contained i) j
+
+(* [⊢ ∀u u'. erase u = erase u' ⇒ (∀i x. contents u i x = contents u' i x)
+   ⇒ u = u']: fields of equal erasures and equal contents are equal, by
+   the separation of the field's container, since an erasure keeps its
+   shape. *)
+let contained_separation (laws : contained) =
+  let f = laws.field.container and gp = laws.erased.presentation in
+  let fp = f.presentation in
+  let _,erase,computation,_ = contained_at laws fp.parameter in
+  let u = make_variable ("u",fp.value_type) and u' = make_variable ("u'",fp.value_type) in
+  let i = make_variable ("i",fp.position_type) and x = make_variable ("x",fp.parameter) in
+  let erased value = make_application (erase,value) in
+  let equal = make_equation (erased u,erased u') in
+  let agree = make_iterated_forall ([i;x],make_equation (make_applications (fp.contents,[u;i;x]),
+    make_applications (fp.contents,[u';i;x]))) in
+  let shapes = transitivity (sym (erased_shape erase computation u))
+      (transitivity (apply_to_term gp.shape (assumption equal)) (erased_shape erase computation u')) in
+  let pointwise = abstraction_congruence i (abstraction_congruence x (Logic.specialise_list [i;x] (assumption agree))) in
+  let contents = Conversion_proof.by_conversion Conversion_proof.beta_eta
+      (make_equation (make_application (fp.contents,u),make_application (fp.contents,u'))) pointwise in
+  let separated = Logic.modus_ponens (Logic.specialise_list [u;u'] (Container.separating f)) (Logic.conj shapes contents) in
+  Logic.generalise_list [u;u'] (Logic.discharge equal (Logic.discharge agree separated))
+
+(* [⊢ ∀i x x'. contents s i x' ⇒ contents s i x] at the singleton type:
+   an erased field stores the singleton wherever it stores anything. *)
+let singleton_contents (laws : contained) s =
+  let gp = laws.erased.presentation in
+  let i = make_variable ("i",gp.position_type) in
+  let x = make_variable ("x",gp.parameter) and x' = make_variable ("x'",gp.parameter) in
+  let stored = make_applications (gp.contents,[s;i;x']) in
+  let equal = transitivity (Logic.specialise x' laws.unit_unique) (sym (Logic.specialise x laws.unit_unique)) in
+  let moved = equality_modus_ponens (apply_to_term (make_applications (gp.contents,[s;i])) equal) (assumption stored) in
+  Logic.generalise_list [i;x;x'] (Logic.discharge stored moved)
+
+(* [⊢ ∀s graph. (∀i. ((∃y. graph i y) = (∃x. contents s i x)) ∧ (∀y y'.
+   graph i y ∧ graph i y' ⇒ y = y')) ⇒ ∃u. erase u = s ∧ (∀i y. contents u
+   i y = graph i y)], beta-normal: a graph admissible at the positions of
+   an erased field is realised by a field of that erasure, the field
+   container's unique realisation; no value is chosen. *)
+let contained_existence (laws : contained) =
+  let f = laws.field.container and g = laws.erased in
+  let fp = f.presentation and gp = g.presentation in
+  let _,erase,computation,contents_map = contained_at laws fp.parameter in
+  let s = make_variable ("s",gp.value_type) in
+  let graph = make_variable ("graph",make_function_type (fp.position_type,make_function_type (fp.parameter,prop_type))) in
+  let i = make_variable ("i",fp.position_type) and x = make_variable ("x",gp.parameter) in
+  let y = make_variable ("y",fp.parameter) and y' = make_variable ("y'",fp.parameter) in
+  let at i y = make_applications (graph,[i;y]) in
+  let single = make_iterated_forall ([y;y'],make_implication (make_conjunction (at i y,at i y'),make_equation (y,y'))) in
+  let hypothesis = make_forall (i,make_conjunction (
+    make_equation (make_exists (y,at i y),make_exists (x,make_applications (gp.contents,[s;i;x]))),single)) in
+  let into_s,onto_s,_ = Container.admissibility_rules g s in
+  let functional = Container_proof.derive [assumption hypothesis] (make_forall (i,single)) in
+  let shape = make_application (gp.shape,s) in
+  let admissible = Container.admissible_by fp shape graph ~domain:[into_s;onto_s;assumption hypothesis] ~functional in
+  let realisation = Logic.existence (Container_proof.discharge_premise
+      (Logic.specialise_list [shape;graph] f.representation) admissible) in
+  let u = make_variable ("u",fp.value_type) in
+  let realises = make_conjunction (make_equation (make_application (fp.shape,u),shape),
+    make_equation (make_application (fp.contents,u),graph)) in
+  let shape_law,contents_law = Logic.conjunct_pair (assumption realises) in
+  let pointwise = normal (Logic.generalise_list [i;y] (apply_to_theorem (apply_to_theorem contents_law i) y)) in
+  let shapes = transitivity (erased_shape erase computation u) shape_law in
+  let point = Container_proof.derive_law [contents_map;pointwise;assumption hypothesis;laws.unit_unique;singleton_contents laws s]
+      (make_iterated_forall ([i;x],make_equation (make_applications (gp.contents,[make_application (erase,u);i;x]),
+        make_applications (gp.contents,[s;i;x])))) in
+  let contents = Conversion_proof.by_conversion Conversion_proof.beta_eta
+      (make_equation (make_application (gp.contents,make_application (erase,u)),make_application (gp.contents,s)))
+      (abstraction_congruence i (abstraction_congruence x (Logic.specialise_list [i;x] point))) in
+  let erasure = Logic.modus_ponens (Logic.specialise_list [make_application (erase,u);s] (Container.separating g))
+      (Logic.conj shapes contents) in
+  let property u = make_conjunction (make_equation (make_application (erase,u),s),
+    make_iterated_forall ([i;y],make_equation (make_applications (fp.contents,[u;i;y]),at i y))) in
+  let target = make_exists (u,property u) in
+  let witnessed = Logic.exists target u (Conversion_proof.by_conversion Conversion_proof.beta_eta (property u)
+      (Logic.conj erasure pointwise)) in
+  normal (Logic.generalise_list [s;graph] (Logic.discharge hypothesis (Logic.choose u realisation witnessed)))
+
+(* [⊢ ∀a b. (erase a = erase b) = (shape a = shape b)], for [b] a field
+   at the element type [target]: an erasure keeps exactly the shape, since
+   the positions at which it stores the singleton are those enabled in it. *)
+let contained_shapes (laws : contained) ~target =
+  let f = laws.field.container and g = laws.erased in
+  let fp = f.presentation and gp = g.presentation in
+  let _,erase,computation,contents_map = contained_at laws fp.parameter in
+  let f',erase',computation',contents_map' = contained_at laws target in
+  let fp' = f'.presentation in
+  let a = make_variable ("a",fp.value_type) and b = make_variable ("b",fp'.value_type) in
+  let i = make_variable ("i",gp.position_type) and x = make_variable ("x",gp.parameter) in
+  let erased = make_equation (make_application (erase,a),make_application (erase',b)) in
+  let shaped = make_equation (make_application (fp.shape,a),make_application (fp'.shape,b)) in
+  let forward = transitivity (sym (erased_shape erase computation a))
+      (transitivity (apply_to_term gp.shape (assumption erased)) (erased_shape erase' computation' b)) in
+  let into_a,onto_a,_ = Container.admissibility_rules f a and into_b,onto_b,_ = Container.admissibility_rules f' b in
+  let moved = List.map (Rewrite.pure_rewrite_rule [assumption shaped]) [into_a;onto_a] in
+  let point = Container_proof.derive_law (contents_map :: contents_map' :: laws.unit_unique :: into_b :: onto_b :: moved)
+      (make_iterated_forall ([i;x],make_equation (make_applications (gp.contents,[make_application (erase,a);i;x]),
+        make_applications (gp.contents,[make_application (erase',b);i;x])))) in
+  let contents = Conversion_proof.by_conversion Conversion_proof.beta_eta
+      (make_equation (make_application (gp.contents,make_application (erase,a)),
+        make_application (gp.contents,make_application (erase',b))))
+      (abstraction_congruence i (abstraction_congruence x (Logic.specialise_list [i;x] point))) in
+  let shapes = transitivity (erased_shape erase computation a)
+      (transitivity (assumption shaped) (sym (erased_shape erase' computation' b))) in
+  let backward = Logic.modus_ponens (Logic.specialise_list [make_application (erase,a);make_application (erase',b)]
+      (Container.separating g)) (Logic.conj shapes contents) in
+  Logic.generalise_list [a;b] (Logic.implication_antisymmetry_rule (Logic.discharge erased forward)
+    (Logic.discharge shaped backward))
+
+(* [⊢ ∀a b R. lifting R a b ⇒ erase a = erase b ∧ (∀i x y. contents a i x
+   ⇒ contents b i y ⇒ R x y)], beta-normal: fields the field's relation
+   lift relates have equal erasures and related values at each common
+   position. *)
+let contained_preservation (laws : contained) =
+  let fp = laws.field.container.presentation in
+  let a = make_variable ("a",fp.value_type) and b = make_variable ("b",fp.value_type) in
+  let relation = make_variable ("R",make_function_type (fp.parameter,make_function_type (fp.parameter,prop_type))) in
+  let i = make_variable ("i",fp.position_type) in
+  let x = make_variable ("x",fp.parameter) and y = make_variable ("y",fp.parameter) in
+  let goal = make_iterated_forall ([a;b;relation],make_implication (make_applications (laws.field.lifting,[relation;a;b]),
+    make_conjunction (make_equation (make_application (laws.erase,a),make_application (laws.erase,b)),
+      make_iterated_forall ([i;x;y],make_implication (make_applications (fp.contents,[a;i;x]),
+        make_implication (make_applications (fp.contents,[b;i;y]),make_applications (relation,[x;y]))))))) in
+  normal (Container_proof.derive [laws.field.preserves;contained_shapes laws ~target:fp.parameter] goal)
+
 (* [∀i t. contents u i t ⇒ P t], beta-normal: [every P u] read through the
    nested argument's container. *)
 let stored_hypothesis laws predicate u =
@@ -201,10 +406,13 @@ let admissibility prepared =
   let positions = prepared.positions in
   let nested = nested_laws prepared in
   let predicate = let value,body = destruct_forall goal in make_abstraction (value,body) in
+  let contained = all_contained prepared in
   let rules = prepared.equations @ Datatype.distinct positions.paths @ positions.paths.injective
       @ Datatype.distinct positions.slot_type @ positions.slot_type.injective
-      @ List.concat_map (fun laws -> laws.readings) nested in
+      @ List.concat_map (fun laws -> laws.readings) nested
+      @ List.map (fun (laws : contained) -> laws.reading) contained in
   let functional = List.map (fun laws -> laws.functional) nested in
+  let held = List.map (fun (laws : contained) -> laws.functional) contained in
   let admissible = List.map (fun laws -> laws,nested_admissibility prepared laws predicate) nested in
   let aliases assumptions = List.filter (fun theorem ->
     match as_equation (conclusion theorem) with
@@ -218,12 +426,12 @@ let admissibility prepared =
     | Some variable -> Tactics.strip_assume_tac (Logic.specialise variable datatype.cases) goal in
   let bound = List.fold_left (fun bound theorem -> World.join bound (grade theorem))
       (term_support goal) (prepared.erasure.source.induct :: positions.paths.cases :: positions.slot_type.cases
-        :: rules @ functional @ List.map (fun laws -> laws.every) nested) in
+        :: rules @ functional @ held @ List.map (fun laws -> laws.every) nested) in
   (* A value stored in a nested argument is read back through its
-     container, whose positions each store one value. *)
+     container, whose positions each store one value, as do a field's. *)
   let finish (goal : Tactics.goal) =
     let stored = stored_admissible nested admissible predicate goal in
-    Tactics.assum_list (fun assumptions -> Iprover.iprover ~depth:3 (stored @ assumptions)) goal in
+    Tactics.assum_list (fun assumptions -> Iprover.iprover ~depth:3 (stored @ held @ assumptions)) goal in
   Tactics.prove ~bound goal Tactics.(
     Datatype.induction_tactic prepared.erasure.source >> repeat conj_tac >>
     repeat (gen_tac <|> disch_then strip_assume_tac) >>
@@ -419,6 +627,7 @@ let separating prepared =
       @ Datatype.distinct positions.paths @ positions.paths.injective @ Datatype.distinct positions.slot_type
       @ List.concat_map (fun laws -> laws.readings) nested in
   let separations = List.map (fun laws -> laws,lazy (nested_separation prepared laws predicate)) nested in
+  let fields = List.map (fun laws -> laws,lazy (contained_separation laws)) (all_contained prepared) in
   let constructor_case (goal : Tactics.goal) =
     let _,right = destruct_equation goal.w in
     Tactics.strip_assume_tac (Logic.specialise right datatype.cases) goal in
@@ -440,7 +649,22 @@ let separating prepared =
         alpha_equal (conclusion theorem) (make_equation (make_application (c.contents,left),make_application (c.contents,right)))) assumptions in
       let position = variant (free_variables (conclusion contents)) (make_variable ("position",c.position_type)) in
       let element = variant (position :: free_variables (conclusion contents)) (make_variable ("element",c.parameter)) in
-      let equalities = List.filter_map (fun (j,kind,slot,left,right) -> match kind,slot with
+      (* Fields of equal erasures storing the same values at each
+         position of their container are equal. *)
+      let held j (laws : contained) left right =
+        let within = Internal_error.expected "the position" (Internal_error.nth (Internal_error.nth positions.within index) j) in
+        let inner = variant (position :: element :: free_variables (conclusion contents))
+            (make_variable ("inner",laws.field.container.presentation.position_type)) in
+        let point = Rewrite.rewrite_rule rules (apply_to_theorem (apply_to_theorem contents
+            (make_application (within,inner))) element) in
+        let lemma = Logic.specialise_list [left;right] (Lazy.force (List.assq laws fields)) in
+        let erased,rest = destruct_implication (conclusion lemma) in
+        let agree,_ = destruct_implication rest in
+        let agreement = Container_proof.derive_law [Logic.generalise_list [inner;element] point] agree in
+        Logic.discharge erased (Logic.modus_ponens (Logic.undischarge lemma) agreement) in
+      let equalities = List.filter_map (fun (j,kind,slot,left,right) ->
+        match contained_argument prepared index j with Some laws -> Some (held j laws left right) | None ->
+        match kind,slot with
         | Datatype.Field _,None -> None
         | Field _,Some slot -> Some (Rewrite.rewrite_rule rules
             (apply_to_theorem (apply_to_theorem contents (make_application (positions.here,slot))) left))
@@ -531,19 +755,42 @@ let mapping_equations prepared ~container ~(mapping : Container_map.t) =
               make_applications (c.contents,[x;path;z]))),
             make_equation (y,make_application (f,z))))))) in
     image,shapes,read in
+  (* A field holding the live parameter inside another type maps by its
+     own map, whose image erases as the field does, and stores the images
+     of what the field stored. *)
+  let held_map (laws : contained) = instantiate [parameter,to_type_variable laws.field.mapping.target_parameter]
+      laws.field.mapping.constant in
+  (* Stated at the field [argument] itself: stated generally, a rewrite
+     could instantiate them at a nested argument stored in the same
+     container. *)
+  let held_facts (laws : contained) argument =
+    let x = make_variable ("x",parameter) in
+    let erase = make_abstraction (x,singleton laws) in
+    let composition = Container_map.composition_law laws.field.container laws.field.mapping in
+    let contents_map = instantiate_type_variables [parameter,to_type_variable laws.field.mapping.target_parameter]
+        (Container_map.contents_map laws.field.container laws.field.mapping) in
+    let variables,law = Logic.specialise_all_variables [] (Logic.specialise_list [f;argument] contents_map) in
+    normal (Logic.specialise_matching_list [f;erase;argument] composition),
+    Logic.generalise_list variables (fst (Logic.equality_implication_rule law)) in
   let transport = Conversion_proof.by_conversion normalize in
-  List.map (fun (constructor : Datatype.constructor) ->
+  List.mapi (fun index (constructor : Datatype.constructor) ->
     let arguments = List.mapi (fun i -> function
       | Datatype.Field ty -> make_variable ("argument" ^ string_of_int i,ty)
       | Datatype.Nested _ as kind -> make_variable ("child" ^ string_of_int i,Datatype.argument_type c.value_type kind)
       | Rec -> make_variable ("child" ^ string_of_int i,c.value_type)) constructor.arguments in
     let source = make_applications (constructor.constant,arguments) in
     let mapped = make_applications (mapping.constant,[f;source]) in
-    let fields = List.map2 (fun kind argument -> match kind with
+    let held = List.concat (List.mapi (fun j laws -> match laws with
+      | Some laws -> [held_facts laws (Internal_error.nth arguments j)]
+      | None -> []) (Internal_error.nth prepared.contained index)) in
+    let fields = List.mapi (fun j (kind,argument) ->
+      match contained_argument prepared index j with
+      | Some laws -> make_applications (held_map laws,[f;argument])
+      | None -> match kind with
       | Datatype.Field ty when type_equal ty c.parameter -> make_application (f,argument)
       | Field _ -> argument
       | Datatype.Nested nesting -> let image,_,_ = nested_facts nesting argument in image
-      | Rec -> make_applications (mapping.constant,[f;argument])) constructor.arguments arguments in
+      | Rec -> make_applications (mapping.constant,[f;argument])) (List.combine constructor.arguments arguments) in
     let candidate = make_applications (instantiate substitution constructor.constant,fields) in
     let children = List.filter_map (fun (kind,argument) -> match kind with
       | Datatype.Nested _ -> None
@@ -559,8 +806,9 @@ let mapping_equations prepared ~container ~(mapping : Container_map.t) =
         (Logic.specialise mapped target.admissibility) in
     let condition = Container.admissible target_c shape graph in
     let admissible = transport condition admissible in
-    let computation = List.concat_map Logic.conjuncts children @ List.map fst nested_arguments @ rules in
-    let stored = List.map (fun (_,read) -> Container_proof.curried read) nested_arguments in
+    let computation = List.concat_map Logic.conjuncts children @ List.map fst nested_arguments
+        @ List.map fst held @ rules in
+    let stored = List.map (fun (_,read) -> Container_proof.curried read) nested_arguments @ List.map snd held in
     let shape_goal = make_equation (make_application (target_c.shape,candidate),shape) in
     let shape_equal = equality_modus_ponens (sym (Rewrite.rewrite_conversion computation shape_goal)) Logic.truth in
     let position = make_variable ("position",c.position_type) and element = make_variable ("element",parameter) in
@@ -672,6 +920,21 @@ let relation_preserves prepared (relator : relator) =
             Some (Container_proof.discharge_premise (Container_proof.discharge_premise lemma every) related)
         | _ -> None) arguments) arguments) relations) preservations in
     Tactics.every (List.map Tactics.strip_assume_tac facts) goal in
+  (* A field related by its own relation lift has the related field's
+     erasure and related values at each common position. *)
+  let held = List.map (fun laws -> laws,lazy (contained_preservation laws)) (all_contained prepared) in
+  let held_children (goal : Tactics.goal) =
+    let assumptions = List.map snd goal.asl in
+    let variables = free_variables_of_list (goal.w :: List.map conclusion assumptions) in
+    let relations = List.filter (fun variable -> type_equal (type_of variable) (type_of relation)) variables in
+    let facts = List.concat_map (fun ((laws : contained),lemma) ->
+      let arguments = List.filter (fun variable ->
+        type_equal (type_of variable) laws.field.container.presentation.value_type) variables in
+      List.concat_map (fun relation -> List.concat_map (fun a -> List.filter_map (fun b ->
+        let lemma = Logic.specialise_list [a;b;relation] (Lazy.force lemma) in
+        let related,_ = destruct_implication (conclusion lemma) in
+        Option.map (Container_proof.discharge_premise lemma) (assumed assumptions related)) arguments) arguments) relations) held in
+    Tactics.every (List.map Tactics.strip_assume_tac facts) goal in
   let children (goal : Tactics.goal) =
     let assumptions = List.map snd goal.asl in
     let semantic = List.filter_map (fun fact ->
@@ -682,7 +945,7 @@ let relation_preserves prepared (relator : relator) =
           let applied = Logic.specialise_list [relation;right] induction in
           let premise,_ = destruct_implication (conclusion applied) in
           if alpha_equal premise (conclusion fact) then Some (Logic.modus_ponens applied fact) else None
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) assumptions
+          with Refusal.Refused _ -> None) assumptions
       | _ -> None) assumptions in
     Tactics.every (List.map Tactics.strip_assume_tac semantic) goal in
   let reduce = Tactics.assum_list (fun assumptions ->
@@ -697,14 +960,15 @@ let relation_preserves prepared (relator : relator) =
     | Some variable -> Tactics.strip_assume_tac (Logic.specialise variable datatype.cases) goal in
   let bound = List.fold_left (fun bound theorem -> World.join bound (grade theorem))
       (term_support goal) (prepared.erasure.source.induct :: positions.paths.cases :: positions.slot_type.cases
-        :: relator.equations @ rules @ List.map (fun (_,lemma) -> Lazy.force lemma) preservations) in
+        :: relator.equations @ rules @ List.map (fun (_,lemma) -> Lazy.force lemma) preservations
+        @ List.map (fun (_,lemma) -> Lazy.force lemma) held) in
   let proof = Tactics.prove ~bound goal Tactics.(
     Datatype.induction_tactic prepared.erasure.source >> repeat conj_tac >> rewrite_tac relator.equations >>
-    repeat (gen_tac <|> disch_then strip_assume_tac) >> children >> nested_children >> reduce >> repeat conj_tac >>
-    repeat gen_tac >> split positions.paths >> reduce >> split positions.slot_type >> reduce >>
+    repeat (gen_tac <|> disch_then strip_assume_tac) >> children >> nested_children >> held_children >> reduce >>
+    repeat conj_tac >> repeat gen_tac >> split positions.paths >> reduce >> split positions.slot_type >> reduce >>
     repeat (disch_then strip_assume_tac) >>
     assum_list (fun assumptions ->
-        Iprover.iprover ~depth:(if nested = [] then 3 else 5)
+        Iprover.iprover ~depth:(if nested = [] && held = [] then 3 else 5)
           (positions.paths.injective @ positions.slot_type.injective @ assumptions))) in
   Logic.generalise_list [relation;left;right] (Logic.specialise_list [left;relation;right] proof)
 
@@ -797,6 +1061,24 @@ let relation_equivalence prepared ~constant ~equations =
   let readings = List.concat_map (fun laws ->
     laws.readings @ List.map (instantiate_type_variables retarget) laws.readings) nested in
   let equivalences = List.map (fun laws -> laws,lazy (nested_equivalence prepared laws ~constant ~target predicate)) nested in
+  (* A field holding the live parameter inside another type is related by
+     its exact relation lift, and its erasures agree with its shapes. *)
+  let held = List.map (fun (laws : contained) ->
+    match laws.field.relation ~target with
+    | Ok (_,law) -> laws,law,contained_shapes laws ~target
+    | Error reason -> Refusal.refuse ("recursive container: a field's container has no exact relation lift: " ^ reason))
+    (all_contained prepared) in
+  (* Both stated at the fields of the goal: stated generally, a rewrite
+     could instantiate them at a nested argument stored in the same
+     container. *)
+  let held_at variables relation = List.concat_map (fun ((laws : contained),law,shapes) ->
+    let a_type,rest = destruct_function_type (snd (destruct_function_type (type_of laws.field.lifting))) in
+    let fields ty = List.filter (fun variable -> type_equal (type_of variable) ty) variables in
+    let b_type = substitute_types [target,to_type_variable laws.field.container.presentation.parameter] (fst (destruct_function_type rest)) in
+    List.concat_map (fun a -> List.concat_map (fun b ->
+      normal (Logic.specialise_list [a;b] shapes)
+      :: Option.to_list (Option.map (fun relation -> normal (Logic.specialise_list [relation;a;b] law)) relation))
+      (fields b_type)) (fields a_type)) held in
   let finish (goal : Tactics.goal) =
     let variables = free_variables goal.w in
     let relation = List.find_opt (fun variable -> type_equal (type_of variable) relation_type) variables in
@@ -808,10 +1090,11 @@ let relation_equivalence prepared ~constant ~equations =
         | Some relation when type_equal (type_of u'') (type_of u') ->
             Some (Container_proof.discharge_premise (Logic.specialise_list [u;u'';relation] lemma) stored)
         | _ -> None) variables) equivalences) (stored_arguments nested predicate goal) in
-    let ss = Simp.addsimps ss (facts @ readings) in
+    let ss = Simp.addsimps ss (facts @ readings @ held_at variables relation) in
     Tactics.(Reasoner.auto ~ss [] >> Reasoner.force ~ss []) goal in
   let bound = List.fold_left (fun bound theorem -> World.join bound (grade theorem))
       (term_support goal) (datatype.induct :: datatype.cases :: rules @ readings
+        @ List.concat_map (fun (_,law,shapes) -> [law;shapes]) held
         @ List.map (fun (_,lemma) -> Lazy.force lemma) equivalences) in
   (* Each constructor computes both sides with the induction hypotheses
      rewriting the children's lifts; what remains is first-order. *)
@@ -849,12 +1132,19 @@ let child_admissibility prepared =
         (List.combine constructor.arguments (Internal_error.nth positions.slots i)) arguments)) prepared.erasure.target.constructors
 
 module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
-  let erase environment ~name ~parameter (datatype : Datatype.t) = Environment.transaction environment (fun () ->
+  (* Each argument's field, if any, of [fields], given for each
+     constructor, or not at all. *)
+  let field_at fields i j = match fields with
+    | [] -> None
+    | fields -> Internal_error.nth (Internal_error.nth fields i) j
+
+  let erase environment ~name ~parameter ?(fields=[]) (datatype : Datatype.t) = Environment.transaction environment (fun () ->
     if not (is_type_variable parameter && type_member parameter (type_variables datatype.ty)) then
       invalid_arg "recursive container: the live parameter must occur in the datatype";
-    List.iter (fun (constructor : Datatype.constructor) ->
-      List.iter (function
-        | Datatype.Field ty when type_member parameter (type_variables ty) && not (type_equal parameter ty) ->
+    List.iteri (fun i (constructor : Datatype.constructor) ->
+      List.iteri (fun j -> function
+        | Datatype.Field ty when type_member parameter (type_variables ty) && not (type_equal parameter ty)
+                                 && Option.is_none (field_at fields i j) ->
             Refusal.refuse "recursive container: a nested live field requires its own container certificate"
         | Nested nesting when type_member parameter (type_variables nesting.body) ->
             Refusal.refuse "recursive container: a nested argument's container holds the live parameter"
@@ -862,21 +1152,24 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
     let target = Datatype.instantiate [type_of Unit.unit_tm,to_type_variable parameter] datatype in
     let target_type = target.ty in
     (* A nested argument's fold result is its container's map of the
-       erasure, stored in the container at the erased type. *)
-    let cases = List.map2 (fun (source : Datatype.constructor) (target : Datatype.constructor) ->
+       erasure, stored in the container at the erased type; a field holding
+       the live parameter inside another type is erased by its own map. *)
+    let cases = List.mapi (fun i ((source : Datatype.constructor),(target : Datatype.constructor)) ->
       let arguments = List.mapi (fun i kind ->
         make_variable ("argument" ^ string_of_int i,Datatype.argument_type datatype.ty kind)) source.arguments in
       let recursive_results = List.filter_map (fun (i,kind) -> match kind with
         | Datatype.Rec | Nested _ -> Some (make_variable ("shape" ^ string_of_int i,Datatype.argument_type target_type kind))
         | Field _ -> None) (List.mapi (fun i kind -> i,kind) source.arguments) in
       let remaining = ref recursive_results in
-      let fields = List.map2 (fun kind argument -> match kind with
+      let fields = List.mapi (fun j (kind,argument) -> match kind with
         | Datatype.Field ty when type_equal ty parameter -> Unit.unit_tm
-        | Field _ -> argument
+        | Field _ -> (match field_at fields i j with
+            | Some field -> make_application (erasing ~unit:Unit.unit_tm field,argument)
+            | None -> argument)
         | Rec | Nested _ -> let shape = Internal_error.head !remaining in remaining := Internal_error.tail !remaining; shape)
-          source.arguments arguments in
+          (List.combine source.arguments arguments) in
       make_abstractions (arguments @ recursive_results,make_applications (target.constant,fields)))
-        datatype.constructors target.constructors in
+        (List.combine datatype.constructors target.constructors) in
     let recursion = instantiate_type_variables [target.ty,to_type_variable datatype.result_ty] datatype.recursion in
     let unique = beta_rule (Logic.specialise_list cases recursion) in
     let equations = Environment.declare environment (fun signature ->
@@ -884,7 +1177,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
     let constant = make_constant (Environment.signature environment) (Ident.to_string name,[]) in
     {source=datatype;target;parameter;constant;equations})
 
-  let positions environment ~name erasure = Environment.transaction environment (fun () ->
+  let positions environment ~name ?(fields=[]) erasure = Environment.transaction environment (fun () ->
     let generated role = Generated_name.internal role name in
     let slot_names = List.mapi (fun i (constructor : Datatype.constructor) ->
       List.mapi (fun j -> function
@@ -892,6 +1185,13 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
         | Field _ | Rec -> Some (generated ("slot_" ^ string_of_int i ^ "_" ^ string_of_int j))
         | Nested _ -> None)
         constructor.arguments) erasure.source.constructors in
+    (* A field holding the live parameter inside another type has the
+       positions of its container, each ending a path. *)
+    let within_names = List.mapi (fun i (constructor : Datatype.constructor) ->
+      List.mapi (fun j _ -> Option.map (fun (field : field) ->
+          generated ("within_" ^ string_of_int i ^ "_" ^ string_of_int j),field.container.presentation.position_type)
+          (field_at fields i j)) constructor.arguments) erasure.source.constructors in
+    let withins = List.concat_map (List.filter_map Fun.id) within_names in
     let names = List.concat_map (List.filter_map Fun.id) slot_names in
     (* A nested argument's positions are its container's, each followed by
        a path in the value stored there. *)
@@ -901,41 +1201,61 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
             Some (generated ("into_" ^ string_of_int i ^ "_" ^ string_of_int j),nesting.container.presentation.position_type)
         | Field _ | Rec -> None) constructor.arguments) erasure.source.constructors in
     let intos = List.concat_map (List.filter_map Fun.id) into_names in
-    if names = [] && intos = [] then invalid_arg "recursive container: no live or recursive field has a position";
-    if names = [] then invalid_arg "recursive container: a slot type needs a live or recursive field";
+    if names = [] && intos = [] && withins = [] then invalid_arg "recursive container: no live or recursive field has a position";
+    (* Without a live or recursive field, the one slot is never enabled. *)
+    let slot_constructors = if names = [] then [generated "slot"] else names in
     let slot_type = Internal_error.head (D.define_types environment
         {Datatype_spec.parameters=[];
          sorts=[{name=generated "slots";
-           constructors=List.map (fun name -> {Datatype_spec.name;arguments=[]}) names}]}) in
+           constructors=List.map (fun name -> {Datatype_spec.name;arguments=[]}) slot_constructors}]}) in
     let slot_constant name =
       (List.find (fun (constructor : Datatype.constructor) -> constructor.name = name)
         slot_type.constructors).constant in
     let slots = List.map (List.map (Option.map slot_constant)) slot_names in
-    let parameters = List.sort_uniq type_compare (List.concat_map (fun (_,ty) -> type_variables ty) intos) in
+    let parameters = List.sort_uniq type_compare (List.concat_map (fun (_,ty) -> type_variables ty) (intos @ withins)) in
     let paths = Internal_error.head (D.define_types environment
         {Datatype_spec.parameters=List.map destruct_type_variable parameters;
          sorts=[{name=generated "paths";
            constructors=[{Datatype_spec.name=generated "here";arguments=[Field slot_type.ty]};
                          {name=generated "descend";arguments=[Field slot_type.ty;Rec 0]}]
-                        @ List.map (fun (name,ty) -> {Datatype_spec.name;arguments=[Field ty;Rec 0]}) intos}]}) in
+                        @ List.map (fun (name,ty) -> {Datatype_spec.name;arguments=[Field ty;Rec 0]}) intos
+                        @ List.map (fun (name,ty) -> {Datatype_spec.name;arguments=[Field ty]}) withins}]}) in
     let path_constant name =
       (List.find (fun (constructor : Datatype.constructor) -> constructor.name = name) paths.constructors).constant in
     {slot_type;paths;slots;here=(Internal_error.head paths.constructors).constant;
      descend=(Internal_error.nth paths.constructors 1).constant;
-     into=List.map (List.map (Option.map (fun (name,_) -> path_constant name))) into_names})
+     into=List.map (List.map (Option.map (fun (name,_) -> path_constant name))) into_names;
+     within=List.map (List.map (Option.map (fun (name,_) -> path_constant name))) within_names})
 
-  let prepare environment ~name ~parameter datatype = Environment.transaction environment (fun () ->
+  let prepare environment ~name ~parameter ?(fields=[]) (datatype : Datatype.t) = Environment.transaction environment (fun () ->
     let generated role = Generated_name.internal role name in
-    let erasure = erase environment ~name:(generated "shape") ~parameter datatype in
-    let positions = positions environment ~name erasure in
+    let erasure = erase environment ~name:(generated "shape") ~parameter ~fields datatype in
+    let positions = positions environment ~name ~fields erasure in
+    let contained = List.mapi (fun i (constructor : Datatype.constructor) ->
+      List.mapi (fun j _ -> Option.map (contained ~unit_unique:Unit.unit_unique) (field_at fields i j))
+        constructor.arguments) datatype.constructors in
     let position = make_variable ("position",positions.paths.ty) and element = make_variable ("element",parameter) in
     let rest = make_variable ("rest",positions.paths.ty) in
     let branches ~contents i arguments recursive_results =
       let constructor = Internal_error.nth erasure.source.constructors i in
       let slots = Internal_error.nth positions.slots i and intos = Internal_error.nth positions.into i in
       let recursive_results = ref recursive_results in
+      (* A field holding the live parameter inside another type stores, or
+         its erasure enables, what its container does at a position. *)
+      let held j argument = Option.map (fun (laws : contained) ->
+          let within = Internal_error.expected "the position" (Internal_error.nth (Internal_error.nth positions.within i) j) in
+          let f = laws.field.container.presentation and g = laws.erased.presentation in
+          let inner = make_variable ("inner",f.position_type) in
+          let stored = if contents then make_applications (f.contents,[argument;inner;element])
+            else let x = make_variable ("x",g.parameter) in make_exists (x,make_applications (g.contents,[argument;inner;x])) in
+          let alternative = make_exists (inner,make_conjunction (make_equation (position,make_application (within,inner)),stored)) in
+          right_side (conclusion (beta_normalise_conversion alternative)))
+          (Internal_error.nth (Internal_error.nth contained i) j) in
+      let alternatives = List.mapi (fun j (kind_into,argument) -> j,kind_into,argument)
+          (List.combine (List.combine (List.combine constructor.arguments slots) intos) arguments) in
       (* A nested slot needs its target; the other combinations cannot arise. *)
-      let alternatives = List.filter_map (fun ((kind,slot),into,argument) -> match kind,slot,into with
+      let alternatives = List.filter_map (fun (j,((kind,slot),into),argument) ->
+        match held j argument with Some alternative -> Some alternative | None -> match kind,slot,into with
         | Datatype.Nested (nesting : Datatype_registry.nesting),_,Some into ->
             (* The graph of each value stored at a container position,
                read on along the rest of the path. *)
@@ -961,9 +1281,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
             let child = if contents then make_application (child,element) else child in
             Some (make_exists (rest,make_conjunction (
               make_equation (position,make_applications (positions.descend,[slot;rest])),child)))
-        | Datatype.Nested _,_ | Rec,None -> assert false)
-          (List.map2 (fun (kind_slot,into) argument -> kind_slot,into,argument)
-            (List.combine (List.combine constructor.arguments slots) intos) arguments) in
+        | Datatype.Nested _,_ | Rec,None -> assert false) alternatives in
       let body = if alternatives = [] then falsity_term else make_disjunctions alternatives in
       make_abstractions ((if contents then [position;element] else [position]),body) in
     let contents,contents_equations = define_fold environment ~name:(generated "contents") erasure.source
@@ -974,7 +1292,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
       position_type=positions.paths.ty;shape=erasure.constant;contents;enabled} in
     let obligations = Container.prepare (Environment.signature environment) presentation in
     {erasure;positions;presentation;obligations;
-     equations=[erasure.equations;contents_equations;enabled_equations]})
+     equations=[erasure.equations;contents_equations;enabled_equations];contained})
 
   let constructor_realisation_with prepared graph_equality =
     let c = prepared.presentation and positions = prepared.positions in
@@ -990,13 +1308,25 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
         | Datatype.Nested _ as kind -> make_variable ("shape_child" ^ string_of_int j,Datatype.argument_type c.shape_type kind)
         | Rec -> make_variable ("shape_child" ^ string_of_int j,c.shape_type)) shape_constructor.arguments in
       let arguments = List.mapi (fun j -> function
+        | Datatype.Field ty when Option.is_some (contained_argument prepared i j) -> make_variable ("field" ^ string_of_int j,ty)
         | Datatype.Field ty when not (type_equal ty c.parameter) -> Internal_error.nth shape_arguments j
         | Field ty -> make_variable ("element" ^ string_of_int j,ty)
         | Datatype.Nested _ as kind -> make_variable ("child" ^ string_of_int j,Datatype.argument_type c.value_type kind)
         | Rec -> make_variable ("child" ^ string_of_int j,c.value_type)) constructor.arguments in
       let candidate = make_applications (constructor.constant,arguments) in
       let shape = make_applications (shape_constructor.constant,shape_arguments) in
-      let constraints = List.filter_map (fun (j,kind,slot,argument,child_shape) -> match kind,slot with
+      (* A field erases to its shape's and stores along each path through
+         its container's positions what the graph does. *)
+      let held j (laws : contained) argument child_shape =
+        let within = Internal_error.expected "the position" (Internal_error.nth (Internal_error.nth positions.within i) j) in
+        let f = laws.field.container.presentation in
+        let inner = make_variable ("inner",f.position_type) and x = make_variable ("x",c.parameter) in
+        make_conjunction (make_equation (make_application (laws.erase,argument),child_shape),
+          make_iterated_forall ([inner;x],make_equation (make_applications (f.contents,[argument;inner;x]),
+            make_applications (graph,[make_application (within,inner);x])))) in
+      let constraints = List.filter_map (fun (j,kind,slot,argument,child_shape) ->
+        match contained_argument prepared i j with Some laws -> Some (held j laws argument child_shape) | None ->
+        match kind,slot with
         | Datatype.Field _,None -> None
         | Field _,Some slot -> Some (make_applications (graph,[make_application (positions.here,slot);argument]))
         | Rec,Some slot ->
@@ -1046,13 +1376,15 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
       let condition,property = destruct_implication body in
       let candidate = snd (destruct_application (left_side (fst (destruct_conjunction property)))) in
       let arguments = snd (strip_applications candidate) in
-      let live = List.filter_map (fun (kind,slot,argument) -> match kind,slot with
+      let live = List.filter_map (fun (j,kind,slot,argument) ->
+        if Option.is_some (contained_argument prepared i j) then Some (argument,None) else
+        match kind,slot with
         | Datatype.Field _,None -> None
         | Field _,Some slot -> Some (argument,Some slot)
         | Rec,Some _ | Datatype.Nested _,_ -> Some (argument,None)
         | Rec,None -> assert false)
-          (List.map2 (fun (kind,slot) argument -> kind,slot,argument)
-            (List.combine constructor.arguments (Internal_error.nth positions.slots i)) arguments) in
+          (List.mapi (fun j ((kind,slot),argument) -> j,kind,slot,argument)
+            (List.combine (List.combine constructor.arguments (Internal_error.nth positions.slots i)) arguments)) in
       let parts = List.map conclusion (Logic.conj_parts (1 + List.length live) (assumption condition)) in
       let root = Internal_error.head parts and constraints = Internal_error.tail parts in
       let constraints = List.combine live constraints in
@@ -1095,6 +1427,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
     let predicate = let shape,body = destruct_forall goal in make_abstraction (shape,body) in
     let separating = separating prepared in
     let realisations = List.map (fun laws -> laws,lazy (nested_existence prepared laws ~separating predicate)) nested in
+    let fields = List.map (fun laws -> laws,lazy (contained_existence laws)) (all_contained prepared) in
     let children = child_admissibility prepared in
     let rules = prepared.equations @ Datatype.distinct positions.paths @ positions.paths.injective
         @ Datatype.distinct positions.slot_type @ List.map (fun laws -> laws.shape_reading) nested in
@@ -1111,7 +1444,9 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
       let metadata = Internal_error.nth shapes.constructors index in
       let applied = Logic.specialise_list (arguments @ [graph]) (Internal_error.nth constructors index) in
       let premise,_ = destruct_implication (conclusion applied) in
-      let kinds = List.filter_map (fun (j,kind) -> match kind with
+      let kinds = List.filter_map (fun (j,kind) ->
+        if Option.is_some (contained_argument prepared index j) then Some (j,kind) else
+        match kind with
         | Datatype.Rec | Nested _ -> Some (j,kind)
         | Field _ -> None) (List.mapi (fun j kind -> j,kind) metadata.arguments) in
       let expected = List.map conclusion (Logic.conj_parts (1 + List.length kinds) (assumption premise)) in
@@ -1128,7 +1463,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
               let specialized = Logic.specialise restricted theorem in
               let condition,_ = destruct_implication (conclusion specialized) in
               if matches condition domain then Some (Logic.modus_ponens specialized (transport condition domain)) else None
-              with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) assumptions |> Internal_error.expected "the matching fact" in
+              with Refusal.Refused _ -> None) assumptions |> Internal_error.expected "the matching fact" in
             transport expected child
         | Nested _ ->
             (* The shapes' nesting is an instance of the source's. *)
@@ -1150,7 +1485,22 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
             let restricted = Container_proof.derive [Logic.generalise_list [inner;rest] point] admissible in
             transport expected (Logic.modus_ponens (Logic.modus_ponens lemma
               (equality_modus_ponens every induction)) restricted)
-        | Field _ -> assert false) kinds (Internal_error.tail expected) in
+        | Field _ ->
+            (* A field is realised at the graph read along the paths
+               through its container's positions, which its erasure
+               enables. *)
+            let laws = Internal_error.expected "the field" (contained_argument prepared index j) in
+            let s = Internal_error.nth arguments j in
+            let within = Internal_error.expected "the position" (Internal_error.nth (Internal_error.nth positions.within index) j) in
+            let inner = make_variable ("inner",laws.field.container.presentation.position_type) in
+            let y = make_variable ("y",c.parameter) in
+            let read = make_abstractions ([inner;y],make_applications (graph,[make_application (within,inner);y])) in
+            let lemma = normal (Logic.specialise_list [s;read] (Lazy.force (List.assq laws fields))) in
+            let premise,_ = destruct_implication (conclusion lemma) in
+            let point = Rewrite.rewrite_rule rules (normal (Logic.specialise (make_application (within,inner))
+                (transport (Container.admissible c shape graph) root))) in
+            let premise = Container_proof.derive [Logic.generalise inner point] premise in
+            transport expected (Logic.modus_ponens lemma premise)) kinds (Internal_error.tail expected) in
       let proof = Logic.modus_ponens applied (Logic.list_conj (transport (Internal_error.head expected) root :: proofs)) in
       Tactics.accept_tac (transport goal.w proof) goal in
     let facts = shapes.induct :: separating :: constructors @ List.concat children @ rules
@@ -1160,10 +1510,10 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
       repeat (gen_tac <|> disch_then strip_assume_tac) >> finish)
 
   let existence_with prepared constructors =
-    match nested_laws prepared with
-    | [] -> Container_constructor.inductive_existence prepared.presentation ~shapes:prepared.erasure.target
-              ~constructors ~children:(child_admissibility prepared)
-    | nested -> nested_inductive_existence prepared constructors nested
+    match nested_laws prepared,all_contained prepared with
+    | [],[] -> Container_constructor.inductive_existence prepared.presentation ~shapes:prepared.erasure.target
+                 ~constructors ~children:(child_admissibility prepared)
+    | nested,_ -> nested_inductive_existence prepared constructors nested
 
   let existence prepared = existence_with prepared (constructor_existence prepared)
 
@@ -1172,7 +1522,8 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
     let graph_equality = Container.realisation_from_inclusion prepared.presentation admissibility in
     let constructors = constructor_realisation_with prepared graph_equality in
     let constructors = constructor_existence_with prepared constructors in
-    let existence = existence_with prepared constructors and separating = separating prepared in
+    let existence = existence_with prepared constructors in
+    let separating = separating prepared in
     let representation = Container.representation_from_existence prepared.presentation ~existence ~separating in
     Container.certify signature prepared.obligations admissibility representation
 
@@ -1190,7 +1541,14 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
     let make_case i arguments recursive_results =
       let constructor = Internal_error.nth prepared.erasure.source.constructors i in
       let recursive_results = ref recursive_results in
-      let fields = List.mapi (fun j (kind,argument) -> match kind with
+      let fields = List.mapi (fun j (kind,argument) ->
+        match contained_argument prepared i j with
+        | Some (laws : contained) ->
+            (* A field holding the live parameter inside another type is
+               related by its own relation lift. *)
+            let other = make_variable ("right_field" ^ string_of_int j,type_of argument) in
+            other,Some (make_applications (laws.field.lifting,[relation;argument;other]))
+        | None -> match kind with
         | Datatype.Field ty when not (type_equal ty c.parameter) -> argument,None
         | Field ty ->
             let other = make_variable ("right_field" ^ string_of_int j,ty) in

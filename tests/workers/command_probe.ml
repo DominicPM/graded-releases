@@ -11,6 +11,6 @@ let () =
       | [|_; "violated"|] -> Internal_error.violated "an injected fault"
       | [|_; "cancelled"|] -> raise Control_exception.Cancelled
       | [|_; "interrupted"|] -> raise Sys.Break
-      | [|_; "exhausted"|] -> raise (Control_exception.Resource_limit "the injected budget is exhausted")
-      | [|_; "refused"|] -> failwith "An injected refusal."
+      | [|_; "exhausted"|] -> Control_exception.exceeded "the injected budget is exhausted"
+      | [|_; "refused"|] -> Graded.Refusal.refuse "An injected refusal."
       | _ -> raise (Runtime_options.Usage "expected violated, cancelled, interrupted, exhausted or refused"))

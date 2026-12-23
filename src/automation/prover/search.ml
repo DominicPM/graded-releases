@@ -430,29 +430,43 @@ let refuse () = incr (Domain.DLS.get refusals)
 
 let refused () = !(Domain.DLS.get refusals)
 
-let same_effect env e1 e2 =
+type imprint = {
+  values : (string * term) list;  (** what each older metavariable bound since stands for, in the order of their names *)
+  types : (string * simple_type) list;  (** and each older type variable bound since *)
+  before : string list Names.t;  (** the older metavariables *)
+  scopes : string list Names.t;  (** the parameters each may mention now *)
+}
+
+(* A binding is never undone or replaced, so what a name bound in [env]
+   stands for follows from what the unbound ones it mentions have come to
+   stand for: only the names bound since are compared, and instantiated. *)
+let imprint env reached =
   (* A name is older than [env] when its number is below the counter the
      environment had reached. *)
   let older s = match int_of_string_opt (String.sub s 1 (String.length s - 1)) with Some n -> n < env.counter | None -> true in
-  let names e = Names.fold (fun s _ acc -> if older s then s :: acc else acc) e.bind [] in
-  let bound = List.sort_uniq compare (names e1 @ names e2) in
-  let value e s =
-    let t = instantiate e (make_variable (s, type_of (Names.find s e.bind))) in
-    if List.exists (fun v -> not (older (var_name v))) (collect e t []) then None else Some t in
-  let same_value s =
-    match (Names.mem s e1.bind, Names.mem s e2.bind) with
-    | false, false -> true
-    | true, true -> (
-        match (value e1 s, value e2 s) with Some t, Some u -> Kernel.alpha_equal t u | _ -> false)
-    | _ -> false in
-  let types e = Names.fold (fun s _ acc -> if older s then s :: acc else acc) e.tybind [] in
-  let same_type s =
-    match (Names.find_opt s e1.tybind, Names.find_opt s e2.tybind) with
-    | Some t, Some u -> type_equal (subst_type e1 t) (subst_type e2 u)
-    | _ -> false in
-  List.for_all same_value bound
-  && List.for_all same_type (List.sort_uniq compare (types e1 @ types e2))
-  && (e1.scope == e2.scope || Names.for_all (fun s _ -> Names.find_opt s e1.scope = Names.find_opt s e2.scope) env.scope)
+  let since bound now = Names.fold (fun s value acc ->
+      if older s && not (Names.mem s bound) then (s, value) :: acc else acc) now [] in
+  let rec values stated = function
+    | [] -> Some stated
+    | (s, bound) :: rest ->
+        let t = instantiate reached (make_variable (s, type_of bound)) in
+        if List.for_all (fun v -> older (var_name v)) (collect reached t []) then values ((s, t) :: stated) rest else None in
+  Option.map (fun values ->
+      { values; types = List.map (fun (s, ty) -> s, subst_type reached ty) (since env.tybind reached.tybind);
+        before = env.scope; scopes = reached.scope })
+    (values [] (since env.bind reached.bind))
+
+let equal_imprint a b =
+  let same equal (s, x) (s', y) = String.equal s s' && equal x y in
+  a == b
+  || (List.equal (same Kernel.alpha_equal) a.values b.values
+      && List.equal (same type_equal) a.types b.types
+      && (a.scopes == b.scopes || Names.for_all (fun s _ -> Names.find_opt s a.scopes = Names.find_opt s b.scopes) a.before))
+
+let same_effect env e1 e2 =
+  match imprint env e1 with
+  | None -> false
+  | Some first -> ( match imprint env e2 with Some second -> equal_imprint first second | None -> false)
 
 (** {2 Connections}
 
@@ -745,7 +759,7 @@ let type_instance pattern tm =
   in
   match go [] [] pattern tm with
   | tyi -> if Kernel.alpha_equal (Kernel.instantiate tyi pattern) tm then Some tyi else None
-  | exception (Exit | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception (Exit | Refusal.Refused _) -> None
 
 (** The fact's theorem at the instance that concludes [h], if one does. *)
 let proving f h =
@@ -893,12 +907,25 @@ let canonical_forms_tagged ?control dictionaries ~assumed tagged (g : Tactics.go
   let targets = parameters @ targets in
   let roots = lazy (Dictionary_matching.roots ?control dictionaries
       (Syntax.make_conjunctions (List.map (fun tm -> Syntax.make_equation (tm, tm)) targets))) in
-  let instances = dictionary_instances ?control dictionaries ~parameters targets roots in
-  let tag value = List.map (fun th -> (th, value)) in
-  let tagged = List.concat_map (fun (th, value) -> tag value (instances th @ [th])) tagged
-    @ List.concat_map (fun (_, th) -> tag assumed (instances th)) g.asl in
+  (* Settlements that differ only by route ground to one instance: the
+     preorder of the reals reached through its pseudo-order and resolved
+     by its own instance are both [preorder_real] once grounded.  Each
+     such instance is kept once, as every copy would be one more rule for
+     the search to try at every level. *)
+  let instances th =
+    let distinct kept th =
+      let same other = alpha_equal (conclusion other) (conclusion th)
+        && List.equal alpha_equal (hypotheses other) (hypotheses th) in
+      if List.exists same kept then kept else th :: kept in
+    List.rev (List.fold_left distinct [] (List.map fix (dictionary_instances ?control dictionaries ~parameters targets roots th))) in
+  let tag value fixed = List.map (fun th -> (th, value, fixed)) in
+  let tagged = List.concat_map (fun (th, value) -> tag value true (instances th) @ tag value false [th]) tagged
+    @ List.concat_map (fun (_, th) -> tag assumed true (instances th)) g.asl in
   let available = lazy (assumed_hypotheses g) in
-  (List.filter_map (fun (th, value) -> Option.map (fun th -> (fix th, value)) (conditional_fact available th)) tagged,
+  (* An instance is grounded already, unless a premise it rests on has
+     been discharged into its conclusion since. *)
+  (List.filter_map (fun (th, value, fixed) ->
+       Option.map (fun th' -> ((if fixed && th' == th then th' else fix th'), value)) (conditional_fact available th)) tagged,
    { g with asl = List.map (fun (name, th) -> (name, fix th)) g.asl; w = Syntax.right_side (conclusion eq) }, restore)
 
 let canonical_forms ?control dictionaries ths g =
@@ -943,8 +970,19 @@ let tick control p =
            (description control p))
   end
 
-let exhausted control p message =
-  raise (Search_control.Resource_limit (Printf.sprintf "%s (%s)" message (description control p)))
+(* What to try where a search has no proof by the time it is stopped: the
+   facts it is given are what it works from, and each level of depth
+   multiplies what it tries. *)
+let advice = "name the facts the proof needs, or give a smaller depth"
+
+let exhausted control p limit =
+  raise
+    (Search_control.Resource_limit
+       (Control_exception.extend limit (Printf.sprintf " (%s); %s" (description control p) advice)))
+
+let long_search control p reason =
+  if spent control p >= warn_after then Printf.sprintf "%s after %s; %s" reason (description control p) advice
+  else reason
 
 (** {2 Search control} *)
 
@@ -967,7 +1005,7 @@ let deepen ~depth round =
     make it, so it is not an ordinary failure for an alternative to
     swallow. *)
 let reconstruct name build =
-  try build () with Failure reason | Kernel.Refused reason | Refusal.Refused reason -> Internal_error.violated (name ^ ": the kernel refused the proof the search found: " ^ reason)
+  try build () with Refusal.Refused reason -> Internal_error.violated (name ^ ": the kernel refused the proof the search found: " ^ reason)
 
 let conclude name (g : Tactics.goal) th =
   if not (Kernel.alpha_equal (conclusion th) g.w) then Internal_error.violated (name ^ ": the proof the search found has the wrong conclusion");

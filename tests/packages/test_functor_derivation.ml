@@ -466,6 +466,85 @@ lemma update_subquery:
       fails_reporting "an unknown binding"
         "deriving: where binds sum, which is neither a derivation asked for nor an operation of a container interface (equal_by, compare_by, total)"
         (fun () -> success (adopting "deriving map for seq where\n  map = seq_map,\n  sum = seq_map\nusing seq_map.simps\n")));
+  run "fields of lists hold the parameter through the lists' operations" (fun () ->
+      let base, imports = Lazy.force listed in
+      let theory = (success (check_document ~imports base ("theory Example where\n\nopen import Data.List.Basic\n\n" ^ registered ^ {|data two_lists α = TwoLists (list α) (list α)
+  deriving (map, member, every, related)
+
+data catenable α = Empty | Catenable α (two_lists (catenable α))
+  deriving (map, member, every, related)
+|}))).theory in
+      published theory "Example.two_lists" law_names;
+      states theory "Example.two_lists.map.simps" 0
+        ("∀f x1 x2. Example.two_lists.map f (Example.TwoLists x1 x2) = "
+         ^ "Example.TwoLists (Data.List.Basic.map f x1) (Data.List.Basic.map f x2)");
+      states theory "Example.two_lists.member.simps" 0
+        ("∀y x1 x2. Example.two_lists.member y (Example.TwoLists x1 x2) ⇔ "
+         ^ "Data.List.Basic.member y x1 ∨ Data.List.Basic.member y x2");
+      states theory "Example.two_lists.every.simps" 0
+        "∀P x1 x2. Example.two_lists.every P (Example.TwoLists x1 x2) ⇔ Data.List.Basic.all P x1 ∧ Data.List.Basic.all P x2";
+      states theory "Example.two_lists.related.simps" 0
+        ("∀(R : α → β → prop) (x1 : Data.List.Basic.list α) (x2 : Data.List.Basic.list α) (t : Example.two_lists β). "
+         ^ "Example.two_lists.related R (Example.TwoLists x1 x2) t ⇔ (case t of Example.TwoLists y1 y2 ⇒ "
+         ^ "Data.List.Relation.related R x1 y1 ∧ Data.List.Relation.related R x2 y2)");
+      published theory "Example.catenable" law_names;
+      states theory "Example.catenable.member.simps" 1
+        ("∀y x1 x2. Example.catenable.member y (Example.Catenable x1 x2) ⇔ y = x1 ∨ "
+         ^ "(∃t. Example.two_lists.member t x2 ∧ Example.catenable.member y t)");
+      check "both are registered as container interfaces beside the list's" (interfaces theory = 3));
+  run "a record of two lists adopts its operations and stores a nested datatype" (fun () ->
+      let base, imports = Lazy.force listed in
+      let theory = (success (check_document ~imports base ({|theory Example where
+
+open import Data.List.Basic
+
+structure queue α = Queue
+  front : list α,
+  rear : list α
+
+def queue_map : (α → β) → queue α → queue β where
+  queue_map f q = Queue (map f (front q)) (map f (rear q))
+
+def queue_member : α → queue α → prop where
+  queue_member y q = (member y (front q) ∨ member y (rear q))
+
+def queue_every : (α → prop) → queue α → prop where
+  queue_every P q = (all P (front q) ∧ all P (rear q))
+
+|} ^ registered ^ {|deriving (map, member, every, related) for queue where
+  map = queue_map,
+  member = queue_member,
+  every = queue_every
+using queue_map.def queue_member.def queue_every.def front.simps rear.simps
+
+data catenable α = Empty | Catenable α (queue (catenable α))
+  deriving (map, member, every, related)
+|}))).theory in
+      published theory "Example.queue" (List.filter (fun name -> not (List.mem name [ "map.simps"; "member.simps"; "every.simps" ]))
+                                          law_names);
+      states theory "Example.queue.member_map" 0
+        "∀f t y. Example.queue_member y (Example.queue_map f t) ⇔ (∃x. Example.queue_member x t ∧ y = f x)";
+      published theory "Example.catenable" law_names;
+      check "both are registered as container interfaces beside the list's" (interfaces theory = 3));
+  run "a datatype holding its parameter in a list and stored in lists is a container" (fun () ->
+      (* The skew tree's positions run through its list of trees and end
+         at its element or at a position of its list of elements; the
+         bootstrapped heap is then stored in skew trees. *)
+      let base, imports = Lazy.force listed in
+      let theory = (success (check_document ~imports base ("theory Example where\n\nopen import Data.List.Basic\n\n" ^ registered ^ {|data skew_tree α = Node α (list α) (list (skew_tree α))
+  deriving (map, member, every, related)
+
+data boot α = Empty | Boot α (skew_tree (boot α))
+  deriving (map, member, every, related)
+|}))).theory in
+      published theory "Example.skew_tree" law_names;
+      states theory "Example.skew_tree.member.simps" 0
+        ("∀y x1 x2 x3. Example.skew_tree.member y (Example.Node x1 x2 x3) ⇔ y = x1 ∨ Data.List.Basic.member y x2 ∨ "
+         ^ "(∃t. Data.List.Basic.member t x3 ∧ Example.skew_tree.member y t)");
+      published theory "Example.boot" law_names;
+      states theory "Example.boot.member.simps" 1
+        "∀y x1 x2. Example.boot.member y (Example.Boot x1 x2) ⇔ y = x1 ∨ (∃t. Example.skew_tree.member t x2 ∧ Example.boot.member y t)";
+      check "both are registered as container interfaces beside the list's" (interfaces theory = 3));
   run "a datatype of many constructors derives its operations in bounded work" (fun () ->
       (* The relation lift's preservation is proved by a search over the
          positions of the datatype's container; handed the pairwise

@@ -98,7 +98,7 @@ let () =
       check "documentation is retained" (Option.is_some
           (Theory.documentation checked.theory {Documentation.kind = Mapping; name = entry.name}));
       check "the package revalidates in its signature"
-        (try P.validate (Theory.signature checked.theory) entry; true with Failure _ -> false));
+        (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false));
   run "a presentation binds only the laws it lists" (fun () ->
       let checked = chosen (load (header ^ "native_mapping natural : ℕ where\n  arbitrary_precision\n"
           ^ "  addition natural_addition\n  target rust arbitrary_precision\n")) in

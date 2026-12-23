@@ -36,7 +36,7 @@ let create ?control ?(world=World.intuitionistic) theory ~model ~width =
     let relation = Natural_reference.Addition.relation addition
     and rule = Natural_reference.Addition.rule addition in
     let parts = Logic.conj_parts 7 (M.laws model) in
-    let power_zero = List.nth parts 2 and power_step = List.nth parts 3 in
+    let power_zero = Internal_error.nth parts 2 and power_step = Internal_error.nth parts 3 in
     let power numeral = apply (M.powers_of_two model, [numeral]) in
     let start = power zero_term in
     let initial = transitivity (M.beta_normalise ~control start) power_zero in
@@ -62,7 +62,7 @@ let create ?control ?(world=World.intuitionistic) theory ~model ~width =
     let receipt = {model;width;modulus= !previous;initial;doublings=List.rev !proofs;addition} in
     List.iter (check control signature bound) (evidence receipt);
     Ok receipt
-  with Refused message | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.ModulusEvidence message]
+  with Refused message | Refusal.Refused message -> Error [Problem.make Problem.ModulusEvidence message]
 let validate ?control ?(world=World.intuitionistic) theory receipt =
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->

@@ -81,6 +81,7 @@ let deriving_clause st id =
 
 let read_datatype session ?lexed ?scope ?(on_members = ignore) text =
   let st = state_of session ?lexed ?scope ~documentation:true text in
+  st.nonuniform <- true;
   diagnose st (fun () ->
       let id, parameters = read_type_header "data" st in
       let header = read_since st 0 in
@@ -98,21 +99,23 @@ let read_datatype session ?lexed ?scope ?(on_members = ignore) text =
       let rec contains_group = function
         | Ptycon (c, args) -> sort_of c <> None || List.exists contains_group args
         | Utv _ | Stv _ -> false in
-      let uniform written args =
-        if List.map (resolve session) args <> params then
-          refused written "recursive fields must use exactly the declared type and parameters" in
       (* A field storing a type of the group inside another type is a
          nested argument: each occurrence becomes the hole of its body, a
          type variable apart from the field's own, and none may lie to the
-         left of an arrow. *)
+         left of an arrow. Reading the type has already refused an
+         occurrence away from the declared parameters inside a field. *)
+      (* Reading the type has refused a nonuniform occurrence anywhere
+         but as a whole field. *)
+      let regular arguments = List.for_all2 (fun argument parameter -> match resolve session argument with
+          | Stv _ -> true
+          | (Utv _ | Ptycon _) as resolved -> resolved = parameter) arguments params in
       let nested written ty =
         let used = parameters @ user_tyvars session ty [] in
         let rec fresh name = if List.mem name used then fresh (name ^ "'") else name in
         let hole = fresh "ρ" in
         let stored = ref None in
         let rec abstract positive ty = match resolve session ty with
-          | Ptycon (c, args) when sort_of c <> None ->
-              uniform written args;
+          | Ptycon (c, _) when sort_of c <> None ->
               if not positive then
                 refused written ("a field may not take " ^ c ^ " as an argument of a function");
               if Option.is_some !stored && !stored <> sort_of c then
@@ -130,12 +133,17 @@ let read_datatype session ?lexed ?scope ?(on_members = ignore) text =
         let written = read_since st first in
         let ty = resolve session ty in
         match ty with
-        | Ptycon (c, args) when sort_of c <> None -> uniform written args; Datatype_spec.Rec (Option.value (sort_of c) ~default:0)
+        | Ptycon (c, arguments) when sort_of c <> None ->
+            let sort = Option.value (sort_of c) ~default:0 in
+            if regular arguments then Datatype_spec.Rec sort
+            else Datatype_spec.Instance { instance_of = sort;
+                                          arguments = List.map (to_type session (namer session parameters)) arguments }
         | _ when contains_group ty -> nested written ty
         | Utv _ | Stv _ | Ptycon _ -> Datatype_spec.Field (to_type session (namer session parameters) ty) in
       let rec constructors acc =
         member st (fun written -> {kind = Constant; name = Namespace.qualify st.scope (Ident.of_string written)});
         let ctor = Namespace.qualify st.scope (name st) in
+        st.declaring_member <- Some ("constructor " ^ Ident.basename ctor);
         (* A named field [(x : τ)] is told from a parenthesised type by
            the colon after its name. *)
         let rec fields acc =
@@ -617,10 +625,7 @@ let read_codata session ?lexed ?scope ?(on_members = ignore) text =
     let live = fresh_live "__codata_live" in
     (* An observation's type, written at [written]. *)
     let rec abstract_self written = function
-      | Ptycon (c, arguments) when c = canonical ->
-          if arguments <> params then
-            refused written "codata: parameter-changing observations need a non-uniform container certificate";
-          Utv live
+      | Ptycon (c, _) when c = canonical -> Utv live
       | Ptycon ("fun", [domain;range]) ->
           if contains_self domain then
             refused written "codata: recursive occurrences in observation argument types are not strictly positive";
@@ -628,8 +633,7 @@ let read_codata session ?lexed ?scope ?(on_members = ignore) text =
       | Ptycon (c,arguments) -> Ptycon (c,List.map (abstract_self written) arguments)
       | (Utv _ | Stv _ as ty) -> ty in
     let rec result written domains ty = match resolve session ty with
-      | Ptycon (c, arguments) when c = canonical && arguments = params ->
-          Codata_spec.Recursive (List.rev domains)
+      | Ptycon (c, _) when c = canonical -> Codata_spec.Recursive (List.rev domains)
       | Ptycon ("fun", [domain;range]) when contains_self range ->
           if contains_self domain then
             refused written "codata: recursive occurrences in observation argument types are not strictly positive";
@@ -645,6 +649,7 @@ let read_codata session ?lexed ?scope ?(on_members = ignore) text =
       | false ->
           member st (fun written -> {kind = Constant; name = Namespace.qualify st.scope (Ident.of_string written)});
           let field = Namespace.qualify st.scope (name st) in
+          st.declaring_member <- Some ("observation " ^ Ident.basename field);
           expect st (Sym ":");
           let written = take_until session st [Sym ",";Ident "and";Sym "|"] in
           let ty = type_fragment session st Math_syntax.Type written in
@@ -671,10 +676,7 @@ let read_codata_view session ?lexed ?scope ?(on_members = ignore) text =
       (* A field's type, read from the token at [first]. *)
       let field first ty =
         match resolve session ty with
-        | Ptycon (c, args) when c = canonical ->
-            if List.map (resolve session) args <> params then
-              refused (read_since st first) "codata: a constructor's field must be the codata at exactly its declared parameters";
-            Codata_spec.Self
+        | Ptycon (c, _) when c = canonical -> Codata_spec.Self
         | ty when contains_self ty ->
             refused (read_since st first)
               ("codata: a constructor's field may hold " ^ canonical ^ " only directly, not inside another type")
@@ -682,6 +684,7 @@ let read_codata_view session ?lexed ?scope ?(on_members = ignore) text =
       let rec alternatives acc =
         member st (fun written -> {kind = Constant; name = Namespace.qualify st.scope (Ident.of_string written)});
         let constructor = Namespace.qualify st.scope (name st) in
+        st.declaring_member <- Some ("constructor " ^ Ident.basename constructor);
         let rec fields acc =
           if at_end st || peek st = Sym "|" then List.rev acc
           else

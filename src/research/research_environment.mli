@@ -116,7 +116,7 @@ val capturing : (Graded.Theory_name.t -> (Graded.Source.t, string) result) -> re
 val captured_read : t -> reading
 (** The workspace as the editor shows it: an open buffer in place of its file.
     Without a live editor in this process, the buffers are those every
-    language server for the root reports ({!Research_socket.open_buffers})
+    language server for the root reports ({!Research_buffers.open_buffers})
     when the reading begins; the files of one that does not answer are read
     from disk. *)
 

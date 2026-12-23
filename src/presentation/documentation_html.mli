@@ -56,7 +56,7 @@ val resolve_theories : written:(Graded.Theory_name.t -> bool) -> ?json:bool -> s
 (** Replace each deferred reference to a theory ({!linker}) by the tags
     {!link_tags} writes for it when [written] says whether the theory has a
     page: a link, or else a span. With [json], the text is the inside of a
-    JSON string, and the tags are escaped as such. Raise [Failure] for a
+    JSON string, and the tags are escaped as such. Raise {!Publication_error.Failed} for a
     malformed deferred reference. *)
 
 val link : linker -> Graded.Documentation.entity -> Html.t -> Html.t

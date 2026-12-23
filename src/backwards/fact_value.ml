@@ -35,10 +35,15 @@ let compatible names theorem =
         Kernel.term_equal conclusion result && not (List.exists (Kernel.is_free_in result) conditions))
     (List.mapi (fun index premise -> index, premise) premises)
 
+(* A name may repeat only in a run of adjacent branches, which it names as
+   one group, as the completed instances of one equation are named. *)
 let validate_names names =
-  if names = [] || List.exists ((=) "") names
-     || List.length names <> List.length (List.sort_uniq String.compare names) then
-    Refusal.refuse "case names must be nonempty and distinct"
+  let rec grouped seen = function
+    | first :: (second :: _ as rest) when first = second -> grouped seen rest
+    | name :: rest -> not (List.mem name seen) && grouped (name :: seen) rest
+    | [] -> true in
+  if names = [] || List.exists ((=) "") names || not (grouped [] names) then
+    Refusal.refuse "case names must be nonempty, and a repeated name must name adjacent branches"
 
 let name_continuation names value =
   validate_names names;
@@ -50,13 +55,13 @@ let name_continuation names value =
    Inspect suffixes without manufacturing a theorem for any of them. *)
 let induction_shape ~predicates ~branches term =
   let rec find term =
-    let shape = try Some (Proof_cases.induction_cases_term ~predicates term) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+    let shape = try Some (Proof_cases.induction_cases_term ~predicates term) with Refusal.Refused _ -> None in
     match shape with
     | Some shape when List.length shape = List.length branches
         && List.map (fun branch -> branch.Proof_case.premises) shape =
            List.map (fun branch -> branch.Proof_case.premises) branches -> true
-    | _ -> match (try Some (snd (Syntax.destruct_forall term)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
-                  try Some (snd (Syntax.destruct_implication term)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) with
+    | _ -> match (try Some (snd (Syntax.destruct_forall term)) with Refusal.Refused _ ->
+                  try Some (snd (Syntax.destruct_implication term)) with Refusal.Refused _ -> None) with
       | Some body -> find body
       | None -> false in
   find term
@@ -69,7 +74,7 @@ let name_cases names value =
   let rec find predicates =
     if predicates > parameter_count then
       Refusal.refuse "case names require a continuation or induction rule with the same number of branches";
-    let branches = try Some (Proof_cases.induction_cases ~predicates value.theorem) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+    let branches = try Some (Proof_cases.induction_cases ~predicates value.theorem) with Refusal.Refused _ -> None in
     match branches with
     | Some branches when List.length branches = List.length names ->
         let branches = List.map2 (fun name branch -> {branch with Proof_case.name}) names branches in

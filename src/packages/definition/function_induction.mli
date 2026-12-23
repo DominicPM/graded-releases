@@ -23,8 +23,9 @@ val order : Pattern_match.t -> int list
     tree. *)
 
 val names : Pattern_match.t -> int list -> string list
-(** The cases' names: [eqN] for the equation numbered [N] from one, and
-    [eqN_K] for the [K]th of several completed instances of it. *)
+(** The cases' names: [eqN] for each completed instance of the equation
+    numbered [N] from one. The instances of one equation are adjacent in
+    publication order and share its name, as one group of cases. *)
 
 val tree_variables : Pattern_match.t -> term list
 (** Every variable of the compiled tree, which new names avoid. *)
@@ -92,7 +93,8 @@ val group_statement : Environment.t -> Pattern_match.t array -> constants:term a
 
 val group_names : Pattern_match.t array -> int list array -> string list
 (** The joint rule's case names: each function's own, [eqN], after its
-    base name, as [even_eq2]. *)
+    base name, as [even_eq2], shared by the completed instances of one
+    equation. *)
 
 val group_rule : Pattern_match.t array -> term array -> premise list array -> term -> thm array -> thm
 (** [group_rule members predicates premises hypotheses proofs]: the joint

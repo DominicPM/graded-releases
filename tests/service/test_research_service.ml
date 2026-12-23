@@ -50,7 +50,7 @@ let () =
         (Research_environment.active_control () = None && not (Proof_trace.on ()))
   );
   run "optional trace transport never replaces an oversized original failure" (fun () ->
-      let base = Tool_failure.make "proof.failed" "unchanged failure" in
+      let base = Tool_failure.make (Tool_failure.Code.Diagnostic "proof.failed") "unchanged failure" in
       let detailed = {base with profile = Some (J.String (String.make (1024 * 1024) 'p'))} in
       check "oversized optional profile is omitted without changing the envelope"
         (Tool_failure.to_json detailed = Tool_failure.to_json base));
@@ -292,9 +292,7 @@ let () =
   run "releasing a finished job leaves no handle lock across its join" (fun () ->
       (* The child bounds a regression's deadlock; the gates establish the
          inverse admission ordering without relying on a fortunate race. *)
-      match Unix.fork () with
-      | 0 ->
-          (try
+      check "job admission and release both finish" (succeeds_in_child [] (fun () ->
              let scheduler = Research_scheduler.create ~grace:1. ~capacity:1 () in
              let table = Research_handles.create ~kind:(fun _ -> "job") () in
              let owner = Research_handles.open_session table in
@@ -321,17 +319,7 @@ let () =
              let fresh = Domain.join submit in
              Research_scheduler.stop_jobs [fresh];
              ignore (Research_handles.end_session table owner);
-             if Research_handles.total table <> 0 then failwith "handles remain";
-             Unix._exit 0
-           with exn -> prerr_endline (Printexc.to_string exn); Unix._exit 1)
-      | pid ->
-          let deadline = patient_deadline () in
-          let rec wait () = match Unix.waitpid [Unix.WNOHANG] pid with
-            | 0, _ when not (Deadline.expired deadline) -> Unix.sleepf 0.01; wait ()
-            | 0, _ -> Unix.kill pid Sys.sigkill; ignore (Unix.waitpid [] pid); false
-            | _, Unix.WEXITED 0 -> true
-            | _ -> false in
-          check "job admission and release both finish" (wait ()));
+             if Research_handles.total table <> 0 then failwith "handles remain")));
 
   run "request callback scopes restore domain state on every exit" (fun () ->
       let module E = Research_environment in
@@ -385,7 +373,7 @@ let () =
       let edit = Research_handles.add table "edit" in
       Research_handles.remove table edit;
       let gone = failure (fun () -> Research_handles.get table edit) in
-      check_eq "a released edit is unknown" ~show:Fun.id "handle.unknown" gone.code;
+      check_eq "a released edit is unknown" ~show:Tool_failure.Code.to_string Handle_unknown gone.code;
       check "its advice is the recovery of edits" (contains gone.error "recover the edit");
       let foreign = failure (fun () -> Research_handles.get table "nothing") in
       check "a text naming no kind is advised as the empty kind" (contains foreign.error "recover the "
@@ -400,7 +388,7 @@ let () =
           and untagged = Research_handles.add table "untagged" in
           let foreign = failure (fun () -> as_client (Some "first") (fun () -> Research_handles.get table second)) in
           check "a client cannot use another client's handle, and is told whose it is"
-            (foreign.code = "handle.unknown" && contains foreign.error "created by client second");
+            (foreign.code = Handle_unknown && contains foreign.error "created by client second");
           check "a client lists only its own handles"
             (as_client (Some "first") (fun () -> List.map fst (Research_handles.owned table)) = [first]);
           check "an untagged call uses and lists every handle of the session"
@@ -422,7 +410,7 @@ let () =
       let theirs = Research_handles.add table "theirs" in
       Research_handles.set_current (Some first);
       let rejected = failure (fun () -> Research_handles.release table (fun _ -> [mine; theirs])) in
-      check_eq "foreign selection refuses the whole release" ~show:Fun.id "handle.unknown" rejected.code;
+      check_eq "foreign selection refuses the whole release" ~show:Tool_failure.Code.to_string Handle_unknown rejected.code;
       check_eq "the caller's value remains" ~show:Fun.id "mine" (Research_handles.get table mine);
       fails_with "validation exceptions preserve every handle"
         "refused"
@@ -661,7 +649,7 @@ let () =
       check "ancestry accounting propagates exhaustion and cancellation" (exhausted && cancelled);
       let too_deep = failure (fun () ->
           Research_branches.formulate_local (Research_handles.get table last) "not even parsed at the bound") in
-      check_eq "excess nesting gives an explicit refusal before parsing" ~show:Fun.id "branch.claim_limit" too_deep.code;
+      check_eq "excess nesting gives an explicit refusal before parsing" ~show:Tool_failure.Code.to_string Branch_claim_limit too_deep.code;
       check "refusal leaves the retained handle and all accounting intact"
         (Research_handles.total table = 1 && Research_handles.retained_bytes table = bytes);
       let prove_preserved () =
@@ -704,13 +692,13 @@ let () =
       Research_handles.set_current (Some second);
       let b = Research_handles.add table 20 in
       let refused = failure (fun () -> Research_handles.resize table a ~weight:30) in
-      check_eq "another session cannot resize a reservation" ~show:Fun.id "handle.unknown" refused.code;
+      check_eq "another session cannot resize a reservation" ~show:Tool_failure.Code.to_string Handle_unknown refused.code;
       check "foreign resizing changes no accounting" (Research_handles.retained_bytes table = bytes + 30);
       Research_handles.set_current (Some first);
       Research_handles.resize table a ~weight:(Research_handles.owner_byte_limit - bytes);
       let before = Research_handles.retained_bytes table in
       let refused = failure (fun () -> Research_handles.resize table a ~weight:Research_handles.owner_byte_limit) in
-      check_eq "resizing includes the owner's existing source charge" ~show:Fun.id "handle.memory_limit" refused.code;
+      check_eq "resizing includes the owner's existing source charge" ~show:Tool_failure.Code.to_string Handle_memory_limit refused.code;
       check "quota refusal preserves counts, input value and reservations"
         (Research_handles.retained_bytes table = before && Research_handles.total table = 2 && Research_handles.get table a = 10);
       Research_handles.resize table a ~weight:0;
@@ -734,7 +722,7 @@ let () =
       let id = Research_handles.add table 0 in
       let refused = failure (fun () -> Research_handles.resize table id ~weight:1) in
       check "a fifth owner's resize cannot exceed the shared byte allowance"
-        (refused.code = "handle.memory_limit" && Research_handles.retained_bytes table = Research_handles.byte_limit
+        (refused.code = Handle_memory_limit && Research_handles.retained_bytes table = Research_handles.byte_limit
          && Research_handles.get table id = 0);
       List.iter (fun owner -> ignore (Research_handles.end_session table owner)) (final :: owners);
       check "ending owners releases every synthetic reservation" (Research_handles.retained_bytes table = 0);
@@ -757,13 +745,13 @@ let () =
           let refused = Mcp_server.For_test.with_request_waited 2. (fun () ->
               failure (fun () -> (tool "graded_context").call arguments)) in
           check "an expired worker queue does not begin proof work"
-            (refused.code = "research.timeout" && Atomic.get ran = 0);
+            (refused.code = Research_timeout && Atomic.get ran = 0);
           check "a queue timeout reports the original waiting time"
             (Option.fold ~none:false ~some:(fun usage -> J.as_integer (J.member "queuedMilliseconds" usage) >= 2000) refused.usage);
           let exhausted = Mcp_server.For_test.with_request_waited 0.95 (fun () ->
               failure (fun () -> (tool "graded_context").call arguments)) in
           check "admission does not reset the remainder of a synchronous budget"
-            (exhausted.code = "research.timeout" && Atomic.get ran = 1);
+            (exhausted.code = Research_timeout && Atomic.get ran = 1);
           let submitted = Mcp_server.For_test.with_request_waited 2. (fun () ->
               (tool "graded_manage").call (J.Object ["action", J.String "submit";
                 "tool", J.String "graded_context"; "arguments", arguments])) in
@@ -772,6 +760,51 @@ let () =
           check "managed work retains its full admission-based limit"
             (J.member "status" completed = J.String "completed" && Atomic.get ran = 2);
           check "the simulated transport scope restores worker accounting" (Mcp_server.request_waited () = 0.)));
+  run "a live capture states what it needs and takes the current version by default" (fun () ->
+      let root = temporary_directory "graded-live-capture-" in
+      let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+      let session = Research_service.tools service in
+      Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+          let context = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_context") session.tools in
+          check "the schema requires a position with a uri, and not a version"
+            (J.member_opt "dependentRequired" context.input_schema
+             = Some (J.Object ["uri", J.Array [J.String "line"; J.String "character"]])
+             && J.member_opt "required" context.input_schema = Some (J.Array []));
+          check "a capture without its position is refused as an invalid argument"
+            ((failure (fun () -> context.call (J.Object ["uri", J.String ("file://" ^ root ^ "/A.grd")]))).code
+             = Argument_invalid)));
+  run "replaying an application interrupted before its end was recorded is an indeterminate failure, not a success" (fun () ->
+      let root = temporary_directory "graded-indeterminate-" in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+          (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let session = Research_service.tools service in
+      Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+          let apply = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_apply") session.tools in
+          let workspace = Graded_editor.Workspace.create root in
+          let uri = Graded_editor.Workspace.uri_of_path (Filename.concat root "Pending.grd") in
+          Research_commit.record workspace ~key:"interrupted" ~token:"edit-1" ~status:"in_progress" [uri, Some "intended"];
+          Research_commit.record workspace ~key:"finished" ~token:"edit-2" ~status:"applied" [uri, Some "intended"];
+          let replay key token = apply.call (J.Object ["token", J.String token; "idempotencyKey", J.String key]) in
+          let interrupted = failure (fun () -> replay "interrupted" "edit-1") in
+          check "an interrupted application is a retryable commit.indeterminate listing its files"
+            (interrupted.code = Commit_indeterminate && interrupted.retryable && List.length interrupted.errors = 1);
+          check "a recorded success still replays as one"
+            (J.member "replayed" (replay "finished" "edit-2") = J.Bool true)));
+  run "a poll's waitSeconds is not limited by its own seconds" (fun () ->
+      let root = temporary_directory "graded-poll-wait-" in
+      let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+      let wrap name call = if name = "graded_context" then (fun _ -> Unix.sleepf 0.5; J.Object []) else call in
+      let session = Research_service.tools ~wrap service in
+      Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+          let tool name = List.find (fun (tool : Mcp_server.tool) -> tool.name = name) session.tools in
+          let manage fields = (tool "graded_manage").call (J.Object fields) in
+          let submitted = manage ["action", J.String "submit"; "tool", J.String "graded_context"; "arguments", J.Object []] in
+          let polled = Mcp_server.For_test.with_request_waited 0.95 (fun () ->
+              manage ["action", J.String "poll"; "handle", J.member "job" submitted; "waitSeconds", J.integer 5; "seconds", J.integer 1]) in
+          check "a poll waits for the job although its own seconds are spent"
+            (J.member "status" polled = J.String "completed")));
   run "completed server jobs charge resident JSON before publication" (fun () ->
       let root = temporary_directory "graded-job-storage-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
@@ -802,7 +835,7 @@ let () =
       Research_handles.set_current (Some owner);
       let first = Research_handles.add table (100 * 1024 * 1024) in
       let refused = match Research_handles.add table (100 * 1024 * 1024) with
-        | _ -> false | exception Tool_failure.Failed failure -> failure.code = "handle.memory_limit" in
+        | _ -> false | exception Tool_failure.Failed failure -> failure.code = Handle_memory_limit in
       check "payload bytes have a per-session bound" refused;
       Research_handles.remove table first;
       ignore (Research_handles.add table (100 * 1024 * 1024));
@@ -832,7 +865,7 @@ let () =
       Research_handles.set_current (Some owner);
       let reject source =
         let refused = failure (fun () -> Research_handles.add table source) in
-        check_eq "the full source footprint can refuse an otherwise small payload" ~show:Fun.id "handle.memory_limit" refused.code;
+        check_eq "the full source footprint can refuse an otherwise small payload" ~show:Tool_failure.Code.to_string Handle_memory_limit refused.code;
         check "a rejected snapshot consumes no quota" (Research_handles.total table = 0 && Research_handles.retained_bytes table = 0) in
       reject (Graded.Source.make ~uri:"memory:///lines" ~version:0 (String.make (1024 * 1024) '\n'));
       reject (Graded.Source.make ~uri:(String.make (5 * 1024 * 1024) 'u') ~version:0 "");
@@ -980,7 +1013,7 @@ let () =
       let refused = match Research_checkpoint.save workspace (J.Array (List.init 100_000 (fun _ -> J.Null))) with
         | _ -> false
         | exception Tool_failure.Failed {code; error; _} ->
-            code = "argument.invalid" && Graded.Text.contains error "JSON node limit exceeded" in
+            code = Argument_invalid && Graded.Text.contains error "JSON node limit exceeded" in
       check "an unrestorable recipe is rejected before saving" refused;
       check_eq "no additional file was written" ~show:string_of_int before (Array.length (Sys.readdir directory)));
   run "a stale batch token is rechecked when applied, or refreshed from its token" (fun () ->
@@ -1018,14 +1051,14 @@ let () =
              && J.member "dependantsChecked" rechecked = J.Bool true
              && Graded.Text.contains (In_channel.with_open_bin left In_channel.input_all) "lemma again");
           let stale = later in
-          check_eq "a refresh takes no edits" ~show:Fun.id "argument.invalid"
+          check_eq "a refresh takes no edits" ~show:Tool_failure.Code.to_string Argument_invalid
             (failure (fun () -> commit.call (J.Object ["action", J.String "refresh"; "token", J.String stale;
                                                        "edits", J.Array [extended third "Third"]]))).code;
           let refreshed = commit.call (J.Object ["action", J.String "refresh"; "token", J.String stale]) in
           check "the refresh issues a new batch token" (token refreshed <> stale);
           check "the refresh checks the importers as the batch did"
             (J.member "dependantsChecked" refreshed = J.Bool true);
-          check_eq "the refresh retires the stale token, so it holds no source" ~show:Fun.id "handle.unknown"
+          check_eq "the refresh retires the stale token, so it holds no source" ~show:Tool_failure.Code.to_string Handle_unknown
             (failure (fun () -> commit.call (J.Object ["action", J.String "status"; "token", J.String stale]))).code;
           let applied = apply.call (J.Object ["token", J.String (token refreshed); "idempotencyKey", J.String "third"]) in
           check "the refreshed batch is applied on its refreshed check"
@@ -1046,7 +1079,7 @@ let () =
                 "uri", J.String (Graded_editor.Workspace.uri_of_path path);
                 "text", J.String ("theory Linked where\n/// " ^ text ^ "\nlemma kept: shows ⊤ by (truth)\n")]]]) in
           let refused = failure (fun () -> documented "By [`theorem@kept`] and [`fact@missing`].") in
-          check_eq "the edit is refused for its documentation" ~show:Fun.id "commit.documentation" refused.code;
+          check_eq "the edit is refused for its documentation" ~show:Tool_failure.Code.to_string Commit_documentation refused.code;
           check_eq "each warning is listed" ~show:string_of_int 2 (List.length refused.errors);
           check "the unknown kind is named" (Graded.Text.contains (String.lowercase_ascii refused.error) "theorem is not a kind of declaration; write theory@");
           check "the missing declaration is named" (Graded.Text.contains refused.error "No fact named missing is in scope here");
@@ -1070,7 +1103,7 @@ let () =
                 "uri", J.String (Graded_editor.Workspace.uri_of_path (Filename.concat root "Base.grd"));
                 "text", J.String text]]]) in
           let refused = failure (fun () -> edited "theory Base where\nlemma other: shows ⊤ by (truth)\n") in
-          check_eq "removing the declaration a link names is refused" ~show:Fun.id "commit.breaks" refused.code;
+          check_eq "removing the declaration a link names is refused" ~show:Tool_failure.Code.to_string Commit_breaks refused.code;
           check "the importer's documentation is named"
             (Graded.Text.contains refused.error "the edit breaks the documentation of the importing theory User");
           let prepared = edited "theory Base where\nlemma kept: shows ⊤ by (truth)\n" in
@@ -1118,12 +1151,17 @@ let () =
             (List.for_all (fun hint -> Graded.Text.contains (J.encode hint) "p + q") (coded "notation.available")
              && List.length (coded "notation.available") = 1);
           let fixed hint = match J.member_opt "fixes" hint with
-            | Some (J.Array [fix]) -> List.map (J.field "newText" J.as_string) (J.field "edits" J.as_array fix)
+            | Some (J.Array [fix]) ->
+                List.concat_map (fun file -> List.map (J.field "newText" J.as_string) (J.field "edits" J.as_array file))
+                  (J.field "files" J.as_array fix)
             | Some _ | None -> [] in
           check "the notation hint carries its exact replacement as a fix"
             (List.map fixed (coded "notation.available") = [["p + q"]]);
           check "the parenthesis hint carries their removal as a fix"
             (List.map fixed (coded "syntax.redundant_parentheses") = [[""; ""]]);
+          let encoded_fix hint = J.encode (J.member "fixes" hint) in
+          check "a fix names its file once, however many edits it makes there"
+            (List.for_all (fun hint -> List.length (Graded.Text.occurrences (encoded_fix hint) "file://") = 1) (coded "syntax.redundant_parentheses"));
           check "the parenthesis hint names what they enclose"
             (List.for_all (fun hint -> Graded.Text.contains (J.encode hint) "p ∨ q") (coded "syntax.redundant_parentheses")
              && List.length (coded "syntax.redundant_parentheses") = 1);
@@ -1174,6 +1212,107 @@ let () =
              && J.member "nextHintOffset" second = J.Null
              && List.for_all (fun hint -> not (List.mem hint (J.field "hints" J.as_array first)))
                   (J.field "hints" J.as_array second))));
+  run "a prepared edit reports slow checking as a summary and as hints, and never refuses for it" (fun () ->
+      let root = temporary_directory "graded-research-slow-" in
+      let first = Filename.concat root "SlowOne.grd" and second = Filename.concat root "SlowTwo.grd" in
+      let text name = "theory " ^ name ^ " where\n/// A fact.\nlemma same: shows x = x by (intro; refl)\n" in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+          (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let session = Research_service.tools service in
+      let edit path name = J.Object ["uri", J.String (Graded_editor.Workspace.uri_of_path path); "text", J.String (text name)] in
+      Fun.protect ~finally:(fun () ->
+          List.iter (fun name -> Unix.putenv name "")
+            ["GRADED_SLOW_PROOF_WARN_SECONDS"; "GRADED_SLOW_PROOF_STRONG_SECONDS"; "GRADED_SLOW_THEORY_SECONDS"];
+          session.finish (); Research_service.close service) (fun () ->
+          let commit = commit_tool session in
+          let prepare edits = commit.call (J.Object ["checkDependants", J.Bool false; "edits", J.Array edits]) in
+          let quick = prepare [edit first "SlowOne"] in
+          check "a fast check reports no slow entry and no performance hint"
+            (J.field "slow" J.as_array quick = []
+             && not (Graded.Text.contains (J.encode (J.member "hintCounts" (List.hd (J.field "edits" J.as_array quick)))) "performance"));
+          Unix.putenv "GRADED_SLOW_PROOF_WARN_SECONDS" "0.000000001";
+          Unix.putenv "GRADED_SLOW_PROOF_STRONG_SECONDS" "0.000000002";
+          Unix.putenv "GRADED_SLOW_THEORY_SECONDS" "0.000000001";
+          let slow = prepare [edit first "SlowOne"] in
+          let receipt = List.hd (J.field "edits" J.as_array slow) in
+          check "a slow check is still prepared, with a token and no diagnostic"
+            ((match J.member "token" slow with J.String _ -> true | _ -> false) && J.member "diagnostic" receipt = J.Null);
+          let entry = match J.field "slow" J.as_array receipt with entry :: _ -> entry | [] -> failwith "no slow entry" in
+          check "the entry names the declaration, its seconds, severity and advice"
+            (J.field "theory" J.as_string entry = "SlowOne" && J.field "kind" J.as_string entry = "declaration"
+             && J.field "line" J.as_integer entry = 3 && Graded.Text.contains (J.field "declaration" J.as_string entry) "lemma same"
+             && (match J.member "seconds" entry with J.Number _ -> true | _ -> false)
+             && J.field "severity" J.as_string entry = "verySlow"
+             && List.mem (J.field "advice" J.as_string entry) ["closing_call"; "spread"; "outside_methods"]);
+          check "the theory is slow too, with its sections"
+            (List.exists (fun entry -> J.field "kind" J.as_string entry = "theory" && J.field "advice" J.as_string entry = "split_theory")
+               (J.field "slow" J.as_array receipt));
+          check "a single edit's top level carries the same summary"
+            (J.field "slow" J.as_array slow = J.field "slow" J.as_array receipt);
+          let coded code = List.filter (fun hint -> J.field "code" J.as_string hint = code) (J.field "hints" J.as_array receipt) in
+          check "the hints begin with the performance hints" (match J.field "hints" J.as_array receipt with
+              | first :: _ -> J.field "code" J.as_string first = "performance.slow_theory"
+              | [] -> false);
+          check "there is a hint for the declaration, at its line, carrying advice"
+            (match coded "performance.slow_proof" with
+             | [hint] -> Graded.Text.contains (J.encode hint) "Checking this declaration took"
+             | _ -> false);
+          check "the counts name both codes"
+            (J.member "performance.slow_proof" (J.member "hintCounts" receipt) = J.integer 1
+             && J.member "performance.slow_theory" (J.member "hintCounts" receipt) = J.integer 1);
+          let status = commit.call (J.Object ["action", J.String "status"; "token", J.member "token" slow]) in
+          check "the token's status carries the summary as well" (J.field "slow" J.as_array status = J.field "slow" J.as_array slow);
+          let batch = prepare [edit first "SlowOne"; edit second "SlowTwo"] in
+          check "a batch carries every file's entries at its top level"
+            (List.length (J.field "slow" J.as_array batch)
+             = List.fold_left (fun count receipt -> count + List.length (J.field "slow" J.as_array receipt)) 0
+                 (J.field "edits" J.as_array batch)
+             && List.exists (fun entry -> J.field "theory" J.as_string entry = "SlowTwo") (J.field "slow" J.as_array batch))));
+  run "failure codes keep their wire text, and an unknown text is a diagnostic's code" (fun () ->
+      let module Code = Tool_failure.Code in
+      List.iter (fun (code, text) ->
+          check_eq ("the wire text of " ^ text) ~show:Fun.id text (Code.to_string code);
+          check (text ^ " reads back") (Code.of_string text = code))
+        [Code.Argument_invalid, "argument.invalid"; Code.Handle_unknown, "handle.unknown";
+         Code.Commit_indeterminate, "commit.indeterminate"; Code.Capacity, "capacity";
+         Code.Capacity_saturated, "capacity.saturated"; Code.Resource_memory_exhausted, "resource.memory_exhausted"];
+      check "a diagnostic's code passes through unchanged" (Code.to_string (Code.of_string "parse.input") = "parse.input");
+      check "a failure is reported under its wire code"
+        (J.member "code" (Tool_failure.to_json (Tool_failure.make Code.Job_limit "x")) = J.String "job.limit"));
+  run "a tool's description stays short and graded_manage names its actions" (fun () ->
+      let root = temporary_directory "graded-descriptions-" in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+          (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let session = Research_service.tools service in
+      Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+          List.iter (fun (tool : Mcp_server.tool) ->
+              check (tool.name ^ " describes itself in under 1500 bytes; the rest belongs in docs/mcp.md")
+                (String.length tool.description < 1500)) session.tools;
+          let manage = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_manage") session.tools in
+          List.iter (fun action -> check ("graded_manage lists " ^ action) (Graded.Text.contains manage.description action))
+            ["collect"; "checkpoint"; "restore"; "pruneCheckpoints"; "release"; "submit"; "poll"; "cancel"; "profile"]));
+  run "a result beyond its allowance is cut short, and an unreportable apply says its files were applied" (fun () ->
+      let root = temporary_directory "graded-apply-receipt-" in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+          (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let wide = J.Array (List.init 5000 (fun index -> J.String (Printf.sprintf "%05d %s" index (String.make 500 'h')))) in
+      let deep = List.fold_left (fun inner _ -> J.Array [inner]) J.Null (List.init 200 Fun.id) in
+      let wrap name call params = if name = "graded_context" then J.Object ["hints", wide] else if name = "graded_apply" then J.Object ["receipt", deep] else call params in
+      let session = Research_service.tools ~wrap service in
+      Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+          let tool name = List.find (fun (tool : Mcp_server.tool) -> tool.name = name) session.tools in
+          let managed params = (tool "graded_manage").call (J.Object params) in
+          let submitted = managed ["action", J.String "submit"; "tool", J.String "graded_context"; "arguments", J.Object []] in
+          let job = J.member "job" submitted in
+          let result = managed ["action", J.String "poll"; "handle", job; "waitSeconds", J.integer 5] in
+          check "a job result beyond its 1 MiB allowance completes with its array cut and noted"
+            (J.member "status" result = J.String "completed"
+             && J.member_opt "truncated" (J.member "result" result) <> None);
+          let unreported = failure (fun () ->
+              (tool "graded_apply").call (J.Object ["token", J.String "edit-1"; "idempotencyKey", J.String "key"])) in
+          check "an apply whose receipt cannot be sent says its files were applied and how to read it"
+            (unreported.code = Response_unencodable && Graded.Text.contains unreported.error "files WERE applied"
+             && Graded.Text.contains unreported.error "same idempotency key")));
   run "unsendable results discard newly created handles inside the attempt" (fun () ->
       let root = temporary_directory "graded-result-quota-" in
       let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
@@ -1181,14 +1320,15 @@ let () =
       let wrap name call params =
         let result = call params in
         if name = "graded_context" then
-          J.Object (("oversized", J.String (String.make Mcp_server.result_limit 'x')) :: J.as_object result)
+          (* Nesting no cutting of strings or arrays can bring within the limit. *)
+          J.Object (("oversized", List.fold_left (fun inner _ -> J.Array [inner]) J.Null (List.init 200 Fun.id)) :: J.as_object result)
         else result in
       let session = Research_service.tools ~wrap service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
           let tool name = List.find (fun (tool : Mcp_server.tool) -> tool.name = name) session.tools in
           let status () = (tool "graded_status").call (J.Object []) in
           let refused = failure (fun () -> (tool "graded_context").call (J.Object [])) in
-          check_eq "the oversized result fails before attempt completion" ~show:Fun.id "response.unencodable" refused.code;
+          check_eq "the oversized result fails before attempt completion" ~show:Tool_failure.Code.to_string Response_unencodable refused.code;
           check "its invisible context was discarded" (J.member "workspaceObjects" (status ()) = J.integer 0);
           let managed params = (tool "graded_manage").call (J.Object params) in
           let submitted = managed ["action", J.String "submit"; "tool", J.String "graded_context"; "arguments", J.Object []] in
@@ -1325,7 +1465,7 @@ let () =
           Graded.Runtime_memory.configure ~mebibytes:1;
           let stopped = failure inspect in
           Graded.Runtime_memory.configure ~mebibytes:0;
-          check "pressure still refuses new bounded work" (stopped.code = "resource.memory_pressure");
+          check "pressure still refuses new bounded work" (stopped.code = Resource_memory_pressure);
           check "pressure maintenance also cleared disposable fact renderings"
             (J.member "renderings" (J.member "cacheTrim" (collect ())) = J.integer 0);
           ignore (Sys.opaque_identity held);
@@ -1383,7 +1523,7 @@ let () =
           let admitted = match call "graded_context" (J.Object []) with
             | result -> J.member_opt "context" result <> None
             | exception Tool_failure.Failed failure ->
-                Printf.printf "idle admission refused: %s\n%!" failure.code;
+                Printf.printf "idle admission refused: %s\n%!" (Tool_failure.Code.to_string failure.code);
                 false in
           check "reclaimable temporary allocation does not reject a real context" admitted;
           check "a fresh low-live confirmation is reused within its GC throttle"
@@ -1512,7 +1652,7 @@ let () =
           check "the authority is stopped before the failure escapes"
             (match context.call (J.Object []) with
              | _ -> false
-             | exception Tool_failure.Failed failure -> failure.code = "research.cancelled");
+             | exception Tool_failure.Failed failure -> failure.code = Research_cancelled);
           acquired := None; created := None) faults;
       Gc.full_major (); Gc.full_major ();
       for index = 0 to Weak.length weak - 1 do
@@ -1640,10 +1780,10 @@ let () =
           let ordinary = submit "Good" false in
           ignore (poll ordinary);
           let refused = failure (fun () -> page ordinary 0 1) in
-          check "ordinary jobs retain no profile" (refused.code = "job.no_profile");
+          check "ordinary jobs retain no profile" (refused.code = Job_no_profile);
           ignore (manage ["action", J.String "release"; "handles", J.Array [handle; warm; ordinary]]);
           let released = failure (fun () -> page handle 0 1) in
-          check "released jobs no longer retain their profile" (released.code = "handle.unknown")));
+          check "released jobs no longer retain their profile" (released.code = Handle_unknown)));
 
   run "composing a scoped helper into its parent registers no hidden handle" (fun () ->
       with_tools "graded-compose-handles-" [] (fun call ->
@@ -1712,7 +1852,7 @@ let () =
       Research_handles.with_current (Some owner) (fun () ->
           let first = Research_handles.add table ("context", 1) in
           ignore (Research_handles.add table ("context", 2));
-          check_eq "a third context is refused" ~show:Fun.id "handle.limit"
+          check_eq "a third context is refused" ~show:Tool_failure.Code.to_string Handle_limit
             (failure (fun () -> Research_handles.add table ("context", 3))).code;
           ignore (Research_handles.add table ("branch", 4));
           Research_handles.remove table first;
@@ -1781,8 +1921,8 @@ let () =
               let failure = refused ["pattern", J.String pattern] in
               let diagnostic = Option.value failure.diagnostic ~default:(J.Object []) in
               let location = J.member_opt "location" diagnostic in
-              check (what ^ " is refused as its diagnostic, not as a fault: " ^ failure.code)
-                (failure.code <> Graded.Internal_error.code && J.member_opt "code" diagnostic = Some (J.String failure.code));
+              check (what ^ " is refused as its diagnostic, not as a fault: " ^ Tool_failure.Code.to_string failure.code)
+                (failure.code <> Tool_failure.Code.Internal_exception && J.member_opt "code" diagnostic = Some (J.String (Tool_failure.Code.to_string failure.code)));
               check (what ^ " is located in the pattern argument")
                 (Option.map (J.member "argument") location = Some (J.String "pattern")
                  && String.starts_with ~prefix:"pattern:1:" failure.error);
@@ -1794,7 +1934,7 @@ let () =
           List.iter (fun argument ->
               let failure = refused [argument, J.String (String.make 4097 'a')] in
               check (argument ^ " longer than 4096 bytes is an invalid argument")
-                (failure.code = "argument.invalid" && String.starts_with ~prefix:argument failure.error))
+                (failure.code = Argument_invalid && String.starts_with ~prefix:argument failure.error))
             ["query"; "pattern"]));
 
   run "a fact search locates a fact in the agent's own declarations, not by an internal URI" (fun () ->

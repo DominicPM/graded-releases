@@ -122,7 +122,9 @@ val collect_for : workload -> unit
     when it serves research itself, calls this again before it checks. *)
 
 val tune_runtime : workload:workload -> unit -> unit
-(** Install the host's memory measurements, {!Graded_host.Process_memory},
+(** Raise {!Usage} for a [GRADED_CORES] that is not a positive integer, so
+    that {!main} answers with the usage message and exit code 2. Install the
+    host's memory measurements, {!Graded_host.Process_memory},
     and configure a process major-heap budget from [GRADED_MEMORY_LIMIT_MB]
     when it is set (zero sets none). Then {!collect_for} [workload]. A later
     [--memory-limit] overrides the budget. {!main} calls this first. *)
@@ -133,9 +135,8 @@ val main : program:string -> workload:workload -> usage:string -> (unit -> int) 
     failure is reported on standard error as one line [program: fragment],
     where the fragment is lower case without a trailing full stop: {!Usage}
     (followed by the [usage:] line, exit status 2); a refusal of the input,
-    {!Graded.Refusal.Refused}, {!Graded.Kernel.Refused}, [Sys_error] or
-    [Unix.Unix_error], and [Failure] or [Invalid_argument], by which much
-    input is still refused (exit status 1); an exhausted resource
+    {!Graded.Refusal.Refused}, [Sys_error] or [Unix.Unix_error]
+    (exit status 1); an exhausted resource
     as {!Graded.Control_exception.exhaustion} reports it, a budget, the
     stack or memory, with its message (exit status 4); and an interruption,
     [Sys.Break] or {!Graded.Control_exception.Cancelled}, as [interrupted]

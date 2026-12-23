@@ -28,7 +28,7 @@ let run_loop ?cancelled ?(steps = 3_000) () =
   let control = control ?cancelled steps in
   let outcome = match Simp.simp_conversion (Simp.with_control looping control) loop_term with
     | _ -> "finished"
-    | exception Search_control.Resource_limit message -> "exhausted: " ^ message
+    | exception Search_control.Resource_limit {message; _} -> "exhausted: " ^ message
     | exception Search_control.Cancelled -> "cancelled" in
   outcome, Search_control.used control
 
@@ -228,7 +228,7 @@ let () =
       check_failure "assumption" Diagnostic.Proof_failed
         (function Proof_trace.Failed _ -> true | _ -> false);
       let exhausted = [Ident.of_string "budget", (fun _ _ ->
-          raise (Search_control.Resource_limit "test proof budget exhausted"))] in
+          Search_control.exceeded "test proof budget exhausted")] in
       check_failure ~extensions:exhausted "budget" Diagnostic.Proof_resource
         (function Proof_trace.Exhausted _ -> true | _ -> false);
       let kernel_exhausted = [Ident.of_string "kernel_budget", (fun _ _ -> raise Work_budget.Exhausted)] in

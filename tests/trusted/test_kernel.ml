@@ -148,7 +148,7 @@ let () =
       let v = make_variable ("v", make_type (Environment.signature environment) ("E", [])) in
       let e = exists (make_exists (v, truth_term)) v truth in
       check "the witness stays in the context" (List.exists (term_equal v) (context e));
-      refused_by_kernel "instantiate cannot drop a context variable" "instantiate_variables: a context variable is neither replaced nor kept in the new context" (fun () -> instantiate_variables ~context:(Context.of_terms []) [] e);
+      refused_by_kernel "instantiate cannot drop a context variable" "instantiate_variables: the context variable v is neither replaced nor kept in the new context" (fun () -> instantiate_variables ~context:(Context.of_terms []) [] e);
       check "weakening" (List.exists (term_equal x) (context (instantiate_variables ~context:(Context.of_terms [ v; x ]) [] e))));
   run "declaration identities survive spelling reuse" (fun () ->
       let old_type = ref None and old_constant = ref None and old_definition = ref None in
@@ -184,7 +184,7 @@ let () =
   run "constructors and declarations reject ill-formed input" (fun () ->
       let signature = Environment.signature environment in
       let xa = make_variable ("x", alpha_type) in
-      refused_by_kernel "substitute with a replacement of the wrong type" "substitute: a replacement's type differs from its variable's" (fun () ->
+      refused_by_kernel "substitute with a replacement of the wrong type" "substitute: the replacement for the variable x does not have the variable's type" (fun () ->
           substitute [ (xa, to_variable x) ] x);
       refused_by_kernel "a substitution key made of a non-variable" "to_variable: the term is not a variable" (fun () ->
           to_variable truth_term);
@@ -465,9 +465,9 @@ let () =
                      match instantiate_variables ~context:(Context.of_terms rest) theta th with
                      | _ -> false
                      | exception Kernel.Refused message ->
-                         List.mem message
-                           ["instantiate_variables: a replacement has a free variable outside the new context";
-                            "instantiate_variables: a context variable is neither replaced nor kept in the new context"])))
+                         message = "instantiate_variables: a replacement has a free variable outside the new context"
+                         || (String.starts_with ~prefix:"instantiate_variables: the context variable " message
+                             && String.ends_with ~suffix:" is neither replaced nor kept in the new context" message))))
         (List.combine terms (List.rev variants));
       check_eq "no counterexamples" ~show:(String.concat "\n    ") [] (List.rev !counterexamples));
   run "binder-heavy and shared terms cost work linear in their distinct nodes" (fun () ->

@@ -133,12 +133,15 @@ module Make (Key : Map.OrderedType) = struct
         (match find_opt current.key large with
          | None -> false
          | Some held ->
-             (* A conflict is left to the union, to refuse as it would. *)
+             (* A conflict, which [combine] refuses by raising whatever its
+                caller handles as a refusal, is left to the union, to refuse
+                as it would.  Control exceptions are not refusals. *)
              match (match order with
                  | `Large_first -> combine current.key held current.value
                  | `Small_first -> combine current.key current.value held) with
              | Some value -> value == held
-             | None | exception Failure _ -> false)
+             | None -> false
+             | exception error when not (Control_exception.is_control error) -> false)
         && absorbs combine ~order large current.left && absorbs combine ~order large current.right
 
   (* A node whose children and value come out of the union unchanged is kept,

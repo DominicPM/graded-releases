@@ -36,7 +36,8 @@ exception Refused of string
 let outside part = raise (Refused (part ^ " is outside the translation"))
 
 (* The names of a script's top-level commands, in order, past comments,
-   string literals and quoted symbols. *)
+   string literals and quoted symbols. A command's name quoted in bars is the
+   symbol it quotes: [|push|] is [push]. *)
 let commands text =
   let length = String.length text in
   let delimiter = function
@@ -52,7 +53,9 @@ let commands text =
     | Some j -> j + 1
     | None -> length in
   let rec space_end i =
-    if i < length && String.contains " \t\n\r" text.[i] then space_end (i + 1) else i in
+    if i < length && String.contains " \t\n\r" text.[i] then space_end (i + 1)
+    else if i < length && text.[i] = ';' then space_end (line_end i)
+    else i in
   let rec symbol_end i = if i < length && not (delimiter text.[i]) then symbol_end (i + 1) else i in
   let rec scan depth i names =
     if i >= length then List.rev names
@@ -62,8 +65,14 @@ let commands text =
       | '|' -> scan depth (quoted_end (i + 1)) names
       | '(' when depth = 0 ->
           let start = space_end (i + 1) in
-          let stop = symbol_end start in
-          scan 1 stop (String.sub text start (stop - start) :: names)
+          if start < length && text.[start] = '|' then
+            let stop = quoted_end (start + 1) in
+            let closed = stop - 1 > start && text.[stop - 1] = '|' in
+            let name = String.sub text (start + 1) (stop - start - (if closed then 2 else 1)) in
+            scan 1 stop (name :: names)
+          else
+            let stop = symbol_end start in
+            scan 1 stop (String.sub text start (stop - start) :: names)
       | '(' -> scan (depth + 1) (i + 1) names
       | ')' -> scan (max 0 (depth - 1)) (i + 1) names
       | _ -> scan depth (i + 1) names in
@@ -139,7 +148,7 @@ let node state k = Table.node_at state.problem.terms (Graded_rational.natural_of
 let arguments state k = List.map Smt_solve.small (node state k).arguments
 
 (* A node, or what the proxies above it denote. *)
-let rec resolve state k = match (node state k).operator with
+let rec resolve state k = match[@warning "-4"] (node state k).operator with
   | Proxy -> (match arguments state k with [a] -> resolve state a | _ -> k)
   | _ -> k
 
@@ -188,7 +197,7 @@ and value_sort : Generated.Logic.SMT.Terms.Sort.sort -> value_sort = function
 
 (* The fixed variable of a declared constant or function, named on first use. *)
 and symbol state ~function_ k =
-  let number = Smt_solve.small (match (node state k).operator with
+  let number = Smt_solve.small (match[@warning "-4"] (node state k).operator with
       | Constant n | Function n -> n
       | _ -> invalid_arg "Smtlib_statement.symbol") in
   match Hashtbl.find_opt state.symbols (function_, number) with
@@ -225,7 +234,7 @@ let bits_name : Bits.operator -> string = function
   | UnsignedLessEqual -> "bvule" | SignedLess -> "bvslt" | SignedLessEqual -> "bvsle"
 
 (* An operator outside the translation, as SMT-LIB writes it. *)
-let operator_phrase : Generated.Logic.SMT.Terms.Operator.operator -> string = function
+let operator_phrase : Generated.Logic.SMT.Terms.Operator.operator -> string = function[@warning "-4"]
   | Absolute -> "the operator abs" | ToReal -> "the operator to_real"
   | ToInteger -> "the operator to_int" | IsInteger -> "the operator is_int"
   | Divisible _ -> "the operator divisible" | Select -> "the operator select"
@@ -235,11 +244,11 @@ let operator_phrase : Generated.Logic.SMT.Terms.Operator.operator -> string = fu
   | Text _ -> "a string operator" | _ -> "an operator"
 
 let integer_arguments state k = match arguments state k with
-  | a :: _ -> (match sort_of state a with Integer -> true | _ -> false)
+  | a :: _ -> sort_of state a = Integer
   | [] -> false
 
 let boolean_arguments state k = match arguments state k with
-  | a :: _ -> (match sort_of state a with Boolean -> true | _ -> false)
+  | a :: _ -> sort_of state a = Boolean
   | [] -> false
 
 (* Whether a Boolean node has a decision built from truth values alone. *)
@@ -248,7 +257,7 @@ let rec decidable state k =
   | Some known -> known
   | None ->
       let all () = List.for_all (decidable state) (resolved_arguments state k) in
-      let known = match (node state k).operator with
+      let known = match[@warning "-4"] (node state k).operator with
         | Truth | Falsity | Constant _ | Function _ -> true
         | Not | And | Or | Implies | Iff | Xor | IfThenElse -> all ()
         | Equal | Distinct | Less | LessEqual | Greater | GreaterEqual -> integer_arguments state k
@@ -293,7 +302,7 @@ let numeral state k q =
   let numerator = Graded_rational.numerator q in
   let denominator = Graded_rational.denominator q in
   let magnitude = Z.to_string (Z.abs numerator) in
-  let text = match sort with
+  let text = match[@warning "-4"] sort with
     | Integer when Graded_rational.equal_natural denominator (Graded_rational.natural_of_small 1) ->
         Printf.sprintf "(%s : ℤ)" magnitude
     | Real when Graded_rational.equal_natural denominator (Graded_rational.natural_of_small 1) ->
@@ -304,7 +313,7 @@ let numeral state k q =
 
 (* Whether a divisor is a nonzero numeral or the negation of one. *)
 let check_divisor state d =
-  let rec value d = match (node state d).operator, arguments state d with
+  let rec value d = match[@warning "-4"] (node state d).operator, arguments state d with
     | Numeral q, [] -> Some q
     | Negate, [a] -> value a
     | _ -> None in
@@ -331,7 +340,7 @@ let bits state k (operator : Bits.operator) values =
   (* An operation whose result has another width than an operand, recorded
      with the widths for its validation's laws. *)
   let record operation parameters =
-    let width (sort : Generated.Logic.SMT.Terms.Sort.sort) = match sort with
+    let width (sort : Generated.Logic.SMT.Terms.Sort.sort) = match[@warning "-4"] sort with
       | BitVector w -> Smt_solve.small w
       | _ -> invalid_arg "bits" in
     let resizing = {operation; parameters = List.map Smt_solve.small parameters;
@@ -341,7 +350,7 @@ let bits state k (operator : Bits.operator) values =
   let resized operation parameters f =
     record operation parameters;
     unary (fun a -> "(" ^ f a ^ " : " ^ result ^ ")") in
-  match operator with
+  match[@warning "-4"] operator with
   | Constant (width, value) ->
       [], (fun _ -> Printf.sprintf "(%s : word %s)" (Graded_rational.natural_decimal value)
                       (Graded_rational.natural_decimal width))
@@ -387,11 +396,11 @@ let parts state (k, reading) =
     | last :: _ -> parts @ [last]
     | [] -> parts in
   let fixed text = [], fun _ -> text in
-  let boolean = match n.sort with Boolean -> true | _ -> false in
+  let boolean = n.sort = Boolean in
   ignore (type_of state n.sort);
   match reading with
   | Formula -> (
-      match n.operator with
+      match[@warning "-4"] n.operator with
       | Truth -> fixed "⊤"
       | Falsity -> fixed "⊥"
       | Not -> formulas, (function [a] -> "(¬" ^ a ^ ")" | _ -> invalid_arg "not")
@@ -419,11 +428,11 @@ let parts state (k, reading) =
               right_nested ~empty:"⊤" " ∧ "
                 (List.map (fun (a, b) -> "(" ^ a ^ " ≠ " ^ b ^ ")") (pairs texts)))
       | Less | LessEqual | Greater | GreaterEqual ->
-          let symbol = match n.operator with
+          let symbol = match[@warning "-4"] n.operator with
             | Less -> " < " | LessEqual -> " ≤ " | Greater -> " > " | _ -> " ≥ " in
           values, (fun texts -> let a, b = binary k texts in "(" ^ a ^ symbol ^ b ^ ")")
       | Bits ((UnsignedLess | UnsignedLessEqual | SignedLess | SignedLessEqual) as comparison) ->
-          let symbol = match comparison with
+          let symbol = match[@warning "-4"] comparison with
             | UnsignedLess -> " < " | UnsignedLessEqual -> " ≤ " | SignedLess -> " <ₛ " | _ -> " ≤ₛ " in
           values, (fun texts -> let a, b = binary k texts in "(" ^ a ^ symbol ^ b ^ ")")
       | Constant _ | Function _ ->
@@ -446,7 +455,7 @@ let parts state (k, reading) =
       let equal a b =
         cite state Equal;
         "(" ^ a ^ " == " ^ b ^ ")" in
-      match n.operator with
+      match[@warning "-4"] n.operator with
       | Truth -> fixed "True"
       | Falsity -> fixed "False"
       | Not -> values, (function [a] -> "(notb " ^ a ^ ")" | _ -> invalid_arg "not")
@@ -481,7 +490,7 @@ let parts state (k, reading) =
       let divide symbol =
         (match args with [_; d] -> check_divisor state d | _ -> ());
         values, (fun texts -> let a, b = binary k texts in "(" ^ a ^ symbol ^ b ^ ")") in
-      match n.operator with
+      match[@warning "-4"] n.operator with
       | Constant _ -> fixed (symbol state ~function_:false k)
       | Function _ ->
           let name = symbol state ~function_:true k in

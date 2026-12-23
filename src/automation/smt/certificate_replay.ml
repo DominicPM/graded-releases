@@ -162,7 +162,7 @@ let extend ?(witness = fun _ -> None) quotation added =
             | None ->
                 match Smt_terms.denote ~differences:difference quotation term node with
                 | denoted -> Some denoted
-                | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason)
+                | exception Refusal.Refused reason
                   when arithmetic_sort node.sort && not (Smt_terms.owned quotation node.sort) ->
                     Hashtbl.add extended.unowned position reason; None in
       Dynarray.add_last extended.terms denoted;
@@ -274,7 +274,7 @@ let arithmetic_consequence ~what ~environment ~context ~bound statement facts =
   match Linear_arithmetic.arithmetic_method_tactic environment facts goal with
   | [], justify -> justify []
   | _ :: _, _ -> refuse (what ^ " is not closed by its carrier's laws")
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> refuse (what ^ " is not closed by its carrier's laws: " ^ message)
+  | exception Refusal.Refused message -> refuse (what ^ " is not closed by its carrier's laws: " ^ message)
 
 (* Falsity from a congruence explanation of a clause over node literals.
    Given a [target], a positive literal's atom, the explanation proves the
@@ -472,7 +472,7 @@ let propositional ?rewrite ?(facts = []) ~control ~context ~bound ~target what l
         match Iprover.iprover ~depth:propositional_depth ~control reversed goal with
         | [], justify -> Ok (justify [])
         | _ :: _, _ -> Error ""
-        | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error (": " ^ message) in
+        | exception Refusal.Refused message -> Error (": " ^ message) in
   match search goal with
   | Ok proof -> recover proof
   | Error reason ->
@@ -687,7 +687,7 @@ let arithmetic_proof ?(facts = []) ~what ~arithmetic ~context ~bound statement l
   match Linear_arithmetic.arithmetic_method_tactic arithmetic (List.map snd goal.asl @ facts) goal with
   | [], justify -> justify []
   | _ :: _, _ -> refuse (what ^ " is not refuted by its carrier's laws")
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> refuse (what ^ " is not refuted: " ^ message)
+  | exception Refusal.Refused message -> refuse (what ^ " is not refuted: " ^ message)
 
 let arithmetic_refutation ?facts ~what ~arithmetic ~context ~bound literals =
   arithmetic_proof ?facts ~what ~arithmetic ~context ~bound Syntax.falsity_term literals
@@ -940,7 +940,7 @@ let law_at laws statement arguments =
       | instance when Syntax.is_equation (conclusion instance)
                       && alpha_equal (Syntax.left_side (conclusion instance)) statement -> Some instance
       | _ -> None
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) laws
+      | exception Refusal.Refused _ -> None) laws
 
 (* The construction at a position: the instance of its constructor, the
    constructor's place among the instance's, and the terms of its
@@ -1160,7 +1160,7 @@ let equations_definition ~context quotation (instance : Smt_terms.instance) colu
            let computed = match List.find_map (fun equation ->
                match Rewrite.top_rewrite_conversion (Rewrite.types_apart_from [constructed] equation) constructed with
                | law -> Some law
-               | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Matching.Match_miss _) -> None) equations with
+               | exception (Refusal.Refused _ | Matching.Match_miss _) -> None) equations with
              | Some law -> law
              | None -> refuse "no equation of a function computes it at a construction" in
            let operator, _ = Syntax.destruct_application r in
@@ -1233,7 +1233,7 @@ let subterm_step (subterm : Datatype_registry.subterm) clause source arguments p
            | [y; s] when alpha_equal y part && alpha_equal s source -> Some instance
            | _ -> None)
       | _ -> None
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) subterm.equations in
+      | exception Refusal.Refused _ -> None) subterm.equations in
   let law = match law with
     | Some law -> law
     | None -> refuse "an acyclicity step's construction has no subterm equation" in
@@ -1534,7 +1534,7 @@ let nested_member clause (nesting : Datatype_registry.nesting) y u inner =
           | Some law when alpha_equal (snd (Syntax.destruct_application (Syntax.left_side (conclusion law)))) source ->
               law
           | Some _ | None -> refuse "an acyclicity step's container has no membership equation at its constructor"
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+          | exception Refusal.Refused _ ->
               refuse "an acyclicity step's container has no membership equation at its constructor" in
         let disjunct = match rest with
           | [] ->
@@ -2077,7 +2077,7 @@ let definitional ~control ~context ~bound ~target arguments clause =
   match propositional ~control ~context:(abstraction.variables () @ context) ~bound ~target
           "a definitional clause" literals with
   | proof -> abstraction.restore proof
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> whole ()
+  | exception Refusal.Refused _ -> whole ()
 
 (* [⊢ left = right] for two formulas that one Boolean rewrite relates, as a
    propositional tautology over the subterms they share, and the formulas
@@ -2361,7 +2361,7 @@ let stepwise ?environment ~control ~context ~bound ~target quotation extended cl
       | Some what, Operator.Equal when formula ->
           (match tautology ~control ~context ~bound left right with
            | ruled -> ruled
-           | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> by_arithmetic what left right)
+           | exception Refusal.Refused _ -> by_arithmetic what left right)
       | Some what, _ when formula || numeric (Some node) -> by_arithmetic what left right
       | Some what, _ -> refuse (what ^ " rewrites a term that is neither a formula nor of an arithmetic sort")
       | None, _ when not formula ->
@@ -2382,10 +2382,10 @@ let stepwise ?environment ~control ~context ~bound ~target quotation extended cl
       List.find_map (fun attempt ->
           match attempt () with
           | proved -> Some proved
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) attempts in
+          | exception Refusal.Refused _ -> None) attempts in
     let case left right = match rule left right with
       | ruled -> ruled
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ as refusal) when formula ->
+      | exception (Refusal.Refused _ as refusal) when formula ->
           match valued left, valued right with
           | Some (l, excluded), Some (r, excluded')
             when alpha_equal (Syntax.right_side (conclusion l)) (Syntax.right_side (conclusion r)) ->
@@ -2398,7 +2398,7 @@ let stepwise ?environment ~control ~context ~bound ~target quotation extended cl
       if direct && not (List.is_empty values) then split ()
       else match rule rebuilt result with
         | ruled -> ruled
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) when not (List.is_empty values) -> split () in
+        | exception Refusal.Refused _ when not (List.is_empty values) -> split () in
     excluded := classical @ !excluded;
     Hashtbl.replace rewritten t (t', transitivity moved ruled) in
   List.iter step steps;
@@ -2766,7 +2766,7 @@ let replayer ?arithmetic ?(strings = fun _ -> Some "a string lemma needs the str
             [term s.extended (index at)] in
         match search ~facts ~span:"smt arithmetic definition" what environment s clause with
         | proof -> proof
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) when not (List.is_empty lacking) ->
+        | exception Refusal.Refused _ when not (List.is_empty lacking) ->
             raise (Lacking_laws (what ^ " needs laws of division that its carrier lacks: "
                                  ^ String.concat "; " lacking))) in
   (* The clauses of a divisibility test [k ∣ x] relate it to [x mod k = 0],
@@ -2803,7 +2803,7 @@ let replayer ?arithmetic ?(strings = fun _ -> Some "a string lemma needs the str
         match search ~facts:(extra @ below :: above :: Option.to_list distributed) ~span:"smt arithmetic definition"
                 what environment s clause with
         | proof -> proof
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) when Option.is_none distributed ->
+        | exception Refusal.Refused _ when Option.is_none distributed ->
             raise (Lacking_laws (what ^ " needs the laws by which its integer cast distributes over a sum and one")) in
   let floored at =
     let what = "the definition of an integer part" in
@@ -2873,10 +2873,10 @@ let replayer ?arithmetic ?(strings = fun _ -> Some "a string lemma needs the str
                        ~context:s.context ~bound:s.bound ~target:s.target s.quotation s.extended clause r r'
                        steps with
                | proof -> proof
-               | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+               | exception Refusal.Refused reason ->
                    (match whole () with
                     | proof -> proof
-                    | exception (Failure whole_reason | Kernel.Refused whole_reason | Refusal.Refused whole_reason) -> Refusal.refuse (reason ^ "; as a whole, " ^ whole_reason)))
+                    | exception Refusal.Refused whole_reason -> Refusal.refuse (reason ^ "; as a whole, " ^ whole_reason)))
           | Some _ -> whole ())
   | Basic.Rewrite (SMT.Preprocess.Certificate.Definition (at, _)) ->
       (match node at with
@@ -3144,11 +3144,11 @@ let extensional_pairs quotation = function
           | LRAT.Lemma _ | LRAT.Add _ | LRAT.Delete _ -> None) proof in
       if List.is_empty lemmas then []
       else match extend quotation added with
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> []
+        | exception Refusal.Refused _ -> []
         | extended ->
             List.fold_left (fun pairs (a, b) ->
                 match term extended a, term extended b with
-                | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> pairs
+                | exception Refusal.Refused _ -> pairs
                 | a, b ->
                     if List.exists (fun (a', b') -> alpha_equal a a' && alpha_equal b b') pairs then pairs
                     else pairs @ [a, b]) [] lemmas
@@ -3878,7 +3878,7 @@ let propagate ?settled ~decide session network goal known seeds =
           | None ->
               let outcome = match lemma.replay {s with target} lemma.clause lemma.literals with
                 | theorem -> Ok theorem
-                | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error (refusal message) in
+                | exception Refusal.Refused message -> Error (refusal message) in
               lemma.replays <- (target, outcome) :: lemma.replays;
               outcome in
         Result.map_error (fun message -> Blocked message) outcome in
@@ -4162,7 +4162,7 @@ let tester_decision session atom =
                         Logic.right_disjunction atom (Logic.from_equals_falsity tested)
                       else refuse "a tester's branch reduces to neither truth nor falsity") with
           | decided -> Some decided
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+          | exception Refusal.Refused _ -> None)
 
 (* The equations of the reads that the proof's rewriting lemmas rewrite
    through stores ([read_equations]), as known atoms: a read that rewriting
@@ -4176,7 +4176,7 @@ let read_seeds session =
         when List.exists (read_step setting.extended) steps ->
           (match read_equations ~control:setting.control setting.quotation setting.extended steps with
            | equations -> List.map (fun equation -> conclusion equation, true, equation) equations
-           | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> [])
+           | exception Refusal.Refused _ -> [])
       | LRAT.Lemma _ | LRAT.Add _ | LRAT.Delete _ -> []) session.proof
 
 (* [⊢ g = g'] for the goal [g] with its reads rewritten bottom up by the

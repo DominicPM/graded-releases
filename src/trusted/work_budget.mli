@@ -6,7 +6,12 @@ exception Exhausted
 
 val with_limit :
   steps:int -> ?poll_every:int -> ?observe:(unit -> unit) -> poll:(unit -> unit) -> (unit -> 'a) -> 'a
-(** Run with at most [steps] work charges. [poll] may raise to cancel or enforce
+(** Run with at most [steps] work charges, the entry into the scope being
+    the first of them: [with_limit ~steps:n] charges one unit as it starts,
+    to the new scope and to its parents, and polls on it as any charge does,
+    so [action] may charge [n - 1] units more and the next raises
+    {!Exhausted}.  With [~steps:1] the first charge [action] makes is
+    already one too many.  [poll] may raise to cancel or enforce
     a deadline. It runs once every [poll_every] charges (by default every
     charge, so a client may meter work exactly by polling) and on the charge
     that exhausts the budget. [observe], which may raise as [poll] does,

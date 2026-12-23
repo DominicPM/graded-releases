@@ -445,13 +445,13 @@ let replay_certificate ?theory ~fresh ~premises ?learned ?bundled ~control prepa
            context or an excessive grade cannot become a stored clause. *)
         let proof = match prove literals certificate with
           | proof -> proof
-          | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> refuse ("a theory lemma is not proved: " ^ reason) in
+          | exception Refusal.Refused reason -> refuse ("a theory lemma is not proved: " ^ reason) in
         let proof = List.fold_left (fun proof literal ->
             Search_control.step control;
             add_assumption (Clause.hypothesis literal) proof) proof literals in
         match Proof_state.certify signature goal ~operation:(operation ^ " theory lemma") proof with
         | theorem -> theorem
-        | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> raise (Refused reason) in
+        | exception Refusal.Refused reason -> raise (Refused reason) in
   let rec replay () =
     match next_step () with
     | None -> refuse "the certificate contains no empty-clause derivation"
@@ -490,7 +490,7 @@ let replay_certificate ?theory ~fresh ~premises ?learned ?bundled ~control prepa
       Search_control.step control;
       match Logic.choose variable existence theorem with
       | discharged -> discharged
-      | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> refuse ("a declared fresh witness is not discharged: " ^ message))
+      | exception Refusal.Refused message -> refuse ("a declared fresh witness is not discharged: " ^ message))
     theorem (List.rev declared)
 
 let reconstruct_next_with ?theory ?(fresh = []) ?(premises = []) ?learned ?bundled ~control prepared next_step =

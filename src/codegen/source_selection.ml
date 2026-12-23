@@ -16,7 +16,7 @@ let[@warning "-4"] declares context constant = match constant with
       (match make_constant (Theory.signature context) (symbol.name, []) with
        | Constant (declared, _) -> symbol_equal declared symbol
        | _ -> false
-       | exception (Kernel.Refused _ | Refusal.Refused _) -> false)
+       | exception Refusal.Refused _ -> false)
   | _ -> false
 let create ?control ?(world = World.intuitionistic) ?(implementations = Equation_bundle.empty) ~contexts theory =
   let contexts = theory :: contexts in
@@ -88,7 +88,7 @@ let resolve selection constant =
         Ok {constant; equations; implementation; origin; context; dictionary_classes; presentation = None;
             instance = None})
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.Selection message]
+     | Refusal.Refused message -> Error [Problem.make Problem.Selection message]
 let presentation selection constant =
   let signature = Theory.signature selection.theory and bound = selection.world in
   match declaring selection constant with

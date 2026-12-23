@@ -60,7 +60,7 @@ let unapplied (compiled : Pattern_match.t) =
    function too few arguments, that it is that reference which makes the
    call under a binder. *)
 let check_bodies environment analysis =
-  try check_calls (Well_founded_definition.expression analysis) with Failure _ | Kernel.Refused _ | Refusal.Refused _ as refusal ->
+  try check_calls (Well_founded_definition.expression analysis) with Refusal.Refused _ as refusal ->
     let compiled = Well_founded_definition.compiled analysis in
     match unapplied compiled with
     | None -> raise refusal

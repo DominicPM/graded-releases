@@ -62,7 +62,15 @@ type verdict = {
       (** The file's [notation.available] and [syntax.redundant_parentheses]
           hints, and the [style.advice] the edit introduces
           ({!Graded.Style.advice}), which never refuse it, as its receipt
-          reports them. *)
+          reports them. A file that checked slowly has a
+          [performance.slow_proof] hint at each declaration at least
+          the warning limit of {!Graded.Slow_proof.limits}, and a
+          [performance.slow_theory] hint when the theory is slow as a whole,
+          listed before the others. *)
+  slow : Graded_wire.Json.t list;
+      (** The compact summary of those hints, {!Research_slow.entries}, which
+          the receipt reports as [slow]; empty for a file that checked
+          within the limits or measured nothing. *)
   joined : joined option;
       (** Set when the new text only imports, so that the theory was joined
           over the imports at hand, as an importer that only imports is,
@@ -70,7 +78,7 @@ type verdict = {
 }
 (** What checking an edit found, and what that finding rests on. *)
 
-type edit = private {
+type edit = {
   existed : bool;  (** Whether the destination existed when the edit was prepared. *)
   after : string;  (** The destination's new text. *)
   text_file : (string * string) option;
@@ -93,8 +101,8 @@ type edit = private {
   mutable removal : removal;
       (** The durable-removal state of the move source or deleted file. *)
   mutable state : state;
-      (** Changed, like the other mutable fields, only by the application
-          holding the workspace's commit lock, and then under the
+      (** Changed, like the other mutable fields, only by {!Research_apply}, while
+          the application holds the workspace's commit lock, and then under the
           environment's [state_lock] mutex. *)
   applications : int Atomic.t;  (** The applications of the edit running or waiting for the lock. *)
 }
@@ -146,7 +154,7 @@ val decode_file : Graded_wire.Json.t -> file
 
 val unsaved : Research_environment.t -> string list -> string list
 (** The URIs among these whose theory has a live editor buffer differing from
-    its file, as the language server answers {!Research_socket.unsaved}. *)
+    its file, as the language server answers {!Research_buffers.unsaved}. *)
 
 val prepare : ?publication:publication -> ?every_error:bool -> Research_environment.t -> dependants:bool -> file list ->
   edit list * Graded_wire.Json.t list
@@ -272,74 +280,53 @@ val status_with_source : ?hint_limit:int -> Research_environment.t -> string -> 
 val batch_receipt : string -> (edit * Graded_wire.Json.t) list -> Graded_wire.Json.t
 (** A batch's state from its members, each with the {!status} to report. *)
 
-(** {1 Applying} *)
+(** {1 Shared with application}
 
-val apply : Research_environment.t -> token:string -> key:string -> edit -> Graded_wire.Json.t
-(** Apply a standalone edit under the idempotency key, replacing its
-    destination and, for a move, then removing its digest-checked source, or
-    removing the digest-checked file it deletes and synchronising its
-    directory; an
-    edit already applied under the key is answered with its status, and a
-    fresh application's receipt adds [refreshed], whether it rechecked the
-    edit.
+    What {!Research_apply} needs of preparing: the checks an application
+    repeats, and an edit's recorded state. *)
 
-    Before waiting for the workspace's commit lock
-    ({!Research_commit.with_application}), the edit's dependencies are
-    verified, reading only the files whose stamps changed since preparation,
-    and the importer index is brought up to date. Under the lock the same
-    checks read only the files changed meanwhile, and one scan of the root
-    serves both importer guards.
+val applied_key : edit -> string option
+(** The idempotency key an applied edit was applied under. *)
 
-    A stale edit, one whose dependency or importer closure has changed since
-    its check, is checked again, as {!refresh} checks it, with its importers
-    when they were checked before: first before waiting for the lock, unless
-    another application of it is under way, so that other applications go
-    on meanwhile, and then, if what that check read has changed by the time
-    the lock is held, again under the lock, where no other application can
-    change it before the edit is published. The edit is published only on a
-    check whose every observation still holds under the lock, and adopts
-    that check's {!verdict}; the receipt then adds [dependantsChecked] and
-    the importers' report as [dependants], as preparing reports them. A
-    recheck that fails refuses the application with the code and
-    diagnostics preparing gives, such as [commit.breaks], having changed
-    nothing, and leaves the edit stale; [commit.dependency_changed] remains
-    only for a file changed by a writer outside the lock during the recheck
-    under it. A recheck does not loosen the soundness criterion: a
-    dependency changed in any way, however unrelated to the edit it seems,
-    is checked again, since an added declaration, notation, instance or
-    simplification rule can change how the edit's text elaborates. While the
-    recheck holds the lock, other applications wait for it in arrival order;
-    preparation, experiments and reads do not take the lock. A recheck
-    spends the call's time limit as preparing does.
+val applied : edit -> bool
+(** Whether the edit has been applied. *)
 
-    The wait for the lock polls the request's control, so its time limit and cancellation
-    stop it with nothing changed. An application resuming an edit that
-    already changed a file guards only the files it still changes: its
-    dependencies and importer closure, which other applications may have
-    changed since, are not checked again. A
-    destination or move source with unsaved changes in the editor is refused
-    with [commit.unsaved], identifying the affected source URI or URIs in
-    the error text. A service no editor is attached to asks the
-    language server serving the root, if any, through
-    {!Research_socket.unsaved}, and refuses with [commit.editor] only when
-    that server cannot answer. *)
+val text_file_unchanged : Research_environment.t -> string * string -> unit
+(** [text_file_unchanged environment (path, digest)] checks that the [textFile]
+    still holds the text of [digest], and refuses with [commit.text_file_changed]
+    when it does not. *)
 
-val apply_batch : Research_environment.t -> token:string -> key:string -> (string * edit) list -> Graded_wire.Json.t
-(** Apply a batch's members, each under its token, checked, refused and
-    rechecked together as {!apply} is, and resumed as it is
-    once any member has changed a file,
-    in two phases:
-    every pending destination is staged, and a file that cannot be staged
-    refuses the batch with nothing replaced; then each destination is
-    installed and its move source removed in order. A failure part-way
-    refuses that file and leaves the later ones prepared, and the call
-    fails with [commit.refused] (retryable), whose errors are the members'
-    receipts, the earlier ones applied. The receipt of a batch applied whole
-    lists the destinations replaced and sources removed. A fault other than a
-    refusal is raised once the files already changed are recorded. *)
+val same_text : Graded.Source.t -> Graded.Source.t -> bool
+(** Whether two sources have the same text, whatever their URIs and versions:
+    an editor opening or closing a dependency changes those but not what was
+    checked, so a prepared token survives it. *)
 
-val replay : Research_environment.t -> token:string -> key:string -> unknown:exn -> Graded_wire.Json.t
-(** The outcome of an application recorded on disk under the key for this
-    token, as after a dropped connection or a restart. A key recorded for
-    another token is refused with [commit.key_conflict]; a key never
-    recorded raises [unknown]. *)
+val destination_changed : string -> 'a
+(** Refuse with [commit.destination_changed]: a destination that is no longer
+    the text an edit was prepared from. *)
+
+val writable : Research_environment.t -> Graded.Theory_name.t -> unit
+(** Refuse with [commit.unsaved] when the editor this service is attached to
+    holds unsaved changes to the theory's file. *)
+
+val editor_writable : applying:bool -> Research_environment.t -> string list -> unit
+(** Ask the language servers this service cannot see whether the destinations
+    hold unsaved changes, as {!Research_buffers.unsaved} does, and refuse with
+    [commit.unsaved] when one does. A server that cannot answer refuses with
+    [commit.editor] only when [applying]. *)
+
+val poll : unit -> unit
+(** Poll the running call's control, raising its time limit or cancellation. *)
+
+val promote : Research_environment.t -> unit
+(** Make the environment's theories current after an application, reporting a
+    fault of promotion on standard error and never raising one. *)
+
+val ensure_no_stranded_importers :
+  Research_dependants.index -> removed:Graded.Theory_name.t list -> touched:(string) list -> unit
+(** Refuse with [commit.importers] when a theory still imports one removed and
+    is not among the [touched] ones. *)
+
+val batch_status : edit list -> string
+(** A batch's status from its members': [applied], [prepared],
+    [partial_or_refused] or [in_progress]. *)

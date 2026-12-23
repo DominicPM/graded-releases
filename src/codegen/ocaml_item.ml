@@ -60,7 +60,9 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
     let destination = Terms.find code.source value_names in
     let requested = List.fold_left (fun found (id, name) -> Locals.add id name found) Locals.empty
         (Option.value ~default:[] (Terms.find_opt code.source parameter_bindings)) in
-    let locals = ref Locals.empty and used = ref (Locals.fold (fun _ name found -> Names.add name found) requested local_reserved) in
+    let locals = ref Locals.empty
+    and used = ref (Locals.fold (fun _ name found -> Names.add name found) requested
+                      (Names.union (Names.of_list Ocaml_backend.stdlib_values) local_reserved)) in
     let fresh hint =
       (* A source binder such as [P] names an OCaml variable [p]. *)
       let hint = String.uncapitalize_ascii hint in
@@ -137,6 +139,15 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
            | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _), _ -> false)
       | External_call _ | Let_tuple _ | Project _ | Force _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _
       | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
+    (* A computed operand is named for the value it computes: the operation
+       that returns it, the field it reads or the constructor it builds. *)
+    let operand_hint = function
+      | External_call (path, _) | External_value path -> List.nth_opt (List.rev path) 0 |> Option.value ~default:"operand"
+      | Project (_, field, _) | Force (_, field, _) -> field
+      | Construct (Named_constructor name, _) -> name
+      | Construct ((Boolean_literal _ | Record_constructor _ | Tuple_constructor | Option_constructor _ | List_constructor _), _)
+      | Apply _ | Global _ | Local _ | Decimal_string _ | Integer_literal _ | Lambda _ | Let_tuple _
+      | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> "operand" in
     (* Native multi-argument calls and constructor applications have
        unspecified operand order in OCaml. Sequence computed operands in
        source order; inert operands do not require a binding. *)
@@ -150,7 +161,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
             | _ when inert argument -> argument :: arguments, None :: captures, seen
             | _ when not seen -> argument :: arguments, None :: captures, true
             | _ ->
-                let name = fresh "operand" in
+                let name = fresh (operand_hint argument) in
                 Local name :: arguments, Some (name, argument) :: captures, true)
           arguments ([], [], false) in
         List.fold_right (fun captured body -> match captured with
@@ -160,7 +171,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
        otherwise the successor of its predecessor, bound to [predecessor]
        when [if_successor] uses it. Only the branch taken is evaluated. *)
     let natural_test scrutinee if_zero (predecessor, if_successor) =
-      let model = Option.get natural in
+      let model = Internal_error.expected "natural" natural in
       let path role = match Natural_model.path model role with
         | Some path -> path
         | None -> refuse Problem.MappingNaturalOperation
@@ -223,7 +234,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
           Ocaml_unsigned.decode_natural unsigned_operations storage operand
       | Operation (operation, [left; right]) when Functional_operation.kind operation = Enumeration_equality ->
           ordered_operands [expression left; expression right] (function
-            | [left; right] -> Equal (Structural, left, right) | _ -> assert false)
+            | [left; right] -> Equal (Structural, left, right) | _ -> Internal_error.violated "an enumeration equality has two operands")
       (* The second operand of a bound connective is evaluated only when
          the first does not decide, as OCaml's own [&&] and [||] do. *)
       | Operation (operation, [left; right]) when Functional_operation.kind operation = Boolean_connective Conjunction ->
@@ -248,7 +259,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
           let selected = match Mapping.operation input.mappings (Functional_operation.source operation) with
             | Some selected -> selected
             | None -> refuse Problem.QuotientOperationMapping "selected quotient operation lost its external contract" in
-          let quotient = Option.get (Functional_operation.quotient operation) in
+          let quotient = Internal_error.expected "Functional_operation.quotient" (Functional_operation.quotient operation) in
           let remaining = List.filteri (fun index _ -> index >= List.length operands)
               (Source_quotient_operation.argument_types quotient) in
           let operands = List.map (fun (operand : Functional_ir.expression) -> encode operand.ty (expression operand)) operands in
@@ -261,7 +272,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
                (* A partial call is the closure of its remaining operands;
                   the supplied ones are evaluated once, before it. *)
                let supplied = List.map (fun operand -> if inert operand then None, operand else
-                   let name = fresh "operand" in Some (name, operand), Local name) operands in
+                   let name = fresh (operand_hint operand) in Some (name, operand), Local name) operands in
                let parameters = List.map (fun _ -> fresh "operand") remaining in
                let call = decode (Source_quotient_operation.result_type quotient) (External_call (selected.target,
                    List.map snd supplied @ List.map2 (fun ty name -> encode ty (Local name)) remaining parameters)) in
@@ -273,7 +284,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
          for an [int] reads nothing and updates nothing, as beyond the
          end, and making that many entries fails. *)
       | Operation (operation, operands) when Option.is_some (Functional_operation.array operation) ->
-          let operation = Option.get (Functional_operation.array operation) in
+          let operation = Internal_error.expected "Functional_operation.array" (Functional_operation.array operation) in
           let arity = Array_operation.arity operation in
           if List.length operands > arity then
             refuse Problem.FunctionalOperationArity "a native array operation is applied to more than its operands";
@@ -305,12 +316,12 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
           let lowered operands =
               match Array_operation.kind operation, operands with
               | Native_array_package.Index, [array; position] when Option.is_some slot_path ->
-                  let position, slot = Option.get (slotted position) in
+                  let position, slot = Internal_error.expected "slotted" (slotted position) in
                   let read array = call "get" [array; slot position] in
                   if inert array then read array else
                     let name = fresh "array" in Let_tuple ([name], array, read (Local name))
               | Update, [array; position; entry] when Option.is_some slot_path ->
-                  let position, slot = Option.get (slotted position) in
+                  let position, slot = Internal_error.expected "slotted" (slotted position) in
                   let bound hint value body = if inert value then body value else
                       let name = fresh hint in Let_tuple ([name], value, body (Local name)) in
                   bound "array" (updated array) (fun array -> bound "position" position (fun position -> bound "entry" entry (fun entry ->
@@ -345,7 +356,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
           else
             let supplied = List.map (fun operand -> let operand = expression operand in
                 if inert operand then None, operand else
-                  let name = fresh "operand" in Some (name, operand), Local name) operands in
+                  let name = fresh (operand_hint operand) in Some (name, operand), Local name) operands in
             let parameters = List.init (arity - List.length operands) (fun _ -> fresh "operand") in
             let call = lowered (List.map snd supplied @ List.map (fun name -> Local name) parameters) in
             List.fold_right (fun (captured, _) body -> match captured with
@@ -405,9 +416,9 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
             List.fold_right (fun name body -> Lambda (name, body)) names (expression field.result) in
           Delay (Construct (Record_constructor (binding.fields, layer), List.map field fields))
       | Observe call when Option.is_some (native_codata call.observed.ty) ->
-          let binding, arguments = Option.get (native_codata call.observed.ty) in
+          let binding, arguments = Internal_error.expected "native_codata" (native_codata call.observed.ty) in
           let layer = Named (qualified binding.layer, List.map ty arguments) in
-          let observed = Force (expression call.observed, List.nth binding.fields call.observation.position, layer) in
+          let observed = Force (expression call.observed, Internal_error.nth binding.fields call.observation.position, layer) in
           List.fold_left (fun observed index -> Apply (observed, expression index)) observed call.indices
       | Observe call ->
           let view = match codata call.observed.ty with Some view -> view
@@ -464,7 +475,7 @@ let lower program types views forms eliminations arrays unsigned_operations ~val
                  | Some ((Record_template _ as template), _), Some selected ->
                      (match native_constructor template with
                       | Record_constructor (names, annotation) ->
-                          Option.map (fun index -> Project (scrutinee, List.nth names index, annotation))
+                          Option.map (fun index -> Project (scrutinee, Internal_error.nth names index, annotation))
                             (List.find_index (fun (field : Functional_ir.binding) -> field.id = selected.id) source.fields)
                       | Named_constructor _ | Boolean_literal _ | Tuple_constructor | Option_constructor _
                       | List_constructor _ -> None)

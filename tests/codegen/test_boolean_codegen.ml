@@ -46,6 +46,13 @@ def logical_not : bool → bool where logical_not flag = (if flag then False els
 def logical_and : bool → bool → bool where logical_and a b = (if a then b else False)
 def logical_or : bool → bool → bool where logical_or a b = (if a then True else b)
 def not_and : bool → bool → bool where not_and a b = (if (if a then b else False) then False else True)
+/// A parameter named like a standard-library function must not capture the
+/// negation the generated code applies to its argument.
+def shadow_not : (bool → bool) → bool → bool where
+  shadow_not not value = not (if value then False else True)
+/// Parameters named like other standard-library values keep their own meaning.
+def shadow_projections : bool → bool → bool → bool where
+  shadow_projections fst snd string_of_int = (if fst then snd else string_of_int)
 /// Documentation with a dangerous terminator *) and "quoted" text.
 def hazardous_doc : bool → bool where hazardous_doc argument = argument
 |}))
@@ -166,7 +173,8 @@ let () =
           ~contexts:(theory :: Fixture.contexts) theory ["BooleanExample.polymorphic"] in
       check "no fallback to declaration equations" (not (Plan.successful plan)));
   run "native backends retain bodies, placement, visibility and documentation" (fun () ->
-      let names = ["logical_and"; "logical_or"; "logical_not"; "always"; "hazardous_doc"; "nested"; "select"; "not_and"] in
+      let names = ["logical_and"; "logical_or"; "logical_not"; "always"; "hazardous_doc"; "nested"; "select"; "not_and";
+                   "shadow_not"; "shadow_projections"] in
       let generate profile modules =
         let module B = (val Option.get (Backend.find Backend.defaults profile.Compatibility.backend)) in
         let module G = (val Option.get B.generator) in
@@ -204,6 +212,10 @@ let () =
       let implementation = artifact ml "graded.ml" and signature = artifact ml "graded.mli" in
       check "native OCaml operators and source parameter names" (contains implementation "let logical_and a b = a && b");
       check "OCaml negation uses the unqualified prelude" (contains implementation "let logical_not flag = not flag");
+      check "a source binder named not does not capture the prelude negation"
+        (contains implementation "let shadow_not not_1 value = not_1 (not value)");
+      check "source binders named like prelude values are renamed"
+        (contains implementation "let shadow_projections fst_1 snd_1 string_of_int_1 =");
       check "private implementation retained" (contains implementation "let logical_or");
       check "private signature omitted" (not (contains signature "val logical_or"));
       check "public interface retained" (contains signature "val logical_and : bool -> bool -> bool");
@@ -236,6 +248,8 @@ let () =
   List.iter (fun a -> List.iter (fun b -> List.iter (fun c ->
     assert (Graded.Logic.logical_and a b = (a && b));
     assert (Graded.Logic.logical_not a = not a);
+    assert (Graded.Logic.shadow_not (fun x -> x) a = not a);
+    assert (Graded.Logic.shadow_projections a b c = (if a then b else c));
     assert (Graded.Logic.not_and a b = not (a && b));
     assert (Graded.Logic.select a b c = (if a then b else c));
     assert (Graded.Logic.nested a b c = (if (if a then b else c) then a else c))

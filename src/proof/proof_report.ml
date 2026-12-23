@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (* The bundle [assms] repeats the statement's assumptions, each of which
    usually has a label of its own too. A display lists every fact once: under
    its own label where it has one, as [assms] otherwise, including where its
@@ -40,7 +42,7 @@ let distinction_between theory dictionaries ~fixed left right =
     else match left, right with
       | Kernel.Application (f, x, _), Kernel.Application (g, y, _) when not (dictionary left && dictionary right) ->
           (match part f g with Some _ as found -> found | None -> part x y)
-      | _ -> Some (left, right) in
+      | (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _), (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _) -> Some (left, right) in
   let rec spelled term =
     match Syntax.strip_applications term with
     | Kernel.Constant _ as head, arguments ->
@@ -52,7 +54,7 @@ let distinction_between theory dictionaries ~fixed left right =
           | found -> found in
         List.fold_left (fun text a -> match text, argument a with
             | Some text, Some a -> Some (text ^ " " ^ a) | _ -> None) (Some short) arguments
-    | _ -> None in
+    | (Kernel.Variable _ | Kernel.Application _ | Kernel.Abstraction _), _ -> None in
   let options = Printer.options (Theory.syntax theory) in
   let explicit term = match spelled term with
     | Some text when dictionary term -> "the dictionary " ^ text
@@ -74,16 +76,32 @@ let premise_mismatch theory ~fixed ~premise fact =
   let dictionaries = Simp.dictionaries (Theory.fact_simplifier theory) in
   let rigid term = List.for_all (fun v -> List.exists (Kernel.term_equal v) fixed) (Kernel.free_variables term) in
   let dictionary term = Dictionary_matching.is_dictionary dictionaries term in
+  let quantified, statement = Syntax.strip_forall fact in
+  (* A part of the fact headed by one of its own universals could still
+     become the premise's, and a constant the premise's at another type
+     instance could once their types are settled; any other part that
+     meets a rigid part of the premise in a different shape cannot, and is
+     a difference the display shows, which no dictionary explains. *)
+  let instantiable term = match fst (Syntax.strip_applications term) with
+    | Kernel.Variable _ as head -> List.exists (Kernel.term_equal head) quantified
+    | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _ -> false in
+  let visible = ref false in
   let rec part pattern target =
     if Kernel.alpha_equal pattern target then None
     else match pattern, target with
       | _ when dictionary pattern && dictionary target ->
           if rigid pattern then Some (pattern, target) else None
       | Kernel.Application (f, x, _), Kernel.Application (g, y, _) ->
-          (match part f g with Some _ as found -> found | None -> part x y)
+          let left = part f g in
+          let right = part x y in
+          (match left with Some _ -> left | None -> right)
       | Kernel.Abstraction (_, body, _), Kernel.Abstraction (_, body', _) -> part body body'
-      | _ -> None in
-  Option.bind (part premise (snd (Syntax.strip_forall fact))) (fun (left, right) ->
+      | Kernel.Constant _, Kernel.Constant _ when fst (Syntax.destruct_constant pattern) = fst (Syntax.destruct_constant target) -> None
+      | (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _),
+        (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _) ->
+          if rigid pattern && not (instantiable target) then visible := true; None in
+  let found = part premise statement in
+  Option.bind (if !visible then None else found) (fun (left, right) ->
       Option.map (fun (parts, (left, right)) ->
           Printf.sprintf ": the fact is stated at another dictionary than the premise: they differ in %s%s"
             parts (Theory.hidden_constants_note theory [left; right]))
@@ -117,8 +135,12 @@ let open_types theory (claim : Statement.local) (diagnostic : Diagnostic.t) =
   let add found tm = if open_in tm && not (List.exists (Kernel.alpha_equal tm) !found) then found := tm :: !found in
   let rec scan tm = match tm with
     | Kernel.Application (f, x, _) ->
-        (match x with Kernel.Constant _ -> add arguments x | _ -> scan x);
-        (match f with Kernel.Constant _ -> add heads f | _ -> scan f)
+        (match x with
+         | Kernel.Constant _ -> add arguments x
+         | Kernel.Variable _ | Kernel.Application _ | Kernel.Abstraction _ -> scan x);
+        (match f with
+         | Kernel.Constant _ -> add heads f
+         | Kernel.Variable _ | Kernel.Application _ | Kernel.Abstraction _ -> scan f)
     | Kernel.Abstraction (_, body, _) -> scan body
     | Kernel.Constant _ -> add arguments tm
     | Kernel.Variable _ -> () in
@@ -131,7 +153,9 @@ let open_types theory (claim : Statement.local) (diagnostic : Diagnostic.t) =
       let note = Printf.sprintf
           "nothing in the claim fixes the type of %s: inference left %s open, a type of the claim's own that no fact of the proof is about; annotate the type meant"
           (String.concat ", " shown) variables in
-      if List.exists (function Diagnostic.Explanation text -> text = note | _ -> false) diagnostic.details then diagnostic
+      if List.exists (function
+          | Diagnostic.Explanation text -> text = note
+          | Expected_actual _ | Candidates _ | Goals _ | Proof_state _ -> false) diagnostic.details then diagnostic
       else {diagnostic with details = Diagnostic.Explanation note :: diagnostic.details}
 
 (** The advice for an obtained or case parameter whose type inference left
@@ -198,7 +222,7 @@ let instances theory (current : Tactics.goal list) =
       let used = ref [] in
       Term_nodes.visit (function
           | Kernel.Constant ({name; _}, _) -> if not (List.mem name !used) then used := name :: !used
-          | _ -> ())
+          | Kernel.Variable _ | Application _ | Abstraction _ -> ())
         (goal.Tactics.w :: goal.Tactics.ctx @ List.map (fun (_, th) -> Kernel.conclusion th) goal.Tactics.asl);
       List.filter_map (fun (_, (instance : Class_registry.instance)) ->
           let name = Ident.to_string instance.Class_registry.name in
@@ -244,7 +268,7 @@ let hidden_rules theory (current : Tactics.goal list) =
                 if not (List.exists (Kernel.type_equal ty) seen) && not (Syntax.is_logical_symbol symbol)
                    && not (dictionary ty) then
                   Hashtbl.replace found symbol.name (ty :: seen)
-            | _ -> ()) terms;
+            | Kernel.Variable _ | Application _ | Abstraction _ -> ()) terms;
         found in
       (* A goal in a large locale holds tens of thousands of facts, which
          mention few constants between them. *)
@@ -331,7 +355,7 @@ let alike_assumptions theory (current : Tactics.goal list) =
     | Kernel.Variable { var_name = x; _ }, Kernel.Variable { var_name = y; _ } -> x = y
     | Kernel.Application (f, x, _), Kernel.Application (g, y, _) -> untyped_equal f g && untyped_equal x y
     | Kernel.Abstraction (v, b, _), Kernel.Abstraction (w, c, _) -> untyped_equal (Kernel.var_term v) (Kernel.var_term w) && untyped_equal b c
-    | _ -> false in
+    | (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _), (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _) -> false in
   (* Where two terms part, arguments first: the [[]] of [P []] rather than
      the [P] whose type it fixes. *)
   let rec parting left right =
@@ -340,7 +364,7 @@ let alike_assumptions theory (current : Tactics.goal list) =
       | Kernel.Application (f, x, _), Kernel.Application (g, y, _) ->
           (match parting x y with Some _ as found -> found | None -> parting f g)
       | Kernel.Abstraction (_, b, _), Kernel.Abstraction (_, c, _) -> parting b c
-      | _ -> Some (left, right) in
+      | (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _), (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _) -> Some (left, right) in
   (* The parts are alike but for their types, so one spelling serves both,
      each with its own type. *)
   let typed_pair fixed left right =
@@ -382,17 +406,15 @@ let alike_assumptions theory (current : Tactics.goal list) =
    open locale's lemmas: there may be dozens, each displayed and read back,
    and they say nothing about the step refused. *)
 let locale_note theory (current : Tactics.goal list) =
-  match current with
-  | [] -> []
-  | goal :: _ ->
-      let held = locale_fact theory in
-      match List.length (List.filter (fun (_, theorem) -> held theorem) goal.asl) with
-      | 0 -> []
-      | 1 -> [ "1 fact of the open locale is held but not listed" ]
-      | count -> [ Printf.sprintf "%d facts of the open locale are held but not listed" count ]
+  match current, Theory.local_fact_count theory with
+  | [], _ | _, 0 -> []
+  | _ :: _, 1 -> [ "1 fact of the open locale is held but not listed" ]
+  | _ :: _, count -> [ Printf.sprintf "%d facts of the open locale are held but not listed" count ]
 
 let attach theory current (diagnostic : Diagnostic.t) =
-  if List.exists (function Diagnostic.Proof_state _ -> true | _ -> false) diagnostic.details then diagnostic
+  if List.exists (function
+      | Diagnostic.Proof_state _ -> true
+      | Expected_actual _ | Candidates _ | Goals _ | Explanation _ -> false) diagnostic.details then diagnostic
   else
     let displayed = List.filteri (fun index _ -> index < 16) current in
     let notes = List.map (fun note -> Diagnostic.Explanation note)

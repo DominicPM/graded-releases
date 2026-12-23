@@ -111,7 +111,7 @@ let admit ?control ~bound signature entry =
    statement fixing constrained type variables does. *)
 let specialised_certificate family =
   try Logic.specialise_list family.dictionaries family.family_certificate.theorem
-  with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "a family certificate must quantify exactly the declared class dictionaries, outermost and in order"
+  with Refusal.Refused _ -> refuse "a family certificate must quantify exactly the declared class dictionaries, outermost and in order"
 let validate_family ?control signature family =
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -191,7 +191,7 @@ let instantiate ?control signature family ~source_type ~dictionaries ~width ~wid
     | None -> refuse "the source type is not a ground instance of the family's source type" in
   ignore (instance_width family ~source_type ~dictionaries);
   let theorem = try Logic.specialise_list dictionaries (instantiate_type_variables substitution family.family_certificate.theorem)
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "the family certificate does not specialise to the instance dictionaries" in
+    with Refusal.Refused _ -> refuse "the family certificate does not specialise to the instance dictionaries" in
   let _, _, _, _, encode, decode = certificate_arguments theorem in
   make ~control signature ~name:family.family_name ~source_type ~width ~encode ~decode ~model:family.family_model
     ~certificate:{family.family_certificate with theorem} ~width_equality ~requests:family.family_requests

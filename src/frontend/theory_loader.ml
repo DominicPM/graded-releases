@@ -145,14 +145,33 @@ let released release (entry : entry) = match release, entry.checked with
       {entry with checked; released = true}
   | (Results | Documents), (Some _ | None) -> entry
 
+(* What a host needs of a theory above its own once no importer remains: the
+   whole of one that runs OCaml, and of any other only its document, which
+   the host reads to plan its modules ({!Theory_document.document_only}). The
+   theory and identity importers used are replaced by [placeholder]. *)
+let host_stub placeholder (entry : entry) =
+  match entry.checked with
+  | Some checked when not (Theory_document.has_embedded_ocaml checked) ->
+      {entry with checked = Some (Theory_document.document_only ~placeholder checked); theory = placeholder;
+                  identity = Builtin placeholder}
+  | Some _ | None -> entry
+
 type parsed = { document : Theory_syntax.t; previous : entry option; parse_error : Diagnostic.t option }
 
-type pending = { mutable parsed : parsed option; imports : (Theory_name.t * Source.range) list }
+(* A discovered theory: its parsed document until its check is done, with
+   its imports. A publication drops the documents of theories it has yet to
+   check ([deferred]) and parses each again when it is dispatched, so that a
+   library's whole syntax is never resident at once. *)
+type pending = { mutable parsed : parsed option; mutable deferred : (unit -> parsed) option;
+                 imports : (Theory_name.t * Source.range) list }
 
 let pending_parse entry =
   match entry.parsed with
   | Some parsed -> parsed
-  | None -> invalid_arg "theory loader: a completed theory was requested for checking"
+  | None ->
+      match entry.deferred with
+      | Some parse -> let parsed = parse () in entry.parsed <- Some parsed; parsed
+      | None -> invalid_arg "theory loader: a completed theory was requested for checking"
 
 (* What discovery reads of one theory before deciding what it means for the
    load: its source, its warm entry, and its document, taken from that entry,
@@ -413,8 +432,8 @@ type activity =
    theory's current published entry, which a theory checked by a
    concurrent load since the snapshot may have become; [parsed] gives a
    document already parsed from exactly this source. *)
-let alone _ _ _ ~exact:_ ~source_required:_ ~poll:_ ~awaiting:_ ~profile:_ compute =
-  compute ~report:(fun _ _ -> ())
+let alone _ _ _ ~exact:_ ~source_required:_ ~control ~awaiting:_ ~profile:_ compute =
+  compute ~report:(fun _ _ -> ()) ~control
 
 type dependencies = (Theory_name.t * Theory.t) list
 
@@ -445,8 +464,9 @@ type sharing = {
   source_targets : Ready.t;
   release_import_results : bool;
   snapshot_entry : string -> entry option;
-  share : string -> Source.t -> dependencies -> exact:bool -> source_required:bool -> poll:(unit -> unit) ->
-    awaiting:(string -> unit) -> profile:share_profile option -> (report:(int -> Source.range option -> unit) -> closure_result * bool) ->
+  share : string -> Source.t -> dependencies -> exact:bool -> source_required:bool -> control:Search_control.t ->
+    awaiting:(string -> unit) -> profile:share_profile option ->
+    (report:(int -> Source.range option -> unit) -> control:Search_control.t -> closure_result * bool) ->
     closure_result * bool;
   on_published : (string -> entry -> unit) option;
   consume : (Theory_name.t -> Theory_document.checked -> unit) option;
@@ -608,7 +628,7 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
       let imports = imported ~prelude:(Lazy.force prelude) document in
       List.iter (fun (name, range) -> discover (key :: stack) range name)
         (List.sort (fun (a, _) (b, _) -> String.compare (Theory_name.to_string a) (Theory_name.to_string b)) imports);
-      pending := Names.add key {parsed = Some {document; previous; parse_error}; imports} !pending) in
+      pending := Names.add key {parsed = Some {document; previous; parse_error}; deferred = None; imports} !pending) in
   let failures = ref Names.empty in
   (try
     if jobs > 1 then explore_closure ();
@@ -621,23 +641,21 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
     let order = canonical_order control !pending in
     let order = Array.of_list order in
     on_activity (Closure (Array.length order));
-    let indices = ref Names.empty and ancestor_cache = ref Names.empty in
+    let indices = ref Names.empty in
     Array.iteri (fun index key -> indices := Names.add key index !indices) order;
-    (* Native successful loads need direct edges only. Materialise transitive
-       ancestry only for an extension host or to explain a blocked result. *)
-    let rec ancestors key = match Names.find_opt key !ancestor_cache with
-      | Some ancestors -> ancestors
-      | None ->
-          let inherited = List.fold_left (fun inherited (name, _) ->
-              let name = Theory_name.to_string name in
-              let transitive = if Names.mem name !pending then ancestors name else Ready.empty in
-              Ready.add name (Ready.union inherited transitive)) Ready.empty (Names.find key !pending).imports in
-          ancestor_cache := Names.add key inherited !ancestor_cache;
-          inherited in
     let dependencies = Array.map (fun key ->
         List.filter_map (fun (name, _) -> Names.find_opt (Theory_name.to_string name) !indices)
           (Names.find key !pending).imports |> List.sort_uniq Int.compare) order in
     let pending_at index = Names.find order.(index) !pending in
+    (* Native successful loads need direct edges only. An extension host
+       reads the theories above its own, found by a walk of the edges when
+       it starts, and kept by no table. *)
+    let ancestor_indices index =
+      let seen = Array.make (Array.length order) false in
+      let rec visit index =
+        List.iter (fun imported -> if not seen.(imported) then (seen.(imported) <- true; visit imported)) dependencies.(index) in
+      visit index;
+      List.filter (fun candidate -> seen.(candidate)) (List.init (Array.length order) Fun.id) in
     let document_name = Array.map (fun key -> (pending_parse (Names.find key !pending)).document.name) order in
     let probes = Option.map (fun ({report; _} : profile_observer) ->
         report (Profile_roster document_name);
@@ -664,38 +682,42 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
        not, or is checked by a backend that is not native. Those ancestors
        keep their documents whatever the release. *)
     let drops_documents = match release with Documents -> true | Keep | Results -> Option.is_some consume in
-    let read_by_hosts = match backend with
-      | Some backend when drops_documents ->
-          let hosted = Array.make (Array.length order) false in
-          Array.iteri (fun index _ ->
-              hosted.(index) <- not backend.Theory_document.native
-                                || List.exists (fun (command : Theory_syntax.command) -> Theory_syntax.runs_embedded_ocaml command.node)
-                                  (pending_parse (pending_at index)).document.commands
-                                || List.exists (fun imported -> hosted.(imported)) dependencies.(index)) order;
-          Array.fold_left Ready.union Ready.empty
-            (Array.mapi (fun index key -> if hosted.(index) then ancestors key else Ready.empty) order)
-      | Some _ | None -> Ready.empty in
+    let read_by_hosts = Array.make (Array.length order) false in
+    (match backend with
+     | Some backend when drops_documents ->
+         let hosted = Array.make (Array.length order) false in
+         Array.iteri (fun index _ ->
+             hosted.(index) <- not backend.Theory_document.native
+                               || List.exists (fun (command : Theory_syntax.command) -> Theory_syntax.runs_embedded_ocaml command.node)
+                                 (pending_parse (pending_at index)).document.commands
+                               || List.exists (fun imported -> hosted.(imported)) dependencies.(index)) order;
+         (* A theory marked has every theory above it marked already. *)
+         let rec mark index =
+           List.iter (fun imported -> if not read_by_hosts.(imported) then (read_by_hosts.(imported) <- true; mark imported))
+             dependencies.(index) in
+         Array.iteri (fun index host -> if host then mark index) hosted
+     | Some _ | None -> ());
     (* A fresh publication has no later callers of its checked entries.
        An extension host can still read indirect imports, so keep the
        ordinary load lifetime whenever a host may be acquired. *)
     let retire = stream && match backend with
       | None -> true
-      | Some backend ->
-          backend.Theory_document.native &&
-          Array.for_all (fun key ->
-              let document = (pending_parse (Names.find key !pending)).document in
-              not (List.exists (fun (command : Theory_syntax.command) ->
-                  Theory_syntax.runs_embedded_ocaml command.node) document.commands)) order in
+      | Some backend -> backend.Theory_document.native in
     let uses = if retire then Array.make (Array.length order) 0 else [||] in
     let passed = if retire then Array.make (Array.length order) false else [||] in
     if retire then Array.iter (List.iter (fun index -> uses.(index) <- uses.(index) + 1)) dependencies;
     let release_imports index =
       if retire then List.iter (fun imported ->
           uses.(imported) <- uses.(imported) - 1;
-          if uses.(imported) = 0 then completed := Names.remove order.(imported) !completed)
+          if uses.(imported) = 0 then
+            (* No importer remains. A host later reads the theory above its
+               own, which needs the document of one that runs no OCaml and
+               nothing else of it. *)
+            completed := if read_by_hosts.(imported) then Names.update order.(imported) (Option.map (host_stub state.base.theory)) !completed
+              else Names.remove order.(imported) !completed)
           dependencies.(index) in
     let released_to release index entry = match release with
-      | Documents when Ready.mem order.(index) read_by_hosts -> released Results entry
+      | Documents when read_by_hosts.(index) -> released Results entry
       | Keep | Results | Documents -> released release entry in
     (* A checked theory is shown to [on_checked] once, on the domain that
        checked it or, for one taken unchanged, on this one, unless its results
@@ -783,10 +805,7 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
             || List.exists (fun (name, _) -> match (Names.find (Theory_name.to_string name) !completed).checked with
                 | Some checked -> not checked.reusable | None -> false) dependencies in
       let checked_ancestors = if not needs_host then [] else
-          Ready.elements (ancestors key)
-          |> List.filter_map (fun key -> Option.map (fun index -> index, key) (Names.find_opt key !indices))
-          |> List.sort (fun (left, _) (right, _) -> Int.compare left right)
-          |> List.filter_map (fun (_, key) -> (Names.find key !completed).checked) in
+          List.filter_map (fun ancestor -> (Names.find order.(ancestor) !completed).checked) (ancestor_indices index) in
       let cached = known_failure key document.source dependencies in
       (* The worker now holds the theories and identities it will use.
          Neither its work nor publication needs the coordinator's entries. *)
@@ -808,7 +827,7 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
         let sharing_profile = Option.map (fun (timing : worker_profile) ->
             {now = timing.now; reused = route; waited = (fun elapsed -> timing.shared_wait_seconds <- timing.shared_wait_seconds +. elapsed)}) profile in
         on_activity (Checking document.name);
-        let compute ~report =
+        let compute ~report ~control:local =
           let failed = ref None and cacheable = ref false in
           let result = try
             let host = match backend with
@@ -909,7 +928,7 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
                 Error (!failed, Diagnostic.internal_exception (Source.whole document.source) exn) in
           result, !cacheable in
         let check () =
-          let result, cacheable = share key document.source dependencies ~exact:(exact key) ~source_required:(Ready.mem key source_targets) ~poll:(fun () -> Search_control.poll local)
+          let result, cacheable = share key document.source dependencies ~exact:(exact key) ~source_required:(Ready.mem key source_targets) ~control:local
               ~awaiting:(fun requester -> on_activity (Awaiting (document.name, requester))) ~profile:sharing_profile compute in
           Result.map (fun entry -> observed index (link_theories (Names.find key navigation) entry)) result, cacheable in
         let result, cacheable = match on_profile, started, profile with
@@ -945,7 +964,8 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
             completed := Names.add order.(index) entry !completed;
           (* Dependants still need the import edges, but this task will
              never read its parser input again. *)
-          (pending_at index).parsed <- None
+          (pending_at index).parsed <- None;
+          (pending_at index).deferred <- None
       | Error _ -> () in
     let publish index (dependencies, result, cacheable, steps) =
       let key = order.(index) in
@@ -962,7 +982,10 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
              document goes as soon as the consumer has seen it. *)
           Option.iter (fun consume ->
               Option.iter (consume document_name.(index)) entry.checked;
-              completed := Names.add key (released_to Documents index entry) !completed) consume
+              (* An importer may have started, and retired the entry, since
+                 this one finished; it must not return. *)
+              if not retire || uses.(index) > 0 then
+                completed := Names.add key (released_to Documents index entry) !completed) consume
       | Error (prefix, (diagnostic : Diagnostic.t)) ->
           on_activity (Check_failed document_name.(index));
           (* A dependent load stops at its first canonical failure, which
@@ -990,9 +1013,65 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
       critical.(index) <- weight + above.(index);
       List.iter (fun imported -> above.(imported) <- max above.(imported) critical.(index)) dependencies.(index)
     done;
-    let priority index = critical.(index) in
+    (* A publication keeps every checked theory only until the theories
+       importing it have been checked, so it dispatches in the order that
+       finishes them soonest: the postorder of a depth-first walk down from
+       the theories nothing imports, imports in canonical order. The longest
+       chain first would instead leave most of a library's theories waiting
+       for their importers, a frontier thirteen times wider on this
+       library's import graph. *)
+    let postorder =
+      if not retire then [||] else begin
+        let rank = Array.make (Array.length order) (-1) and next = ref 0 in
+        let rec visit index =
+          if rank.(index) < 0 then begin
+            rank.(index) <- max_int;
+            List.iter visit dependencies.(index);
+            rank.(index) <- !next;
+            incr next
+          end in
+        Array.iteri (fun index count -> if count = 0 then visit index) uses;
+        rank
+      end in
+    let priority index = if retire then Array.length order - postorder.(index) else critical.(index) in
+    (* Everything the walk before dispatch reads of a document is taken. A
+       publication parses a theory again when it dispatches it, rather than
+       keep every document until then, unless it shares a document already
+       held, is a requested theory or has a parse error to report. *)
+    if retire then Array.iteri (fun index key ->
+        let entry = pending_at index in
+        match entry.parsed with
+        | Some {document; previous; parse_error = None} when not (exact key) ->
+            let shared = match previous with
+              | Some {checked = Some old; _} -> old.document == document
+              | Some {checked = None; _} | None -> false in
+            if not shared then begin
+              let source = document.source in
+              entry.deferred <- Some (fun () ->
+                  match Theory_syntax.parse ~cancelled:(fun () -> Search_control.poll control; false) source with
+                  | Ok document -> {document; previous; parse_error = None}
+                  | Error failure -> raise (Rejected (Theory_syntax.summary failure)));
+              entry.parsed <- None
+            end
+        | Some _ | None -> ()) order;
     let steps index = Theory_resources.source_steps ~control (pending_parse (pending_at index)).document in
     Theory_scheduler.run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependencies ~prepare ~successful ~complete ~publish;
+    (* The first failed theory of the canonical order that a theory imports,
+       directly or not, by one pass over the edges: a failed import, else the
+       first failure of an import's own ancestry. A closure beneath one
+       failed theory has almost every theory blocked, so this must not
+       materialise each theory's ancestry. *)
+    let first_failed = Array.make (Array.length order) (-2) in
+    let rec blocker index =
+      if first_failed.(index) <> -2 then first_failed.(index)
+      else begin
+        let found = List.fold_left (fun found imported ->
+            let candidate = if Names.mem order.(imported) !failures then imported else blocker imported in
+            if candidate < 0 then found else if found < 0 then candidate else min found candidate)
+            (-1) dependencies.(index) in
+        first_failed.(index) <- found;
+        found
+      end in
     (* A root that neither completed nor failed was skipped: it reports the
        first canonical failure among its imports. *)
     let outcome name =
@@ -1001,10 +1080,9 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
       | Some entry, _ -> Ok entry
       | None, Some failure -> Error failure
       | None, None ->
-          let parents = ancestors key in
-          match Array.find_opt (fun key -> Ready.mem key parents && Names.mem key !failures) order with
-          | Some failed -> Error (Names.find failed !failures)
-          | None -> invalid_arg "theory loader: an unchecked root has no failed import" in
+          match blocker (Names.find key !indices) with
+          | failed when failed >= 0 -> Error (Names.find order.(failed) !failures)
+          | _ -> invalid_arg "theory loader: an unchecked root has no failed import" in
     (* Every theory of the closure, in canonical order: checked, failed, or
        blocked by the first canonical failure among its imports. *)
     let closure = Array.to_list (Array.mapi (fun index key ->
@@ -1014,10 +1092,9 @@ let check_closure ?(stream = false) ?on_imports ~independent request sharing sta
         | true, _ -> name, Passed
         | false, Some (diagnostic, _) -> name, Failed diagnostic
         | false, None ->
-            let parents = ancestors key in
-            match Array.find_index (fun key -> Ready.mem key parents && Names.mem key !failures) order with
-            | Some failed -> name, Blocked document_name.(failed)
-            | None -> name, Blocked name) order) in
+            match blocker index with
+            | failed when failed >= 0 -> name, Blocked document_name.(failed)
+            | _ -> name, Blocked name) order) in
     Option.iter (fun ({report; _} : profile_observer) -> report (Profile_closed closure)) on_profile;
     let outcomes = if stream then [] else List.map (fun name -> name, outcome name) names in
     Ok ({state with checked = !completed}, outcomes, closure)
@@ -1066,18 +1143,56 @@ type failed = { prefix : Theory_document.prefix; diagnostic : Diagnostic.t; depe
    holding it, until the theory's outcome is published, until a check of it
    at another source or dependencies replaces it, or until its leader ends,
    whichever is first: what a load has not published by then, such as a
-   private proposal, no later load takes. [followers] counts the loads
-   awaiting it. *)
+   private proposal, no later load takes.
+
+   The check belongs to every load that wants its verdict, not to the one
+   that happens to run it. [wanted] counts those loads: the leader until
+   its own control is cancelled, and each follower until it stops waiting.
+   The check is cancelled only once that count reaches zero, so that one
+   caller's cancellation or deadline leaves the others' check running, and
+   the last to leave stops it. A check no load wants is joined by no later
+   load, which leads a new check instead. *)
 type verdict = (entry, Theory_document.prefix * Diagnostic.t) result
 type flight_outcome = Pending | Complete of verdict option ref
 (* This abort cell is never written and contains no invocation state. *)
 let no_verdict = Complete (ref None)
 
 type flight = { source : Source.t; flight_dependencies : (Theory_name.t * Theory.t) list; leader : int; requester : string; source_required : bool;
-                outcome : flight_outcome Atomic.t; terminal : flight_outcome; followers : int Atomic.t;
+                outcome : flight_outcome Atomic.t; terminal : flight_outcome; wanted : int Atomic.t; leader_wants : bool Atomic.t;
                 progress : (int * Source.range option) Atomic.t }
 
 let pending flight = match Atomic.get flight.outcome with Pending -> true | Complete _ -> false
+
+(* Whether the check is still wanted by some load, or has ended. *)
+let abandoned flight = pending flight && Atomic.get flight.wanted = 0
+
+(* A load takes its place among those awaiting the flight: a check already
+   ended is awaited only for its verdict, which stays available, and one
+   that every load has left is not joined. *)
+let join flight =
+  let rec admit () =
+    let wanted = Atomic.get flight.wanted in
+    if wanted = 0 && pending flight then false
+    else Atomic.compare_and_set flight.wanted wanted (wanted + 1) || admit () in
+  admit ()
+
+let leave flight = Atomic.decr flight.wanted
+
+(* The loads awaiting the flight besides its leader. *)
+let followers flight = Atomic.get flight.wanted - (if Atomic.get flight.leader_wants then 1 else 0)
+
+(* The control the check runs under: its leader's control observed for the
+   leader's own cancellation, which only withdraws the leader's interest,
+   and cancelled once nobody is left to want the verdict. *)
+let flight_control flight leader =
+  let cancelled () =
+    if Atomic.get flight.leader_wants then
+      (match Search_control.poll leader with
+       | () -> ()
+       | exception Search_control.Cancelled -> if Atomic.compare_and_set flight.leader_wants true false then leave flight);
+    abandoned flight in
+  let trace = if Search_control.has_trace leader then Some (Search_control.forward_trace leader) else None in
+  Search_control.worker leader ~cancelled ~trace
 
 type share_role = Alone | Published of entry | Lead of flight | Follow of flight
 exception Retry_share
@@ -1194,18 +1309,24 @@ let retained_budget authority = match authority.retained_bytes with
   | Some bytes -> bytes
   | None -> Option.fold ~none:max_int ~some:(fun physical -> physical / 4) (Runtime_memory.usage ()).physical_bytes
 
+(* What registering an authority with {!Runtime_memory.register_relief} asks of
+   it, defined with {!relieve_pressure}, below. *)
+let relief : (authority -> unit) ref = ref ignore
+
 let authority ?verifier ?(source_exists = fun _ -> false) ?(retention = default_retention) ?retained_bytes base =
   if retention < 1 then invalid_arg "theory loader: canonical retention must be positive";
   if Option.exists (fun bytes -> bytes < 1) retained_bytes then
     invalid_arg "theory loader: the retained bytes must be positive";
-  {lock = Shared_lock.create (); cache = create ?verifier base; source_exists; canonical = Names.empty; retention;
+  let authority = {lock = Shared_lock.create (); cache = create ?verifier base; source_exists; canonical = Names.empty; retention;
                       retained_bytes; hot_bytes = 0;
                       recency = Names.empty; ages = Ages.empty; clock = 0; hot_count = 0; recent_roots = Atomic.make [];
                       proposal_order = []; failure_order = []; proposals = Names.empty; failed = Names.empty;
                       revision = Atomic.make 0;
                       declared_lock = Mutex.create (); declared = Hashtbl.create 4096; containers = Hashtbl.create 64;
                       flights_lock = Mutex.create (); flights = Hashtbl.create 64; loads = Hashtbl.create 16; serial = 0;
-                      retentions = Atomic.make []; listeners = Atomic.make []}
+                      retentions = Atomic.make []; listeners = Atomic.make []} in
+  Runtime_memory.register_relief authority (fun authority -> !relief authority);
+  authority
 
 (* A bounded set owns canonical metadata. Ephemerons preserve the exact
    entry while a live handle or imported theory owns its nominal theory,
@@ -1333,6 +1454,8 @@ let relieve_pressure ?(keep_proposals = false) (authority : authority) =
       if trimmed.hot <> 0 || trimmed.proposals <> 0 || trimmed.failures <> 0 then Atomic.incr authority.revision;
       trimmed)
 
+let () = relief := (fun authority -> ignore (relieve_pressure ~keep_proposals:true authority))
+
 let rec on_publish authority listener =
   let listeners = Atomic.get authority.listeners in
   if not (Atomic.compare_and_set authority.listeners listeners (listener :: listeners)) then on_publish authority listener
@@ -1394,7 +1517,7 @@ let set_flights authority key = function
   | [] -> Hashtbl.remove authority.flights key
   | flights -> Hashtbl.replace authority.flights key flights
 
-let rec share authority ~load ~requester key source dependencies ~exact ~source_required ~poll ~awaiting ~profile compute =
+let rec share authority ~load ~requester key source dependencies ~exact ~source_required ~control ~awaiting ~profile compute =
   let owned = ref Alone in
   let matches = if exact then same_source else same_text in
   let remove_lead () = match !owned with
@@ -1406,14 +1529,14 @@ let rec share authority ~load ~requester key source dependencies ~exact ~source_
         (match flight.terminal with
          | Complete shared when Option.is_none !shared -> Mutex.protect authority.flights_lock remove_lead
          | Complete _ | Pending -> ())
-    | Follow flight -> Atomic.decr flight.followers
+    | Follow flight -> leave flight
     | Alone | Published _ -> () in
   let run () =
     let role = Mutex.protect authority.flights_lock (fun () ->
         let lead () =
           let terminal = Complete (ref None) in
           let flight = {source; flight_dependencies = dependencies; leader = load; requester; source_required; outcome = Atomic.make Pending;
-                        terminal; followers = Atomic.make 0; progress = Atomic.make (0, None)} in
+                        terminal; wanted = Atomic.make 1; leader_wants = Atomic.make true; progress = Atomic.make (0, None)} in
           let role = Lead flight in
           owned := role;
           (* A finished flight of another source or dependencies goes; a
@@ -1423,10 +1546,9 @@ let rec share authority ~load ~requester key source dependencies ~exact ~source_
         (* A private authored-source check cannot wait for a flight that may
            finish with compiled certificates instead of tactic validation. *)
         match List.find_opt (fun flight -> matches flight.source source && same_dependencies flight.flight_dependencies dependencies
-                                           && (not source_required || flight.source_required)) (flights_of authority key) with
+                                           && (not source_required || flight.source_required) && join flight) (flights_of authority key) with
         | Some flight ->
             let role = Follow flight in
-            Atomic.incr flight.followers;
             owned := role;
             role
         | None ->
@@ -1437,7 +1559,7 @@ let rec share authority ~load ~requester key source dependencies ~exact ~source_
                    && same_dependencies entry.dependencies dependencies -> Published entry
             | _ -> lead ()) in
     match role with
-    | Alone -> compute ~report:(fun _ _ -> ())
+    | Alone -> compute ~report:(fun _ _ -> ()) ~control
     | Published entry ->
         Option.iter (fun profile -> profile.reused Memory_entry) profile;
         Ok entry, true
@@ -1446,7 +1568,7 @@ let rec share authority ~load ~requester key source dependencies ~exact ~source_
          | Pending -> assert false
          | Complete shared ->
             let report count next = Atomic.set flight.progress (count, next) in
-            let (result, cacheable) as computed = compute ~report in
+            let (result, cacheable) as computed = compute ~report ~control:(flight_control flight control) in
             (* Neither exhaustion nor a defect of the checker is a verdict on
                the source. *)
             (match result with
@@ -1469,7 +1591,7 @@ let rec share authority ~load ~requester key source dependencies ~exact ~source_
             if pending flight then awaiting flight.requester;
             let rec await () = match Atomic.get flight.outcome with
               | Complete outcome -> !outcome
-              | Pending -> poll (); Unix.sleepf 0.02; await () in
+              | Pending -> Search_control.poll control; Unix.sleepf 0.02; await () in
             (* The wait leaves the processor to other work. *)
             measure (Option.map (fun (profile : share_profile) -> profile.now, profile.waited) profile) (fun () ->
                 Theory_scheduler.blocking await) in
@@ -1488,7 +1610,7 @@ let rec share authority ~load ~requester key source dependencies ~exact ~source_
         | None -> raise Retry_share in
   match protect_bookkeeping ~finally run with
   | result -> result
-  | exception Retry_share -> share authority ~load ~requester key source dependencies ~exact ~source_required ~poll ~awaiting ~profile compute
+  | exception Retry_share -> share authority ~load ~requester key source dependencies ~exact ~source_required ~control ~awaiting ~profile compute
 
 (* A load waiting for the lock, which another holds only to take a snapshot
    or to publish, still observes its own cancellation while it waits,
@@ -1545,14 +1667,20 @@ let tracked authority ~requester roots action =
    against privately. *)
 let snapshot ?control ?on_activity ~holder authority =
   locked ?control ?on_activity ~holder authority (fun () ->
-      authority.canonical <- Names.filter (fun _ entry -> Option.is_some (retained_entry entry)) authority.canonical;
-      Mutex.protect authority.declared_lock (fun () ->
-          Hashtbl.filter_map_inplace (fun _ declarations ->
-              let kept = List.filter (fun (_, _, owner) -> Names.mem (Theory_name.to_string owner) authority.canonical) declarations in
-              if kept = [] then None else Some kept) authority.declared;
-          Hashtbl.filter_map_inplace (fun _ owners ->
-              let kept = List.filter (fun owner -> Names.mem (Theory_name.to_string owner) authority.canonical) owners in
-              if kept = [] then None else Some kept) authority.containers);
+      let kept = Names.filter (fun _ entry -> Option.is_some (retained_entry entry)) authority.canonical in
+      (* The declaration index names only theories of [canonical], so it
+         needs sweeping only after a theory left it: a sweep visits every
+         declared name, and every load takes a snapshot. *)
+      if kept != authority.canonical then begin
+        authority.canonical <- kept;
+        Mutex.protect authority.declared_lock (fun () ->
+            Hashtbl.filter_map_inplace (fun _ declarations ->
+                let kept = List.filter (fun (_, _, owner) -> Names.mem (Theory_name.to_string owner) authority.canonical) declarations in
+                if kept = [] then None else Some kept) authority.declared;
+            Hashtbl.filter_map_inplace (fun _ owners ->
+                let kept = List.filter (fun owner -> Names.mem (Theory_name.to_string owner) authority.canonical) owners in
+                if kept = [] then None else Some kept) authority.containers)
+      end;
       let cache = authority.cache in
       (* Keep the cold entries weak until the load actually reaches them. *)
       cache, cached_entry cache.checked authority.canonical, authority.proposals, authority.failed)
@@ -1727,7 +1855,7 @@ let workspace_available authority available : Theory.workspace =
            | Some entry ->
                match Theory.constant_interface entry.theory constant with
                | interface -> Some (constant, owner, interface)
-               | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+               | exception Refusal.Refused _ -> None)
          (ordered (candidates authority Constant written))));
    types = (fun asking written -> with_authority (fun authority ->
        List.filter (fun (_, owner) -> present authority asking owner) (ordered (candidates authority Type written))));
@@ -1863,7 +1991,7 @@ let join_imports_only_entries ~complete ?backend ?parsed ~control ~read ~base ~w
     List.iter (fun (name, _) -> collect name) imports;
     let pending = Names.filter_map (fun _ (entry : entry) ->
         Option.map (fun (checked : Theory_document.checked) ->
-            {parsed = None;
+            {parsed = None; deferred = None;
              imports = List.map (fun (name, _) -> name, Source.whole checked.document.source) entry.dependencies}) entry.checked) !entries in
     canonical_order local pending |> List.filter_map (fun key -> (Names.find key !entries).checked) in
   let documents = List.map (fun name ->
@@ -2291,7 +2419,7 @@ let traffic authority =
       Hashtbl.fold (fun key flights checks -> List.fold_left (fun checks flight ->
           if pending flight then
             let commands, next = Atomic.get flight.progress in
-            {theory_name = key; requester = flight.requester; followers = Atomic.get flight.followers;
+            {theory_name = key; requester = flight.requester; followers = followers flight;
              awaited = awaited flight.leader; commands; next} :: checks
           else checks) checks flights) authority.flights []) in
   let compare_checks left right =

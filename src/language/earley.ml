@@ -6,6 +6,15 @@
     a category is predicted by its left corner: no item stands for it before
     that category completes, so the operators of a notation's precedence
     levels cost nothing at a position where no operand ends. *)
+module Words = Shared_table.Make (struct
+    type t = unit
+    let same () () = true
+  end)
+
+type words = Words.t
+
+let words ?(near = Words.empty) list = Words.revise (List.map (fun word -> word, ()) list) near
+
 type token_class = Name | Type_variable | String_literal | Character_literal | Numeral
 
 [@@@warning "+4"]
@@ -14,8 +23,8 @@ type terminal =
   | Literal of string
   | Literals of string list
   | Class of token_class
-  | Name_except of string list
-  | Any_except of string list
+  | Name_except of words
+  | Any_except of words
   | Attached of terminal
   | Detached of terminal
 
@@ -23,14 +32,13 @@ type symbol = Terminal of terminal | Nonterminal of string
 
 type 'label production = { name : string; label : 'label; category : string; symbols : symbol list }
 
-(** A terminal prepared for matching: exclusions are hash sets, since a
-    grammar may exclude every literal of its notation. *)
+(** A terminal prepared for matching. *)
 type matcher =
   | Exactly of string
   | One_of of string list
   | Of_class of token_class
-  | Name_outside of (string, unit) Hashtbl.t
-  | Outside of (string, unit) Hashtbl.t
+  | Name_outside of words
+  | Outside of words
   | Bound of bool * matcher  (** whether the token must be left-bound, and what it must be *)
 
 (** One symbol of a production prepared for parsing: a terminal with its
@@ -38,21 +46,17 @@ type matcher =
 type cell = Read of terminal * matcher | Expect of int
 
 (** A production prepared for parsing, with the number of its category and
-    the cells of its body. Its [number] is its place among the grammar's
-    productions. *)
+    the cells of its body. Its [number] is its own among the rules of its
+    grammar, and stays its own in the grammars that extend it: where a rule
+    stands among the productions, {!tables.positions} says. *)
 type rule = { name : string; body : cell array; category : int; number : int }
-
-let set words =
-  let table = Hashtbl.create (List.length words) in
-  List.iter (fun word -> Hashtbl.replace table word ()) words;
-  table
 
 let rec matcher = function
   | Literal literal -> Exactly literal
   | Literals literals -> One_of literals
   | Class token_class -> Of_class token_class
-  | Name_except excluded -> Name_outside (set excluded)
-  | Any_except excluded -> Outside (set excluded)
+  | Name_except excluded -> Name_outside excluded
+  | Any_except excluded -> Outside excluded
   | Attached terminal -> Bound (true, matcher terminal)
   | Detached terminal -> Bound (false, matcher terminal)
 
@@ -182,18 +186,27 @@ type dispatch = { by_literal : rule list Int_table.t; by_class : rule list array
     discards unless the next token can read it. *)
 type corner_group = { group : int; parent : int; members : rule list; following : dispatch; readers : int }
 
-(** The number of each category; each category's rules by number, the last
-    declared first; the number of each literal spelling; for each category
-    the rules a prediction of it must consider; and for each category the
-    rules beginning with it, grouped by the category they belong to. *)
+module Names = Stdlib.Map.Make (String)
+
+(** What parsing asks of a grammar. A table that extends another
+    ({!extend}) keeps the numbers the other gave, so that rules, and what is
+    prepared of them, serve both; a number may then be of a category or a
+    rule that only the earlier grammar had. The arrays are indexed by
+    category number, but for [positions]. *)
 type tables = {
-  numbers : (string, int) Hashtbl.t; rules : rule list array;
-  literals : (string, int) Hashtbl.t; predictions : dispatch array;
-  corners : corner_group list array;
+  numbers : int Names.t;  (** the number of each category *)
+  rules : rule list array;  (** each category's rules, the last declared first *)
+  positions : int array;  (** by rule number, the place of the rule's production among the productions *)
+  literals : int Names.t;  (** the number of each literal spelling *)
+  predictions : dispatch array;  (** the rules a prediction of the category must consider *)
+  corners : corner_group list array;  (** the rules beginning with the category, grouped by the category they belong to *)
+  nullable : bool array;  (** whether the category derives the empty string *)
+  groups : int;  (** corner groups numbered so far *)
 }
 
-(** The tables, with the productions they were prepared from by number. *)
-type 'label grammar = { tables : tables; productions : 'label production array }
+(** The tables, with the production of each rule by its number, and the
+    rules by name. *)
+type 'label grammar = { tables : tables; productions : 'label production array; named : rule Names.t }
 
 (** What a token class is indexed by in {!dispatch.by_class}. *)
 let token_classes = [Name; Type_variable; String_literal; Character_literal; Numeral]
@@ -225,7 +238,7 @@ let dispatch_of ~literals rules cell =
         | Token_class token_class -> by_class.(class_index token_class) <- rule :: by_class.(class_index token_class)
         | Spellings spellings ->
             List.iter (fun spelling ->
-                let number = Hashtbl.find literals spelling in
+                let number = Names.find spelling literals in
                 Int_table.replace by_literal number
                   (rule :: Option.value ~default:[] (Int_table.find_opt by_literal number))) spellings) rules;
   (* The prepending above reversed each list. *)
@@ -267,78 +280,174 @@ let prediction_dispatch ~literals nullable alternatives =
       if Array.length rule.body = 0 then None
       else match rule.body.(0) with Read (_, matcher) -> Some matcher | Expect _ -> None)
 
+(** Whether two lists have the same rules, which are compared as objects. *)
+let same_rules = List.equal (fun (left : rule) right -> left == right)
+
 (** The rules beginning with one corner, grouped by their category. The
     groups keep the order of [rules], which has each category's rules
-    together. *)
-let corner_groups ~literals next_group rules =
+    together. A group of [known] with the same rules is kept, and [known]
+    itself where every group is. *)
+let corner_groups ~literals ~known next_group rules =
   let rec group = function
     | [] -> []
     | (first : rule) :: _ as rules ->
         let members, rest = List.partition (fun (rule : rule) -> rule.category = first.category) rules in
-        let readers = List.fold_left (fun count (rule : rule) ->
-            if Array.length rule.body > 1 then
-              match rule.body.(1) with Read _ -> count + 1 | Expect _ -> count
-            else count) 0 members in
-        let following = dispatch_of ~literals members (fun (rule : rule) ->
-            if Array.length rule.body > 1 then
-              match rule.body.(1) with Read (_, matcher) -> Some matcher | Expect _ -> None
-            else None) in
-        let identity = !next_group in
-        incr next_group;
-        {group = identity; parent = first.category; members; following; readers} :: group rest in
-  group rules
+        let made () =
+          let readers = List.fold_left (fun count (rule : rule) ->
+              if Array.length rule.body > 1 then
+                match rule.body.(1) with Read _ -> count + 1 | Expect _ -> count
+              else count) 0 members in
+          let following = dispatch_of ~literals members (fun (rule : rule) ->
+              if Array.length rule.body > 1 then
+                match rule.body.(1) with Read (_, matcher) -> Some matcher | Expect _ -> None
+              else None) in
+          let identity = !next_group in
+          incr next_group;
+          {group = identity; parent = first.category; members; following; readers} in
+        let kept = List.find_opt (fun group -> group.parent = first.category && same_rules group.members members) known in
+        (match kept with Some group -> group | None -> made ()) :: group rest in
+  let groups = group rules in
+  if List.equal ( == ) groups known then known else groups
 
-let grammar productions =
-  let numbers = Hashtbl.create 32 in
-  let names = Hashtbl.create 32 in
+let rec same_terminal left right = match left, right with
+  | Literal literal, Literal other -> String.equal literal other
+  | Literals literals, Literals others -> List.equal String.equal literals others
+  | Class token_class, Class other -> token_class = other
+  | Name_except excluded, Name_except other | Any_except excluded, Any_except other -> excluded == other
+  | Attached terminal, Attached other | Detached terminal, Detached other -> same_terminal terminal other
+  | (Literal _ | Literals _ | Class _ | Name_except _ | Any_except _ | Attached _ | Detached _), _ -> false
+
+let same_symbol left right = match left, right with
+  | Terminal terminal, Terminal other -> same_terminal terminal other
+  | Nonterminal category, Nonterminal other -> String.equal category other
+  | (Terminal _ | Nonterminal _), _ -> false
+
+let same_production same_label (left : _ production) (right : _ production) =
+  left == right
+  || (String.equal left.name right.name && String.equal left.category right.category
+      && same_label left.label right.label && List.equal same_symbol left.symbols right.symbols)
+
+(** Rule numbers stay below 2²⁰ ({!item_key}): a grammar at most triples the
+    productions it has with the holes of those it extends ({!extend}). *)
+let maximum_productions = 1 lsl 18
+
+(** Check the productions, and count their categories. *)
+let validate productions =
+  let names = Hashtbl.create 256 and categories = Hashtbl.create 64 in
   List.iteri (fun number (declaration : _ production) ->
       if declaration.name = "" || declaration.category = "" then invalid_arg "grammar: empty name";
-      if number >= 1 lsl 20 || List.length declaration.symbols >= 1 lsl 10 then invalid_arg "grammar: too large";
+      if number >= maximum_productions || List.compare_length_with declaration.symbols (1 lsl 10) >= 0 then invalid_arg "grammar: too large";
       if Hashtbl.mem names declaration.name then invalid_arg ("grammar: duplicate production " ^ declaration.name);
       Hashtbl.add names declaration.name ();
-      if not (Hashtbl.mem numbers declaration.category) then
-        Hashtbl.add numbers declaration.category (Hashtbl.length numbers)) productions;
+      Hashtbl.replace categories declaration.category ()) productions;
   List.iter (fun production -> List.iter (function
-      | Nonterminal name when not (Hashtbl.mem numbers name) -> invalid_arg ("grammar: undefined category " ^ name)
+      | Nonterminal name when not (Hashtbl.mem categories name) -> invalid_arg ("grammar: undefined category " ^ name)
       | Terminal terminal -> (match unbound terminal with
           | Literal "" | Literals [] -> invalid_arg "grammar: empty terminal"
           | Literals literals when List.mem "" literals -> invalid_arg "grammar: empty terminal"
           | Literal _ | Literals _ | Class _ | Name_except _ | Any_except _ | Attached _ | Detached _ -> ())
       | Nonterminal _ -> ()) production.symbols) productions;
-  let rules = Array.make (Hashtbl.length numbers) [] in
-  List.iteri (fun number (declaration : _ production) ->
-      let category = Hashtbl.find numbers declaration.category in
-      rules.(category) <-
-        {name = declaration.name; number; category;
-         body = Array.of_list (List.map (function
-             | Terminal terminal -> Read (terminal, matcher terminal)
-             | Nonterminal name -> Expect (Hashtbl.find numbers name)) declaration.symbols)}
-        :: rules.(category)) productions;
-  let corners = Array.make (Hashtbl.length numbers) [] in
-  Array.iter (List.iter (fun rule ->
+  Hashtbl.length categories
+
+let blank = {
+  tables = {numbers = Names.empty; rules = [||]; positions = [||]; literals = Names.empty; predictions = [||];
+            corners = [||]; nullable = [||]; groups = 0};
+  productions = [||]; named = Names.empty}
+
+(** Each name of [names] not yet in [numbers] given the next number. *)
+let number_names names numbers =
+  let next = ref (Names.cardinal numbers) in
+  List.fold_left (fun numbers name ->
+      if Names.mem name numbers then numbers
+      else (
+        let number = !next in
+        incr next;
+        Names.add name number numbers)) numbers names
+
+let extend ~same_label earlier productions =
+  let count = List.length productions in
+  let live = validate productions in
+  (* The numbers of what the earlier grammars had and this one does not are
+     never given again, so a grammar at the end of a long line of changes
+     would be mostly holes: past twice its size it starts afresh. *)
+  let earlier =
+    if Array.length earlier.productions > 2 * count + 256 || Array.length earlier.tables.rules > 2 * live + 64 then blank
+    else earlier in
+  let before = earlier.tables in
+  let numbers = number_names (List.map (fun (declaration : _ production) -> declaration.category) productions) before.numbers in
+  let categories = Names.cardinal numbers in
+  let next_rule = ref (Array.length earlier.productions) in
+  (* Each production with its rule: those of the earlier grammar where it has
+     the production already. *)
+  let compiled = List.map (fun (declaration : _ production) ->
+      match Names.find_opt declaration.name earlier.named with
+      | Some rule when same_production same_label earlier.productions.(rule.number) declaration ->
+          rule, earlier.productions.(rule.number)
+      | Some _ | None ->
+          let number = !next_rule in
+          incr next_rule;
+          {name = declaration.name; number; category = Names.find declaration.category numbers;
+           body = Array.of_list (List.map (function
+               | Terminal terminal -> Read (terminal, matcher terminal)
+               | Nonterminal name -> Expect (Names.find name numbers)) declaration.symbols)}, declaration) productions in
+  let positions = Array.make !next_rule (-1) in
+  List.iteri (fun position ((rule : rule), _) -> positions.(rule.number) <- position) compiled;
+  let by_number = match compiled with
+    | [] -> [||]
+    | (_, filler) :: _ ->
+        let by_number = Array.make !next_rule filler in
+        List.iter (fun ((rule : rule), production) -> by_number.(rule.number) <- production) compiled;
+        by_number in
+  let named =
+    let named = List.fold_left (fun named ((rule : rule), _) -> Names.add rule.name rule named) earlier.named compiled in
+    if Names.cardinal named = count then named
+    else Names.filter (fun _ (rule : rule) -> positions.(rule.number) >= 0) named in
+  let of_earlier part fallback category = if category < Array.length before.rules then part.(category) else fallback in
+  let rules = Array.make categories [] in
+  (* The categories in the order the productions first name them, last first. *)
+  let appeared = ref [] in
+  List.iter (fun ((rule : rule), _) ->
+      if rules.(rule.category) = [] then appeared := rule.category :: !appeared;
+      rules.(rule.category) <- rule :: rules.(rule.category)) compiled;
+  Array.iteri (fun category own ->
+      let known = of_earlier before.rules [] category in
+      if same_rules own known then rules.(category) <- known) rules;
+  let corners = Array.make categories [] in
+  List.iter (fun category -> List.iter (fun rule ->
       if Array.length rule.body > 0 then
         match rule.body.(0) with
         | Expect corner -> corners.(corner) <- rule :: corners.(corner)
-        | Read _ -> ())) rules;
+        | Read _ -> ()) rules.(category)) (List.rev !appeared);
   (* Each spelling a rule can begin with or read after its corner, numbered. *)
-  let literals = Hashtbl.create 64 in
-  let rec number_literals = function
-    | Literal literal when not (Hashtbl.mem literals literal) -> Hashtbl.add literals literal (Hashtbl.length literals)
-    | Literal _ | Class _ | Name_except _ | Any_except _ -> ()
-    | Literals spellings -> List.iter (fun spelling -> number_literals (Literal spelling)) spellings
-    | Attached terminal | Detached terminal -> number_literals terminal in
-  Array.iter (List.iter (fun (rule : rule) ->
-      Array.iter (function Read (terminal, _) -> number_literals terminal | Expect _ -> ()) rule.body)) rules;
+  let rec spellings found = function
+    | Literal literal -> literal :: found
+    | Literals literals -> List.rev_append literals found
+    | Attached terminal | Detached terminal -> spellings found terminal
+    | Class _ | Name_except _ | Any_except _ -> found in
+  let literals = List.fold_left (fun literals ((rule : rule), _) ->
+      if rule.number < Array.length earlier.productions then literals
+      else number_names (Array.fold_left (fun found -> function
+          | Read (terminal, _) -> spellings found terminal
+          | Expect _ -> found) [] rule.body) literals) before.literals compiled in
   let nullable = nullable_categories rules in
-  let next_group = ref 0 in
-  {tables = {numbers; rules; literals;
-             predictions = Array.map (prediction_dispatch ~literals nullable) rules;
-             corners = Array.map (corner_groups ~literals next_group) corners};
-   productions = Array.of_list productions}
+  let groups = ref before.groups in
+  (* What a category's prediction considers depends on its rules and on
+     which of the corners they begin with are nullable. *)
+  let same_corners = List.for_all (fun (rule : rule) ->
+      Array.length rule.body = 0
+      || match rule.body.(0) with
+      | Expect corner -> nullable.(corner) = of_earlier before.nullable (not nullable.(corner)) corner
+      | Read _ -> true) in
+  let predictions = Array.mapi (fun category own ->
+      if category < Array.length before.rules && own == before.rules.(category) && same_corners own
+      then before.predictions.(category)
+      else prediction_dispatch ~literals nullable own) rules in
+  let corners = Array.mapi (fun category own ->
+      corner_groups ~literals ~known:(of_earlier before.corners [] category) groups own) corners in
+  {tables = {numbers; rules; positions; literals; predictions; corners; nullable; groups = !groups};
+   productions = by_number; named}
 
-type limits = { max_states : int; max_nodes : int; max_edges : int }
-
-let default_limits = {max_states = 200_000; max_nodes = 300_000; max_edges = 600_000}
+let grammar productions = extend ~same_label:( == ) blank productions
 
 (** A node spans token positions [first] to [last]; its source range is
     built only when a tree or a diagnostic needs it. *)
@@ -379,14 +488,16 @@ let compare_splits one other =
   | 0 -> Int.compare one.right.identity other.right.identity
   | order -> order
 
-(** The order in which expansion visits a category's alternatives: by rule. *)
-let compare_alternatives ((one : rule), _) ((other : rule), _) = Int.compare one.number other.number
+(** The order in which expansion visits a category's alternatives: that of
+    their productions. *)
+let compare_alternatives positions ((one : rule), _) ((other : rule), _) =
+  Int.compare positions.(one.number) positions.(other.number)
 
 type statistics = { states : int; nodes : int; edges : int }
 
 type 'label forest = {
   root : node; statistics : statistics; locate : int -> int -> Source.range;
-  productions : 'label production array;
+  productions : 'label production array; positions : int array;
 }
 
 let statistics forest = forest.statistics
@@ -428,10 +539,10 @@ let rec matches matcher (token : Lexer.token) = match matcher with
          (Name | Type_variable | String_literal | Character_literal | Numeral) -> false)
   | Name_outside excluded ->
       (match token.kind with
-       | Lexer.Name name -> not (Hashtbl.mem excluded name)
+       | Lexer.Name name -> not (Words.mem name excluded)
        | Lexer.Type_variable _ | Lexer.Numeral _ | Lexer.Symbol _ | Lexer.String _ | Lexer.Character _
        | Lexer.Heading_title _ | Lexer.ML_block _ | Lexer.Documentation _ -> false)
-  | Outside excluded -> not (Hashtbl.mem excluded (Lexer.spelling token))
+  | Outside excluded -> not (Words.mem (Lexer.spelling token) excluded)
   | Bound (_, matcher) -> matches matcher token
 
 (** A token as a {!dispatch} indexes it: the number of its spelling among the
@@ -439,7 +550,7 @@ let rec matches matcher (token : Lexer.token) = match matcher with
 type indexed_token = { literal : int; token_class : int }
 
 let indexed_token grammar (token : Lexer.token) =
-  {literal = Option.value ~default:(-1) (Hashtbl.find_opt grammar.literals (Lexer.spelling token));
+  {literal = Option.value ~default:(-1) (Names.find_opt (Lexer.spelling token) grammar.literals);
    token_class = match token.kind with
      | Lexer.Name _ -> class_index Name
      | Lexer.Type_variable _ -> class_index Type_variable
@@ -559,13 +670,11 @@ let expected_message ~unlisted expectations token =
                   @ [Printf.sprintf "one of %d other symbols" (List.length spellings - listed_spellings + 1)] in
     Syntax_error.expected ~expected:(listing summary) ~found:token ^ why, Some expected
 
-let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~start input tokens =
+let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~start input tokens =
   let grammar = labelled.tables in
-  if limits.max_states < 1 || limits.max_nodes < 1 || limits.max_edges < 1 then
-    invalid_arg "parser: invalid resource limit";
-  let start_category = match Hashtbl.find_opt grammar.numbers start with
-    | Some category -> category
-    | None -> invalid_arg ("parser: undefined start category " ^ start) in
+  let start_category = match Names.find_opt start grammar.numbers with
+    | Some category when grammar.rules.(category) <> [] -> category
+    | Some _ | None -> invalid_arg ("parser: undefined start category " ^ start) in
   let previous = ref input.Source.start in
   Array.iter (fun (token : Lexer.token) ->
       if token.range.source != input.source || token.range.start < !previous || token.range.stop > input.stop then
@@ -574,6 +683,7 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
   let length = Array.length tokens in
   let indexed = Array.map (indexed_token grammar) tokens in
   let categories = Array.length grammar.rules in
+  let position_of (rule : rule) = grammar.positions.(rule.number) in
   let position index = if index = length then input.stop else tokens.(index).range.start in
   let range first last =
     let stop = if first = last then position first else tokens.(last - 1).range.stop in
@@ -581,17 +691,19 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
   let states = ref 0 and nodes = ref 0 and edges = ref 0 in
   (* A budget runs out over all the input read so far, which is what it
      was spent on. *)
-  let limit position message =
-    raise (Rejected (Diagnostic.error ~code:Diagnostic.Parse_resource ~phase:Diagnostic.Parsing (range 0 position) message)) in
-  let count_node last =
-    incr nodes;
-    if !nodes > limits.max_nodes then limit last (Printf.sprintf "the input needs more than %d parse forest nodes, the most the parser builds" limits.max_nodes) in
+  let allowance = match allowance with
+    | Some allowance -> allowance
+    | None -> Parse_allowance.for_tokens length in
+  let build count position =
+    incr count;
+    if not (Parse_allowance.spend allowance) then
+      raise (Rejected (Diagnostic.exhaustion ~code:Diagnostic.Parse_resource ~phase:Diagnostic.Parsing (range 0 position)
+        (Parse_allowance.exhausted allowance))) in
+  let count_node last = build nodes last in
   let node first last shape =
     count_node last;
     {identity = !nodes; first; last; shape} in
-  let edge column =
-    incr edges;
-    if !edges > limits.max_edges then limit column (Printf.sprintf "the input needs more than %d parse forest edges, the most the parser builds" limits.max_edges) in
+  let edge column = build edges column in
   (* Whether some reading took the token before each position as the last
      symbol of a production after another, so that it ends an operand
      there. A symbol may open one construct and close another, as the bar
@@ -692,8 +804,7 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
         openings.(column) <- Some shared;
         shared in
   let create column rule dot origin =
-    incr states;
-    if !states > limits.max_states then limit column (Printf.sprintf "the input needs more than %d parser states, the most the parser builds" limits.max_states);
+    build states column;
     let prefix =
       if dot > 0 then node origin column (Prefix {empty = false; alternatives = []})
       else (
@@ -781,7 +892,7 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
       predicted.(category) <- column;
       Int_table.replace predicted_at (column * categories + category) ();
       predictions := category :: !predictions;
-      visit_dispatch (fun (rule : rule) (other : rule) -> rule.number > other.number) column
+      visit_dispatch (fun (rule : rule) (other : rule) -> position_of rule > position_of other) column
         grammar.predictions.(category) (start column)) in
   (* The productions predicted at [origin] whose left corner [category] has
      completed here as [symbol], advanced past it. *)
@@ -791,7 +902,7 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
         if cancelled () then raise Control_exception.Cancelled;
         if Int_table.mem predicted_at (origin * categories + group.parent) then (
           remember_corners column group;
-          visit_dispatch (fun (rule : rule) (other : rule) -> rule.number < other.number) column group.following
+          visit_dispatch (fun (rule : rule) (other : rule) -> position_of rule < position_of other) column group.following
             (fun rule -> advance_from column rule 0 origin (opening origin) symbol));
         advance_corners column origin symbol groups in
   let rec advance_all column symbol = function
@@ -819,7 +930,7 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
   let token_key column =
     if column = length then 0
     else let token = indexed.(column) in 1 + (token.literal + 1) * classes + token.token_class + 1 in
-  let token_keys = (Hashtbl.length grammar.literals + 1) * classes + 1 in
+  let token_keys = (Names.cardinal grammar.literals + 1) * classes + 1 in
   let step column origin category =
     let extending = List.filter (fun group -> Int_table.mem predicted_at (origin * categories + group.parent))
         grammar.corners.(category) in
@@ -963,10 +1074,7 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
                  visit_split split)
            | Some (_, {shape = Token _ | Category _; _}) -> Internal_error.violated "a category's alternative is not a prefix"
            | None ->
-               incr states;
-               if !states > limits.max_states then
-                 limit last (Printf.sprintf "the input needs more than %d parser states, the most the parser builds"
-                               limits.max_states);
+               build states last;
                let prefix = node next.from last (Prefix {empty = false; alternatives = [split]}) in
                edge last;
                edge last;
@@ -1014,7 +1122,7 @@ let parse ?(limits = default_limits) ?(cancelled = fun () -> false) ?(unlisted =
     | Some root ->
         if Int_table.length deferred > 0 then complete_chains root;
         Ok {root; statistics = {states = !states; nodes = !nodes; edges = !edges}; locate = range;
-            productions = labelled.productions}
+            productions = labelled.productions; positions = grammar.positions}
     | None ->
         let frontier_column = !frontier in
         let frontier_items = Dynarray.to_list (agenda frontier_column) in
@@ -1162,7 +1270,7 @@ let pack ~max_work forest root =
          | Some None -> reject Diagnostic.Parse_cyclic node "grammar admits a cyclic derivation"
          | None ->
              Int_table.replace nodes node.identity None;
-             match List.sort compare_alternatives category.alternatives with
+             match List.sort (compare_alternatives forest.positions) category.alternatives with
              | [] -> packed node []
              | alternatives -> Stack.push (Deriving {node; alternatives; derived = []}) frames; Waiting)
     | Prefix _ -> Internal_error.violated "a packed forest symbol is a body prefix" in
@@ -1304,7 +1412,7 @@ let trees ?(max_trees = 256) ?(max_work = 100_000) ?(max_depth = 512) forest =
                  List.iter (fun prefix -> List.iter (fun child -> emit (prefix @ child)) children) prefixes)
          | Category category ->
              category.alternatives
-             |> List.sort compare_alternatives
+             |> List.sort (compare_alternatives forest.positions)
              |> List.iter (fun ((rule : rule), prefix) ->
                  expand depth prefix |> List.iter (fun children ->
                      emit [Branch {production = forest.productions.(rule.number); range = range node; children}])));

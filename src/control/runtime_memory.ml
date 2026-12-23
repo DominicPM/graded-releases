@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Occupied major data is shared across domains. Read counters without
     walking the object graph, stopping the world or collecting on each poll. *)
 type budget_source = Explicit | Disabled
@@ -407,3 +409,29 @@ let reclaim () =
     match relieve_owned (); if at 3 4 then ignore (collect_owned ()); confirm_owned () with
     | () -> Mutex.unlock collection_lock
     | exception exn -> Mutex.unlock collection_lock; raise exn
+
+(* Owners of disposable state, weakly, so that a registration keeps no cache
+   alive. *)
+let reliefs : (unit -> bool) list ref = ref []
+let reliefs_lock = Mutex.create ()
+
+let register_relief owner relieve =
+  let weak = Weak.create 1 in
+  Weak.set weak 0 (Some owner);
+  let live () = match Weak.get weak 0 with
+    | Some owner -> relieve owner; true
+    | None -> false in
+  Mutex.protect reliefs_lock (fun () -> reliefs := live :: !reliefs)
+
+let last_relief = Atomic.make 0.
+
+let relieve () =
+  let now = Unix.gettimeofday () in
+  let last = Atomic.get last_relief in
+  if (confirmed_pressure () || footprint_pressured ()) && (now < last || now -. last >= 1.)
+     && Atomic.compare_and_set last_relief last now then begin
+    let reliefs_now = Mutex.protect reliefs_lock (fun () -> !reliefs) in
+    let alive = List.filter (fun live -> try live () with error when not (Control_exception.is_control error) -> true) reliefs_now in
+    if List.compare_lengths alive reliefs_now <> 0 then
+      Mutex.protect reliefs_lock (fun () -> reliefs := List.filter (fun live -> List.memq live alive || not (List.memq live reliefs_now)) !reliefs)
+  end

@@ -270,6 +270,16 @@ val implicit_instance : ?dictionaries:Dictionary_matching.dictionaries -> implic
     at those terms would take them: a law of fields so meets a premise at
     [complex α] over a complete ordered field, whose dictionary an instance
     builds over the context's, which neither matching nor unifying finds.
+    Failing those too, a fact at type variables of its own, those nothing
+    of it or of [fixed] ties, is taken at the types the premise gives them
+    where the two have the same shape, a type variable the rule has not yet
+    settled standing against the fact's tied types until the match, and met
+    in the ways above: unifying
+    settles such a type but does not read dictionaries, so a fact written
+    along another route to a dictionary's ancestor than the premise, which
+    the coherence laws equate, meets the premise only once its types are
+    the premise's and matching joins the routes. Dictionaries with different
+    roots are never joined.
     Fails when the rule has no premise or the fact meets it in none of these
     ways. *)
 val discharge_premise : ?dictionaries:Dictionary_matching.dictionaries -> fixed:term list -> thm -> thm -> thm

@@ -46,7 +46,7 @@ let validate (syntax : Syntax_context.t) ?(fixed = []) (s : t) =
     Work_budget.step ();
     incr nodes;
     if depth > 512 || !nodes > 100000 then
-      raise (Search_control.Resource_limit "pattern validation exceeds its depth or node budget");
+      Search_control.exceeded "pattern validation exceeds its depth or node budget";
     let child p = check ~depth:(depth + 1) p in
     match p with
     | Variable v -> admit (make_variable v)

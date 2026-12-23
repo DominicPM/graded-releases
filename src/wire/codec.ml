@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Encoding and decoding share the same variant table and payload schemas. *)
 type 'a t = { encode : 'a -> Json.t; decode : Json.t -> 'a }
 
@@ -25,7 +27,9 @@ let bounded ~minimum ~maximum = {
 
 let boolean = {
   encode = (fun value -> Json.Bool value);
-  decode = (function Json.Bool value -> value | _ -> reject "expected a boolean");
+  decode = (function
+    | Json.Bool value -> value
+    | Json.Null | Number _ | String _ | Array _ | Object _ -> reject "expected a boolean");
 }
 
 let json = { encode = Fun.id; decode = Fun.id }
@@ -53,7 +57,7 @@ let pair left right = {
   encode = (fun (a, b) -> Json.Array [left.encode a; right.encode b]);
   decode = (function
     | Json.Array [a; b] -> Json.within "[0]" (fun () -> left.decode a), Json.within "[1]" (fun () -> right.decode b)
-    | _ -> reject "expected a pair");
+    | Json.Null | Bool _ | Number _ | String _ | Object _ | Array ([] | [_] | _ :: _ :: _ :: _) -> reject "expected a pair");
 }
 
 let triple first second third = {
@@ -62,7 +66,8 @@ let triple first second third = {
     | Json.Array [a; b; c] ->
         Json.within "[0]" (fun () -> first.decode a), Json.within "[1]" (fun () -> second.decode b),
         Json.within "[2]" (fun () -> third.decode c)
-    | _ -> reject "expected a triple");
+    | Json.Null | Bool _ | Number _ | String _ | Object _ | Array ([] | [_] | [_; _] | _ :: _ :: _ :: _ :: _) ->
+        reject "expected a triple");
 }
 
 let map forward backward codec = {
@@ -100,5 +105,6 @@ let variant cases =
           | Case case :: rest ->
               if case.tag = tag then case.inject (Json.within "[1]" (fun () -> case.payload.decode payload)) else select rest in
         select cases
-    | _ -> reject "expected a tagged variant" in
+    | Json.Null | Bool _ | Number _ | String _ | Object _ | Array ([] | [_] | _ :: _ :: _ :: _)
+    | Array [(Null | Bool _ | Number _ | Array _ | Object _); _] -> reject "expected a tagged variant" in
   {encode; decode}

@@ -32,9 +32,32 @@
 exception Cancelled
 (** A request was cancelled; {!Search_control.Cancelled} is this exception. *)
 
-exception Resource_limit of string
+type cause =
+  | Steps  (** The search steps of a request were spent. *)
+  | Memory  (** The process reached its memory budget. *)
+  | Allowance  (** A bound of another kind: the size, depth or node count of an input, or the work an engine allows itself. *)
+(** Which budget a {!limit} reports, so that a handler acts on the kind of
+    limit and never on the wording of its message. *)
+
+type limit = { cause : cause; message : string }
+(** An exhausted budget: its {!cause}, and a lower-case sentence fragment
+    saying which limit was reached, for whoever reads the report. *)
+
+exception Resource_limit of limit
 (** A budget was exhausted; {!Search_control.Resource_limit} is this
     exception. *)
+
+val limit : ?cause:cause -> string -> exn
+(** [limit message] is [Resource_limit] of [message], whose cause is
+    {!Allowance} unless [cause] says another. *)
+
+val exceeded : ?cause:cause -> string -> 'a
+(** [exceeded message] raises [limit message]. *)
+
+val extend : limit -> string -> limit
+(** [extend limit text] is [limit] with [text] appended to its message, for
+    a handler that adds what it knows and raises the limit again: the cause
+    is kept. *)
 
 val is_control : exn -> bool
 (** Whether an exception is one of the above, the kernel's

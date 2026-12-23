@@ -115,18 +115,23 @@ let deferred state = List.mapi (fun index obligation -> Work_budget.step (); mat
 let refinement state = goals state, state.justify
 
 (* The branches a rule names are new, and come first among the pending
-   obligations. Their names must tell them apart from each other; a name an
-   older pending branch also has is shadowed until the new branch is done,
-   since selection by name finds the first pending branch that has it. *)
+   obligations. A name may repeat only over adjacent branches, a group whose
+   members selection by name finds in turn; a name an older pending branch
+   also has is shadowed until the new branches are done, since selection by
+   name finds the first pending branch that has it. *)
 let name_goals cases state =
   let length values = List.fold_left (fun count _ -> Work_budget.step (); count + 1) 0 values in
   let count = length cases in
   if count > length state.pending then Refusal.refuse "case metadata has more branches than the rule";
   let names = Hashtbl.create count in
-  List.iter (fun case ->
+  ignore (List.fold_left (fun previous case ->
       Work_budget.step ();
-      if Hashtbl.mem names case.Proof_case.name then Refusal.refuse "the rule's case names must be distinct";
-      Hashtbl.add names case.Proof_case.name ()) cases;
+      let name = case.Proof_case.name in
+      if previous <> Some name then begin
+        if Hashtbl.mem names name then Refusal.refuse "the rule's case names must name adjacent branches when they repeat";
+        Hashtbl.add names name ()
+      end;
+      Some name) None cases);
   let rec name_prefix scope named names pending = match names, pending with
     | [], rest -> List.rev_append named rest
     | case :: names, obligation :: rest ->
@@ -190,7 +195,7 @@ exception Refused_justification of Source.range option * string
 let attributed origin step theorems =
   match step theorems with
   | theorem -> theorem
-  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) ->
+  | exception Refusal.Refused reason ->
       raise (Refused_justification (origin, reason))
 
 let apply ?origin tactic state =

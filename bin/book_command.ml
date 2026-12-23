@@ -27,7 +27,7 @@ let run () =
   let report = try Graded_presentation.Book_site.write ~draw
       ~asset_root:(Option.value ~default:options.root !asset_root) ?repository ?publication_output:!publication_output ~root:options.root ~output ()
     with
-    | Graded_presentation.Figure_assets.Rejected diagnostic -> raise (Failure (Graded.Diagnostic.to_string diagnostic)) in
+    | Graded_presentation.Figure_assets.Rejected diagnostic -> Graded_presentation.Publication_error.fail (Graded.Diagnostic.to_string diagnostic) in
   Option.iter (fun cache -> Graded_presentation.Tikz.forget_unused ~cache) (Graded_presentation.Tikz.default_cache ());
   Printf.eprintf "rendered %d book page%s and %d TikZ pictures in %.1f s; wrote %s\n%!"
     report.pages (if report.pages = 1 then "" else "s") report.pictures (Deadline.elapsed started) output;

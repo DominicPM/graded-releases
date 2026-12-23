@@ -60,11 +60,26 @@ so a linearly ordered field also decides strict comparison
 (`Algebra.Field.Ordered.field_less_decidable`). A result proved at grade `I`
 over `linear_ordered_field` or `complete_ordered_field` — the intermediate value
 theorem, Banach's fixed point theorem, Tauber’s theorem — is therefore
-intuitionistic relative to those decisions. The instances for `ℝ`
-(`Arithmetic.Real.Classical`) are grade `C`, so the same results specialised to
-the reals are classical. The library does not develop analysis over
-constructive reals with undecided comparisons: there is no approximate
-intermediate value theorem and no located supremum.
+intuitionistic relative to those decisions. In `Arithmetic.Real.Classical`
+the reals' linear order and integral domain have grade `W`, but their field
+instances have grade `C`: over weak excluded middle, inverting every nonzero
+real gives the limited principle of omniscience
+(`Arithmetic.Real.Omniscience.nonzero_apart_lpo`). The same results
+specialised to the reals are therefore classical. At grade `I` the reals form
+a pseudo-ordered field (`Algebra.Field.PseudoOrdered`), and
+`Arithmetic.Real.Omniscience` relates decisions about them to the omniscience
+principles. Analysis over undecided comparisons starts from uniform
+continuity stated with strict comparisons
+(`Analysis.UniformContinuity.PseudoOrdered`), which agrees with the usual
+notion over linearly ordered fields; the approximate intermediate value
+theorem (`Analysis.IntermediateValue.Approximate`) holds over every
+Archimedean pseudo-ordered field, and so for the reals at grade `I`.
+Completeness takes its constructive form in
+`Arithmetic.Real.Completeness.located_supremum`: an inhabited set of reals
+that is bounded above and upper located (`Order.Located`) has a unique
+located supremum at grade `I`. Classical Dedekind completeness follows by
+excluded middle, and `located_suprema_excluded_middle` shows that the
+locatedness hypothesis cannot be dropped intuitionistically.
 
 ## Finite objects and counting
 

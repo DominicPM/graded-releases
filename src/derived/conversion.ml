@@ -151,7 +151,7 @@ let beta_normalise_within control tm =
 let beta_normalise_conversion tm =
   let remaining = ref Search_control.default.max_steps in
   let charge () =
-    if !remaining = 0 then raise (Search_control.Resource_limit Search_control.step_budget_exhausted);
+    if !remaining = 0 then Search_control.exceeded ~cause:Control_exception.Steps "search step budget exhausted";
     decr remaining in
   match beta_normalise charge tm with Some th -> th | None -> reflexive tm
 
@@ -202,7 +202,7 @@ let then_conversion (c1 : conversion) (c2 : conversion) : conversion =
   let th1 = c1 tm in
   transitivity th1 (c2 (right_side (conclusion th1)))
 
-let orelse_conversion (c1 : conversion) (c2 : conversion) : conversion = fun tm -> try c1 tm with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> c2 tm
+let orelse_conversion (c1 : conversion) (c2 : conversion) : conversion = fun tm -> try c1 tm with Refusal.Refused _ -> c2 tm
 
 let first_conversion cs = List.fold_right orelse_conversion cs no_conversion
 
@@ -222,7 +222,7 @@ let repeat_with control c tm =
     Search_control.step control;
     match c current with
     | next -> loop (Changed (then_theorem proof next)) (right_side (conclusion next))
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> proof in
+    | exception Refusal.Refused _ -> proof in
   loop Unchanged tm
 
 let repeat_conversion ?control c tm = outcome_theorem tm (repeat_with (Search_control.resolve control) c tm)
@@ -252,9 +252,9 @@ let then_traversal first second tm =
 let orelse_traversal (c : conversion) traverse tm =
   match c tm with
   | th -> classify tm th
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> traverse tm
+  | exception Refusal.Refused _ -> traverse tm
 
-let try_traversal traverse tm = try traverse tm with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Unchanged
+let try_traversal traverse tm = try traverse tm with Refusal.Refused _ -> Unchanged
 
 let depth_conversion ?control c tm =
   let control = Search_control.resolve control in

@@ -6,7 +6,7 @@ module J = Graded_wire.Json
 type watched = { written : string; maximum : int; canonical : string option; digest : string option }
 type t = { source : string; catalogue : Catalogue.area list; tags : Tag_registry.t; watched : watched list }
 
-let fail path message = failwith (path ^ ": " ^ message)
+let fail path message = Publication_error.fail (path ^ ": " ^ message)
 let digest text = Digest.BLAKE256.to_hex (Digest.BLAKE256.string text)
 
 let read ~maximum ~optional written =
@@ -62,7 +62,7 @@ let capture root =
   let text = Option.value ~default:"" source_text in
   let source = Option.value ~default:source source_watch.canonical in
   let tags = try Tag_registry.parse text with Tag_registry.Malformed {line; message} ->
-    failwith (Printf.sprintf "%s:%d: %s" source line message) in
+    Publication_error.fail (Printf.sprintf "%s:%d: %s" source line message) in
   {source; catalogue = Catalogue.parse text; tags; watched = [config_watch; source_watch]}
 
 let path inputs = inputs.source

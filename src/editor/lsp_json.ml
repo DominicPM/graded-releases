@@ -63,7 +63,7 @@ let diagnostic ~related (diagnostic : Diagnostic.t) =
   let fading = presentation = Diagnostic.Unnecessary in
   let severity = match presentation, diagnostic.severity with
     | (Advice | Unnecessary), _ -> 4
-    | Plain, Error -> 1 | Plain, Warning -> 2 | Plain, Information -> 3 in
+    | (Plain | Performance), Error -> 1 | (Plain | Performance), Warning -> 2 | (Plain | Performance), Information -> 3 in
   let fields = ["range", range diagnostic.primary; "severity", integer severity;
                 "source", String "graded"; "code", String (Diagnostic.code_name diagnostic.code); "message", String message]
                @ (if fading then ["tags", Array [integer 1]] else []) in

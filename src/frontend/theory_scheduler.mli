@@ -147,10 +147,13 @@ val run : ready:(int -> 'a option) -> priority:(int -> int) -> independent:bool 
     [ready], asked once of a task whose dependencies have succeeded, on the
     caller, gives a result already at hand, such as a theory unchanged since
     it was checked: the task is then finished at once, never prepared, and
-    takes no worker. [priority], asked once of a task that is not ready,
-    on the caller, is its urgency within this load, such as the length of
-    the longest chain of the load's theories that import it: higher first,
-    and in order of arrival among equals. It orders this load's dispatch and
+    takes no worker. [priority], asked once of a task whose dependencies
+    have succeeded, on the caller, is its urgency within this load, such as
+    the length of the longest chain of the load's theories that import it:
+    higher first, and in order of arrival among equals. It orders the probing
+    of [ready] as well, in small batches between publications, so that a
+    load of unchanged theories holds only those its priority has reached and
+    not yet published. It orders this load's dispatch and
     its tasks in the pool's queue, never those of another load, with which
     the load takes turns ({!demand}). Runtime startup failures reclaim their worker reservations. If no
     productive worker remains, queued work refuses rather than waiting for a

@@ -365,7 +365,15 @@ type authority
     proposal over a superseded identity, are dropped. Overlapping checks of
     one theory at different sources or dependencies are each awaited by the
     loads sharing them; an import read at another revision of the same text
-    is shared, a root only at its own revision. *)
+    is shared, a root only at its own revision. A shared check belongs to
+    every load awaiting its verdict, not to the one running it: a load's
+    cancellation, deadline or exhaustion withdraws only that load, and the
+    check, which the leader's domain keeps running, stops when the last load
+    that wants it has left. A load that reaches a check every load has left
+    starts a check of its own, and one whose leader stopped without a
+    verdict checks the theory again; neither takes the cancellation as its
+    own. A load whose control was cancelled while it led a check others
+    await ends with its cancellation once the check has ended. *)
 
 val authority : ?verifier:verifier -> ?source_exists:(Theory_name.t -> bool) -> ?retention:int -> ?retained_bytes:int ->
   Theory.t -> authority

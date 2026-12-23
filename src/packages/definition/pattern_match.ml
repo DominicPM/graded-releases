@@ -105,20 +105,8 @@ let compile environment ~prefix:count ?root (spec : Definition_spec.t) =
             | Some (Constructor _) | None -> []) columns first.cells) in
             let body = apply_path path (substitute bindings first.body) in
             let variables = occurrence_order lhs in
-            let desired = List.filter_map (fun (value, variable) ->
-                let name = variable.var_name in
-                let value = apply_path path value in
-                if is_variable value && not (internal name) then Some (value, name) else None) bindings in
-            let _, presented = List.fold_left (fun (assigned, presented) variable ->
-                if term_member variable prefix then (assigned, presented) else
-                let name = match assoc_term variable desired with
-                  | Some name -> name
-                  | None ->
-                      let name = fst (destruct_variable variable) in
-                      let rec bare name = if String.ends_with ~suffix:"'" name then bare (String.sub name 0 (String.length name - 1)) else name in
-                      let stripped = bare name in if stripped = "" then name else stripped in
-                let fresh = apart assigned name (type_of variable) in
-                (fresh :: assigned, presented @ [fresh, to_variable variable])) (function_ :: prefix, []) variables in
+            let presented = presented_names (Environment.syntax environment) ~avoid:(function_ :: prefix) ~fixed:prefix
+                ~path ~bindings variables in
             let leaf = {equation = first.index; arguments = lhs; body; path; guards = []; variables; presented} in
             leaves := leaf :: !leaves;
             Leaf (List.length !leaves - 1)
@@ -196,7 +184,7 @@ let computation environment operator constructors j branches arguments result =
   let equations = Simp.rules_for (Environment.snapshot environment).simplifier operator |> List.concat_map conjuncts in
   let computes equation = match Rewrite.top_rewrite_conversion equation lhs with
     | th when alpha_equal (right_side (conclusion th)) expected -> Some th
-    | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+    | _ | exception Refusal.Refused _ -> None in
   match List.find_map computes equations with
   | Some th -> instantiate_theorem (List.combine (branches @ arguments) (List.map to_variable (fs @ xs))) th
   | None -> Refusal.refuse ("define: the case analysis " ^ operator ^ " has no equation computing it on "
@@ -341,7 +329,10 @@ let rec equation_clauses theorem =
         equation_clauses (generalise_list (List.filter (fun x -> term_member x used) variables) conjunct))
       (conjuncts (specialise_list variables theorem))
 
-let complete_equations (syntax : Syntax_context.t) equations =
+let expansion_limit = 4096
+
+let complete_equations ?control ?(limit = expansion_limit) (syntax : Syntax_context.t) equations =
+  let control = Search_control.resolve control in
   let constructor term = match[@warning "-4"] strip_applications term with
     | Constant (symbol, _), arguments when Datatype_registry.is_constructor syntax.datatypes symbol.name ->
         Some (symbol.name, arguments)
@@ -349,12 +340,14 @@ let complete_equations (syntax : Syntax_context.t) equations =
   (* Whether some argument vector matches both patterns; a pattern that is
      neither a variable nor a constructor may match anything it equals. *)
   let rec unifiable p q =
+    Search_control.step control;
     is_variable p || is_variable q ||
     match constructor p, constructor q with
     | Some (c, ps), Some (d, qs) -> String.equal c d && List.equal unifiable ps qs
     | Some _, None | None, Some _ | None, None -> true in
   (* Whether every argument vector [q] matches also matches [p]. *)
   let rec generalises p q =
+    Search_control.step control;
     is_variable p ||
     match constructor p, constructor q with
     | Some (c, ps), Some (d, qs) -> String.equal c d && List.equal generalises ps qs
@@ -366,34 +359,59 @@ let complete_equations (syntax : Syntax_context.t) equations =
     else match constructor p, constructor q with
       | Some (_, ps), Some (_, qs) -> List.find_map (fun (p, q) -> splitting p q) (List.combine ps qs)
       | Some _, None | None, Some _ | None, None -> None in
+  (* Every instance a split produces is one more equation to keep, and the
+     datatype's constructors may be as many as a processor's instructions, so
+     the instances of one function are counted against [limit]. *)
+  let produced = ref 0 in
   (* The equation at each constructor of the split variable's type. *)
   let instances clause (variable, name) =
     let variables, _ = strip_forall (conclusion clause) in
     let interface = interface_syntax syntax (type_of variable) name in
     List.map (fun constructor ->
+        Search_control.step control;
+        incr produced;
+        if !produced > limit then
+          Refusal.refuse (Printf.sprintf "the overlapping equations expand to more than %d instances; \
+                                          state them with patterns that do not overlap" limit);
         let types = field_types (arity interface constructor) (type_of constructor) in
-        let fields = List.fold_left (fun fields ty ->
-            fields @ [apart (variables @ fields) (type_hint ty) ty]) [] types in
+        let fields = List.rev (List.fold_left (fun fields ty ->
+            apart (variables @ List.rev fields) (type_hint ty) ty :: fields) [] types) in
         let value = make_applications (constructor, fields) in
         let place values = List.concat_map (fun x -> if term_equal x variable then values else [x]) variables in
         generalise_list (place fields) (specialise_list (place [value]) clause))
       interface.constructors in
   let changed = ref false in
-  let rec complete earlier clause =
+  (* The earlier equations are searched in their own order, so that the first
+     overlapping one decides; they are kept in a growable array rather than a
+     list that is appended to. *)
+  let earlier = Dynarray.create () in
+  let first_overlap head arguments =
+    let found = ref None and index = ref 0 in
+    while Option.is_none !found && !index < Dynarray.length earlier do
+      Search_control.step control;
+      let other = Dynarray.get earlier !index in
+      let other_head, others = other in
+      if term_equal other_head head && List.compare_lengths others arguments = 0 && List.for_all2 unifiable others arguments
+      then found := Some other;
+      incr index
+    done;
+    !found in
+  let rec complete clause =
+    Search_control.step control;
     let head, arguments = equation_arguments clause in
-    let overlaps other = let other_head, others = equation_arguments other in
-      term_equal other_head head && List.compare_lengths others arguments = 0 && List.for_all2 unifiable others arguments in
-    match List.find_opt overlaps earlier with
+    match first_overlap head arguments with
     | None -> [clause]
-    | Some other when List.for_all2 generalises (snd (equation_arguments other)) arguments -> changed := true; []
-    | Some other ->
-        match List.find_map (fun (p, q) -> splitting p q) (List.combine (snd (equation_arguments other)) arguments) with
+    | Some (_, other) when List.for_all2 generalises other arguments -> changed := true; []
+    | Some (_, other) ->
+        match List.find_map (fun (p, q) -> splitting p q) (List.combine other arguments) with
         | None -> [clause]
-        | Some split -> changed := true; List.concat_map (complete earlier) (instances clause split) in
+        | Some split -> changed := true; List.concat_map complete (instances clause split) in
   let clauses = List.concat_map equation_clauses equations in
   (* Guarded or propositional statements are not pattern equations. *)
   if not (List.for_all (fun clause -> Option.is_some (as_equation (snd (strip_forall (conclusion clause))))) clauses)
   then equations else
-  let completed, _ = List.fold_left (fun (completed, earlier) clause ->
-      completed @ complete earlier clause, earlier @ [clause]) ([], []) clauses in
-  if !changed then completed else equations
+  let completed = List.fold_left (fun completed clause ->
+      let instances = complete clause in
+      Dynarray.add_last earlier (equation_arguments clause);
+      List.rev_append instances completed) [] clauses in
+  if !changed then List.rev completed else equations

@@ -35,7 +35,12 @@
     {!Frontend_identity.digest}. A record from another front end is not
     installed: the source is elaborated afresh, each stored theorem must
     certify its goal and keep the kernel's declaration fingerprints. A proof
-    runs from source if its theorem fails these checks. The whole record for
+    runs from source if its theorem fails these checks. A proof that does
+    not run still reports the occurrences it reported when it did, which
+    each obligation records beside its theorem, so that the links and
+    "Used by" lists a page draws from proof bodies do not depend on how
+    the theory was loaded; what only a hint reads, the notation a proof
+    wrote out in full or its redundant parentheses, is not recorded. The whole record for
     the current front end is saved in a separate slot, leaving the portable
     record available to later readers.
 

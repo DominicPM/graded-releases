@@ -828,7 +828,7 @@ let refute_goal ~name ~propositional ~retained ?control ?decision ?circuits refu
     report control "%d clauses, %d left out" (List.length clauses) pb.left_out;
   let refutation =
     try refute control pb.fixed clauses
-    with Failure message | Kernel.Refused message | Refusal.Refused message when pb.left_out > 0 ->
+    with Refusal.Refused message when pb.left_out > 0 ->
       Refusal.refuse (Printf.sprintf "%s (%d clauses were left out)" message pb.left_out)
   in
   (* Building the theorem, unlike finding the refutation, cannot fail but

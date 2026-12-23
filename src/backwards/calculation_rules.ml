@@ -145,12 +145,12 @@ let compose ~control ~bound ~facts ?(dictionaries = Dictionary_matching.no_dicti
   let results = List.filter_map (fun rule ->
       Search_control.step control;
       if not (World.leq (Kernel.grade rule.theorem) bound) then None else
-      try Some (apply ~control ~facts rule left right) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) descriptors in
+      try Some (apply ~control ~facts rule left right) with Refusal.Refused _ -> None) descriptors in
   let results = match explicit with
     | Some _ -> results
     | None ->
-        let results = try Kernel.transitivity left right :: results with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> results in
-        try substitute left right :: results with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> results in
+        let results = try Kernel.transitivity left right :: results with Refusal.Refused _ -> results in
+        try substitute left right :: results with Refusal.Refused _ -> results in
   choose results
 
 (* A fact is reversed beneath its universal quantifiers and the conditions
@@ -189,7 +189,7 @@ let symmetric ~control rules theorem =
       else
       match List.filter_map (fun rule ->
           Search_control.step control;
-          try Some (Rewrite.match_mp ~control rule theorem) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) rules.symmetry
+          try Some (Rewrite.match_mp ~control rule theorem) with Refusal.Refused _ -> None) rules.symmetry
             |> List.sort_uniq Syntax.compare_thm with
       | [result] -> result
       | [] -> Refusal.refuse "the fact is neither an equation, a disequation nor a relation with a symmetry rule"

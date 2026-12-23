@@ -51,13 +51,13 @@ let stage ~prefix output =
   Filename.temp_dir ~temp_dir:parent (named ^ string_of_int (Unix.getpid ()) ^ "-") ""
 
 let site ?(empty = false) directory =
-  if not (File_tree.exists directory) then failwith (directory ^ ": there is no such directory");
+  if not (File_tree.exists directory) then Publication_error.fail (directory ^ ": there is no such directory");
   if (Unix.lstat directory).Unix.st_kind <> Unix.S_DIR then
-    failwith (directory ^ ": publication requires a real directory, not a symlink");
+    Publication_error.fail (directory ^ ": publication requires a real directory, not a symlink");
   if not (empty && Sys.readdir directory = [||]) then begin
     let found = Filename.concat directory marker in
     if not (File_tree.exists found) || (Unix.lstat found).Unix.st_kind <> Unix.S_REG then
-      failwith (Printf.sprintf "%s: not a site written by graded_cli html, which has a regular %s file" directory marker)
+      Publication_error.fail (Printf.sprintf "%s: not a site written by graded_cli html, which has a regular %s file" directory marker)
   end
 
 let validate_output output = if File_tree.exists output then site ~empty:true output
@@ -91,7 +91,7 @@ let preflight ~stage ~output =
   let output = Filename.concat parent (Filename.basename output) in
   site stage;
   let stage = Unix.realpath stage in
-  if Filename.dirname stage <> parent || stage = output then failwith "publication requires a distinct sibling staging directory";
+  if Filename.dirname stage <> parent || stage = output then Publication_error.fail "publication requires a distinct sibling staging directory";
   validate_output output;
   stage, output
 
@@ -105,32 +105,32 @@ let publish ?(rename = Unix.rename) ~stage ~output () =
   let backup = output ^ ".graded-backup" in
   let lock = output ^ ".graded-publish" in
   let recovering = lock ^ "-recovery" in
-  if List.mem stage [backup; lock; recovering] then failwith "staging directory occupies a publication recovery path";
+  if List.mem stage [backup; lock; recovering] then Publication_error.fail "staging directory occupies a publication recovery path";
   (* The identity of the site at the output, or None if there is none. *)
   let prior () = if File_tree.exists output then (site ~empty:true output; Some (identity output)) else None in
   (* Finish or undo the publication whose receipt is [lock], if the process
      that wrote it has stopped and nothing has moved since. *)
   let recover () =
     let stat = Unix.lstat lock in
-    if stat.Unix.st_kind <> Unix.S_REG || not (owned_privately stat) then failwith (lock ^ ": unsafe publication receipt");
+    if stat.Unix.st_kind <> Unix.S_REG || not (owned_privately stat) then Publication_error.fail (lock ^ ": unsafe publication receipt");
     let token = identity lock in
     match read_receipt ~output (In_channel.with_open_bin lock In_channel.input_all) with
-    | None -> failwith (lock ^ ": unknown publication receipt; no files were removed")
+    | None -> Publication_error.fail (lock ^ ": unknown publication receipt; no files were removed")
     | Some (pid, previous, stage_id) ->
-        if not (abandoned ~pid ~since:stat.st_mtime) then failwith (output ^ ": another publication is active");
+        if not (abandoned ~pid ~since:stat.st_mtime) then Publication_error.fail (output ^ ": another publication is active");
         let current = prior () in
         if File_tree.exists backup then begin
           (* Its recorded identity proves it the previous site; its marker
              may be gone, if deleting it was what stopped. *)
-          if (Unix.lstat backup).Unix.st_kind <> Unix.S_DIR then failwith (backup ^ ": publication requires a real directory, not a symlink");
+          if (Unix.lstat backup).Unix.st_kind <> Unix.S_DIR then Publication_error.fail (backup ^ ": publication requires a real directory, not a symlink");
           if Some (identity backup) <> previous || (current <> None && current <> Some stage_id) then
-            failwith (output ^ ": recovery paths changed; no files were removed");
+            Publication_error.fail (output ^ ": recovery paths changed; no files were removed");
           if current = None then rename backup output else File_tree.remove backup
         end else if current <> previous && current <> Some stage_id then
-          failwith (output ^ ": recovery destination changed; no files were removed");
-        if identity lock <> token then failwith (lock ^ ": publication receipt changed during recovery");
+          Publication_error.fail (output ^ ": recovery destination changed; no files were removed");
+        if identity lock <> token then Publication_error.fail (lock ^ ": publication receipt changed during recovery");
         Unix.unlink lock in
-  if File_tree.exists recovering then failwith (recovering ^ ": active or interrupted recovery; retained for inspection");
+  if File_tree.exists recovering then Publication_error.fail (recovering ^ ": active or interrupted recovery; retained for inspection");
   if File_tree.exists lock then begin
     let guard = Unix.openfile recovering [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL] 0o600 in
     Fun.protect ~finally:(fun () -> Unix.close guard; Unix.unlink recovering) recover
@@ -140,8 +140,8 @@ let publish ?(rename = Unix.rename) ~stage ~output () =
   Fun.protect ~finally:(fun () ->
       if not !recorded then Unix.close descriptor;
       if !recoverable then Unix.unlink lock) (fun () ->
-      if File_tree.exists recovering then failwith (output ^ ": recovery is active; publication refused");
-      if File_tree.exists backup then failwith (backup ^ ": unrecorded backup; no files were removed");
+      if File_tree.exists recovering then Publication_error.fail (output ^ ": recovery is active; publication refused");
+      if File_tree.exists backup then Publication_error.fail (backup ^ ": unrecorded backup; no files were removed");
       let previous = prior () in
       write_all descriptor (receipt ~output ~previous ~stage:(identity stage));
       recorded := true;
@@ -158,7 +158,7 @@ let publish ?(rename = Unix.rename) ~stage ~output () =
              | () -> ()
              | exception rollback ->
                  recoverable := false;
-                 failwith (Printf.sprintf "%s: installation failed (%s), and rollback failed (%s); backup retained at %s"
+                 Publication_error.fail (Printf.sprintf "%s: installation failed (%s), and rollback failed (%s); backup retained at %s"
                      output (Printexc.to_string error) (Printexc.to_string rollback) backup)
            end;
            raise error);

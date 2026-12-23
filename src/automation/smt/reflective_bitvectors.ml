@@ -114,7 +114,7 @@ let term descriptor name = role descriptor.language.roles name
 let instantiate_at_argument operation argument =
   let expected, _ = destruct_function_type (type_of operation) in
   try instantiate (type_match expected (type_of argument) []) operation
-  with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "a generic source operation does not accept the actual dictionary"
+  with Refusal.Refused _ -> refuse "a generic source operation does not accept the actual dictionary"
 let generic_embedding descriptor dictionary value =
   make_applications (instantiate_at_argument descriptor.generic.generic_embed dictionary, [dictionary; value])
 let generic_source_width descriptor dictionary =
@@ -551,7 +551,7 @@ let create ?(instantiation = []) ~control ~signature entry =
         && is_variable second_source && not (term_equal first_source second_source))
       "the zero-observation source theorem must compare two source variables at one dictionary";
     (try ignore (type_match entry.carrier (type_of first_source) [])
-     with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "the zero-observation source theorem has another carrier");
+     with Refusal.Refused _ -> refuse "the zero-observation source theorem has another carrier");
     require (type_equal (type_of first_source) (type_of second_source)
         && is_equation zero_pattern
         && is_free_in first_source zero_pattern && is_free_in second_source zero_pattern)
@@ -643,7 +643,7 @@ let with_work ~limits environment action =
   Search_control.poll parent;
   require (limits.work > 0 && limits.fuel >= 0) "native proof limits are invalid";
   Search_control.with_work_limit ~steps:limits.work
-    ~exhausted:(fun () -> Search_control.Resource_limit
+    ~exhausted:(fun () -> Control_exception.limit
       "bitvector reflection: checked reconstruction exceeds the invocation work allowance")
     parent (fun _ -> action environment)
 
@@ -1468,7 +1468,7 @@ let source_guards_with_environment ~computation_limit ~limits environment descri
     let conversion = if alpha_equal normalized truth_term then conversion else
         let computed =
           try Computation.evaluate evaluator normalized with
-          | Failure message | Kernel.Refused message | Refusal.Refused message when String.starts_with ~prefix:"compute: " message ->
+          | Refusal.Refused message when String.starts_with ~prefix:"compute: " message ->
               (* The invocation's callback scope is still open here. A
                  caller's similarly spelled failure remains guarded until
                  it passes this local semantic-refusal boundary. *)

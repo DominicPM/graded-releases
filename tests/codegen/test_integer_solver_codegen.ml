@@ -8,6 +8,8 @@ let contains text part =
   search 0
 
 let () =
+  (* The library this loads may prove with the export being compared. *)
+  Graded.Native_search.tolerate_stale_exports ();
   run "integer search is the current checked OCaml export" (fun () ->
       let generated = Solver_exports.integers () in
       if not (Generation.successful generated) then

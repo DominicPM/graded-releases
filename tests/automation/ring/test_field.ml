@@ -29,7 +29,21 @@ let refuses name ~message body =
       check (name ^ ": " ^ shown) (contains shown message)
   | Ok _ -> check (name ^ " (accepted)") false
 
+let proves name body =
+  match check_lemmas body with
+  | Ok _ -> ()
+  | Error (diagnostic : Diagnostic.t) -> check (name ^ ": " ^ Diagnostic.to_string diagnostic) false
+
 let () =
+  run "variables named like the method's own scaffolding are variables of the goal" (fun () ->
+      proves "the names the field method uses for its laws" {|lemma scaffolding:
+    fixes α : {field}
+      and field_x field_y : α
+  assumes field_y ≠ 0
+    shows field_x / field_y ⋅ field_y = field_x
+using assms
+by field|});
+
   run "a numeral denominator at an abstract field is not assumed nonzero" (fun () ->
       refuses "characteristic" ~message:"2 ≠ 0" {|lemma halves_anywhere:
     fixes α : {field}

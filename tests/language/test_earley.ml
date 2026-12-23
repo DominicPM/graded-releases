@@ -9,11 +9,11 @@ let lit text = Terminal (Literal text)
 
 let production name category symbols = {name; label = (); category; symbols}
 
-let parse ?limits grammar text =
+let parse ?allowance grammar text =
   let source = Source.make ~uri:"file:///Grammar.grd" ~version:0 text in
   let input = Source.whole source in
   Result.map_error (fun (failure : Earley.failure) -> failure.diagnostic)
-    (Earley.parse ?limits grammar ~start:"term" input (Lexer.scan input))
+    (Earley.parse ?allowance grammar ~start:"term" input (Lexer.scan input))
 
 let () =
   run "left-recursive ambiguous grammar shares its forest" (fun () ->
@@ -116,11 +116,11 @@ let () =
           | Error diagnostic -> diagnostic.primary.start = 0 && (Diagnostic.code_name diagnostic.code) = "parse.expected"
                                 && List.map (fun (related : Diagnostic.related) -> related.range.start) diagnostic.related = [2]
           | Ok _ -> false);
-      check "state budget" (match parse ~limits:{default_limits with max_states = 1} grammar "(x)" with
+      check "state budget" (match parse ~allowance:(Parse_allowance.of_items 1) grammar "(x)" with
           | Error diagnostic -> (Diagnostic.code_name diagnostic.code) = "parse.resource"
           | Ok _ -> false);
       check "a budget spent part way spans the input read so far"
-        (match parse ~limits:{default_limits with max_states = 2} grammar "(x)" with
+        (match parse ~allowance:(Parse_allowance.of_items 6) grammar "(x)" with
          | Error diagnostic -> diagnostic.primary.start = 0 && diagnostic.primary.stop = 2
          | Ok _ -> false);
       (* The chart keeps the symbols of one position at a time: a reading
@@ -197,8 +197,8 @@ let () =
         Class Type_variable, "α", "object";
         Class String_literal, "\"text\"", "object";
         Class Numeral, "42", "1";
-        Name_except ["reserved"], "object", "reserved";
-        Any_except ["!"], "42", "!";
+        Name_except (words ["reserved"]), "object", "reserved";
+        Any_except (words ["!"]), "42", "!";
       ]);
 
   run "skipped predictions retain requested-category expectations" (fun () ->
@@ -206,7 +206,7 @@ let () =
           production "start" "term" [nt "choice"];
           production "empty" "choice" [];
           production "literal" "choice" [lit "("];
-          production "name" "choice" [Terminal (Name_except ["reserved"])];
+          production "name" "choice" [Terminal (Name_except (words ["reserved"]))];
           production "unrequested" "other" [lit "unrequested"];
         ] in
       match parse grammar "!" with
@@ -311,12 +311,12 @@ let () =
       let grammar = grammar (
           production "start" "term" [nt (level 0)]
           :: production "conditional" (level 0) [lit "if"; nt (level 0); lit "then"; nt (level 0); lit "else"; nt (level 0)]
-          :: production "name" (level levels) [Terminal (Name_except ["if"; "then"; "else"])]
+          :: production "name" (level levels) [Terminal (Name_except (words ["if"; "then"; "else"]))]
           :: operators) in
       let branches = 2000 in
       let input = String.concat "" (List.init branches (fun _ -> "if x then y else ")) ^ "z" in
       let tokens = 6 * branches + 1 in
-      let forest = success (parse ~limits:{max_states = 80 * tokens; max_nodes = 120 * tokens; max_edges = 240 * tokens} grammar input) in
+      let forest = success (parse ~allowance:(Parse_allowance.of_items (440 * tokens)) grammar input) in
       check (Printf.sprintf "a few states a token (%d states for %d tokens)" (statistics forest).states tokens)
         ((statistics forest).states <= 12 * tokens);
       check "the chain has its one reading"
@@ -325,12 +325,12 @@ let () =
   run "a chain of right-open notation packs however deep it nests" (fun () ->
       let grammar = grammar [
           production "start" "term" [nt "body"];
-          production "binding" "body" [lit "let"; Terminal (Name_except ["let"; "in"]); lit "in"; nt "body"];
-          production "name" "body" [Terminal (Name_except ["let"; "in"])];
+          production "binding" "body" [lit "let"; Terminal (Name_except (words ["let"; "in"])); lit "in"; nt "body"];
+          production "name" "body" [Terminal (Name_except (words ["let"; "in"]))];
         ] in
       let binds = 5000 in
       let input = String.concat "" (List.init binds (fun index -> Printf.sprintf "let a%d in " index)) ^ "z" in
-      let forest = success (parse ~limits:{max_states = 100 * binds; max_nodes = 100 * binds; max_edges = 100 * binds}
+      let forest = success (parse ~allowance:(Parse_allowance.of_items (300 * binds))
                               grammar input) in
       (* How deeply the innermost name nests. *)
       let rec depth level = function
@@ -404,4 +404,81 @@ let () =
       (* The compositions of n into ones and twos: Fibonacci numbers. *)
       check_eq "every grouping of four names" ~show:string_of_int 5 (readings 4);
       check_eq "every grouping of ten names" ~show:string_of_int 89 (readings 10));
+  let operators_of operators =
+    (* An expression grammar of the given operators, each at a level, whose
+       names exclude the operators written as words. *)
+    let level k = "level" ^ string_of_int k in
+    let excluded = words (List.map fst operators) in
+    production "start" "term" [nt (level 0)]
+    :: List.concat (List.init 4 (fun k -> [production ("pass" ^ string_of_int k) (level k) [nt (level (k + 1))]]))
+    @ List.map (fun (spelling, k) -> production ("operator " ^ spelling) (level k) [nt (level (k + 1)); lit spelling; nt (level k)]) operators
+    @ [production "name" (level 4) [Terminal (Name_except excluded)];
+       production "group" (level 4) [lit "("; nt "term"; lit ")"];
+       production "nothing" (level 4) [lit "("; lit ")"]] in
+  run "a grammar that extends another reads as one built afresh does" (fun () ->
+      let operators = ["+", 1; "*", 2; "and", 0; "or", 0; "=", 1; "-", 1; "of", 3; "in", 2] in
+      (* Revision [n] has the operators the bits of [n] choose, some of them
+         at another level: each differs from the last by additions, removals
+         and changes, and categories come and go with them. *)
+      let revision n = operators_of (List.filteri (fun index _ -> (n * 37) land (1 lsl index) <> 0) operators
+                                     |> List.map (fun (spelling, k) -> spelling, if n mod 5 = 0 then 3 - k else k)) in
+      let inputs = ["a + b * c"; "a and b or c = d"; "of in"; "(a - b) - c of d"; "()"; "(a"; "a b"; "a +"; "a * * b"; ""] in
+      let rec names = function
+        | Leaf token -> [Lexer.spelling token]
+        | Branch {production; children; _} -> ("<" ^ production.name) :: List.concat_map names children @ [">"] in
+      let reading grammar input = match parse grammar input with
+        | Error diagnostic -> Diagnostic.to_string diagnostic
+        | Ok forest -> String.concat " | " (List.map (fun tree -> String.concat " " (names tree)) (success (trees forest))) in
+      let agrees what extended fresh = List.iter (fun input ->
+          check_eq (what ^ " on \u{201C}" ^ input ^ "\u{201D}") ~show:Fun.id (reading fresh input) (reading extended input)) inputs in
+      let last = List.fold_left (fun earlier n ->
+          let extended = extend ~same_label:( = ) earlier (revision n) in
+          agrees (Printf.sprintf "revision %d" n) extended (grammar (revision n));
+          extended) (grammar (revision 0)) (List.init 256 succ) in
+      (* A category only an earlier grammar had is none of this one's. *)
+      let reduced = extend ~same_label:( = ) last [production "name" "term" [Terminal (Class Name)]] in
+      check "a dropped category cannot be asked for"
+        (match Earley.parse reduced ~start:"level0" (Source.whole (Source.make ~uri:"file:///Grammar.grd" ~version:0 "a")) [||] with
+         | exception Invalid_argument _ -> true
+         | Ok _ | Error _ -> false);
+      check "nor referred to" (match extend ~same_label:( = ) last [production "start" "term" [nt "level0"]] with
+          | exception Invalid_argument _ -> true
+          | _ -> false));
+
+  run "a grammar shares what it has in common with the one it extends" (fun () ->
+      let operators = List.init 400 (fun index -> Printf.sprintf "operator%d" index, index mod 4) in
+      let ancestor = grammar (operators_of operators) in
+      let words value = Obj.reachable_words (Obj.repr value) in
+      let descendant name = extend ~same_label:( = ) ancestor (operators_of ((name, 2) :: operators)) in
+      let first = descendant "first" and second = descendant "second" in
+      let alone = words ancestor and beside = words (ancestor, first, second) - words ancestor in
+      check (Printf.sprintf "two descendants of 400 operators take little beside their ancestor (%d words beside %d)" beside alone)
+        (4 * beside < alone));
+  run "an input ambiguous everywhere is refused alike on every run, and read with a larger allowance" (fun () ->
+      let grammar = grammar [
+          production "apply" "term" [nt "term"; nt "term"];
+          production "name" "term" [Terminal (Class Name)];
+        ] in
+      let input names = String.concat " " (List.init names (Printf.sprintf "a%d")) in
+      (* Forty names split in every way: the chart grows with the cube. *)
+      let refusal () = match parse ~allowance:(Parse_allowance.of_items 5_000) grammar (input 40) with
+        | Ok _ -> "read"
+        | Error diagnostic ->
+            Printf.sprintf "%s %b %d-%d %s" (Diagnostic.code_name diagnostic.code) diagnostic.exhausted
+              diagnostic.primary.start diagnostic.primary.stop diagnostic.message in
+      let first = refusal () in
+      check ("the refusal names the limit and how to raise it: " ^ first)
+        (String.starts_with ~prefix:"parse.resource true 0-" first && Text.contains first "more than 5000 chart items"
+         && Text.contains first Parse_allowance.variable);
+      let ballast = Array.init 200 (fun index -> Bytes.create (1000 * index)) in
+      check_eq "again, with other memory in use" ~show:Fun.id first (refusal ());
+      ignore (Sys.opaque_identity ballast);
+      check_eq "in another domain" ~show:Fun.id first (Domain.join (Domain.spawn refusal));
+      let {states; nodes; edges} = statistics (success (parse grammar (input 40))) in
+      let items = states + nodes + edges in
+      check "exactly the items it needs suffice" (Result.is_ok (parse ~allowance:(Parse_allowance.of_items items) grammar (input 40)));
+      check "one fewer does not" (Result.is_error (parse ~allowance:(Parse_allowance.of_items (items - 1)) grammar (input 40)));
+      check "the allowance of every input bounds it too" (match parse grammar (input 2_000) with
+          | Error diagnostic -> diagnostic.exhausted
+          | Ok _ -> false));
   finish ()

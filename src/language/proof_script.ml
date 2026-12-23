@@ -50,7 +50,7 @@ let grammar =
     rule "try" "prefix" [s "try"; n "prefix"];
     rule "repeat" "prefix" [s "repeat"; n "prefix"];
     rule "group" "prefix" [s "("; n "script"; s ")"];
-    rule "call" "prefix" [Terminal (Name_except ["try"; "repeat"]); n "arguments"];
+    rule "call" "prefix" [Terminal (Name_except (words ["try"; "repeat"])); n "arguments"];
     (* A call takes positional arguments or modifier sections, never both.
        Were they allowed to mix, [auto simp add: f] would parse both as the
        [simp] bucket taking [f] and as the fact [simp] beside a bare [add:],
@@ -75,8 +75,8 @@ let grammar =
     (* As in Isar, ‹p› cites the fact that states p. *)
     rule "literal_argument" "argument" [n "literal"];
     rule "literal" "literal" [s "‹"; n "literal_tokens"; s "›"];
-    rule "literal_token" "literal_tokens" [Terminal (Any_except ["‹"; "›"])];
-    rule "literal_tokens" "literal_tokens" [n "literal_tokens"; Terminal (Any_except ["‹"; "›"])];
+    rule "literal_token" "literal_tokens" [Terminal (Any_except (words ["‹"; "›"]))];
+    rule "literal_tokens" "literal_tokens" [n "literal_tokens"; Terminal (Any_except (words ["‹"; "›"]))];
     rule "transformed_fact" "transformed_fact" [n "name"; n "transformations"];
     rule "selected_transformed_fact" "transformed_fact" [n "name"; n "selection"; n "transformations"];
     (* Untransformed positional selections are recognised after parsing, since
@@ -84,8 +84,8 @@ let grammar =
        transformation removes that ambiguity. Share these suffixes with rule
        sections, then let Fact_expression validate their contents. *)
     rule "selection" "selection" [s "("; n "selection_tokens"; s ")"];
-    rule "selection_token" "selection_tokens" [Terminal (Any_except ["("; ")"; "["; "]"])];
-    rule "selection_tokens" "selection_tokens" [n "selection_tokens"; Terminal (Any_except ["("; ")"; "["; "]"])];
+    rule "selection_token" "selection_tokens" [Terminal (Any_except (words ["("; ")"; "["; "]"]))];
+    rule "selection_tokens" "selection_tokens" [n "selection_tokens"; Terminal (Any_except (words ["("; ")"; "["; "]"]))];
     rule "transformation" "transformations" [s "["; n "bracketed_tokens"; s "]"];
     rule "transformations" "transformations" [n "transformations"; s "["; n "bracketed_tokens"; s "]"];
     rule "term_argument" "control" [s "("; n "term_tokens"; s ")"];
@@ -96,12 +96,12 @@ let grammar =
        transformation's or a list's do (see Keywords.bracket). *)
     rule "no_term_tokens" "term_tokens" [];
     rule "term_tokens" "term_tokens" [n "term_token"; n "term_tokens"];
-    rule "term_token" "term_token" [Terminal (Any_except ["("; ")"; "{"; "}"])];
+    rule "term_token" "term_token" [Terminal (Any_except (words ["("; ")"; "{"; "}"]))];
     rule "term_parentheses" "term_token" [s "("; n "term_tokens"; s ")"];
     rule "term_braces" "term_token" [s "{"; n "term_tokens"; s "}"];
     rule "no_bracketed_tokens" "bracketed_tokens" [];
     rule "bracketed_tokens" "bracketed_tokens" [n "bracketed_token"; n "bracketed_tokens"];
-    rule "bracketed_token" "bracketed_token" [Terminal (Any_except ["("; ")"; "["; "]"; "{"; "}"])];
+    rule "bracketed_token" "bracketed_token" [Terminal (Any_except (words ["("; ")"; "["; "]"; "{"; "}"]))];
     rule "bracketed_parentheses" "bracketed_token" [s "("; n "term_tokens"; s ")"];
     rule "bracketed_brackets" "bracketed_token" [s "["; n "bracketed_tokens"; s "]"];
     rule "bracketed_braces" "bracketed_token" [s "{"; n "term_tokens"; s "}"];

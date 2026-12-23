@@ -6,22 +6,14 @@ open Graded
 module View = Theory.Presentation
 module Names = Map.Make (String)
 
-(* Each theory with the names of the theories it imports. *)
-type t = (View.t * string list) Names.t Atomic.t
+(* Each theory with the names of the theories it imports, and its printing
+   scope if a card may be displayed in it: a scope holds the theory's whole
+   fact table, which is most of what a library's checking keeps. *)
+type entry = { view : View.t option; imports : string list }
 
-let create () = Atomic.make Names.empty
+type t = { entries : entry Names.t Atomic.t; first : View.t option Atomic.t }
 
-(* The first theory added under a name is kept. *)
-let add scopes name theory ~imports =
-  let key = Theory_name.to_string name in
-  let entry = lazy (View.of_theory theory, List.map Theory_name.to_string imports) in
-  let rec publish () =
-    let found = Atomic.get scopes in
-    if not (Names.mem key found || Atomic.compare_and_set scopes found (Names.add key (Lazy.force entry) found)) then
-      publish () in
-  publish ()
-
-let theory scopes name = Option.map fst (Names.find_opt (Theory_name.to_string name) (Atomic.get scopes))
+let create () = {entries = Atomic.make Names.empty; first = Atomic.make None}
 
 (* Whether a checked theory has a declaration an interpretation transported:
    a later declaration of the source locale may cross the interpretation in
@@ -35,17 +27,74 @@ let holds theory (entity : Documentation.entity) =
                 || Option.is_some (Kernel.constant_type_opt (View.signature theory) name)
   | _ -> true
 
-(* Where a transported declaration was first made: a theory that holds it
-   although none of its imports does. The copy exists in every theory
-   importing one that holds it, so this depends only on the theory and its
-   imports, never on which other theories a site has. *)
+(* A card of a transported declaration is displayed in the theory of its
+   interpretation or in the first theory that made the copy, so those
+   theories are kept: one importing no indexed theory, where every
+   declaration of a kind {!holds} always affirms is first held; one
+   declaring an interpretation; one holding a copy that no import holds. A
+   theory in the prelude namespace is kept for the declarations the
+   bootstrap supplies. *)
+let displays scopes index name theory ~imports =
+  Namespace.in_prelude name
+  || (let entries = Atomic.get scopes.entries in
+      not (List.exists (fun import -> Names.mem (Theory_name.to_string import) entries) imports))
+  || List.exists (fun (entity : Documentation.entity) -> entity.kind = Interpretation) (Entity_index.declarations index name)
+  || List.exists (fun entity -> Option.is_some (Entity_index.interpretation index entity)) (Theory.newly_held theory)
+
+let rec update cell replace =
+  let found = Atomic.get cell in
+  let next = replace found in
+  if next == found || Atomic.compare_and_set cell found next then () else update cell replace
+
+(* The first theory added under a name is kept. *)
+let add scopes index name theory ~imports =
+  let key = Theory_name.to_string name in
+  if not (Names.mem key (Atomic.get scopes.entries)) then begin
+    let view = View.of_theory theory in
+    (* A card is printed from the facts an interpretation transported, and
+       from those of a prelude theory, the bootstrap's. *)
+    let printed () = if Namespace.in_prelude name then view
+      else View.only_facts (fun fact -> Option.is_some (Entity_index.interpretation index {Documentation.kind = Fact; name = fact})) view in
+    let entry = lazy {view = (if displays scopes index name theory ~imports then Some (printed ()) else None);
+                      imports = List.map Theory_name.to_string imports} in
+    let rec publish () =
+      let found = Atomic.get scopes.entries in
+      if not (Names.mem key found || Atomic.compare_and_set scopes.entries found (Names.add key (Lazy.force entry) found)) then
+        publish () in
+    publish ();
+    let earlier = function
+      | Some kept when String.compare (Theory_name.to_string (View.name kept)) key <= 0 -> Some kept
+      | Some _ | None -> Some view in
+    update scopes.first earlier
+  end
+
+let theory scopes name = Option.bind (Names.find_opt (Theory_name.to_string name) (Atomic.get scopes.entries)) (fun entry -> entry.view)
+
+let first scopes = Atomic.get scopes.first
+
+(* Where a transported declaration was first made: a kept theory that holds
+   it although none of its imports does. A theory holds what an import holds,
+   so an import holds it if a kept theory of its ancestry does; the first
+   theory a copy is held in is kept, whichever theories import that. The
+   copy exists in every theory importing one that holds it, so this depends
+   only on the theory and its imports, never on which other theories a site
+   has. *)
 let first_made scopes entity =
-  let theories = Atomic.get scopes in
-  let holding name = match Names.find_opt name theories with
-    | Some (theory, _) -> holds theory entity
-    | None -> false in
-  Seq.find_map (fun (_, (theory, imports)) ->
-      if holds theory entity && not (List.exists holding imports) then Some theory else None)
+  let theories = Atomic.get scopes.entries in
+  let memo = Hashtbl.create 64 in
+  let rec holding name = match Hashtbl.find_opt memo name with
+    | Some held -> held
+    | None ->
+        let held = match Names.find_opt name theories with
+          | None -> false
+          | Some {view = Some theory; _} -> holds theory entity
+          | Some {view = None; imports} -> List.exists holding imports in
+        Hashtbl.add memo name held;
+        held in
+  Seq.find_map (fun (_, {view; imports}) ->
+      match view with
+      | Some theory when holds theory entity && not (List.exists holding imports) -> Some theory
+      | Some _ | None -> None)
     (Names.to_seq theories)
 
 (* A theory is its own home; every other kind lives in one. *)
@@ -62,4 +111,4 @@ let[@warning "-4"] home scopes index (entity : Documentation.entity) = match ent
             | Some found when holds found entity -> Some found
             | Some _ | None -> first_made scopes entity)
 
-let release scopes = Atomic.set scopes Names.empty
+let release scopes = Atomic.set scopes.entries Names.empty; Atomic.set scopes.first None

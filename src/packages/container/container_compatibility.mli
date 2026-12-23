@@ -34,12 +34,15 @@ val relation : Datatype.t -> Container.presentation -> constant:Kernel.term -> e
     Container.related f R left right] of the fields' layers, read
     backwards; and the lift's [equations] compute the other side. *)
 
-val relator_monotone : Datatype.t -> derived:Kernel.term -> rules:Kernel.thm list -> constant:Kernel.term ->
-  compatible:Kernel.thm -> Kernel.thm
+val relator_monotone : ?fields:Kernel.thm list -> Datatype.t -> derived:Kernel.term -> rules:Kernel.thm list ->
+  constant:Kernel.term -> compatible:Kernel.thm -> Kernel.thm
 (** [⊢ ∀R S left right. (∀x y. R x y ⇒ S x y) ⇒ constant R left right ⇒
     constant S left right], given the agreement [compatible] of [constant]
     with the derived lift as {!relator} proves it: the derived lift is
-    monotone by structural induction, with [rules] computing it. *)
+    monotone by structural induction, with [rules] computing it. [fields]
+    are the same laws of the lifts of the layers of the datatype's fields,
+    by which the derived lift relates a field holding the parameter inside
+    another type; none by default. *)
 
 val member : Datatype.t -> Container.presentation -> rules:Kernel.thm list -> fields:Kernel.thm list ->
   constant:Kernel.term -> equations:Kernel.thm list -> Kernel.thm
@@ -50,8 +53,12 @@ val member : Datatype.t -> Container.presentation -> rules:Kernel.thm list -> fi
     layers of the datatype's fields, whose contents a constructor's
     contents comprise, if any. *)
 
-val every : Datatype.t -> Container.presentation -> every:Kernel.term -> member:Kernel.term ->
+val every : ?fields:Kernel.thm list -> Datatype.t -> Container.presentation -> every:Kernel.term -> member:Kernel.term ->
   every_equations:Kernel.thm list -> member_equations:Kernel.thm list -> Kernel.thm
 (** [⊢ ∀P value. every P value = (∀y. member y value ⇒ P y)] for an
     existing universal predicate [(α → prop) → T α → prop], from the two
-    operations' constructor equations. *)
+    operations' constructor equations. [fields] are the same laws of the
+    layers of the datatype's fields,
+    [⊢ ∀P value. every_f P value = (∀y. member_f y value ⇒ P y)], through
+    which the equations state a field holding the parameter inside another
+    type, as [all P l] for a list [l]; none by default. *)

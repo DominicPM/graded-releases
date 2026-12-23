@@ -111,6 +111,38 @@ let () =
       invalid_with "a negative charge is refused"
         "a search step charge must not be negative"
         (fun () -> Search_control.charge control (-1)));
+  run "a resource limit is told by its cause and never by the wording of its message" (fun () ->
+      let cause_of action = match action () with
+        | _ -> None | exception Search_control.Resource_limit {cause; _} -> Some cause in
+      let control = Search_control.start {Search_control.default with max_steps = 2} in
+      Search_control.step control;
+      Search_control.step control;
+      check "spending the request's steps reports the cause Steps"
+        (cause_of (fun () -> Search_control.step control) = Some Control_exception.Steps);
+      check "a limit of another kind reports Allowance unless it names a cause"
+        (cause_of (fun () -> Search_control.exceeded "a visit limit") = Some Control_exception.Allowance
+         && cause_of (fun () -> Search_control.exceeded ~cause:Control_exception.Memory "memory") = Some Control_exception.Memory);
+      let spent = match Control_exception.limit ~cause:Control_exception.Steps "x" with
+        | Control_exception.Resource_limit limit -> limit | _ -> {Control_exception.cause = Allowance; message = ""} in
+      let extended = Control_exception.extend spent " (and more)" in
+      check "extending a limit appends to its message and keeps its cause"
+        (extended.cause = Control_exception.Steps && extended.message = "x (and more)");
+      let wording = ref "" in
+      check "a limit worded like the step budget's, of another cause, is not step exhaustion"
+        (match Search_control.detached ~steps:3 (fun () ->
+             (match Search_control.step (Search_control.start {Search_control.default with max_steps = 1}) with
+              | () -> () | exception Search_control.Resource_limit {message; _} -> wording := message);
+             Search_control.exceeded !wording) with
+         | _ -> false | exception Search_control.Resource_limit {cause; _} -> cause = Control_exception.Allowance);
+      let request = Search_control.start Search_control.default in
+      check "while spending the detached count itself is, whatever the message is extended to"
+        (Search_control.detached ~steps:2 (fun () ->
+             try while true do Search_control.step request done
+             with Search_control.Resource_limit limit ->
+               raise (Search_control.Resource_limit (Control_exception.extend limit " in other words"))) = None);
+      check "and a limit of cause Steps that is not the detached count's propagates"
+        (match Search_control.detached ~steps:3 (fun () -> Search_control.exceeded ~cause:Control_exception.Steps "any words at all") with
+         | _ -> false | exception Search_control.Resource_limit {cause; _} -> cause = Control_exception.Steps));
   run "work limits meter productive charges independently of cancellation polls" (fun () ->
       let polls = ref 0 in
       let control = Search_control.start {Search_control.default with
@@ -174,7 +206,7 @@ let () =
          with Search_control.Cancelled -> !charges = 63);
       stopped := false;
       let failures = [Out_of_memory; Stack_overflow; Work_budget.Exhausted;
-          Search_control.Resource_limit "foreign resource"; Failure "foreign fault"] in
+          Control_exception.limit "foreign resource"; Failure "foreign fault"] in
       List.iter (fun foreign ->
           fault := Some foreign;
           check "entry callback faults retain exception identity"
@@ -269,7 +301,7 @@ let () =
       check "forwarding does not duplicate structured recorder events" (List.length report.root.children = 1));
   run "worker exhaustion classification does not allocate another diagnostic" (fun () ->
       let exceptions = [|Out_of_memory; Stack_overflow; Work_budget.Exhausted;
-          Control_exception.Resource_limit "bounded"; Control_exception.Cancelled;
+          Control_exception.limit "bounded"; Control_exception.Cancelled;
           Sys.Break; Not_found; Failure "foreign"|] in
       Array.iter (fun error ->
           check "the allocation-free guard preserves reporting and propagation policy"
@@ -443,7 +475,8 @@ let () =
         (Search_control.maximum_steps control = 12);
       let shared = Simp.with_control simpset control in
       let exhaust () = try ignore (Simp.simp_conversion shared Syntax.truth_term); false
-        with Search_control.Resource_limit message -> message = "simplifier work budget exhausted" in
+        with Search_control.Resource_limit {message; _} ->
+          String.starts_with ~prefix:"simplifier work budget exhausted: one simplification may take 4 steps, and the request has taken " message in
       check "nested conversions cannot reset the local cap" (exhaust () && !visits = 4);
       check "the next conversion gets a fresh local cap" (exhaust () && !visits = 8);
       for _ = 1 to 4 do Search_control.step control done;
@@ -516,10 +549,10 @@ let () =
       check "also where a search adds what it had done to the message"
         (Search_control.detached ~steps:3 (fun () ->
              try while true do Search_control.step view done
-             with Search_control.Resource_limit message ->
-               raise (Search_control.Resource_limit (message ^ " (a search used 3 steps)"))) = None);
+             with Search_control.Resource_limit limit ->
+               raise (Search_control.Resource_limit (Control_exception.extend limit " (a search used 3 steps)"))) = None);
       check "while another limit with a message of its own propagates"
-        (match Search_control.detached ~steps:3 (fun () -> raise (Search_control.Resource_limit "a visit limit")) with
+        (match Search_control.detached ~steps:3 (fun () -> Search_control.exceeded "a visit limit") with
          | _ -> false
          | exception Search_control.Resource_limit _ -> true);
       check "a request started within keeps its own count, whose limit propagates"
@@ -552,6 +585,36 @@ let () =
              ignore (Search_control.detached ~steps:2 (fun () -> Search_control.step view));
              for _ = 1 to 4 do Search_control.step view done) = None
          && Search_control.used request = 2));
+  run "limited work draws on the request's count and on an allowance of its own" (fun () ->
+      let request = Search_control.start {Search_control.default with max_steps = 20} in
+      let view = Search_control.worker request ~cancelled:(fun () -> false) ~trace:None in
+      check "an attempt within its allowance is charged to the request"
+        (Search_control.limited ~steps:5 (fun () -> for _ = 1 to 5 do Search_control.step view done) = Some ()
+         && Search_control.used request = 5);
+      check "a spent allowance gives no result, and what it spent stays spent"
+        (Search_control.limited ~steps:3 (fun () -> while true do Search_control.step request done) = None
+         && Search_control.used request = 9);
+      check "also where a search adds what it had done to the message"
+        (Search_control.limited ~steps:2 (fun () ->
+             try while true do Search_control.step view done
+             with Search_control.Resource_limit message ->
+               raise (Search_control.Resource_limit (Control_exception.extend message " (a search used 3 steps)"))) = None);
+      check "the request's exhaustion propagates from within an attempt"
+        (match Search_control.limited ~steps:100 (fun () -> while true do Search_control.step request done) with
+         | _ -> false
+         | exception Search_control.Resource_limit _ -> true);
+      let request = Search_control.start {Search_control.default with max_steps = 100} in
+      check "an inner allowance ends only the inner attempt"
+        (Search_control.limited ~steps:10 (fun () ->
+             let inner = Search_control.limited ~steps:2 (fun () -> while true do Search_control.step request done) in
+             Search_control.step request;
+             inner) = Some None);
+      check "an outer allowance still ends an attempt nested within it"
+        (Search_control.limited ~steps:3 (fun () ->
+             Search_control.limited ~steps:10 (fun () -> while true do Search_control.step request done)) = None);
+      check "work within a detached scope is charged to its count and to the allowance"
+        (Search_control.limited ~steps:3 (fun () ->
+             Search_control.detached ~steps:50 (fun () -> while true do Search_control.step request done)) = None));
   run "worker views share accounting but replace callbacks" (fun () ->
       let caller = Domain.self () and wrong = Atomic.make false and reports = Atomic.make 0 in
       let owned () = if Domain.self () <> caller then Atomic.set wrong true in

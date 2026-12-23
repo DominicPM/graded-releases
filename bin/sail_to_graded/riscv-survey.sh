@@ -2,7 +2,7 @@
 # Run through toolchain.sh exec. Survey the pinned complete RISC-V project;
 # SAIL_CONFIG supplies the compile-time upstream JSON configuration.
 # SAIL_ROOTS optionally selects a comma-separated slice of functions.
-# SAIL_REQUIRE_COMPLETE=true refuses to write theories for incomplete roots.
+# SAIL_ALLOW_PARTIAL=true writes theories for incomplete roots; otherwise they are refused.
 # SAIL_ENUM_DISPATCH optionally names enum dispatchers to split.
 # SAIL_SHARDS optionally supplies the function theories and their roots.
 # SAIL_DECODER_PARTS optionally selects exact rewritten Sail names for sharding.
@@ -57,10 +57,10 @@ case "${SAIL_REGISTER_INITIALIZERS:-false}" in
   false) ;;
   *) echo "riscv-survey.sh: SAIL_REGISTER_INITIALIZERS must be true or false." >&2; exit 1 ;;
 esac
-case "${SAIL_REQUIRE_COMPLETE:-false}" in
-  true) selection+=(--graded-require-complete) ;;
+case "${SAIL_ALLOW_PARTIAL:-false}" in
+  true) selection+=(--graded-allow-partial) ;;
   false) ;;
-  *) echo "riscv-survey.sh: SAIL_REQUIRE_COMPLETE must be true or false." >&2; exit 1 ;;
+  *) echo "riscv-survey.sh: SAIL_ALLOW_PARTIAL must be true or false." >&2; exit 1 ;;
 esac
 platform=(--graded-experimental-extensions "${SAIL_EXPERIMENTAL_EXTENSIONS:-source}"
           --graded-hex-input "${SAIL_HEX_INPUT:-source}")

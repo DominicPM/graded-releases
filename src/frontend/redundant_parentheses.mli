@@ -3,10 +3,10 @@
     them leaves a reading that a mathematician gets right without knowing
     the precedence table of the notation in scope ({!Parentheses}). Those
     that separate a relation serving as an operand of another relation,
-    delimit an infix operand of a prefix operator, close a binder's body
-    before text that follows it, or separate operators of different
-    families, which have no conventional relative precedence, are never
-    hinted. *)
+    delimit an infix or applied operand of a prefix operator, close a
+    binder's body before text that follows it, or separate different
+    operators at one precedence or of different families, which have no
+    conventional relative precedence, are never hinted. *)
 
 val written : Parser.occurrence -> bool
 (** Whether an occurrence is a fragment written with grouping parentheses

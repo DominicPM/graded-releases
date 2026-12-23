@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Induction, coinduction and case-split requests, and the checked
     principles a type publishes for them. *)
 
@@ -10,35 +12,43 @@ type request = Rule of { principle : Proof_script.argument; predicates : Source.
 let request arguments =
   let name = function
     | Proof_script.Name (name, _) when List.length (Ident.components name) = 1 -> Ident.basename name
-    | _ -> failwith "induct: expected simple parameter names" in
+    | Proof_script.Name _ | Fact _ | Term _ | Bare_term _ | Modifier _ ->
+        Refusal.refuse "induct: expected simple parameter names" in
   let keyword = function
     | Proof_script.Name (word, _) -> List.mem (Ident.to_string word) ["using"; "rule"; "arbitrary"]
-    | _ -> false in
+    | Fact _ | Term _ | Bare_term _ | Modifier _ -> false in
   let rec clauses arbitrary principle = function
     | [] -> arbitrary, principle
     | Proof_script.Name (word, _) :: fact :: rest when List.mem (Ident.to_string word) ["using"; "rule"] ->
-        if Option.is_some principle then failwith "induct: more than one using clause";
+        if Option.is_some principle then Refusal.refuse "induct: more than one using clause";
         clauses arbitrary (Some fact) rest
     | Proof_script.Name (word, _) :: rest when Ident.to_string word = "arbitrary" ->
-        if arbitrary <> [] then failwith "induct: more than one arbitrary clause";
+        if arbitrary <> [] then Refusal.refuse "induct: more than one arbitrary clause";
         let rec parameters acc = function
           | Proof_script.Name (word, _) :: _ as rest when List.mem (Ident.to_string word) ["using"; "rule"] -> List.rev acc, rest
-          | argument :: rest -> parameters (name argument :: acc) rest
+          | (Proof_script.Name _ | Fact _ | Term _ | Bare_term _ | Modifier _ as argument) :: rest ->
+              parameters (name argument :: acc) rest
           | [] -> List.rev acc, [] in
         let arbitrary, rest = parameters [] rest in
-        if arbitrary = [] then failwith "induct: arbitrary requires at least one parameter";
+        if arbitrary = [] then Refusal.refuse "induct: arbitrary requires at least one parameter";
         clauses arbitrary principle rest
-    | _ -> failwith "induct: expected induct parameters [arbitrary names] [rule fact]" in
+    | (Proof_script.Name _ | Fact _ | Term _ | Bare_term _ | Modifier _) :: _ ->
+        Refusal.refuse "induct: expected induct parameters [arbitrary names] [rule fact]" in
   match arguments with
   | Proof_script.Name (word, _) :: principle :: rest
       when Ident.to_string word = "rule"
-           && (match principle with Proof_script.Name (name, _) -> not (List.mem (Ident.to_string name) ["using"; "arbitrary"]) | _ -> true) ->
+           && (match principle with
+               | Proof_script.Name (name, _) -> not (List.mem (Ident.to_string name) ["using"; "arbitrary"])
+               | Fact _ | Term _ | Bare_term _ | Modifier _ -> true) ->
       let predicates = match rest with
         | [] -> []
         | Proof_script.Name (taking, _) :: predicates when Ident.to_string taking = "taking" && predicates <> [] ->
-            List.map (function Proof_script.Term range -> range
-                | _ -> failwith "induct: taking expects parenthesised predicate terms") predicates
-        | _ -> failwith "induct: expected induct rule: fact [taking (predicate) ...]" in
+            List.map (function
+                | Proof_script.Term range -> range
+                | Name _ | Fact _ | Bare_term _ | Modifier _ ->
+                    Refusal.refuse "induct: taking expects parenthesised predicate terms") predicates
+        | (Proof_script.Name _ | Fact _ | Term _ | Bare_term _ | Modifier _) :: _ ->
+            Refusal.refuse "induct: expected induct rule: fact [taking (predicate) ...]" in
       Rule {principle; predicates}
   | first :: _ when not (keyword first) ->
       let rec leading acc = function
@@ -48,11 +58,12 @@ let request arguments =
       let arbitrary, principle = clauses [] None rest in
       let names = parameters @ arbitrary in
       if List.length names <> List.length (List.sort_uniq String.compare names) then
-        failwith "induct: the induction and arbitrary parameters must be distinct";
+        Refusal.refuse "induct: the induction and arbitrary parameters must be distinct";
       if List.length parameters > 1 && Option.is_none principle then
-        failwith "induct: induction on several parameters needs a rule, such as a function's induct";
+        Refusal.refuse "induct: induction on several parameters needs a rule, such as a function's induct";
       Parameter {parameters; arbitrary; principle}
-  | _ -> failwith "induct: a parameter is required"
+  | [] | (Proof_script.Name _ | Fact _ | Term _ | Bare_term _ | Modifier _) :: _ ->
+      Refusal.refuse "induct: a parameter is required"
 
 (* A rule with a class context, such as the induction rule of a function
    with a class constraint or of a relation declared with a class context,
@@ -71,7 +82,7 @@ let resolved_dictionaries theory (goal : Tactics.goal) ~typed (value : Fact_valu
   let theorem = Proof_facts.resolve_dictionaries ~syntax ~fixed:goal.ctx ~dictionaries theorem in
   let plain = Fact_value.make theorem in
   match Fact_value.case_names value with
-  | Some names -> (try Fact_value.name_cases names plain with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> plain)
+  | Some names -> (try Fact_value.name_cases names plain with Refusal.Refused _ -> plain)
   | None -> plain
 
 (* An induction principle as it is naturally stated, its premises curried
@@ -92,7 +103,7 @@ let parameter_form principle =
   let predicate, arguments = Syntax.strip_applications core in
   let parameter argument = match argument with
     | Variable _ -> Syntax.term_member argument (quantified @ inner) && not (Kernel.alpha_equal argument predicate)
-    | _ -> false in
+    | Constant _ | Application _ | Abstraction _ -> false in
   let stated = premises <> [] && arguments <> [] && Syntax.term_member predicate quantified
     && List.for_all parameter arguments
     && List.length (List.sort_uniq alpha_compare arguments) = List.length arguments
@@ -122,10 +133,10 @@ let at_dictionaries theory (goal : Tactics.goal) parameters (value : Fact_value.
         let types = List.map (fun name ->
             match List.find_opt (fun v -> fst (Syntax.destruct_variable v) = name) (binders @ goal.ctx) with
             | Some v -> Kernel.type_of v
-            | None -> failwith ("induct: no parameter named " ^ name)) parameters in
+            | None -> Refusal.refuse ("induct: no parameter named " ^ name)) parameters in
         let expected = List.fold_right (fun ty result -> Syntax.make_function_type (ty, result)) types Kernel.prop_type in
         (try Kernel.instantiate_type_variables (Syntax.type_match (Kernel.type_of predicate) expected []) value.theorem
-         with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> value.theorem))
+         with Refusal.Refused _ -> value.theorem))
 
 (* A relation's rule takes the types its conclusion has in the goal, which
    the instantiated rule concludes; a rule whose conclusion does not match
@@ -140,7 +151,7 @@ let rule_at_dictionaries theory (goal : Tactics.goal) (value : Fact_value.t) =
       let _, types = Dictionary_matching.higher_match
           ~fixed:(Rewrite.hypothesis_types principle) protected conclusion goal.w in
       Kernel.instantiate_type_variables types principle
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> value.theorem)
+    with Refusal.Refused _ -> value.theorem)
 
 type relation_rule = {
   theorem : Kernel.thm;
@@ -168,7 +179,7 @@ let relation_instance principle (goal : Tactics.goal) statement =
   if not (term_member predicate parameters)
      || List.length predicate_arguments <> List.length variables
      || not (List.for_all (fun argument -> term_member argument variables) predicate_arguments) then
-    failwith "induct: the rule is not an induction principle for one relation";
+    Refusal.refuse "induct: the rule is not an induction principle for one relation";
   let protected = context principle @ free_variables_of_list (hypotheses principle) @ free_variables (Kernel.conclusion principle) in
   let bindings,types = Dictionary_matching.higher_match
       ~fixed:(Rewrite.hypothesis_types principle) protected relation statement in
@@ -176,7 +187,7 @@ let relation_instance principle (goal : Tactics.goal) statement =
   let instantiated variable = Syntax.replaces bindings (instantiate types variable) in
   let fixed = List.filter (fun parameter -> not (term_equal parameter predicate)) parameters in
   if not (List.for_all instantiated (fixed @ variables)) then
-    failwith "induct: the chained fact leaves rule parameters undetermined; instantiate them explicitly";
+    Refusal.refuse "induct: the chained fact leaves rule parameters undetermined; instantiate them explicitly";
   let fixed_bindings = List.filter (fun (_,variable) ->
       List.exists (fun parameter -> term_equal (Kernel.var_term variable) (instantiate types parameter)) fixed) bindings in
   let theorem = Conversion.instantiate_substitution (fixed_bindings,types) body
@@ -203,14 +214,14 @@ let relation_goal_form principle goal =
   | Some (variables, body) ->
       match relation_instance principle goal (fst (Syntax.destruct_implication body)) with
       | _, arguments, _ -> List.equal Kernel.alpha_equal arguments variables
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false
+      | exception Refusal.Refused _ -> false
 
 let supplied_relation principle goal facts =
   (* Preserve the explicit relation-goal form even when unrelated facts are
      chained into the proof. *)
   if relation_goal_form principle goal then None else
   List.find_map (fun major ->
-      try Some (relation_rule principle goal major) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) facts
+      try Some (relation_rule principle goal major) with Refusal.Refused _ -> None) facts
 
 (* In the explicit relation-goal form the goal's premise determines the
    rule's types, dictionaries and declared parameters, as a chained relation
@@ -233,20 +244,20 @@ let goal_relation principle (goal : Tactics.goal) =
       match relation_instance principle goal premise with
       | theorem, _, _ ->
           if List.exists (fun (variable, _) -> Kernel.is_free_in variable (Kernel.conclusion theorem)) renaming then
-            failwith "induct: the goal quantifies a parameter of the rule's relation; fix it in the statement or instantiate the rule explicitly";
+            Refusal.refuse "induct: the goal quantifies a parameter of the rule's relation; fix it in the statement or instantiate the rule explicitly";
           Some theorem
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+      | exception Refusal.Refused _ -> None
 
 let principle_value ?(facts = []) ~resolve theory request goal =
   let explicit fact : Fact_value.t = match resolve fact with
-    | [theorem] -> theorem | _ -> failwith "induct: expected exactly one induction theorem" in
+    | [theorem] -> theorem | _ -> Refusal.refuse "induct: expected exactly one induction theorem" in
   match request with
   | Rule request ->
       let value = explicit request.principle in
       let named theorem =
         let plain = Fact_value.make theorem in
         match Fact_value.case_names value with
-        | Some names -> (try Fact_value.name_cases names plain with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> plain)
+        | Some names -> (try Fact_value.name_cases names plain with Refusal.Refused _ -> plain)
         | None -> plain in
       (match if request.predicates <> [] then None else supplied_relation value.theorem goal facts with
        | Some application -> named application.theorem
@@ -258,10 +269,10 @@ let principle_value ?(facts = []) ~resolve theory request goal =
       let variables, _ = Syntax.strip_forall goal.Tactics.w in
       let find name = match List.find_opt (fun v -> fst (Syntax.destruct_variable v) = name) (variables @ goal.ctx) with
         | Some variable -> variable
-        | None -> failwith ("induct: no parameter named " ^ name) in
+        | None -> Refusal.refuse ("induct: no parameter named " ^ name) in
       let variable = match request.parameters with
         | name :: _ -> find name
-        | [] -> failwith "induct: no parameter is named" in
+        | [] -> Refusal.refuse "induct: no parameter is named" in
       List.iter (fun name -> ignore (find name)) request.parameters;
       match request.principle with
       | Some fact ->
@@ -271,15 +282,15 @@ let principle_value ?(facts = []) ~resolve theory request goal =
       | None ->
           let type_name = match Kernel.type_of variable with
             | Kernel.Type_application ({name; _}, _, _) -> name
-            | Kernel.Type_variable _ -> failwith "induct: a type variable has no default induction principle; supply using fact" in
+            | Kernel.Type_variable _ -> Refusal.refuse "induct: a type variable has no default induction principle; supply using fact" in
           let principle = Ident.of_string (type_name ^ ".induct") in
           match Theory.find_fact theory principle with
           | Some {values = [value]; _} -> value
           | Some {values; _} ->
-              failwith (Printf.sprintf "induct: %s has %d values, not one principle; supply using fact"
+              Refusal.refuse (Printf.sprintf "induct: %s has %d values, not one principle; supply using fact"
                           (Ident.to_string principle) (List.length values))
           | None ->
-              failwith ("induct: no induction principle for " ^ type_name ^ Theory.hidden_note theory principle
+              Refusal.refuse ("induct: no induction principle for " ^ type_name ^ Theory.hidden_note theory principle
                         ^ "; supply using fact")
 
 (* The case rule for a value: for a proposition [p], [p ∨ ¬p], from its
@@ -304,7 +315,7 @@ let decision rule =
       let negative, q = Syntax.destruct_implication rest in
       if bound q && Kernel.alpha_equal positive (Syntax.make_implication (v, q)) && Kernel.alpha_equal negative (Syntax.make_implication (Syntax.make_negation v, q))
       then Some (d, v, q, variables) else None
-  | Some _ | None -> None
+  | Some ((Kernel.Variable _ | Constant _ | Application _ | Abstraction _), _) | None -> None
 
 (* [d t], by a decision the simpset states outright, by the simplifier,
    or backwards by a theorem concluding [d u] for
@@ -319,7 +330,7 @@ let shown ~(environment : Environment.snapshot) ~simplifier ~scope ~bound theore
     let _, body = Syntax.strip_forall (Kernel.conclusion th) in
     match snd (Syntax.strip_implications body) with
     | Kernel.Application (head, _, _) -> Kernel.alpha_equal head d && World.leq (Tactics.support th) bound
-    | _ -> false in
+    | Kernel.Variable _ | Constant _ | Abstraction _ -> false in
   (* The simpset's unconditional rules [⊢ d u = ⊤], read as the facts
      [⊢ d u]: a decision the simpset states outright, as [less_decidable]
      states that of [x < y], is matched at the claim itself, before the
@@ -344,12 +355,12 @@ let shown ~(environment : Environment.snapshot) ~simplifier ~scope ~bound theore
       | Ok dictionary -> Some (dictionary, Kernel.to_variable v)
       | Error _ -> None in
   let rec prove depth claim =
-    let by rules () = Seq.find_map (fun rule -> try apply depth rule claim with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) rules in
+    let by rules () = Seq.find_map (fun rule -> try apply depth rule claim with Refusal.Refused _ -> None) rules in
     let simplified () =
       try
         let th = Simp.simp_conversion simplifier claim in
         if Kernel.alpha_equal (Syntax.right_side (Kernel.conclusion th)) Syntax.truth_term then Some (Logic.from_equals_truth th) else None
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+      with Refusal.Refused _ -> None in
     let backwards () = if depth >= 8 then None else by rules () in
     List.find_map (fun attempt -> attempt ()) [ by (List.to_seq stated); simplified; backwards ]
   and apply depth rule claim =
@@ -398,7 +409,7 @@ let decided ~control ~scope ~bound theory p =
                   let right = Logic.discharge (Syntax.make_negation p) (Logic.right_disjunction p (Conversion.assumption (Syntax.make_negation p))) in
                   let result = Logic.modus_ponens (Logic.modus_ponens (Logic.modus_ponens instance th) left) right in
                   if Kernel.alpha_equal (Kernel.conclusion result) target then Some result else None
-            with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+            with Refusal.Refused _ -> None
           end
         | _ -> None) (Rules.elim_rules environment.reasoner) in
   match attempt (Theory.environment theory, Seq.empty) with
@@ -421,21 +432,22 @@ let case_rule ~control ~scope ~bound theory value =
   else
     let type_name = match Kernel.type_of value with
       | Kernel.Type_application ({name; _}, _, _) -> name
-      | Kernel.Type_variable _ -> failwith "cases: the term's type is a type variable, which has no case theorem" in
+      | Kernel.Type_variable _ -> Refusal.refuse "cases: the term's type is a type variable, which has no case theorem" in
     let rule = Ident.of_string (type_name ^ ".cases") in
     match Theory.find_fact theory rule with
     | Some {theorems = [theorem]; _} -> Proof_cases.cases ~control (Logic.specialise_matching value theorem)
     | Some {theorems; _} ->
-        failwith (Printf.sprintf "cases: %s has %d theorems, not one case theorem"
+        Refusal.refuse (Printf.sprintf "cases: %s has %d theorems, not one case theorem"
                     (Ident.to_string rule) (List.length theorems))
-    | None -> failwith ("cases: no case theorem for " ^ type_name ^ Theory.hidden_note theory rule)
+    | None -> Refusal.refuse ("cases: no case theorem for " ^ type_name ^ Theory.hidden_note theory rule)
 
 let case_split ~control ~term theory arguments (goal : Tactics.goal) =
   let range, name = match arguments with
     | [Proof_script.Name (name, range)] ->
         range, (match Ident.components name with [name] -> Some name | _ -> None)
     | [Proof_script.Term range] | [Bare_term range] -> range, None
-    | _ -> failwith "cases: expected one term; parenthesise a compound expression" in
+    | [] | _ :: _ :: _ | [Fact _ | Modifier _] ->
+        Refusal.refuse "cases: expected one term; parenthesise a compound expression" in
   (* A case analysis may name a parameter the goal still quantifies. The
      binders up to it are introduced first; the named one keeps its name, and
      those before it are renamed only as far as they must be. *)
@@ -502,9 +514,11 @@ let case_split ~control ~term theory arguments (goal : Tactics.goal) =
       let names, split = case_rule ~control ~scope ~bound:inner.bound theory value in
       let goals, rebuild = split inner in
       names, (goals, fun proofs -> justify [rebuild proofs])
-  | _ -> failwith "cases: introducing the named parameter must leave one goal"
+  | _ -> Refusal.refuse "cases: introducing the named parameter must leave one goal"
 
-let predicate_count = function Rule {predicates = _ :: _ as predicates; _} -> List.length predicates | _ -> 1
+let predicate_count = function
+  | Rule {predicates = _ :: _ as predicates; _} -> List.length predicates
+  | Rule {predicates = []; _} | Parameter _ -> 1
 
 (* Instantiate a principle [∀P. premise ⇒ ∀x₁ … xₙ. P x₁ … xₙ] at the goal's
    first [n] parameters, and at the dictionaries the goal gives. *)
@@ -513,7 +527,7 @@ let induction ~syntax principle (goal : Tactics.goal) =
   let dictionary v = Option.is_some (Dictionary.class_of syntax (Kernel.type_of v)) in
   let predicate = match List.find_opt (fun v -> not (dictionary v)) quantified with
     | Some predicate -> predicate
-    | None -> failwith "induct: the principle does not quantify a predicate" in
+    | None -> Refusal.refuse "induct: the principle does not quantify a predicate" in
   let rec arity ty = match Syntax.as_function_type ty with
     | Some (_, result) -> 1 + arity result
     | None -> 0 in
@@ -521,15 +535,15 @@ let induction ~syntax principle (goal : Tactics.goal) =
   let rec binders count term =
     if count = 0 then [], term else
     let v, body = match Syntax.as_forall term with Some shape -> shape | None ->
-      failwith "induct: the goal has fewer parameters than the principle's predicate takes" in
+      Refusal.refuse "induct: the goal has fewer parameters than the principle's predicate takes" in
     let vs, body = binders (count - 1) body in v :: vs, body in
   let variables, body = binders count goal.w in
   let instance = try Proof_facts.specialise ~syntax ~fixed:goal.ctx [Syntax.make_abstractions (variables, body)] principle |> Conversion.beta_rule
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> failwith "induct: the principle's predicate cannot be instantiated at this goal" in
+    with Refusal.Refused _ -> Refusal.refuse "induct: the principle's predicate cannot be instantiated at this goal" in
   Tactics.admit "induct" goal instance;
   let premise, conclusion = match Syntax.as_implication (Kernel.conclusion instance)
-    with Some shape -> shape | None -> failwith "induct: the principle does not conclude the goal" in
-  if not (Kernel.alpha_equal conclusion goal.w) then failwith "induct: the principle does not conclude the goal";
+    with Some shape -> shape | None -> Refusal.refuse "induct: the principle does not conclude the goal" in
+  if not (Kernel.alpha_equal conclusion goal.w) then Refusal.refuse "induct: the principle does not conclude the goal";
   ([{goal with w = premise}], fun proofs -> Logic.modus_ponens instance (Tactics.one_just proofs))
 
 let relation_induction ~syntax ?(chained = []) application (goal : Tactics.goal) =
@@ -616,7 +630,7 @@ let predicate_types ~syntax principle (goal : Tactics.goal) count =
         let expected = Kernel.substitute_types types (Kernel.type_of predicate) in
         if List.for_all (fun ty -> Syntax.type_member ty rigid) (Kernel.type_variables expected) then Some expected else None)
       predicates
-  with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> []
+  with Refusal.Refused _ -> []
 
 let tactic ?(facts = []) ~syntax ~term request principle = match request with
   | Parameter request -> Tactics.induct_on ~arbitrary:request.arbitrary request.parameters (induction ~syntax principle)
@@ -628,7 +642,7 @@ let tactic ?(facts = []) ~syntax ~term request principle = match request with
         | [] ->
             let variables, body = Syntax.strip_forall goal.Tactics.w in
             let _, conclusion = match Syntax.as_implication body with Some shape -> shape | None ->
-              failwith "induct: rule induction needs a relation premise or a chained relation fact" in
+              Refusal.refuse "induct: rule induction needs a relation premise or a chained relation fact" in
             [Syntax.make_abstractions (variables, conclusion)]
         | ranges ->
             let expected = predicate_types ~syntax principle goal (List.length ranges) in
@@ -640,7 +654,7 @@ let tactic ?(facts = []) ~syntax ~term request principle = match request with
       Tactics.admit "induct" goal instance;
       let premise, conclusion = Syntax.destruct_implication (Kernel.conclusion instance) in
       if not (Kernel.alpha_equal conclusion goal.w) then
-        failwith "induct: the instantiated rule does not conclude this goal; supply its parameters and predicates explicitly";
+        Refusal.refuse "induct: the instantiated rule does not conclude this goal; supply its parameters and predicates explicitly";
       [ {goal with w = premise} ], fun proofs -> Logic.modus_ponens instance (Tactics.one_just proofs)
 
 let coinduction_type ~syntax principle (goal : Tactics.goal) =
@@ -670,7 +684,7 @@ let coinduction_type ~syntax principle (goal : Tactics.goal) =
          @ Kernel.free_variables (Kernel.conclusion principle)) in
     if List.for_all (fun ty -> Syntax.type_member ty rigid) (Kernel.type_variables expected)
     then Some expected else None
-  with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None
+  with Refusal.Refused _ -> None
 
 let coinduct ~syntax invariant principle goal =
   let instance = Proof_facts.specialise ~syntax ~fixed:goal.Tactics.ctx [invariant] principle |> Conversion.beta_rule in
@@ -681,11 +695,11 @@ let coinduct ~syntax invariant principle goal =
       let _, pattern = Syntax.destruct_implication (Kernel.conclusion conclusion) in
       let protected = goal.Tactics.ctx @ Kernel.context principle @ Kernel.free_variables_of_list (Kernel.hypotheses principle) @ Kernel.free_variables invariant in
       let _, types as substitution = Dictionary_matching.higher_match ~fixed:(Rewrite.hypothesis_types principle) protected pattern goal.w in
-      if not (Kernel.term_equal (Kernel.instantiate types invariant) invariant) then failwith "coinduct: the invariant's rigid types cannot change";
+      if not (Kernel.term_equal (Kernel.instantiate types invariant) invariant) then Refusal.refuse "coinduct: the invariant's rigid types cannot change";
       let conclusion = Conversion.instantiate_substitution substitution conclusion |> Conversion.beta_rule in
       Tactics.admit "coinduct" goal conclusion;
       let initial, result = Syntax.destruct_implication (Kernel.conclusion conclusion) in
-      if not (Kernel.alpha_equal result goal.w) then failwith "coinduct: the principle does not conclude this goal";
+      if not (Kernel.alpha_equal result goal.w) then Refusal.refuse "coinduct: the principle does not conclude this goal";
       [ {goal with w = initial} ], function
       | [proof] -> Logic.modus_ponens conclusion proof
-      | _ -> failwith "coinduct: expected an initial-invariant proof") goal
+      | _ -> Refusal.refuse "coinduct: expected an initial-invariant proof") goal

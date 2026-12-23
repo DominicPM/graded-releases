@@ -31,8 +31,12 @@ function search(delay = 250) {
 /** Tell a screen reader how many facts were found, once. */
 const announce = text => graded.announce(document.getElementById('found'), text);
 
+/** The result listed, as text, so that the same one is not listed again over the row the keyboard is on. */
+let listed;
+
 function results(result) {
   const box = document.getElementById('results');
+  listed = JSON.stringify(result ?? null);
   box.replaceChildren();
   graded.hide();
   if (!result) { announce(''); return; }
@@ -101,7 +105,7 @@ function update(next) {
     query.select();
     search(0);
   }
-  results(state.result);
+  if (JSON.stringify(state.result ?? null) !== listed) results(state.result);
 }
 
 for (const input of [query, pattern]) {

@@ -109,6 +109,45 @@ locale Outer = Second: Middle p + fixes p : prop
       check "the annotated path still reads the source value and retains its case name"
         (List.mem "local-source-exported" annotated_phases
          && Fact_value.case_names annotated = Some ["available"]));
+  run "a proof in a locale localises only the facts its text can cite" (fun () ->
+      let facts = 40 in
+      (* A locale whose facts reach the open locale through two sublocale
+         edges, so that each of them is derived at three levels. *)
+      let source = String.concat "" (List.init facts (fun index ->
+          Printf.sprintf "  lemma fact%d: shows p ∧ p by (split; exact premise)\n" index)) in
+      let context lemma = Printf.sprintf {|
+locale Source = fixes p : prop assumes premise: p where
+%send
+locale Middle = First: Source p + fixes p : prop
+locale Outer = Second: Middle p + fixes p : prop
+context Outer where
+%s
+end
+|} source lemma in
+      (* The deferred computations of checking a theory whose proofs are not
+         observed, which derive the facts. *)
+      let derived lemma =
+        let total = ref 0 in
+        let checked = Theory.profile_local_values ~now:(fun () -> 0.) ~phase:(fun _ _ -> ())
+            ~count:(fun name count -> if name = "local-deferred-computations" then total := !total + count)
+            (fun () ->
+              let initial = Theory.import ~name:(Theory_name.of_string "Example") (fresh ()) [] in
+              let source = Source.make ~uri:"file:///Example.grd" ~version:0 ("theory Example where " ^ context lemma) in
+              Theory_document.check ~options:{Theory_document.default_check_options with observe = false}
+                initial (success (parse_theory source))) in
+        ignore (success checked);
+        !total in
+      let nothing = derived "" in
+      let plain = derived "  lemma plain: shows ⊤ by truth" in
+      let named = derived "  lemma named: shows p ∧ p by (exact Second.First.fact7)" in
+      let sublocale = derived "  sublocale Extra: Source p by assumption" in
+      let stated = derived "  lemma stated: shows p ∧ p by (exact ‹p ∧ p›)" in
+      measure "derivations: %d with no lemma, %d with a plain one, %d citing a fact, %d with a sublocale, %d citing a statement"
+        nothing plain named sublocale stated;
+      check "a proof that cites no fact of the locale derives none of them" (plain - nothing < facts);
+      check "a proof that cites one fact by name derives it and what it rests on, not the others" (named - nothing < facts);
+      check "a sublocale whose proof cites no fact derives none of them" (sublocale - nothing < facts);
+      check "a proof that cites a statement may read any fact, and derives them" (stated - nothing >= facts));
   run "locale assumptions cannot introduce unfixed parameters" (fun () ->
       refused_with "unfixed assumption rejected" "a locale assumption uses an unfixed variable" (fun () -> Locale.make signature ~parameters:[p] ~assumptions:["h", q]));
   run "failed interpretations and cycles publish nothing" (fun () ->
@@ -429,7 +468,7 @@ locale L = fixes p : prop assumes h : p where lemma lx: shows p by exact h end
 locale M = fixes q : prop assumes k : q where lemma my: shows q by exact k end|} in
       let a = accepted ~imports:[origin] "A" "context Base.L where sublocale AM: Base.M p by exact h end" in
       let b = accepted ~imports:[origin] "B" "context Base.M where sublocale BL: Base.L q by exact k end" in
-      fails_with "the cycle is named"
+      refused_with "the cycle is named"
         "imported sublocale interpretations form a cycle: Base.M.BL interprets Base.L in Base.M, Base.L.AM interprets Base.M in Base.L"
         (fun () -> Theory.import ~name:(Theory_name.of_string "C") (Lazy.force shared) [a; b]));
   run "facts reached along two routes agree up to binder names" (fun () ->
@@ -1314,6 +1353,35 @@ locale Right = Rings.Ring plus z + fixes plus : α → α → α and z : α
       check "beside the imported fact the short name is not lent" (not (List.mem "left_unit" shadowing));
       check "but the prefixed names are" (List.mem "Left.left_unit" shadowing && List.mem "Right.left_unit" shadowing);
       check "without the import the short name is lent" (List.mem "left_unit" alone))
+
+let () =
+  run "a fact declared under the spelling a locale was lent is cited as declared" (fun () ->
+      (* [Laws] declares a fact of [Ring] that [Deeps] does not see, and the
+         client imports both: its [Deepest] holds an instance of the fact along
+         edges no import makes visible. Citing the fact by the spelling the
+         opened [Rings] declares it under reaches the declaration, as the
+         short name fills no gap beside it, and the instance has its own
+         name. *)
+      let base = fresh () in
+      let ring = build ~base "Rings" {|
+locale Ring = fixes plus : α → α → α and z : α assumes unit: ∀x. plus z x = x
+|} in
+      let local = build ~base ~imports:[ring] "Locals" "locale Local = Rings.Ring plus z + fixes plus : α → α → α and z s : α" in
+      let deep = build ~base ~imports:[local] "Deeps" "locale Deep = Locals.Local plus z s + fixes plus : α → α → α and z s : α" in
+      let laws = build ~base ~imports:[ring] "Laws" {|
+context Rings.Ring where
+  lemma later: shows plus z (plus z x) = x using unit by auto
+end|} in
+      let deepest = build ~base ~imports:[deep] "Deepests" "locale Deepest = Deeps.Deep plus z s + fixes plus : α → α → α and z s : α" in
+      let client = build ~base ~imports:[deepest; laws] "Client" "open Rings" in
+      let entered = Theory.enter_locale client (Ident.of_string "Deepests.Deepest") in
+      let canonical spelling = match Theory.resolve_fact entered (Ident.of_string spelling) with
+        | Some fact -> Ident.to_string fact.name
+        | None -> "unknown" in
+      check_eq "the declared fact by its opened spelling" ~show:Fun.id "Rings.Ring.later" (canonical "Ring.later");
+      check_eq "and by its fully qualified name" ~show:Fun.id "Rings.Ring.later" (canonical "Rings.Ring.later");
+      check_eq "the instance by the chain of its locale" ~show:Fun.id
+        "Deepests.Deepest.Deep.Local.Ring.later" (canonical "Deep.Local.Ring.later"))
 
 let () =
   run "a locale's short names, all of them, follow what its scope and its own facts come to say" (fun () ->

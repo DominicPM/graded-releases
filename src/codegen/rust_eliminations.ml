@@ -52,7 +52,7 @@ let eliminated eliminations constant (arguments : Functional_ir.expression list)
                | Some (_, (Named_constructor _ | Boolean_literal _ | Record_constructor _ | Tuple_constructor
                           | Option_constructor _ | List_constructor _), _, _), Some (bindings, body) ->
                    Some (constructor.constant, bindings, body)) datatype.constructors handlers in
-           if List.for_all Option.is_some cases then Some (scrutinee, List.map Option.get cases) else None
+           if List.for_all Option.is_some cases then Some (scrutinee, List.map (Internal_error.expected "an entry of cases") cases) else None
        | Some _ | None -> None)
   | (Some _ | None), ([] | _ :: _) -> None
 

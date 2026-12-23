@@ -39,24 +39,24 @@ let replacements range written names = List.map (fun name ->
    resolves back to it, otherwise the name itself. *)
 let spelling ~resolves canonical =
   let basename = Ident.basename canonical in
-  if (try resolves (Ident.make [basename]) = Some canonical with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false)
+  if (try resolves (Ident.make [basename]) = Some canonical with Refusal.Refused _ -> false)
   then basename else Ident.to_string canonical
 
 let fact_names ?control theory view cursor =
   let known = Hashtbl.create 1024 in
   List.iter (fun (name, _) -> Hashtbl.replace known (Ident.to_string name) ()) (Theory.fact_index theory);
-  let resolves name = try Namespace.resolve (Theory.scope theory) ~exists:(Hashtbl.mem known) name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+  let resolves name = try Namespace.resolve (Theory.scope theory) ~exists:(Hashtbl.mem known) name with Refusal.Refused _ -> None in
   let _, local = Queries.local_context (Queries.snapshot ?control view cursor) in
   List.map fst local @ List.map (fun (name, _) -> spelling ~resolves name) (Theory.fact_index theory)
 
 let method_names theory =
   let known = Hashtbl.create 16 in
   List.iter (fun name -> Hashtbl.replace known (Ident.to_string name) ()) (Theory.macro_names theory);
-  let resolves name = try Namespace.resolve (Theory.scope theory) ~exists:(Hashtbl.mem known) name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+  let resolves name = try Namespace.resolve (Theory.scope theory) ~exists:(Hashtbl.mem known) name with Refusal.Refused _ -> None in
   List.map fst Proof_method.documentation @ List.map (spelling ~resolves) (Theory.macro_names theory)
 
 let locale_names theory =
-  let resolves name = try Some (fst (Theory.locale theory name)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+  let resolves name = try Some (fst (Theory.locale theory name)) with Refusal.Refused _ -> None in
   List.map (spelling ~resolves) (Theory.locale_names theory)
 
 let constant_names theory =
@@ -65,7 +65,7 @@ let constant_names theory =
                   @ List.map fst (Term_alias.bindings (Theory.syntax theory).aliases) in
   let known = Hashtbl.create 256 in
   List.iter (fun name -> Hashtbl.replace known name ()) constants;
-  let resolves name = try Namespace.resolve (Theory.scope theory) ~exists:(Hashtbl.mem known) name with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+  let resolves name = try Namespace.resolve (Theory.scope theory) ~exists:(Hashtbl.mem known) name with Refusal.Refused _ -> None in
   List.filter_map (fun name -> try Some (spelling ~resolves (Ident.of_string name)) with Refusal.Refused _ -> None) constants
 
 (* Where the parser expected a closing keyword, insert it on its own line. *)

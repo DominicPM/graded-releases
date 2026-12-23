@@ -239,7 +239,17 @@ let () =
         | _ -> None
         | exception Lexer.Error diagnostic -> Some ((Diagnostic.code_name diagnostic.code), Source.slice diagnostic.primary) in
       check "a binary literal has only binary digits" (rejected "0b102" = Some ("lex.numeral", "0b102"));
-      check "an octal literal has only octal digits" (rejected "0o178" = Some ("lex.numeral", "0o178")));
+      check "an octal literal has only octal digits" (rejected "0o178" = Some ("lex.numeral", "0o178"));
+      let limit = Lexer.radix_numeral_digits in
+      let literal prefix digit length = "0" ^ prefix ^ String.make length digit in
+      check "a literal of the most digits is read"
+        (List.for_all (fun (prefix, digit) -> rejected (literal prefix digit limit) = None) ["x", 'F'; "b", '1'; "o", '7']);
+      check "a longer literal is refused where it is read, whatever its base"
+        (List.for_all (fun (prefix, digit) ->
+             let text = literal prefix digit (limit + 1) in rejected text = Some ("lex.numeral", text)) ["x", 'F'; "b", '1'; "o", '7']);
+      check "leading zeros are not significant digits"
+        (rejected ("0x" ^ String.make (10 * limit) '0' ^ String.make limit 'F') = None);
+      check "a long decimal numeral is not a conversion" (rejected (String.make (10 * limit) '9') = None));
 
   run "subscript digits continue a name but never begin one" (fun () ->
       let kinds text = Lexer.scan (Source.whole (source text)) |> Array.to_list |> List.map (fun token -> token.Lexer.kind) in
@@ -345,7 +355,9 @@ let () =
         (Array.exists (fun token -> token.Lexer.kind = Symbol "`") documented);
       check "the name an operator encloses" (Lexer.backticked "`Divisibility.coprime`" = Some "Divisibility.coprime");
       check "is the name alone" (List.for_all (fun text -> Lexer.backticked text = None)
-                                   ["coprime"; "`coprime"; "`a` `b`"; "`a b`"; "`coprime` "; "``"]));
+                                   ["coprime"; "`coprime"; "`a` `b`"; "`a b`"; "`coprime` "; "``"]);
+      check "text that is not UTF-8 is no operator" (List.for_all (fun text -> Lexer.backticked text = None)
+                                                       ["`a\xFF`"; "`\xC3`"; "\xFF"; "`a.\x80b`"]));
 
   run "quoting writes literals that read back as the text, escaping what would not show" (fun () ->
       List.iter (fun code ->

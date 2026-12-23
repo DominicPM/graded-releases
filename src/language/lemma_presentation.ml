@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Lemmas as their authors presented them; see the interface. *)
 open Kernel
 

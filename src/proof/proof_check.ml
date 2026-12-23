@@ -101,8 +101,8 @@ let display ~goal_free context state = match (if goal_free then [] else Proof_st
     | [] -> []
 
 (* The conjuncts of a claim's conjunction, each with its conclusion's label.
-   {!Logic.conj_parts} returns exactly one part for each label, or raises
-   [Failure], so the pairing cannot be uneven. *)
+   {!Logic.conj_parts} returns exactly one part for each label, or refuses,
+   so the pairing cannot be uneven. *)
 let labelled_conjuncts labels theorem =
   List.combine labels (Logic.conj_parts (List.length labels) theorem)
 
@@ -208,7 +208,7 @@ let exhausted range message =
   raise (Rejected (Diagnostic.exhaustion ~code:Diagnostic.Proof_resource ~phase:Diagnostic.Proof range message))
 
 let protect ?(code = Diagnostic.Proof_structured) range action =
-  try action () with Failure message | Kernel.Refused message | Refusal.Refused message -> reject code range message
+  try action () with Refusal.Refused message -> reject code range message
 
 let unwrap = function Ok value -> value | Error diagnostic -> raise (Rejected diagnostic)
 
@@ -268,7 +268,7 @@ let read_facts ({control; cancelled; _} as checker) theory context ~abbreviation
     List.find_map (fun (_, values) -> List.find_opt (fun value ->
         Kernel.alpha_equal (Kernel.conclusion value.Fact_value.theorem) proposition) values)
       (("this", Proof_context.current_values context) :: Proof_context.values context) in
-  try Proof_facts.evaluate_values ~elaboration_failure:(function Rejected _ | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> true | _ -> false) ~unknown:(fun name -> match Proof_cases.missing_prems_note ~bound:(fun case -> Option.is_some (Proof_context.find_values context case)) name with
+  try Proof_facts.evaluate_values ~elaboration_failure:(function Rejected _ | Refusal.Refused _ -> true | _ -> false) ~unknown:(fun name -> match Proof_cases.missing_prems_note ~bound:(fun case -> Option.is_some (Proof_context.find_values context case)) name with
           | Some note -> note | None -> Theory.unknown_fact theory name) ~syntax:(Theory.syntax theory) ~scope:(Theory.scope theory) ~calculation:(Theory.environment theory).calculation ~fixed:(Proof_context.variables context)
         ~coherence:(coherence_at theory context) ~stated
         ~mismatch:(Proof_report.premise_mismatch theory ~fixed:(Proof_context.variables context))
@@ -397,7 +397,7 @@ let apply_in_context ({checker = {control; _}; frame = {state; context; chain; t
           then Conversion.cut_hypothesis fact result else result) th (Fact_value.theorems chain) in
       let th = Proof_context.export ~control context (Proof_context.root context) th in
       let goals, close = Proof_refine.close ~dictionaries:(Simp.dictionaries (Theory.fact_simplifier theory)) ~control th g in
-      if goals <> [] then failwith "structured refinement left an obligation";
+      if goals <> [] then Refusal.refuse "structured refinement left an obligation";
       close []) in
   match defer with
   | Some hidden -> Proof_state.defer ~origin:step.range ~hidden tactic state
@@ -463,7 +463,7 @@ let check_fix ({checker = {cancelled; on_occurrences; _}; frame = {state; contex
   (match inferred with
    | Some _ when List.exists (fun v -> spelling v = name) (Proof_context.variables context) ->
        let fresh = spelling (Tactics.readable_variant (Proof_context.variables context) variable) in
-       failwith (Printf.sprintf "fixed variable %s already exists outside this block, and the goal's parameter %s is another \
+       Refusal.refuse (Printf.sprintf "fixed variable %s already exists outside this block, and the goal's parameter %s is another \
                                  variable of that name, as one arbitrary: generalises in an induction's case is; fix %s names the parameter"
                    name name fresh)
    | _ -> ());
@@ -497,7 +497,7 @@ let check_assume ({checker = ({cancelled; on_occurrences; _} as checker); frame 
   let unfixed = List.map spelling claim.implicit_parameters in
   let bound = goal_parameters state in
   if unfixed <> [] && List.for_all (fun name -> List.mem name bound) unfixed then
-    failwith ("an assumption may only use parameters already fixed in this proof; "
+    Refusal.refuse ("an assumption may only use parameters already fixed in this proof; "
               ^ quantified_in_goal (List.filter (fun name -> List.mem name unfixed) bound));
   let context, introduced = List.fold_left (fun (context, introduced) (name, p) ->
       let name = anonymous checker name in
@@ -537,7 +537,7 @@ let check_apply ({checker = ({control; cancelled; on_occurrences; signature; val
   let case_refinement = match[@warning "-4"] refinement, script.Proof_script.node with
     | Proof_method.Case_analysis, Call (_, []) ->
         let supplied = if chain = [] then Proof_context.current_values context else chain in
-        let value = match supplied with [value] -> value | _ -> failwith "cases requires exactly one chained elimination fact" in
+        let value = match supplied with [value] -> value | _ -> Refusal.refuse "cases requires exactly one chained elimination fact" in
         let count, tactic = Proof_cases.continuation ~control value.theorem in
         let names = match Fact_value.case_names value with
           | Some names -> names
@@ -564,7 +564,7 @@ let check_apply ({checker = ({control; cancelled; on_occurrences; signature; val
   let read_branches ~predicates (principle : Fact_value.t) =
     match[@warning "-4"] principle.cases with
     | Some (Fact_value.Induction metadata) when metadata.predicates = predicates -> Some metadata.branches
-    | _ -> (try Some (Proof_cases.induction_cases ~predicates principle.theorem) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) in
+    | _ -> (try Some (Proof_cases.induction_cases ~predicates principle.theorem) with Refusal.Refused _ -> None) in
   let on_induction, coinduction = match refinement with
     | Proof_method.Induction ->
         Some (fun ~predicates principle ->
@@ -599,7 +599,7 @@ let check_apply ({checker = ({control; cancelled; on_occurrences; signature; val
   let state = match branch_names with
     | Some names ->
         if List.length names <> List.length (Proof_state.goals state) - before + 1 then
-          failwith "the induction rule's case metadata does not match its obligations";
+          Refusal.refuse "the induction rule's case metadata does not match its obligations";
         Proof_state.name_goals names state
     | None -> state in
   let frame = update here state (synchronise here state) [] calculation in
@@ -652,7 +652,7 @@ let check_declare ({checker = {cancelled; on_occurrences; _}; frame = {state; co
         fst (Theory.run theory (fun environment -> Environment.register environment attributes theorems))
     | Command.Include names -> Theory.include_bundles ~local:true theory names
     | Command.Notation _ -> fst (Theory.apply theory declaration)
-    | _ -> failwith "a proof-local declaration must register facts, notation or a bundle" in
+    | _ -> Refusal.refuse "a proof-local declaration must register facts, notation or a bundle" in
   update here ~theory state context chain calculation
 
 (* [...] is the right-hand side of the current fact, and a claim proved
@@ -701,7 +701,7 @@ let check_bundle ({checker = {control; on_occurrences; _}; frame = {state; conte
   update here ~theory state context chain calculation
 
 let check_let {checker; frame = ({context; theory; state; _} as frame); abbreviations; _} (name, range) =
-  if List.mem name ["thesis"; "case"] then failwith "the enclosing claim abbreviation cannot be rebound";
+  if List.mem name ["thesis"; "case"] then Refusal.refuse "the enclosing claim abbreviation cannot be rebound";
   let value = read_term checker theory context ~abbreviations range in
   if not (Kernel.free_variables_within (Proof_context.variables context) value) then (
     let fixed = Proof_context.variables context in
@@ -710,10 +710,10 @@ let check_let {checker; frame = ({context; theory; state; _} as frame); abbrevia
     let names = List.sort_uniq String.compare (List.map spelling unfixed) in
     let bound = goal_parameters state in
     if names <> [] && List.for_all (fun name -> List.mem name bound) names then
-      failwith (base ^ "; " ^ quantified_in_goal names)
-    else failwith base);
+      Refusal.refuse (base ^ "; " ^ quantified_in_goal names)
+    else Refusal.refuse base);
   if not (World.leq (Kernel.term_support value) (Proof_context.bound context)) then
-    failwith "the term abbreviation exceeds the enclosing grade allowance";
+    Refusal.refuse "the term abbreviation exceeds the enclosing grade allowance";
   {frame with abbreviations = (name, value) :: List.remove_assoc name frame.abbreviations}
 
 let check_define ({checker; frame = {state; context; chain; calculation; theory; _}; abbreviations; _} as here) (name, range) =
@@ -977,24 +977,24 @@ and check_have ({frame = {state; context; calculation; _}; step; _} as here) (na
 
 and check_show ({checker = {control; _}; frame = {state; context; calculation; theory; _}; _} as here) (range, proof) =
   if Proof_state.goals state = [] then
-    failwith "there is nothing left to show: every obligation has been discharged";
+    Refusal.refuse "there is nothing left to show: every obligation has been discharged";
   let theorem, _ = prove_claim here "" range proof in
   let unused = List.filter (fun v -> not (Kernel.is_free_in v (Kernel.conclusion theorem))) (Proof_context.parameters context) in
   let theorem = Proof_context.export ~control context (Proof_context.root context) theorem in
   let dictionaries = Simp.dictionaries (Theory.fact_simplifier theory) in
   let unmatched = "the exported result does not match any available obligation" in
   let state = try Proof_state.refine_unique ~origin:here.step.range (Proof_refine.refinements ~dictionaries ~control theorem) state with
-    | (Proof_state.Unmatched | Failure _ | Kernel.Refused _ | Refusal.Refused _) as failure when unused <> [] ->
+    | (Proof_state.Unmatched | Refusal.Refused _) as failure when unused <> [] ->
       (* An exported result quantifies every fixed parameter, including
          one the claim never mentions, which the goal cannot match. *)
-      let message = match failure with Failure message | Kernel.Refused message | Refusal.Refused message -> message | _ -> unmatched in
-      failwith (Printf.sprintf "%s: the result is generalised over %s, which the claim does not use; fix only variables the goal quantifies"
+      let message = match failure with Refusal.Refused message -> message | _ -> unmatched in
+      Refusal.refuse (Printf.sprintf "%s: the result is generalised over %s, which the claim does not use; fix only variables the goal quantifies"
                   message (String.concat ", " (List.map (fun v -> fst (Syntax.destruct_variable v)) unused)))
     | Proof_state.Unmatched ->
       (* What was shown beside what was open, and, where the two display
          alike, where they part. *)
       match Proof_state.goals state with
-      | [] -> failwith unmatched
+      | [] -> Refusal.refuse unmatched
       | goal :: _ ->
           let shown term = Printer.diagnostic_term_in {(Printer.options (Theory.syntax theory)) with fixed = goal.ctx}
               (Theory.scope theory) term in
@@ -1003,14 +1003,14 @@ and check_show ({checker = {control; _}; frame = {state; context; calculation; t
               match Proof_report.distinction theory dictionaries ~fixed:goal.ctx (Kernel.conclusion theorem) goal.w with
               | Some parts -> ", which displays alike but differs in " ^ parts
               | None -> "" in
-          failwith (Printf.sprintf "%s: it shows %s, and the first open obligation is %s%s" unmatched result open_ parts) in
+          Refusal.refuse (Printf.sprintf "%s: it shows %s, and the first open obligation is %s%s" unmatched result open_ parts) in
   update here state (synchronise here state) [] calculation
 
 and check_obtain ({checker = ({cancelled; _} as checker); frame = ({state; context; chain; calculation; theory; _} as frame); depth; abbreviations; target; _} as here) (declarations, label, range, proof) =
   (* Clauses split at and, each with its own label, as in have. *)
   let clauses = match Proof_statement.parse ~cancelled ~name:label range |> unwrap with
     | {conclusions; assumptions = []; parameters = []} -> conclusions
-    | _ -> failwith "obtain states its conditions with where and and, not with if or for" in
+    | _ -> Refusal.refuse "obtain states its conditions with where and and, not with if or for" in
   let context, variables, propositions = claim_parameters checker theory context ~abbreviations ~target ~chained:(Fact_value.theorems chain) declarations (List.map snd clauses) in
   let existence = List.fold_right (fun v body -> Syntax.make_exists (v, body)) variables (Syntax.make_conjunctions propositions) in
   (* As in Isar, the proof establishes an arbitrary thesis from the
@@ -1041,7 +1041,7 @@ and check_obtain ({checker = ({cancelled; _} as checker); frame = ({state; conte
     | _ ->
         let names = List.map (fun (label, _) -> anonymous checker label) clauses in
         if List.length names <> List.length (List.sort_uniq String.compare names) then
-          failwith "obtained facts must have distinct names";
+          Refusal.refuse "obtained facts must have distinct names";
         let context = Proof_context.obtain_many context variables (anonymous checker "") th in
         let current_fact = match Proof_context.current context with
           | fact :: _ -> fact
@@ -1059,7 +1059,7 @@ and check_consider ({checker = ({cancelled; _} as checker); frame = ({state; con
                                                  ~fixed:(Proof_context.variables context) ~assumptions:(Proof_context.hypotheses context) range))
       alternatives |> unwrap in
   let names = List.map (fun (alternative : Proof_text.alternative) -> alternative.name) alternatives in
-  if List.length names <> List.length (List.sort_uniq String.compare names) then failwith "consider case names must be distinct";
+  if List.length names <> List.length (List.sort_uniq String.compare names) then Refusal.refuse "consider case names must be distinct";
   let context, branches = List.fold_left_map (fun context (alternative : Proof_text.alternative) ->
       let context, variables, propositions = claim_parameters checker theory context ~abbreviations ~target ~chained:(Fact_value.theorems chain) alternative.parameters [alternative.proposition] in
       let proposition = match propositions with
@@ -1083,7 +1083,7 @@ and check_scope ({checker = ({control; _} as checker); frame = ({state; context;
     | Scope commands -> List.for_all forward commands
     | _ -> true in
   if not (List.for_all forward commands) then
-    failwith "an anonymous forward block exports facts; use have for a local goal";
+    Refusal.refuse "an anonymous forward block exports facts; use have for a local goal";
   let inner = Proof_context.detach context in
   let inner = (execute_many checker (depth + 1) proof_range {frame with context = inner; chain = []; calculation = Proof_calculation.empty; base_theory = theory; base_context = inner; base_abbreviations = frame.abbreviations} commands).context in
   let ths = List.map (Fact_value.map (Proof_context.export ~control inner context)) (Proof_context.current_values inner) in
@@ -1132,14 +1132,14 @@ let run ~notepad ?(observe = true) ?resume ?(capture = false) ?(certificates = [
         Ok (Finished {theorem; snapshots = List.rev !(checker.snapshots); source_checked = true})
   with
   | Rejected diagnostic -> failure diagnostic
-  | Search_control.Resource_limit message -> failure
+  | Search_control.Resource_limit {message; _} -> failure
       (Diagnostic.exhaustion ~code:Diagnostic.Proof_resource ~phase:Diagnostic.Proof proof.range message)
   (* Every step reports its own failures at its own range; this only locates
      a failure no step claimed, so that it still reaches the author as a
      diagnostic on the proof rather than escaping the checker. A fault of the
      checker, such as {!Internal_error.Violated}, is not the author's: it
      propagates to the entry point, which reports an internal error. *)
-  | Failure message | Kernel.Refused message | Refusal.Refused message -> failure
+  | Refusal.Refused message -> failure
       (Diagnostic.error ~code:Diagnostic.Proof_structured ~phase:Diagnostic.Proof proof.range message))
 
 
@@ -1192,7 +1192,7 @@ let advance ?max_steps ?extensions ?control ?on_occurrences (frame : continuatio
 let pending (frame : continuation) = Proof_state.goals frame.state
 let language (frame : continuation) = frame.theory
 let finish ?control (frame : continuation) =
-  if frame.goal_free then failwith "a forward context has no theorem";
+  if frame.goal_free then Refusal.refuse "a forward context has no theorem";
   let control = Search_control.resolve control in
   Search_control.reconstruct control (fun () -> Proof_state.theorem frame.state)
 

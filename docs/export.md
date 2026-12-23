@@ -18,7 +18,9 @@ does not verify its output against that model. The report therefore sets
 The manifest records assumptions about translation, the compiler, the
 runtime and any external operations. Each generated file carries a warning.
 Pass `--external-contract` to `export generate` to accept these obligations.
-The optional `--validate` checks whether a compiler accepts the output.
+`export generate` also checks that a compiler accepts the output, for every
+target whose compiler it finds, and warns loudly about each target it could not
+compile (see [Validate with a compiler](#validate-with-a-compiler)).
 
 ## Write a profile
 
@@ -87,8 +89,16 @@ graded_cli export generate --root theories --profile export.toml \
 ```
 
 The output path must be new. The generator stages the package privately
-and publishes it by creating a symbolic link at that path. The package
-contains one directory per target and `graded-manifest.json`.
+and publishes it by creating a symbolic link at that path. The link
+names a hidden sibling directory, `.graded-generation-` followed by random
+characters, which holds the package: copy it with `cp -r` and you copy the
+link, not the files, and removing the link leaves the sibling. Use
+`cp -rL`, or move or delete the sibling directory together with the link.
+An interrupted export removes its private stage, named
+`.graded-generation-pending-` and the process number, when the process
+receives SIGINT, SIGTERM or SIGHUP; after SIGKILL the next export beside the
+same output removes it. The package contains one directory per target and
+`graded-manifest.json`.
 `--events` streams a JSON record each time a symbol changes state during
 the export. `--json` writes the complete report when the export ends.
 Progress goes to standard error unless you pass `--quiet`.
@@ -97,10 +107,40 @@ By default, a single refused root blocks publication for all targets.
 To keep successful roots, set `partial = true` at the top of the profile.
 Each target reports the roots it omitted and why.
 
+## Check a checked-in export
+
+A generated file records, in its header, the digest of the definitions and
+laws it was generated from. `export status` plans the profile's `ocaml`
+target, which loads the theories but generates nothing, and compares the
+library's digest with the one in `NAME.ml` of the directory given by
+`--exports`, where `NAME` is the profile's file name without `.toml`. It
+names the export to regenerate and exits with status 1 when they differ.
+
+```sh
+graded_cli export status --root src/mathematics \
+  --profile src/automation/solvers/profiles/lra.toml \
+  --exports src/automation/solvers
+```
+
 ## Validate with a compiler
 
-`--validate` compiles every generated unit before publication, with every
-compiler warning an error. A compilation failure prevents publication.
+`export generate` compiles every generated unit before publication, with every
+compiler warning an error, for each target whose compiler it finds on the
+`PATH` or through `--compiler`. A compilation failure prevents publication.
+When no usable compiler is found for a target, the package is still published,
+but a warning on standard error says that the target's code was published
+without being compiled, and the manifest and report record it under
+`validation.skipped` and `validationSkipped`, with `validated` false. Treat
+that warning as a failure of the export in any automated job. A compiler that
+is found but older than the profile's minimum fails validation instead.
+
+Three options choose how strictly to validate:
+
+- `--validate` demands validation: a missing or unusable compiler refuses
+  publication. Naming `--compiler` or `--include` has the same effect.
+- `--no-validate` publishes without compiling anything and without a warning,
+  which suits a regeneration whose output is checked elsewhere.
+- With neither, each target is validated if its compiler is found, as above.
 
 ```sh
 graded_cli export generate --root theories --profile export.toml \

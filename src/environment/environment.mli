@@ -173,8 +173,10 @@ val with_registries :
 (** Replace the signature the registries are checked against. *)
 val with_signature : Kernel.signature -> 'validity state -> unchecked state
 
-(** A builder from a snapshot, owned by the calling domain. *)
-val create : snapshot -> t
+(** A builder from a snapshot, owned by the calling domain. [supporting]
+    are container interfaces registered by theories of the ancestry that no
+    import makes visible ({!with_supporting_interfaces}); by default none. *)
+val create : ?supporting:Container_interface_registry.entry list Lazy.t -> snapshot -> t
 
 (** The builder's current state. *)
 val snapshot : t -> snapshot
@@ -200,6 +202,14 @@ val register_target_mapping : t -> Target_mapping_package.t -> unit
 
 val container_interfaces : t -> Container_interface_registry.state
 
+val with_supporting_interfaces : t -> (unit -> 'a) -> 'a
+(** [with_supporting_interfaces environment f] runs [f] with the builder's
+    supporting interfaces ({!create}) registered beside its own, for the
+    call alone. A registered interface is reconstructed so, from the
+    interfaces of its fields' types that its own theory saw: its certificate
+    then never depends on what an importer happens to import. An
+    interface [f] registers is not kept. *)
+
 val reconstructed : t -> (reconstruction -> 'a option) -> 'a option
 (** The first of the reconstructions, newest first, that [find] recognises. *)
 
@@ -220,7 +230,9 @@ val recursion_laws : t -> Kernel.thm list
     of a constant [op] at a registered container's map, whose right side
     differs from its left only in [v] for the image and in [E], mentioning
     [G] and [f], for the variable [G]; or a membership law, [⊢ ∀⋯. member y
-    w ⇒ member a v ∧ ⋯], between memberships of registered containers. *)
+    w ⇒ member a v ∧ ⋯], between memberships of registered containers,
+    whose conclusion may be a disjunction of such conjunctions, as
+    [⊢ x ∈ xs ++ ys ⇒ x ∈ xs ∨ x ∈ ys]. *)
 
 val derivations : t -> Derivation_registry.state
 

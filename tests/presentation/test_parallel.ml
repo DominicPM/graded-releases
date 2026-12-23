@@ -18,6 +18,18 @@ let () =
           check "the failure reaches the producer" (raised 1_000_000);
           check "and is raised again rather than queueing more"
             (match Parallel.submit pool ignore with () -> false | exception Failure message -> message = "first")));
+  run "a map whose domain cannot be spawned starts no further item" (fun () ->
+      let started = Atomic.make 0 and spawns = ref 0 in
+      let hook = function
+        | Graded.Domain_budget.For_test.Before_commit -> incr spawns; if !spawns = 2 then failwith "no domain"
+        | Before_heap | Before_seed -> () in
+      let outcome = Graded.Domain_budget.For_test.with_startup hook (fun () ->
+          match Parallel.map ~jobs:3 (List.to_seq (List.init 400 Fun.id))
+                  (fun index -> Atomic.incr started; Unix.sleepf 0.002; index) with
+          | _ -> "finished"
+          | exception Failure message -> message) in
+      check_eq "the failure to spawn is raised" ~show:Fun.id "no domain" outcome;
+      check "the domain already spawned stopped taking items" (Atomic.get started < 200));
   run "a pool that fails nothing finishes every task" (fun () ->
       let pool = Parallel.pool ~workers:2 ~capacity:2 () in
       let count = Atomic.make 0 in

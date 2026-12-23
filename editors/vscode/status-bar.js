@@ -5,6 +5,8 @@
  * closed theories asked for have been checked.
  */
 
+const { states } = require('./media/protocol');
+
 /** Commands the status bar's tooltip offers. */
 const statusCommands = [['graded.pauseChecking', 'Pause'], ['graded.resumeChecking', 'Resume'], ['graded.recheck', 'Recheck'],
   ['graded.restartServer', 'Restart server'], ['graded.setupDiagnostics', 'Setup diagnostics']];
@@ -19,7 +21,7 @@ function spoken(text) {
     .replace(/\$\([^)]*\)\s*/g, '');
 }
 
-function createStatusBar({ vscode, sessions, progress, editor, isTheory }) {
+function createStatusBar({ vscode, sessions, progress, editor, isTheory, paused }) {
   const status = vscode.window.createStatusBarItem('graded.status', vscode.StatusBarAlignment.Left, 10);
   status.name = 'Graded';
   // How far each folder's server has checked the closed theories asked for,
@@ -45,8 +47,10 @@ function createStatusBar({ vscode, sessions, progress, editor, isTheory }) {
 
   function update() {
     setWorking();
+    setPaused();
     // An untitled theory has no theory name until it is saved, so no server checks it.
     if (vscode.window.activeTextEditor?.document.languageId === 'graded' && vscode.window.activeTextEditor.document.uri.scheme === 'untitled') {
+      status.backgroundColor = undefined;
       status.text = '$(info) Graded: unsaved';
       status.tooltip = 'Graded checks theories saved in a workspace folder. Save this one as a .grd file beneath the theory root, '
         + 'where its path names it: Demo/Example.grd is the theory Demo.Example.';
@@ -58,22 +62,41 @@ function createStatusBar({ vscode, sessions, progress, editor, isTheory }) {
     const active = editor();
     if (!active || !sessions.keyOf(active.document)
         || (vscode.window.activeTextEditor && !isTheory(vscode.window.activeTextEditor))) { status.hide(); return; }
-    const failure = sessions.failure(sessions.keyOf(active.document));
+    const key = sessions.keyOf(active.document);
+    const failure = sessions.failure(key);
     if (failure) {
-      status.text = `$(warning) Graded: ${failure.status}`;
+      status.text = `$(error) Graded: ${failure.status}`;
       status.tooltip = failure.message;
-      // Clicking the item does what the failure asks for.
+      // A server that is gone is red, and clicking the item does what the failure asks for.
+      status.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+      status.command = 'graded.restartServer';
+      status.accessibilityInformation = { label: spoken(status.text) };
+      status.show();
+      return;
+    }
+    if (sessions.unresponsive(key)) {
+      status.text = '$(warning) Graded: server not responding';
+      status.tooltip = 'The Graded server has not answered a request in time. It may be busy with a large check. Click to restart it.';
+      status.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
       status.command = 'graded.restartServer';
       status.accessibilityInformation = { label: spoken(status.text) };
       status.show();
       return;
     }
     const state = sessions.state(active.document);
-    status.text = progress.summary(active.document, state);
+    const rebuilt = sessions.rebuiltBuild(key) !== undefined;
+    // A server whose executable was rebuilt still checks, so its progress stays and the item turns yellow.
+    status.backgroundColor = rebuilt ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    // A theory paused once checked keeps its verdict, so the pause that holds its next edit is shown beside it.
+    const held = state !== states.paused && paused(active.document.uri.toString());
+    const summary = progress.summary(active.document, state);
+    status.text = summary + (held ? ' $(debug-pause)' : '') + (rebuilt ? ' $(warning) rebuilt' : '');
     // Why the theory was never checked, or which imports are loading, comes first, as text.
     const reason = progress.reason(active.document);
     const loading = progress.importsDetail(active.document, state);
     const tooltip = new vscode.MarkdownString();
+    if (rebuilt) tooltip.appendText('The server executable was rebuilt since this server started. Restart the server to check with the new build.\n\n');
+    if (held) tooltip.appendText('Checking is paused: edits to this theory wait until you resume it.\n\n');
     if (reason) tooltip.appendText(`${reason.message}\n\n`);
     if (loading) tooltip.appendText(`${loading}\n\n`);
     tooltip.appendMarkdown(`Show Goals\n\n${statusCommands.map(([command, label]) =>
@@ -81,7 +104,7 @@ function createStatusBar({ vscode, sessions, progress, editor, isTheory }) {
     tooltip.isTrusted = { enabledCommands: statusCommands.map(([command]) => command) };
     status.tooltip = tooltip;
     status.command = 'graded.showGoals';
-    status.accessibilityInformation = { label: spoken(status.text) };
+    status.accessibilityInformation = { label: spoken(summary) + (held ? '; checking is paused' : '') + (rebuilt ? '; the server was rebuilt, restart it to use the new build' : '') };
     status.show();
   }
 
@@ -94,6 +117,16 @@ function createStatusBar({ vscode, sessions, progress, editor, isTheory }) {
     Promise.resolve(vscode.commands.executeCommand('setContext', 'graded.theory', now)).catch(() => {});
   }
 
+  /** Tell the keys and menus which of Pause and Resume the active theory's checking would take. */
+  let shownPaused;
+  function setPaused() {
+    const active = editor();
+    const now = Boolean(active) && paused(active.document.uri.toString());
+    if (now === shownPaused) return;
+    shownPaused = now;
+    Promise.resolve(vscode.commands.executeCommand('setContext', 'graded.checkingPaused', now)).catch(() => {});
+  }
+
   return {
     update,
     /** How far a folder's server has checked the closed theories asked for. */
@@ -101,6 +134,8 @@ function createStatusBar({ vscode, sessions, progress, editor, isTheory }) {
     forgetChecks(key) { checks.delete(key); showChecks(); },
     /** The folders still checking theories asked for. */
     checking: () => [...checks].filter(([, count]) => count.done < count.total).map(([key]) => key),
+    /** How many of the theories asked for are still to be checked. */
+    remaining: () => [...checks.values()].reduce((sum, { done, total }) => sum + total - done, 0),
     dispose() { status.dispose(); checksStatus.dispose(); }
   };
 }

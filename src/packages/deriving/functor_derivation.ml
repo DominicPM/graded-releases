@@ -52,8 +52,9 @@ let apply_at constant ~result arguments =
 
    A field type is analysed against the live parameters: a parameter itself,
    the codomain of a function type whose domain mentions no live parameter,
-   the Prelude's product, a chain of unary datatypes with structural maps,
-   and the datatype itself. *)
+   the Prelude's product, a type with a certified container in a parameter,
+   a chain of unary datatypes with structural maps, and the datatype
+   itself. *)
 
 let map_handler = "structural_map"
 
@@ -76,9 +77,20 @@ let rec layers registry ty =
         Some (parameter, { owner; mapping; identities; composition } :: inner)
     | _, _ -> None
 
+(* How a field that is neither a parameter, a function nor a product holds
+   a parameter: through a certified container whose hole is the parameter,
+   as [list α] holds [α], or, for a map alone, through a chain of earlier
+   structural maps. *)
+type holding =
+  | Layered of layer list
+  | Contained_in of Datatype_registry.nesting
+
 type shape =
   | Fixed  (** No live parameter occurs. *)
   | Element of int * layer list  (** A live parameter, with its enclosing maps outermost first. *)
+  | Contained of int * Datatype_registry.nesting
+      (** A live parameter stored in a certified container, the field's
+          type with the parameter for its hole. *)
   | Recursive
   | Function of simple_type * shape  (** The domain, and the codomain's shape. *)
   | Pair of shape * shape
@@ -96,7 +108,7 @@ type layout = {
 
 let product_factors (module T : Tuple.S) ty = match T.dest_product_type ty with
   | factors -> Some factors
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | exception Refusal.Refused _ -> None
 
 (* Whether every occurrence of [parameter] in [ty] is covariant in the sense
    above. *)
@@ -107,7 +119,9 @@ let rec covariant through tuple parameter ty =
       | None ->
           (match product_factors tuple ty with
            | Some (left, right) -> covariant through tuple parameter left && covariant through tuple parameter right
-           | None -> Option.is_some (through ty)))
+           | None -> (match through ty with
+               | Some (holder, _) -> type_equal holder parameter
+               | None -> false)))
 
 let rec shape through tuple live ty =
   if not (List.exists (fun parameter -> occurs parameter ty) live) then Fixed
@@ -120,15 +134,17 @@ let rec shape through tuple live ty =
              (match product_factors tuple ty with
               | Some (left, right) -> Pair (shape through tuple live left, shape through tuple live right)
               | None ->
-                  let parameter, maps = Internal_error.expected "a covariant field" (through ty) in
+                  let parameter, holding = Internal_error.expected "a covariant field" (through ty) in
                   let index = Internal_error.expected "a live parameter" (List.find_index (type_equal parameter) live) in
-                  Element (index, maps)))
+                  (match holding with
+                   | Layered maps -> Element (index, maps)
+                   | Contained_in nesting -> Contained (index, nesting))))
 
 let rec field_maps = function
   | Element (_, maps) -> maps
   | Pair (left, right) -> field_maps left @ field_maps right
   | Function (_, result) -> field_maps result
-  | Fixed | Recursive | Nested _ -> []
+  | Fixed | Recursive | Nested _ | Contained _ -> []
 
 let field_types (constructor : Datatype.constructor) =
   List.filter_map (function Datatype.Field ty -> Some ty | Datatype.Rec | Datatype.Nested _ -> None) constructor.arguments
@@ -299,14 +315,33 @@ let applies_to_parts (nesting : Datatype_registry.nesting) =
     | _ -> false in
   applied mapped
 
-(* The containers the datatype is stored in, each once. *)
+(* The containers the datatype is stored in. *)
+let stored layout =
+  List.concat_map (fun (_, shapes) -> List.filter_map (function
+      | Nested nesting -> Some nesting
+      | Fixed | Element _ | Contained _ | Recursive | Function _ | Pair _ -> None) shapes) layout.fields
+
+(* The containers the fields store live parameters in. *)
+let holding layout =
+  let rec contained = function
+    | Contained (_, nesting) -> [ nesting ]
+    | Pair (left, right) -> contained left @ contained right
+    | Function (_, result) -> contained result
+    | Fixed | Element _ | Recursive | Nested _ -> [] in
+  List.concat_map (fun (_, shapes) -> List.concat_map contained shapes) layout.fields
+
+(* Whether two containers are one type up to the name of the hole. *)
+let same_container (nesting : Datatype_registry.nesting) (other : Datatype_registry.nesting) =
+  let hole = Internal_error.head (fresh_types ~avoid:(type_variables nesting.body @ type_variables other.body) 1) in
+  type_equal (substitute_types [ hole, to_type_variable nesting.hole ] nesting.body)
+    (substitute_types [ hole, to_type_variable other.hole ] other.body)
+
+(* The containers the datatype or its parameters are stored in, each
+   once: their laws are those of any of them. *)
 let nestings layout =
   List.fold_left (fun found nesting ->
-      if List.exists (fun (other : Datatype_registry.nesting) ->
-          type_equal other.body nesting.Datatype_registry.body && type_equal other.hole nesting.hole) found
-      then found else found @ [ nesting ]) []
-    (List.concat_map (fun (_, shapes) -> List.filter_map (function Nested nesting -> Some nesting | Fixed | Element _ | Recursive | Function _ | Pair _ -> None) shapes)
-       layout.fields)
+      if List.exists (same_container nesting) found then found else found @ [ nesting ]) []
+    (stored layout @ holding layout)
 
 (* Whether a container's operations reduce to its structure when applied,
    as a product's universal predicate [λP p. P (fst p) ∧ P (snd p)] does,
@@ -650,7 +685,7 @@ let define environment layout ~bound ~adoption ~name ~signature ~leading ~traili
       let spec = spec ~readable:true in
       let constant = match Syntax.at_type adoption.operation signature with
         | constant -> constant
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+        | exception Refusal.Refused _ ->
             let syntax = Environment.syntax environment in
             adoption.refuse (Printf.sprintf "%s does not have a type of the form %s" (adoption.show adoption.operation)
                                (Printer.string_of_type (Printer.options syntax) signature)) in
@@ -662,7 +697,7 @@ let define environment layout ~bound ~adoption ~name ~signature ~leading ~traili
                      >> every (List.map (fun _ -> cases layout ~assume:false) trailing)
                      >> close ~rules:(nested_rules layout) ss in
         try Tactics.prove ~bound statement tactic
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+        with Refusal.Refused _ ->
           adoption.refuse (Printf.sprintf "the facts given do not show that %s satisfies %s"
                              (adoption.show adoption.operation) (adoption.show statement)) in
       adoption.operation, Logic.list_conj (List.map prove spec.clauses)
@@ -710,6 +745,9 @@ let define_map environment layout ~bound ~adoption ~vocabulary ~name targets =
     | Recursive -> make_application (self, value)
     | Nested nesting ->
         nested_apply (nested_map nesting (datatype_at layout layout.live) (datatype_at layout targets)) [ self; value ]
+    | Contained (index, nesting) ->
+        nested_apply (nested_map nesting (Internal_error.nth layout.live index) (Internal_error.nth targets index))
+          [ Internal_error.nth functions index; value ]
     | Function (_, Element (index, maps)) -> compose vocabulary (lifted index maps) value
     | Function (domain, codomain) ->
         let s = fresh_variable (value :: avoid) "s" domain in
@@ -729,6 +767,8 @@ let define_map environment layout ~bound ~adoption ~vocabulary ~name targets =
 let rec contains layout ~readable ~self ~index avoid element shape value = match shape with
   | Fixed -> None
   | Element (other, _) -> if other = index then Some (Syntax.make_equation (element, value)) else None
+  | Contained (other, nesting) ->
+      if other = index then Some (nested_apply (nested_member nesting (type_of element)) [ element; value ]) else None
   | Recursive -> Some (Syntax.make_applications (self, [ element; value ]))
   | Nested nesting ->
       let ty = layout.datatype.ty in
@@ -771,6 +811,10 @@ let define_member environment layout ~bound ~adoption ~name index =
 let rec holds layout ~readable ~self ~index avoid predicate shape value = match shape with
   | Fixed -> None
   | Element (other, _) -> if other = index then Some (make_application (predicate, value)) else None
+  | Contained (other, nesting) ->
+      if other = index then
+        Some (nested_apply (nested_every nesting (fst (Syntax.destruct_function_type (type_of predicate)))) [ predicate; value ])
+      else None
   | Recursive -> Some (Syntax.make_applications (self, [ predicate; value ]))
   | Nested nesting ->
       let ty = layout.datatype.ty in
@@ -819,6 +863,9 @@ let define_related environment layout ~bound ~adoption ~name targets =
   let rec relates ~readable avoid shape left right = match shape with
     | Fixed -> Syntax.make_equation (left, right)
     | Element (index, _) -> Syntax.make_applications (Internal_error.nth relations index, [ left; right ])
+    | Contained (index, nesting) ->
+        nested_apply (nested_related nesting (Internal_error.nth layout.live index) (Internal_error.nth targets index))
+          [ Internal_error.nth relations index; left; right ]
     | Recursive -> Syntax.make_applications (self, [ left; right ])
     | Nested nesting ->
         let source = layout.datatype.ty in
@@ -906,7 +953,7 @@ let prove_law layout ~bound ~refuse ~rules law =
   let quantified = law.induct :: law.split @ law.others in
   let statement = Syntax.make_iterated_forall (quantified, law.body) in
   let proved = try Tactics.prove ~bound statement tactic
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the law " ^ law.name ^ " could not be proved: " ^ message) in
+    with Refusal.Refused message -> refuse ("the law " ^ law.name ^ " could not be proved: " ^ message) in
   Logic.generalise_list (law.fixed @ quantified) (Logic.specialise_list quantified proved)
 
 (* The laws simplification uses, as the table of the interface states. *)
@@ -966,6 +1013,61 @@ let optional_laws (context : Derivation_handler.context) =
       List.exists (fun (_, operation) -> Syntax.is_constant operation && Container_interface_registry.mentions operation fact)
         context.container_operations) context.facts
 
+(* The heads of the types with a registered container interface. *)
+let registered_heads environment =
+  List.map (fun (entry : Container_interface_registry.entry) -> fst (Syntax.destruct_type entry.value_type))
+    (Container_interface_registry.entries (Environment.container_interfaces environment))
+
+(* Whether [ty] is built from [parameter] by function spaces with fixed
+   domains, products and types with registered container interfaces, so
+   that its container in [parameter] is assembled from public operations
+   rather than certified afresh. *)
+let rec assembled registered tuple parameter ty =
+  not (occurs parameter ty) || type_equal ty parameter
+  || (match function_parts ty with
+      | Some (domain, codomain) -> not (occurs parameter domain) && assembled registered tuple parameter codomain
+      | None ->
+          (match product_factors tuple ty with
+           | Some (left, right) -> assembled registered tuple parameter left && assembled registered tuple parameter right
+           | None ->
+               let name, arguments = Syntax.destruct_type ty in
+               List.mem name registered && List.for_all (assembled registered tuple parameter) arguments))
+
+(* The certified container of a field's type in one of the datatype's
+   parameters, the first in declared order that has one usable for the
+   derived operations, resolved once for each type. The container's map
+   must apply its function to whole stored values, as [map f] for [list α]
+   does, and not to parts of them, as [map (λp. (fst p, f (snd p)))] for
+   [list (ν × α)] does; a resolution that fails leaves nothing declared. *)
+let containing (context : Derivation_handler.context) =
+  match context.containers with
+  | None -> fun _ -> None
+  | Some resolve ->
+      let environment = context.environment in
+      let parameters = snd (Syntax.destruct_type context.datatype.ty) in
+      let registered = lazy (registered_heads environment) in
+      let resolved = ref [] and count = ref 0 in
+      let attempt ty parameter =
+        if not (assembled (Lazy.force registered) context.tuple parameter ty) then None
+        else begin
+          incr count;
+          let name = Generated_name.internal (Printf.sprintf "%s_field_%d" (Ident.basename context.derivation) !count)
+              context.name in
+          let usable (nesting : Datatype_registry.nesting) = reduces nesting || not (applies_to_parts nesting) in
+          match Environment.transaction environment (fun () ->
+              let nesting = resolve ~name ~hole:parameter ty in
+              if usable nesting then nesting else Refusal.refuse "a map applying its function to parts") with
+          | nesting -> Some (parameter, nesting)
+          | exception Refusal.Refused _ -> None
+        end in
+      fun ty ->
+        match List.find_opt (fun (other, _) -> type_equal other ty) !resolved with
+        | Some (_, found) -> found
+        | None ->
+            let found = List.find_map (attempt ty) (List.filter (fun parameter -> occurs parameter ty) parameters) in
+            resolved := (ty, found) :: !resolved;
+            found
+
 let derive request (context : Derivation_handler.context) : Derivation_handler.product =
   let kind = kind_of request in
   let environment = context.environment in
@@ -975,9 +1077,13 @@ let derive request (context : Derivation_handler.context) : Derivation_handler.p
     Refusal.refuse (Printf.sprintf "deriving %s for %s: %s" (Ident.basename context.derivation)
                 (show_type context.datatype.ty) message) in
   let earlier = earlier environment context.name in
-  let through =
+  let layered =
     if kind = Map || Option.is_some earlier.map then layers (Environment.derivations environment)
     else fun _ -> None in
+  let contained = containing context in
+  let through ty = match contained ty with
+    | Some (parameter, nesting) -> Some (parameter, Contained_in nesting)
+    | None -> Option.map (fun (parameter, maps) -> parameter, Layered maps) (layered ty) in
   let layout = layout through context.tuple context.datatype in
   if layout.maps <> [] && (kind <> Map || Option.is_some earlier.member || Option.is_some earlier.every
                            || Option.is_some earlier.related) then
@@ -986,7 +1092,7 @@ let derive request (context : Derivation_handler.context) : Derivation_handler.p
       if not (reduces nesting) && applies_to_parts nesting then
         refuse (Printf.sprintf "the datatype is stored in %s, whose map applies its function to a part of each stored value, where the laws of a derived operation cannot yet be proved; define the operation with fun"
                   (show_type (substitute_types [ context.datatype.ty, to_type_variable nesting.hole ] nesting.body))))
-    (nestings layout);
+    (stored layout);
   if layout.live = [] then
     refuse ("no parameter occurs only as a field, in the codomain of a function or in a product"
             ^ if kind = Map then ", possibly under previously derived maps" else "");
@@ -1010,12 +1116,14 @@ let derive request (context : Derivation_handler.context) : Derivation_handler.p
         let map, equations = define_map environment layout ~bound:context.bound ~adoption ~vocabulary ~name (fresh_types ~avoid count) in
         { earlier with map = Some (map, equations, vocabulary) }, [ "map", map ], equations, simps name equations
     | DefineRelated vocabulary ->
-        List.iter (fun (nesting : Datatype_registry.nesting) ->
-            match nesting.relation with
-            | Ok _ -> ()
-            | Error reason ->
-                refuse (Printf.sprintf "the datatype is stored in %s, which has no relation lift proved exact: %s"
-                          (show_type nesting.body) reason)) (nestings layout);
+        let exact describe (nesting : Datatype_registry.nesting) =
+          match nesting.relation with
+          | Ok _ -> ()
+          | Error reason ->
+              refuse (Printf.sprintf "%s %s, which has no relation lift proved exact: %s" describe
+                        (show_type nesting.body) reason) in
+        List.iter (exact "the datatype is stored in") (stored layout);
+        List.iter (exact "a field is of type") (holding layout);
         let name = named "related" in
         let related, equations = define_related environment layout ~bound:context.bound ~adoption ~name (fresh_types ~avoid count) in
         { earlier with related = Some (related, equations, vocabulary) }, [ "related", related ], equations,
@@ -1237,7 +1345,7 @@ let typed name environment scope terms role expected =
     | None -> Refusal.refuse (name ^ ": no term is bound to " ^ role) in
   match Syntax.at_type value expected with
   | instance -> value, instance
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> shape_failure name environment scope role expected (type_of value)
+  | exception Refusal.Refused _ -> shape_failure name environment scope role expected (type_of value)
 
 let rule name environment scope facts ~left ~right =
   match Derivation_handler.rule facts ~left ~right with

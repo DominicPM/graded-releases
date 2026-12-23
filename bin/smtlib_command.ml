@@ -14,6 +14,10 @@ let response (run : Smt_solve.run) ~timeout =
   | "unsat" when field "independent" = Some "timeout" ->
       "unsat", Some (Printf.sprintf "the independent certificate checker did not finish within %g s of processor \
                                      time; the engine's own checker accepted the refutation" Smt_solve.independent_limit)
+  | "unsat" when field "independent" = Some "stale" ->
+      let reason = Option.value (field "independent_reason") ~default:"the exports differ" in
+      "unsat", Some ("the independent certificate checker did not run: " ^ reason
+                     ^ "; the engine's own checker accepted the refutation")
   | "sat" | "unsat" as answer -> answer, None
   | "unsupported" ->
       let reason = Option.value (field "reason") ~default:"no reason given" in

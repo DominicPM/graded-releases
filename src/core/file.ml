@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** File-system helpers; see the interface. *)
 
 let rec make_directory path =

@@ -14,7 +14,7 @@ let max_generated_bytes = 16 * 1024 * 1024
 
 let generated builder text =
   if Buffer.length builder.buffer > max_generated_bytes - String.length text then
-    failwith (Printf.sprintf "generated OCaml source exceeds %d MiB" (max_generated_bytes / 1024 / 1024));
+    Refusal.refuse (Printf.sprintf "generated OCaml source exceeds %d MiB" (max_generated_bytes / 1024 / 1024));
   Buffer.add_string builder.buffer text
 
 let append builder origin exact text =

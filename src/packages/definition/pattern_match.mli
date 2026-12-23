@@ -86,20 +86,33 @@ val path_equation : thm list -> term -> thm option
 (** From a path's equations, [⊢ column = value] for a split column: its own
     equation with each later split substituted. *)
 
-val complete_equations : Syntax_context.t -> thm list -> thm list
-(** [complete_equations syntax equations] reads the conjuncts of
-    [equations] in order as sequential pattern equations, each applying
-    where no earlier one matches, and gives the instances that apply where
-    they do: an equation that overlaps an earlier one is split on a
-    variable where the earlier one has a constructor, into its instances
-    at every constructor of that variable's type, until none overlaps an
-    earlier equation, and an instance that an earlier equation covers
-    wholly is dropped. The instances are disjoint, so a rewrite with any of
-    them agrees with the first equation that matches, as the completed
-    equations of a [fun] do, and none applies before its arguments are
-    taken apart as far as the earlier equations need. Equations without
-    overlaps, and statements that are not all unconditional equations, are
-    returned unchanged. A variable facing a pattern that is neither a
-    variable nor a constructor is not split. *)
+val expansion_limit : int
+(** The most instances {!complete_equations} produces for one function before
+    it refuses, 4096. *)
+
+val complete_equations : ?control:Search_control.t -> ?limit:int -> Syntax_context.t -> thm list -> thm list
+(** [complete_equations syntax equations] takes the conjuncts of [equations]
+    as unconditional pattern equations in priority order, an earlier one
+    taking precedence over a later one that overlaps it, and returns equations
+    that do not overlap. Each is a theorem, an instance of a stated one; no
+    ordering of matches is proved, and "first match" is only how the instances
+    are chosen for proof search. An equation that overlaps an earlier one is
+    split on a variable where the earlier one has a constructor, into its
+    instances at every constructor of that variable's type, until none
+    overlaps an earlier equation, and an instance that an earlier equation
+    covers wholly is dropped. The instances are disjoint, so a rewrite with
+    any of them agrees with the earlier equation where one applies, and none
+    applies before its arguments are taken apart as far as the earlier
+    equations need. Equations without overlaps, and statements that are not
+    all unconditional equations, are returned unchanged. A variable facing a
+    pattern that is neither a variable nor a constructor, such as a numeral,
+    is not split, so equations overlapping there stay overlapping.
+
+    The expansion multiplies across columns and across the constructors of a
+    large enumeration. Each instance spends one step of [control], and more
+    than [limit] instances (by default {!expansion_limit}) split off in one
+    call, those an earlier equation covers and drops among them, are refused with {!Refusal.Refused}, naming the limit. The work is linear in
+    the equations and instances apart from the pairwise comparison of each
+    equation with the earlier ones. *)
 
 val discharge_guards : ?substitutions:(Kernel.term * Kernel.var) list -> leaf -> Kernel.thm -> Kernel.thm

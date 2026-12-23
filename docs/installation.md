@@ -90,7 +90,7 @@ details of how Graded runs and checks embedded code.
 | What you want to do | Additional setup | Guide |
 | --- | --- | --- |
 | Run the implementation tests | OCaml 5.5.1, `opam install ocamlfind ocamlformat`, Python 3, Rust 1.92 with Cargo, Clippy and rustfmt, Node.js and the diagram tools below | [Contributor guide](contributing.md#testing) |
-| Build the VS Code extension | VS Code 1.100 or later, Node.js 22, npm and Playwright's Chromium | [Editor setup](editor.md) |
+| Build the VS Code extension | VS Code 1.100 or later, Node.js 22 and npm | [Editor setup](editor.md) |
 | Publish the handbook | Node.js and npm. The Make target installs the MathJax dependencies if needed. | [Book publication](html.md#publish-the-handbook) |
 | Publish diagrams | Node.js, npm, `pdflatex` with TikZ, `pdftocairo` and either Bubblewrap on Linux or `sandbox-exec` on macOS | [Theory site](html.md) |
 | Translate the Sail Arm model | Install OCaml 5.4.1 separately and make Z3 available. Run `make sail-toolchain` to set up Sail 0.20.3 in `graded-sail`. | [Sail translator](../bin/sail_to_graded/README.md) |
@@ -112,9 +112,11 @@ Menhir has a separate test target.
 | `make build` | Build the prover and its tools |
 | `make test` | Run implementation tests incrementally. The target needs Node.js, `pdflatex` and `pdftocairo`. It installs the editor's npm packages and Playwright's Chromium if needed. |
 | `make test-integration` | Run library style and wiring checks and the longer implementation tests described in the contributor guide. |
+| `make test-seeds` | Repeat the randomised tests under each seed in `SEEDS`. |
+| `make test-cold` | Run a few library tests with their imports checked from source. |
 | `make editor-test` | Run the extension tests. Install the npm packages and Chromium first. |
 | `make editor-host-test` | Run an extension host in VS Code against the language server |
-| `make editor-package` | Install npm dependencies, test and package the extension. Install Chromium first. |
+| `make editor-package` | Install npm dependencies, run the unit tests and package the extension. |
 | `make book` | Publish and typeset this handbook in `_build/book` |
 | `make html` | Publish and typeset the mathematics site in `_build/html` |
 | `make bench` | Run the scaling benchmarks |

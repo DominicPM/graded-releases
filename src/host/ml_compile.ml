@@ -55,7 +55,7 @@ let development ?compiler ~directory () =
                at "wire/.graded_wire.objs/byte"; at "worker/.graded_worker.objs/byte"];
    (* The archives of the alias [sdk] in src/sdk/dune, in link order. *)
    archives = ["unix.cma"; at "sdk/cmarkit.cma"; at "sdk/zarith.cma";
-               at "sdk/graded_solver_control.cma"; at "sdk/graded_exact.cma"; at "sdk/graded_solvers.cma";
+               at "sdk/graded_solver_control.cma"; at "sdk/graded_exact.cma"; at "sdk/graded_lp.cma"; at "sdk/graded_solvers.cma";
                at "core/graded_core.cma"; at "wire/graded_wire.cma"; at "trusted/graded_trusted.cma";
                at "graded.cma"; at "worker/graded_worker.cma"];
    dllpaths = [at "sdk"]}
@@ -64,13 +64,13 @@ type namespace = Leaf of int | Branch of namespace Names.t
 
 let insert tree components index =
   let rec add tree = function
-    | [] -> if Names.is_empty tree then Leaf index else failwith "an OCaml module cannot also be a namespace"
+    | [] -> if Names.is_empty tree then Leaf index else Refusal.refuse "an OCaml module cannot also be a namespace"
     | name :: rest ->
         let children = match Names.find_opt name tree with
           | Some (Leaf previous) when rest = [] && previous = index -> Names.empty
           | None -> Names.empty
           | Some (Branch children) -> children
-          | Some (Leaf _) -> failwith ("duplicate or enclosing OCaml module " ^ name) in
+          | Some (Leaf _) -> Refusal.refuse ("duplicate or enclosing OCaml module " ^ name) in
         Branch (Names.add name (add children rest) tree) in
   match add tree components with Branch tree -> tree | Leaf _ -> assert false
 
@@ -87,7 +87,7 @@ let aliases builder tree =
 let validate_module (module_ : module_) =
   ignore (Ident.namespace module_.name);
   if List.exists (String.starts_with ~prefix:"Graded_generated_") (Ident.components module_.name) then
-    failwith "OCaml module names beginning Graded_generated_ are reserved for generated bindings"
+    Refusal.refuse "OCaml module names beginning Graded_generated_ are reserved for generated bindings"
 
 exception Rejected of Diagnostic.t
 exception Poll_failed of exn * Printexc.raw_backtrace
@@ -132,18 +132,18 @@ let source ~poll filename commands =
   let quotations = ref [] and next_quote = ref 0 in
   let generate stage command =
     poll ();
-    if stage >= 1280 then failwith "embedded OCaml command limit exceeded";
+    if stage >= 1280 then Refusal.refuse "embedded OCaml command limit exceeded";
     Ml_source.generated builder (Printf.sprintf
         "Graded_generated_worker.Extension.checkpoint ~stage:%d graded_generated_connection graded_generated_registry;\n" stage);
     match command with
     | Module module_ ->
-        if List.length !modules >= 256 then failwith "embedded OCaml module limit exceeded";
+        if List.length !modules >= 256 then Refusal.refuse "embedded OCaml module limit exceeded";
         validate_module module_;
-        if List.mem_assoc module_.name !modules then failwith ("duplicate OCaml module " ^ Ident.to_string module_.name);
+        if List.mem_assoc module_.name !modules then Refusal.refuse ("duplicate OCaml module " ^ Ident.to_string module_.name);
         let tree = List.fold_left (fun tree name ->
             let index = match List.assoc_opt name !modules with
               | Some index -> index
-              | None -> failwith ("OCaml module is not yet available: " ^ Ident.to_string name) in
+              | None -> Refusal.refuse ("OCaml module is not yet available: " ^ Ident.to_string name) in
             insert tree (Ident.components name) index) Names.empty module_.visible in
         let exists key = List.exists (fun name -> Ident.to_string name = key) module_.visible in
         let tree = List.fold_left (fun tree name ->
@@ -200,20 +200,20 @@ let source ~poll filename commands =
                 (Printf.sprintf "((fun () -> graded_generated_quote_%d) ())" quote.id)) implementation;
         Ml_source.expansion builder ~origin:block "\nend in\n\n"
     | Method binding ->
-        if List.length !names >= 1024 then failwith "embedded proof method limit exceeded";
+        if List.length !names >= 1024 then Refusal.refuse "embedded proof method limit exceeded";
         let name = Ident.to_string binding.name in
-        if List.mem name !names then failwith ("duplicate proof method " ^ name);
+        if List.mem name !names then Refusal.refuse ("duplicate proof method " ^ name);
         names := name :: !names;
         let index = match List.assoc_opt binding.module_name !modules with
           | Some index -> index
-          | None -> failwith ("unknown OCaml module " ^ Ident.to_string binding.module_name) in
+          | None -> Refusal.refuse ("unknown OCaml module " ^ Ident.to_string binding.module_name) in
         ignore (Ident.make [binding.value]);
         Ml_source.expansion builder ~origin:binding.origin (Printf.sprintf
             "Graded_generated_worker.Extension.register graded_generated_registry (Graded_generated_core.Ident.of_string %S) Graded_generated_%d.%s;\n"
             name index binding.value) in
   (* Each failure belongs to the command whose generation raised it. *)
   List.iteri (fun stage command ->
-      try generate stage command with Failure message | Refusal.Refused message ->
+      try generate stage command with Refusal.Refused message ->
         raise (Rejected (Diagnostic.error ~code:Diagnostic.Extension_compile ~phase:Diagnostic.Extension (origin command) message)))
     commands;
   Ml_source.generated builder "Graded_generated_worker.Extension.serve graded_generated_connection graded_generated_registry\nwith\n| Graded_generated_worker.Extension.Stopped -> ()\n| graded_generated_error -> Graded_generated_worker.Extension.initialiser_failed graded_generated_connection graded_generated_registry graded_generated_error)\n";
@@ -316,7 +316,7 @@ let compile ?cancelled ~deadline config commands =
         | _ -> Error (explain commands (Ml_source.diagnostic source ~fallback result.output))
       with
       | Rejected diagnostic -> Error diagnostic
-      | Failure message | Invalid_argument message | Sys_error message | Process_run.Error message -> failure message
+      | Refusal.Refused message | Invalid_argument message | Sys_error message | Process_run.Error message -> failure message
       | Unix.Unix_error (error, _, path) ->
           failure (Printf.sprintf "OCaml compilation failed%s: %s" (if path = "" then "" else " for " ^ path)
                      (String.uncapitalize_ascii (Unix.error_message error))))

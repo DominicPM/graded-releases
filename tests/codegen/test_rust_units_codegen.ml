@@ -97,4 +97,14 @@ modules=['scope']
           contains problem.message name && contains problem.message expected &&
           contains problem.message "native.rs" && contains problem.message "lib.rs") problems)))
     ["delegate", "invert"; "tagged", "Label"];
+  run "a malformed form is refused before it is written" (fun () ->
+    let program = chosen (Rust_functional.lower Rust_backend.defaults (input ["identity"] "")) in
+    let definitions = List.map (fun (definition : Rust_ir.definition) -> {definition with body = Rust_ir.List_empty}) program.definitions in
+    match Rust_functional.serialize Rust_backend.defaults ~linker:(fun _ -> None) {program with definitions} with
+    | Ok _ -> check "a function of another result than its signature's cannot become a candidate" false
+    | Error problems -> check "the refusal names the generated function, its file and its source, at its documentation"
+        (match problems with
+         | [{code = Problem.RustForm; message; primary = Some _; _}] ->
+             List.for_all (contains message) ["function identity in lib.rs"; "for RustUnits.identity"; "a deque"]
+         | _ -> false));
   finish ()

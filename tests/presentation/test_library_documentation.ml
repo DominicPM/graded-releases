@@ -2,6 +2,12 @@
 open Graded_presentation
 open Check
 
+(* A publication refusal whose message contains [expected]. *)
+let refuses_reporting name expected action = match action () with
+  | _ -> check (name ^ " (accepted)") false
+  | exception Publication_error.Failed actual ->
+      check (name ^ ": " ^ actual) (Option.is_some (Graded.Text.find actual expected))
+
 let write path text =
   Graded_core.File.make_directory (Filename.dirname path);
   Out_channel.with_open_bin path (fun channel -> output_string channel text)
@@ -18,7 +24,7 @@ let () =
       check "an absent README contributes no metadata" (Library_documentation.catalogue empty = [] && Library_documentation.tags empty = []);
       Library_documentation.verify empty;
       write (Filename.concat root "README.md") catalogue;
-      fails_reporting "creating a formerly absent source invalidates its snapshot"
+      refuses_reporting "creating a formerly absent source invalidates its snapshot"
         "/README.md: documentation input changed during checking or publication"
         (fun () -> Library_documentation.verify empty);
       let inputs = Library_documentation.capture root in
@@ -30,7 +36,7 @@ let () =
       check_eq "metadata timestamps do not enter its content identity" ~show:Fun.id identity
         (Library_documentation.fingerprint (Library_documentation.capture root));
       write (Filename.concat root "documentation.json") "{broken";
-      fails_reporting "adding configuration invalidates a previously default selection"
+      refuses_reporting "adding configuration invalidates a previously default selection"
         "/documentation.json: documentation input changed during checking or publication"
         (fun () -> Library_documentation.verify inputs));
 
@@ -52,15 +58,15 @@ let () =
       write (Filename.concat project "book/catalogue.md") (catalogue ^ "\nchanged\n");
       check "metadata bytes change its content identity"
         (identity <> Library_documentation.fingerprint (Library_documentation.capture root));
-      fails_reporting "metadata edits invalidate publication"
+      refuses_reporting "metadata edits invalidate publication"
         "/book/catalogue.md: documentation input changed during checking or publication"
         (fun () -> Library_documentation.verify inputs);
       let changed = Library_documentation.capture root in
       configure root "../book/missing.md";
-      fails_reporting "selector changes invalidate its snapshot"
+      refuses_reporting "selector changes invalidate its snapshot"
         "/theories/documentation.json: documentation input changed during checking or publication"
         (fun () -> Library_documentation.verify changed);
-      fails_reporting "an explicit missing source cannot fall back to README"
+      refuses_reporting "an explicit missing source cannot fall back to README"
         "/book/missing.md: configured documentation metadata is missing"
         (fun () -> Library_documentation.capture root));
 
@@ -69,7 +75,7 @@ let () =
       let config = Filename.concat root "documentation.json" in
       List.iter (fun (text, expected) ->
           write config text;
-          fails_reporting "invalid selector is refused" ("/documentation.json: " ^ expected)
+          refuses_reporting "invalid selector is refused" ("/documentation.json: " ^ expected)
             (fun () -> Library_documentation.capture root))
         ["{", "JSON at byte 1: expected '\"'";
          "{}", "version: missing object member version";
@@ -79,11 +85,11 @@ let () =
          "{\"version\":1,\"catalogue\":\"a.md\",\"typo\":true}", "unknown documentation field typo"];
       configure root "catalogue.md";
       write (Filename.concat root "catalogue.md") "## Tags\n\n| broken | table |\n| --- | --- |\n| a | b |\n";
-      fails_reporting "a malformed selected registry is refused"
+      refuses_reporting "a malformed selected registry is refused"
         "/catalogue.md:3: a table under the Tags heading must have the header Tag | List | Title | Key | Link"
         (fun () -> Library_documentation.capture root);
       write (Filename.concat root "catalogue.md") (String.make (8 * 1024 * 1024 + 1) 'x');
-      fails_reporting "metadata byte limits are enforced before parsing"
+      refuses_reporting "metadata byte limits are enforced before parsing"
         "/catalogue.md: documentation input exceeds its byte allowance"
         (fun () -> Library_documentation.capture root));
 
@@ -101,7 +107,7 @@ let () =
       Unix.symlink (Filename.concat root "second.md") selected;
       check "canonical retargeting changes the identity even for equal bytes"
         (identity <> Library_documentation.fingerprint (Library_documentation.capture root));
-      fails_reporting "retargeting the source invalidates even equal bytes"
+      refuses_reporting "retargeting the source invalidates even equal bytes"
         "/selected.md: documentation input changed during checking or publication"
         (fun () -> Library_documentation.verify inputs));
 
@@ -120,7 +126,7 @@ let () =
           ~base ~output ~roots:[Theory_name.of_string "Fixture"] [Theory_name.of_string "Fixture", checked] in
       ignore (publish (fun _ -> Ok "<svg/>"));
       let previous = read (Filename.concat output "Fixture.html") in
-      fails_reporting "a changed source refuses staged publication"
+      refuses_reporting "a changed source refuses staged publication"
         "/README.md: documentation input changed during checking or publication"
         (fun () ->
           publish (fun _ -> write source (registry ^ "\nChanged while rendering.\n"); Ok "<svg/>"));

@@ -225,7 +225,7 @@ let failure ?retryable code message =
    limit, refuses the work it was for rather than failing it. *)
 let take pool =
   try Research_pool.take pool with exn when not (Graded.Control_exception.is_control exn) ->
-    raise (failure ~retryable:true "capacity" (Printf.sprintf
+    raise (failure ~retryable:true Capacity (Printf.sprintf
       "the server cannot start another domain for this work (%s); retry once other operations or jobs end"
       (Printexc.to_string exn)))
 
@@ -527,6 +527,13 @@ let waits_now operation =
 (* What the scheduler's lock guards of an operation, read under it; what it
    waits for and its progress, which take locks of their own and can be
    large, are read from it afterwards, outside the scheduler's lock. *)
+(* What an unfinished job is doing, as its polls report it. *)
+module State = struct
+  type t = Queued | Running | Stopping | Abandoned
+
+  let name = function Queued -> "queued" | Running -> "running" | Stopping -> "stopping" | Abandoned -> "abandoned"
+end
+
 type sighting = { operation : operation; own : bool; position : int option; queued : bool; waited : float }
 
 let sight ~owner position operation =
@@ -535,7 +542,7 @@ let sight ~owner position operation =
 
 let describe_operation {operation; own; position; queued; waited} =
   J.Object (["tool", J.String operation.tool; "own", J.Bool own;
-             "state", J.String (if queued then "queued" else "running")]
+             "state", J.String (State.name (if queued then State.Queued else State.Running))]
             @ (match position with Some position -> ["position", J.integer position] | None -> [])
             @ ["waitedSeconds", J.integer (int_of_float waited)]
             @ (match waits_now operation with
@@ -604,6 +611,10 @@ let identity attempt = attempt.id
 (* How a job ended: the terminal status it reached, decided once, when its
    result is published, from the result itself. *)
 type outcome = Unfinished | Completed of J.t | Failed of J.t | Cancelled of J.t
+
+(* The status a job's outcome reports. *)
+let status_name = function
+  | Unfinished -> "running" | Completed _ -> "completed" | Failed _ -> "failed" | Cancelled _ -> "cancelled"
 
 (* What a job's work is doing: running outside any operation, with the
    times of the last operation it completed, or in the operation it
@@ -866,7 +877,7 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
       locked scheduler (fun () ->
           let abandoned = abandoned_total scheduler in
           if abandoned >= Graded.Domain_budget.abandoned then
-            raise (failure ~retryable:true "research.unavailable" (Printf.sprintf
+            raise (failure ~retryable:true Research_unavailable (Printf.sprintf
               "%d research operations ignored cancellation and are still running, the most the server tolerates; \
                further operations are refused until they end" abandoned));
           (* Prepare the owner's shared tally before either operation or
@@ -892,7 +903,7 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
               (* Once the wait has fallen to what leaves the operation its
                  typical time, or to nothing if that is beyond its limit. *)
               let retry_after = max 1 (int_of_float (Float.ceil (wait +. Float.min 0. (duration -. limit)))) in
-              raise (Tool_failure.Failed (Tool_failure.make ~retry_after "capacity.saturated" (Printf.sprintf
+              raise (Tool_failure.Failed (Tool_failure.make ~retry_after Capacity_saturated (Printf.sprintf
                 "%d operations run, %d abandoned ones still run and %d wait ahead of this one for %d places, %d of \
                  them this connection's; at the pace of their tools' latest operations it would wait about %.0f s \
                  for one and then typically run %.0f s, beyond its %d s limit; retry after %d s, batch work into \
@@ -907,8 +918,8 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
       let rec admitted () = match admission () with
         | Admitted at -> at
         | Awaiting_place ->
-            if cancelled () then raise (failure "research.cancelled" "operation cancelled while it waited for capacity");
-            if not job && Deadline.expired !limit then raise (failure "research.timeout" (Printf.sprintf
+            if cancelled () then raise (failure Research_cancelled "operation cancelled while it waited for capacity");
+            if not job && Deadline.expired !limit then raise (failure Research_timeout (Printf.sprintf
               "the operation spent its whole %d s limit waiting for capacity behind other operations; \
                poll or cancel them, or submit it as a job, which waits its turn" seconds));
             pulse ~admitted:false; wait (if job then Deadline.after queued_poll else !limit);
@@ -1003,12 +1014,12 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
           let worker = !worker_owned in worker_owned := None;
           Option.iter Research_pool.await worker; value
       | Some (Error Graded.Search_control.Cancelled) when not (cancelled ()) && Deadline.expired !limit ->
-          raise (failure "research.timeout" (Printf.sprintf "the operation reached its %d s limit%s; %s"
+          raise (failure Research_timeout (Printf.sprintf "the operation reached its %d s limit%s; %s"
                                              seconds (waits operation) stopped))
       | Some (Error error) -> raise_notrace error
       | None ->
-          let code, reason = if cancelled () then "research.cancelled", "was cancelled"
-            else "research.timeout", Printf.sprintf "reached its %d s limit%s" seconds (waits operation) in
+          let code, reason = if cancelled () then Tool_failure.Code.Research_cancelled, "was cancelled"
+            else Research_timeout, Printf.sprintf "reached its %d s limit%s" seconds (waits operation) in
           raise (failure code (Printf.sprintf "the operation %s but did not stop within %g s; it was abandoned \
                                              and %s" reason grace abandoned)) in
     (* A job's polls follow the operation from its submission; one that
@@ -1041,7 +1052,7 @@ let outcome_of = function
   | Ok value -> Completed value
   | Error failure ->
       match[@warning "-4"] J.member_opt "code" failure with
-      | Some (J.String "research.cancelled") -> Cancelled failure
+      | Some (J.String code) when Tool_failure.Code.of_string code = Research_cancelled -> Cancelled failure
       | _ -> Failed failure
 
 let job_running job = match Atomic.get job.outcome with
@@ -1055,10 +1066,10 @@ let start_job ?(admit = fun _ -> ()) ?(retain = fun _ -> ()) ?(before_start_comm
   (* These small fallback values exist before ownership or work begins. An
      exhausted allocator need not construct a second terminal option. *)
   let terminal_failure code message = outcome_of (Error (Tool_failure.to_json (Tool_failure.make code message))) in
-  let aborted = terminal_failure "research.aborted" "the job stopped before producing a result"
-  and cancelled = terminal_failure "research.cancelled" "operation cancelled; input handles are preserved"
-  and unencodable_failure = Tool_failure.to_json (Tool_failure.make "response.unencodable"
-                                                     "the completed job result exceeds its retention allowance; ask for less in one job, such as fewer edits in a batch") in
+  let aborted = terminal_failure Research_aborted "the job stopped before producing a result"
+  and cancelled = terminal_failure Research_cancelled "operation cancelled; input handles are preserved"
+  and unencodable_failure = Tool_failure.to_json (Tool_failure.make Response_unencodable
+                                                     "the completed job result exceeds its retention allowance; ask for less in one job, such as fewer edits in a batch. A job that applied edits did apply them: apply the same token again with the same idempotency key to replay the record of the application") in
   let unencodable = Failed unencodable_failure in
   let exhausted exn = match Tool_failure.of_exception exn with
     | Some value -> Failed (Tool_failure.to_json value)
@@ -1130,7 +1141,7 @@ let start_job ?(admit = fun _ -> ()) ?(retain = fun _ -> ()) ?(before_start_comm
   let reserve () =
     locked scheduler (fun () ->
         if scheduler.jobs >= max_jobs then
-          raise (failure ~retryable:true "job.limit"
+          raise (failure ~retryable:true Job_limit
                    (Printf.sprintf "%d jobs are already running; poll or cancel an existing job" max_jobs));
         scheduler.jobs <- scheduler.jobs + 1;
         counted := true);
@@ -1251,14 +1262,14 @@ let stop_jobs jobs =
 let describe_activity job =
   let state, timing, operation = locked job.scheduler (fun () ->
     match Atomic.get job.activity with
-    | Working timing -> "running", timing, None
+    | Working timing -> State.Running, timing, None
     | Queued_operation {operation; queued_at} | Admitted_operation {operation; queued_at; _} as activity ->
         let admitted = operation_timing ~queued_at operation in
         let state = match activity, operation.admission with
-          | Admitted_operation {attempt; _}, _ when Atomic.get attempt.abandoned_flag -> "abandoned"
-          | Admitted_operation {attempt; _}, _ when Atomic.get attempt.stop -> "stopping"
-          | (Queued_operation _ | Admitted_operation _ | Working _), Admitted _ -> "running"
-          | (Queued_operation _ | Admitted_operation _ | Working _), Awaiting_place -> "queued" in
+          | Admitted_operation {attempt; _}, _ when Atomic.get attempt.abandoned_flag -> State.Abandoned
+          | Admitted_operation {attempt; _}, _ when Atomic.get attempt.stop -> State.Stopping
+          | (Queued_operation _ | Admitted_operation _ | Working _), Admitted _ -> State.Running
+          | (Queued_operation _ | Admitted_operation _ | Working _), Awaiting_place -> State.Queued in
         state, admitted, Some operation) in
   (* What the operation waits for takes its account's lock, outside the
      scheduler's. *)
@@ -1268,13 +1279,13 @@ let describe_activity job =
 
 let job_status handle job =
   let outcome = Atomic.get job.outcome in
-  let status, terminal = match outcome with
-    | Unfinished -> "running", []
-    | Completed result -> "completed", ["result", result]
-    | Failed failure -> "failed", ["failure", failure]
-    | Cancelled failure -> "cancelled", ["failure", failure] in
+  let status = status_name outcome in
+  let terminal = match outcome with
+    | Unfinished -> []
+    | Completed result -> ["result", result]
+    | Failed failure | Cancelled failure -> ["failure", failure] in
   let state, timing = match outcome with
-    | Unfinished -> describe_activity job
+    | Unfinished -> let state, timing = describe_activity job in State.name state, timing
     | Completed _ | Failed _ | Cancelled _ ->
         (* A finished job keeps its operation's times, but waits for nothing. *)
         status, List.remove_assoc "waitingFor" (snd (describe_activity job)) in
@@ -1282,8 +1293,8 @@ let job_status handle job =
   let progress = match Atomic.get job.progress with
     | Reporting report -> report ()
     | Quiet | Closed -> J.Null in
-  let progress = match[@warning "-4"] state, progress with
-    | "queued", J.Null -> J.Object ["activity", J.String "queued"; "for", J.String "an operation place"]
+  let progress = match[@warning "-4"] progress with
+    | J.Null when state = State.name State.Queued -> J.Object ["activity", J.String "queued"; "for", J.String "an operation place"]
     | _ -> progress in
   J.Object (["job", J.String handle; "status", J.String status; "state", J.String state;
              "cancellationRequested", J.Bool (Atomic.get job.cancelled);

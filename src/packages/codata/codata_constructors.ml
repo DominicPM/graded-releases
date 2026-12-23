@@ -54,7 +54,7 @@ let prove ~codata ~ty ~observation ~coinduct ~(layer : Datatype.t) ~constructors
         Tactics.prove ~bound premise
           Tactics.(x_gen_tac x >> x_gen_tac y >> disch_tac
                    >> strip_assume_tac (Logic.specialise (view x) layer.cases) >> Reasoner.auto ~ss:simpset [])
-      with Failure message | Kernel.Refused message | Refusal.Refused message -> fail ("equal observations could not be shown preserved: " ^ message) in
+      with Refusal.Refused message -> fail ("equal observations could not be shown preserved: " ^ message) in
     Logic.modus_ponens instance preserved in
   (* Every value is a constructor applied to the fields of its observation. *)
   let exhaust =
@@ -81,7 +81,7 @@ let prove ~codata ~ty ~observation ~coinduct ~(layer : Datatype.t) ~constructors
     try
       Tactics.prove ~bound statement
         Tactics.(x_gen_tac s >> strip_assume_tac (Logic.specialise (view s) layer.cases) >> first_x_assum finish)
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> fail ("its values could not be shown to be constructors: " ^ message) in
+    with Refusal.Refused message -> fail ("its values could not be shown to be constructors: " ^ message) in
   let injective = List.filter_map (fun index ->
       let types = Internal_error.nth fields index in
       if types = [] then None else
@@ -120,7 +120,7 @@ let prove ~codata ~ty ~observation ~coinduct ~(layer : Datatype.t) ~constructors
         Tactics.prove ~bound statement
           Tactics.(every (List.map x_gen_tac (functions @ xs))
                    >> rewrite_tac ((case_definition :: view_constructors) @ eliminations))
-      with Failure message | Kernel.Refused message | Refusal.Refused message -> fail ("its case analysis could not be computed: " ^ message)) indices in
+      with Refusal.Refused message -> fail ("its case analysis could not be computed: " ^ message)) indices in
   (* The case analysis is the layer's, applied to the view. *)
   let case_view =
     let s = make_variable ("s", ty) in
@@ -134,6 +134,6 @@ let prove ~codata ~ty ~observation ~coinduct ~(layer : Datatype.t) ~constructors
         Syntax.make_applications (case, functions @ [ s ]),
         Syntax.make_applications (analysis, functions @ [ view s ]))) in
     try Tactics.prove ~bound statement Tactics.(every (List.map x_gen_tac (functions @ [ s ])) >> rewrite_tac [ case_definition ])
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> fail ("its case analysis could not be read through the view: " ^ message) in
+    with Refusal.Refused message -> fail ("its case analysis could not be read through the view: " ^ message) in
   Codata_view.make ~codata ~ty ~observation ~layer:(Ident.of_string (fst (Syntax.destruct_type layer.ty)))
     ~constructors ~case ~view_constructors ~exhaust ~distinct ~injective ~case_simps ~case_view ~extensional

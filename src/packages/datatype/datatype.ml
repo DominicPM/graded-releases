@@ -2092,6 +2092,8 @@ module Make (E : Environment.S) (Nat : Nat_representation.S) (Unit : Unit_repres
         | Datatype_spec.Rec s when in_group s -> Rec
         | Datatype_spec.Rec _ ->
             Refusal.refuse ("data: an argument of constructor " ^ Ident.basename ctor ^ " names a sort outside the group")
+        | Datatype_spec.Instance _ ->
+            Internal_error.violated "datatype: a nonuniform occurrence is declared by the nonuniform construction"
         | Datatype_spec.Nested { body; hole; sort } ->
             if not (in_group sort) then
               Refusal.refuse ("data: an argument of constructor " ^ Ident.basename ctor ^ " names a sort outside the group");
@@ -2126,11 +2128,75 @@ module Make (E : Environment.S) (Nat : Nat_representation.S) (Unit : Unit_repres
     let owner = Array.of_list (List.concat (List.mapi (fun s ctors -> List.map (fun _ -> s) ctors) constructors)) in
     let rec_sorts = Array.of_list (List.concat_map (fun (sort : Datatype_spec.sort) ->
         List.map (fun (ctor : Datatype_spec.constructor) ->
-            List.filter_map (function Datatype_spec.Rec s -> Some s | Field _ | Nested _ -> None) ctor.arguments)
+            List.filter_map (function Datatype_spec.Rec s -> Some s | Field _ | Instance _ | Nested _ -> None) ctor.arguments)
           sort.constructors) spec.sorts) in
     { sorts = List.map (fun (sort : Datatype_spec.sort) -> sort.name) spec.sorts;
       names = List.map (fun (sort : Datatype_spec.sort) -> Ident.to_string sort.name) spec.sorts;
       params; ctors = List.concat constructors; owner; rec_sorts }
+
+  (** Register sort [datatype] of a group, from its representation,
+      recursion theorem, result type and constructors as it sees them: its
+      inhabitance, eliminator and distinctness, and its registry entry.
+      [own_fields] names its constructors' fields, [sort_types] are the
+      types of the group's sorts, [constants] the constructors of all of
+      them, and [joint] is the group entry of a sort declared with others. *)
+  let register_sort ?joint ~record_applies ~own_fields ~sort_types ~constants ~params datatype
+      ((representation : representation), recursion, result_ty, ctors) =
+      let st = representation.subtype and consts = representation.constants in
+      let injective = representation.injectivity in
+      (* The fields of a record are named where a proof takes a value apart,
+         as the structure package named them. A type of several
+         constructors keeps positional names: a split binds a field in each
+         alternative, and a field shared by them is read by its selector in
+         the very proof that splits, as in [cases l; cases (index l)], where
+         a part named [index] would hide the selector. *)
+      let named = if List.length consts = 1 && List.length own_fields = 1 then name_fields (List.combine consts own_fields) else Fun.id in
+      let induct = named representation.induction and cases = named representation.cases in
+      let constructors = List.map2 (fun (cname, arguments) constant ->
+          Datatype_registry.constructor ~name:(Ident.of_string cname) ~constant ~arguments) ctors consts in
+      (* The finiteness check above counts direct recursive arguments only:
+         whether a nested one needs a value of this sort depends on its
+         container, which the search for an inhabitant finds out. Its
+         theorem is the sort's published inhabitance. A type may be empty,
+         as one of its fields' types may be: when the search finds no
+         value, its inhabitance is conditional on the fields of its first
+         constructor holding no value of the group, and a record's is
+         conditional on its fields, read off it once it is registered. *)
+      let inhabited = if record_applies then None else begin
+        let nested (_, arguments) = List.exists (function Datatype_registry.Nested _ -> true | Rec | Field _ -> false) arguments in
+        match Inhabitance.prove ~constructors:constants ?chosen:(Inhabitance.chosen ~sorts:sort_types constructors)
+                (Environment.syntax environment) ~parameters:params st.Subtype.ty with
+        | theorem -> Some theorem
+        | exception Refusal.Refused _ when List.exists nested ctors ->
+            let name = Ident.basename datatype in
+            Refusal.refuse ("data: " ^ name ^ " has no finite constructor-generated value: no constructor builds one without a value of "
+                      ^ name ^ ", counting nested arguments, as of " ^ Ident.basename (Ident.of_string (fst (List.find nested ctors)))
+                      ^ ", whose container needs one; use a comprehension type for an intentionally empty type")
+      end in
+      let eliminator =
+        Eliminator.specify environment ~datatype ~constructors:ctors
+          ~ty:st.Subtype.ty ~recursion ~result_ty in
+      (* The index is the eliminator's, whose grade is the recursion's: a
+         type whose recursion needs more than its construction's
+         distinctness did keeps the rules it proved. *)
+      let shape = match representation.distinctness with
+        | Shape shape -> shape
+        | Proved rules ->
+            let basis = indexed_basis st.Subtype.ty consts ctors result_ty eliminator in
+            let grade theorem = let _, _, _, grade = destruct_theorem theorem in grade in
+            let indexed = List.fold_left (fun bound value -> World.join bound (grade value)) World.intuitionistic
+                basis.Constructor_distinctness.values in
+            if List.for_all (fun proved -> World.leq indexed proved)
+                (List.sort_uniq World.compare (List.map grade rules))
+            then Datatype_registry.indexed_shape basis
+            else Datatype_registry.general_shape rules in
+      let dt =
+        Datatype_registry.make ~eliminator:eliminator.Eliminator.eliminator ?group:joint ~ty:st.Subtype.ty
+          ~constructors
+          ~shape ~injective ~induct ~cases ~recursion ~result_ty ()
+      in
+      Environment.register_datatype environment datatype dt;
+      datatype, dt, eliminator, inhabited
 
   (** The step type of a group with nested arguments: a non-recursive
       datatype with one constructor for each recursive or nested argument of
@@ -2166,6 +2232,7 @@ module Make (E : Environment.S) (Nat : Nat_representation.S) (Unit : Unit_repres
   (** Declare a group of datatypes: each sort with its eliminator, and the
       joint induction of the group, a sort's own for a group of one. *)
   and declare ?nesting ?(fields = []) spec =
+    if Nonuniform.applies spec then declare_nonuniform ?nesting ~fields spec else
     let group = validate_spec ?nesting spec in
     let names = group.names and params = group.params and ctors = group.ctors in
     let m = List.length names in
@@ -2263,71 +2330,51 @@ module Make (E : Environment.S) (Nat : Nat_representation.S) (Unit : Unit_repres
         mutual_induct, mutual_recursion in
     let constants = List.concat_map (fun ((representation : representation), _, _, _) -> representation.constants) sorts in
     let sort_types = List.map (fun ((representation : representation), _, _, _) -> representation.subtype.Subtype.ty) sorts in
-    let finish s datatype ((representation : representation), recursion, result_ty, ctors) =
-      let st = representation.subtype and consts = representation.constants in
+    let finish s datatype sort =
       let joint = if m = 1 then None
         else Some (Datatype_registry.group ~sorts:sort_types ~sort:s ~mutual_induct ~mutual_recursion) in
-      let injective = representation.injectivity in
-      (* The fields of a record are named where a proof takes a value apart,
-         as the structure package named them. A type of several
-         constructors keeps positional names: a split binds a field in each
-         alternative, and a field shared by them is read by its selector in
-         the very proof that splits, as in [cases l; cases (index l)], where
-         a part named [index] would hide the selector. *)
       let own_fields =
         let before = List.fold_left (fun count (sort : Datatype_spec.sort) -> count + List.length sort.constructors) 0
             (List.filteri (fun index _ -> index < s) spec.Datatype_spec.sorts) in
-        List.filteri (fun index _ -> index >= before && index < before + List.length consts) fields in
-      let named = if List.length consts = 1 && List.length own_fields = 1 then name_fields (List.combine consts own_fields) else Fun.id in
-      let induct = named representation.induction and cases = named representation.cases in
-      let constructors = List.map2 (fun (cname, arguments) constant ->
-          Datatype_registry.constructor ~name:(Ident.of_string cname) ~constant ~arguments) ctors consts in
-      (* The finiteness check above counts direct recursive arguments only:
-         whether a nested one needs a value of this sort depends on its
-         container, which the search for an inhabitant finds out. Its
-         theorem is the sort's published inhabitance. A type may be empty,
-         as one of its fields' types may be: when the search finds no
-         value, its inhabitance is conditional on the fields of its first
-         constructor holding no value of the group, and a record's is
-         conditional on its fields, read off it once it is registered. *)
-      let inhabited = if record_applies then None else begin
-        let nested (_, arguments) = List.exists (function Datatype_registry.Nested _ -> true | Rec | Field _ -> false) arguments in
-        match Inhabitance.prove ~constructors:constants ?chosen:(Inhabitance.chosen ~sorts:sort_types constructors)
-                (Environment.syntax environment) ~parameters:params st.Subtype.ty with
-        | theorem -> Some theorem
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) when List.exists nested ctors ->
-            let name = Ident.basename datatype in
-            Refusal.refuse ("data: " ^ name ^ " has no finite constructor-generated value: no constructor builds one without a value of "
-                      ^ name ^ ", counting nested arguments, as of " ^ Ident.basename (Ident.of_string (fst (List.find nested ctors)))
-                      ^ ", whose container needs one; use a comprehension type for an intentionally empty type")
-      end in
-      let eliminator =
-        Eliminator.specify environment ~datatype ~constructors:ctors
-          ~ty:st.Subtype.ty ~recursion ~result_ty in
-      (* The index is the eliminator's, whose grade is the recursion's: a
-         type whose recursion needs more than its construction's
-         distinctness did keeps the rules it proved. *)
-      let shape = match representation.distinctness with
-        | Shape shape -> shape
-        | Proved rules ->
-            let basis = indexed_basis st.Subtype.ty consts ctors result_ty eliminator in
-            let grade theorem = let _, _, _, grade = destruct_theorem theorem in grade in
-            let indexed = List.fold_left (fun bound value -> World.join bound (grade value)) World.intuitionistic
-                basis.Constructor_distinctness.values in
-            if List.for_all (fun proved -> World.leq indexed proved)
-                (List.sort_uniq World.compare (List.map grade rules))
-            then Datatype_registry.indexed_shape basis
-            else Datatype_registry.general_shape rules in
-      let dt =
-        Datatype_registry.make ~eliminator:eliminator.Eliminator.eliminator ?group:joint ~ty:st.Subtype.ty
-          ~constructors
-          ~shape ~injective ~induct ~cases ~recursion ~result_ty ()
-      in
-      Environment.register_datatype environment datatype dt;
-      datatype, dt, eliminator, inhabited
+        let (representation : representation), _, _, _ = sort in
+        List.filteri (fun index _ -> index >= before && index < before + List.length representation.constants) fields in
+      register_sort ?joint ~record_applies ~own_fields ~sort_types ~constants ~params datatype sort
     in
     List.mapi (fun s (datatype, sort) -> finish s datatype sort) (List.combine group.sorts sorts),
     mutual_induct, mutual_recursion
+
+  (** Declare a nonuniform datatype, a group of one sort, by
+      {!Nonuniform.declare}, over internal datatypes this package declares,
+      and register it as any other. *)
+  and declare_nonuniform ?nesting ~fields spec =
+    let (module N : Nesting) = match nesting with
+      | Some nesting -> nesting
+      | None -> Refusal.refuse "data: a nonuniform datatype stores its parameter in shapes nested through containers, and no container package resolves them here" in
+    let callbacks = { Nonuniform.environment;
+                      declare = (fun spec -> match declare ?nesting spec with
+                          | [ (_, datatype, _, _) ], _, _ -> datatype
+                          | _ -> Internal_error.violated "datatype: an internal datatype of one sort");
+                      resolve = (fun ~name ~hole body -> N.resolve environment ~name ~hole ~sort:0 body) } in
+    let declared : Nonuniform.t = Nonuniform.declare callbacks spec in
+    let representation = { subtype = declared.subtype; constants = declared.constants;
+                           distinctness = Proved declared.distinct; distinct_at = declared.distinct_at;
+                           injectivity = declared.injectivity; induction = declared.induction; cases = declared.cases } in
+    let sort = Internal_error.head spec.sorts in
+    let name = Ident.to_string sort.name in
+    let params = List.map make_type_variable spec.parameters in
+    let dty = declared.subtype.Subtype.ty in
+    (* Every argument is a field, so the case principle is the recursion. *)
+    let count = List.length declared.constants in
+    let with_arguments = List.filter (fun i -> snd (Internal_error.nth declared.arguments i) <> []) (List.init count Fun.id) in
+    let recursion, result_tys =
+      prove_recursion (List.map destruct_type_variable params) [ name ] declared.arguments [| dty |] declared.constants
+        (Array.make count 0) (Array.make count []) declared.induction declared.distinct_at
+        (fun i -> Internal_error.nth declared.injectivity
+            (Internal_error.expected "the position" (List.find_index (Int.equal i) with_arguments))) in
+    [ register_sort ~record_applies:false ~own_fields:fields ~sort_types:[ dty ]
+        ~constants:declared.constants ~params sort.name
+        ((representation : representation), recursion, result_tys.(0), declared.arguments) ],
+    declared.induction, recursion
 
   let define_type (datatype, dt, eliminator, _) =
     let index_values = match Datatype_registry.as_enumeration dt with

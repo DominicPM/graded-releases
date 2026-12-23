@@ -8,7 +8,7 @@ let type_text ty =
     | item :: rest ->
         let append text =
           if String.length text > 131_072 - Buffer.length buffer then
-            raise (Graded.Search_control.Resource_limit "export type diagnostic exceeds 128 KiB");
+            Graded.Search_control.exceeded "export type diagnostic exceeds 128 KiB";
           Buffer.add_string buffer text in
         match item with
         | `Text text -> append text; write rest
@@ -26,7 +26,7 @@ let fixed_digest fixed =
   let buffer = Buffer.create 128 and nodes = ref 0 in
   let add text =
     if String.length text > 131_072 - Buffer.length buffer then
-      raise (Graded.Search_control.Resource_limit "export fixed-argument diagnostic exceeds 128 KiB");
+      Graded.Search_control.exceeded "export fixed-argument diagnostic exceeds 128 KiB";
     Buffer.add_string buffer text in
   let field text = add (string_of_int (String.length text)); add ":"; add text in
   let rec write = function
@@ -35,7 +35,7 @@ let fixed_digest fixed =
         Graded.Work_budget.step ();
         incr nodes;
         if !nodes > 100_000 then
-          raise (Graded.Search_control.Resource_limit "export fixed-argument diagnostic exceeds 100000 nodes");
+          Graded.Search_control.exceeded "export fixed-argument diagnostic exceeds 100000 nodes";
         (match term with
          | Variable { var_name = name; var_ty = ty; _ } -> add "v"; field name; field (type_text ty); write rest
          | Constant (symbol, ty) -> add "c"; field symbol.name; field (type_text ty); write rest

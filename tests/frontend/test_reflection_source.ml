@@ -205,7 +205,7 @@ import PublicProfile
         let candidate : Reflective.candidate = {problem = witness; certificate = witness;
                                                reification = Conversion.reflexive target.w} in
         Check.check "the client computes the hidden checker by importing the registration alone"
-          ((try ignore (Reflective.reconstruct environment entry.procedure candidate target); true with Failure _ -> false) = succeeds) in
+          ((try ignore (Reflective.reconstruct environment entry.procedure candidate target); true with Refusal.Refused _ -> false) = succeeds) in
       exercise "equations = (PrivateHelper.accepts.def)" true;
       exercise "" true);
 

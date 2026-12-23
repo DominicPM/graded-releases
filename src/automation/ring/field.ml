@@ -12,6 +12,11 @@ type environment = Algebra_laws.environment
 
 let fail fmt = Printf.ksprintf (fun message -> Refusal.refuse ("field: " ^ message)) fmt
 
+(* The two sides, once their denominators are cleared, are not one
+   polynomial. A refusal of the goal where it is not met under a
+   cancellation of denominators, which can still make them one. *)
+exception Sides_differ of string
+
 let operations = Algebra_laws.operations
 
 (** {1 The carrier's operations and laws} *)
@@ -177,7 +182,7 @@ let identity n a b =
 
 let ring_identity c n a b = match identity n a b with
   | Some th -> th
-  | None -> fail "internal inference failed: %s and %s are not one polynomial" (c.env.show a) (c.env.show b)
+  | None -> Replay_fault.fault ~source:"field" "internal inference failed: %s and %s are not one polynomial" (c.env.show a) (c.env.show b)
 
 let multiplicity i (m : int list) = List.length (List.filter (( = ) i) m)
 
@@ -258,7 +263,7 @@ let cited c n f =
             Option.bind cofactor (fun h ->
                 Option.map (fun equation -> from_multiple c fact g (transitivity written equation) h f)
                   (identity n (right_side (conclusion written)) (times c h f)))
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) c.goal.asl
+          with Refusal.Refused _ -> None) c.goal.asl
 
 let closed_nonzero c f =
   (* Closed but for the dictionaries of the carrier's classes. *)
@@ -294,7 +299,7 @@ let rec equate c ~depth l r =
       | Some th -> th
       | None ->
           let difference = Ring.difference_of pl pr in
-          fail "the two sides differ by %s" (c.env.show (Ring.render n difference))
+          raise (Sides_differ (Printf.sprintf "the two sides differ by %s" (c.env.show (Ring.render n difference))))
     else
       let law = cancellation c in
       let context = Context.of_terms c.goal.ctx in
@@ -315,8 +320,7 @@ let rec equate c ~depth l r =
       let numerators = match identity n p_l p_r with
         | Some th -> th
         | None when depth < maximum_depth ->
-            (try equate c ~depth:(depth + 1) p_l p_r with
-             | Failure message | Kernel.Refused message | Refusal.Refused message when String.starts_with ~prefix:"field: the two sides" message -> differ ())
+            (try equate c ~depth:(depth + 1) p_l p_r with Sides_differ _ -> differ ())
         | None -> differ () in
       transitivity th_x (transitivity (application_congruence (apply_to_term c.multiply (reflexive scale)) numerators) (sym th_y)) in
   transitivity th_l (transitivity core (sym th_r))
@@ -328,12 +332,12 @@ let prove (env : environment) (goal : Tactics.goal) =
   let c = carrier env goal ty in
   (match Ring.normaliser env goal ty with
    | _ -> ()
-   | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> fail "%s%s" message (Ring.lacking env goal ty));
+   | exception Refusal.Refused message -> fail "%s%s" message (Ring.lacking env goal ty));
   let c = { c with distributing = Lazy.from_val (Rewrite.pure_rewrite_conversion ~control:env.control (distributing c)) } in
   let canonical = Rewrite.ground_dictionaries_conversion env.dictionaries in
   let w_th = canonical goal.w in
   let l, r = destruct_equation (right_side (conclusion w_th)) in
-  let th = equate c ~depth:0 l r in
+  let th = try equate c ~depth:0 l r with Sides_differ message -> fail "%s" message in
   let th = equality_modus_ponens (sym w_th) th in
   (* Each denominator's hypothesis is discharged by a fact or a law, or is
      left to a subgoal of its own, shown as the goal's terms are. *)
@@ -351,11 +355,10 @@ let prove (env : environment) (goal : Tactics.goal) =
     let th = List.fold_left2 (fun th condition proof -> modus_ponens (discharge condition th) proof) proved open_conditions proofs in
     match Tactics.accept_as "field" th goal with
     | [], justification -> justification []
-    | _ :: _, _ -> fail "internal inference failed: the theorem does not close the goal" in
+    | _ :: _, _ -> Replay_fault.fault ~source:"field" "internal inference failed: the theorem does not close the goal" in
   (subgoals, justify)
 
 let field_tactic env goal =
   Proof_trace.span Proof_trace.Engine "field" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->
-  try prove env goal with
-  | Failure message | Kernel.Refused message | Refusal.Refused message when not (String.starts_with ~prefix:"field: " message) ->
-      fail "internal inference failed: %s" message
+  Replay_fault.confine ~procedure:"field" @@ fun () ->
+  prove env goal

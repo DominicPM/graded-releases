@@ -9,10 +9,12 @@ val directory : string -> string option
     when neither variable gives an absolute path. *)
 
 val private_directory : what:string -> string -> (unit, string) result
-(** Make the directory with mode [0o700] if it is absent, its parents as
-    needed, and accept it only if it is a directory of its own (a symbolic
-    link is refused) that this user owns and that neither its group nor
-    other users may write. The error names the directory and says, of
-    [what], such as ["the TikZ cache"], which it is not. Raise
-    [Unix.Unix_error] when the directory can be neither made nor
-    examined. *)
+(** Make the directory with mode [0o700] if it is absent, and each absent
+    ancestor with that mode too, and accept it only if it is a directory of
+    its own (a symbolic link is refused) that this user owns and that
+    neither its group nor other users may read or write. What a
+    cache holds is published, and its names reveal what is being written, so
+    a directory open to reading is refused as one open to writing is. The
+    error names the directory and says, of [what], such as ["the TikZ
+    cache"], which it is not. Raise [Unix.Unix_error] when the directory can
+    be neither made nor examined. *)

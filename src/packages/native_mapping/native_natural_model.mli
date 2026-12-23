@@ -1,6 +1,8 @@
 (** Source arithmetic anchored to the fixed initial natural constructors. *)
 type evidence = {fact : Ident.t; theorem : Kernel.thm; origin : Source.range option}
 type t
+(** A checked model of the natural arithmetic that a width needs. *)
+
 val make : ?control:Search_control.t -> ?evaluation:evidence -> Kernel.signature -> evidence -> t
 (** The model a certificate proves. An [evaluation] law, of finite addition
     evaluation, must be a closed theorem whose premise applies the
@@ -8,16 +10,39 @@ val make : ?control:Search_control.t -> ?evaluation:evidence -> Kernel.signature
     model; its conclusion is checked by the proofs that use it. *)
 
 val validate : ?control:Search_control.t -> Kernel.signature -> t -> unit
+(** Check the model against the signature, refusing it when its stored
+    definition or laws differ from those the certificate yields. *)
+
 val admit : ?control:Search_control.t -> bound:World.t -> Kernel.signature -> t -> unit
+(** {!validate}, and check that the evidence is proved at a grade within [bound]. *)
+
 val addition : t -> Kernel.term
+(** The model's addition predicate. *)
+
 val powers_of_two : t -> Kernel.term
+(** The model's predicate of powers of two. *)
+
 val remainder : t -> Kernel.term
+(** The model's residue predicate. *)
+
 val certificate : t -> evidence
+(** The evidence that proves the model: a closed theorem about its predicates. *)
+
 val definition : t -> Kernel.thm
+(** The certificate's definition of its predicate, as the kernel proves it. *)
+
 val laws : t -> Kernel.thm
+(** The laws that {!statement} states of the three predicates, derived from
+    the certificate by {!expand}. *)
+
 val evaluation : t -> evidence option
+(** The optional evaluation law of finite addition. *)
+
 val same : t -> t -> bool
+(** Whether two models rest on the same certificate and evaluation evidence. *)
+
 val map_origins : (Source.range -> Source.range) -> t -> t
+(** The model with the source ranges of its evidence moved. *)
 
 val statement : addition:Kernel.term -> powers_of_two:Kernel.term -> remainder:Kernel.term -> Kernel.term
 (** Addition zero/successor, powers zero/doubling, and residue

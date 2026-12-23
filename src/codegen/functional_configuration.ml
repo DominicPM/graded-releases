@@ -117,7 +117,7 @@ let resolve ?control ?(contexts = []) ?(polymorphic_datatypes = false) ?(separat
       else Private in
     let configured = List.fold_left (fun configured (spec : Profile.datatype) ->
         Search_control.step control;
-        let ty = try Parser.parse_type (Theory.syntax theory) ~scope:(Theory.scope theory) spec.source_name with Kernel.Refused message | Refusal.Refused message ->
+        let ty = try Parser.parse_type (Theory.syntax theory) ~scope:(Theory.scope theory) spec.source_name with Refusal.Refused message ->
           fail ~primary:spec.source Problem.FunctionalType message in
         if Types.mem ty configured then fail ~primary:spec.source Problem.FunctionalLayout "datatype placement repeats the same source type instance";
         if not (List.exists (fun (datatype : Functional_ir.datatype) -> type_equal ty datatype.ty) source.datatypes) then
@@ -211,7 +211,7 @@ let resolve ?control ?(contexts = []) ?(polymorphic_datatypes = false) ?(separat
         if Names.mem key !used then fresh (index + 1) else (used := Names.add key !used; name) in fresh 0 in
     let specialized, generic = Types.fold (fun ty (spec : Profile.datatype) (specialized, generic) ->
         match ty with
-        | Type_variable _ -> assert false
+        | Type_variable _ -> Internal_error.violated "a datatype specialisation is keyed by a type variable"
         | Type_application (symbol, _, _) ->
             if spec.generic then begin
               if not polymorphic_datatypes then fail ~primary:spec.source Problem.FunctionalRepresentation
@@ -277,7 +277,7 @@ let resolve ?control ?(contexts = []) ?(polymorphic_datatypes = false) ?(separat
     let source_name = function
       | Type_application (symbol, _, _) -> List.rev (Ident.components (Ident.of_string symbol.name))
       | Type_variable _ -> ["parameter"] in
-    let plain_name ty = datatype_name [List.hd (source_name ty)] in
+    let plain_name ty = datatype_name [Internal_error.head (source_name ty)] in
     (* Where a target's constructors and record labels share one namespace,
        as OCaml's do, two declarations placed together with a constructor or
        label in common would capture one another's constructors or labels.
@@ -425,7 +425,7 @@ let resolve ?control ?(contexts = []) ?(polymorphic_datatypes = false) ?(separat
                         | Ok selector -> selector | Error problems -> raise (Refused problems) in
                       let constant = Constant_selector.constant selector in
                       let expected = Syntax.make_function_type (datatype.ty, field_type) in
-                      let constant = try instantiate (Syntax.type_match (type_of constant) expected []) constant with Kernel.Refused message | Refusal.Refused message ->
+                      let constant = try instantiate (Syntax.type_match (type_of constant) expected []) constant with Refusal.Refused message ->
                         fail ~primary:spec.source Problem.FunctionalProjection message in
                       if not (type_equal (type_of constant) expected && Constant_selector.matches selector constant) then
                         fail ~primary:spec.source Problem.FunctionalProjection "field projection has a different actual receiver or result type";

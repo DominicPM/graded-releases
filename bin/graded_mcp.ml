@@ -1,15 +1,22 @@
 (** MCP stdio bridge and explicit headless authority. Diagnostics use stderr. *)
 let synopsis = "graded_mcp [--root DIRECTORY] [--jobs N] [--ml-sdk DIRECTORY] [--ocamlc PROGRAM] [--ml-timeout SECONDS] \
-                [--research-grace SECONDS] [--memory-limit MIB] [--standalone | --require-shared | --serve [--idle-seconds SECONDS] [--detach]]"
+                [--research-grace SECONDS] [--memory-limit MIB] [--standalone | --require-shared [--require-build-match] | --serve [--idle-seconds SECONDS] [--detach]]"
+
+(* How long the orderly stop of a headless authority, which cancels and joins
+   every connection and job, may take before the process exits regardless:
+   beyond the longest connection and operation allowances. *)
+let shutdown_seconds = 120.
 
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   Runtime_options.main ~program:"graded_mcp" ~workload:Routing ~usage:synopsis (fun () ->
-      let standalone = ref false and require_shared = ref false and serve = ref false in
+      let standalone = ref false and require_shared = ref false and serve = ref false and require_build_match = ref false in
       let idle_seconds = ref None and detach = ref false in
       let options, arguments = Runtime_options.parse ~research:true
           ~extra:["--standalone", Arg.Set standalone, " Run an independent service without attaching to a shared authority";
                   "--require-shared", Arg.Set require_shared, " Require a matching shared authority; never create a standalone service";
+                  "--require-build-match", Arg.Set require_build_match,
+                  " Refuse an authority of another build than this graded_mcp, whose style, structure and proof rules would otherwise apply to this session's edits";
                   "--serve", Arg.Set serve, " Serve a shared headless research authority for this root until stopped";
                   "--idle-seconds", Arg.Float (fun seconds -> idle_seconds := Some seconds),
                   "SECONDS With --serve, stop once no agent is connected, no operation or job runs and no editor window is open for the root, for this long";
@@ -18,6 +25,8 @@ let () =
       if arguments <> [] then raise (Runtime_options.Usage "unexpected positional arguments");
       if List.length (List.filter Fun.id [!standalone; !require_shared; !serve]) > 1 then
         raise (Runtime_options.Usage "--standalone, --require-shared and --serve are mutually exclusive");
+      if !serve && !require_build_match then raise (Runtime_options.Usage "--require-build-match applies to a bridge, not to --serve");
+      if !standalone && !require_build_match then raise (Runtime_options.Usage "--require-build-match applies only when attaching to an authority");
       if not !serve && (Option.is_some !idle_seconds || !detach) then
         raise (Runtime_options.Usage "--idle-seconds and --detach apply only with --serve");
       Option.iter (fun seconds -> if not (Float.is_finite seconds) || seconds <= 0. then
@@ -31,6 +40,8 @@ let () =
       let build = Graded_build.Build_identity.digest in
       let module Service = Graded_research.Research_service in
       let module Socket = Graded_research.Research_socket in
+      let module Research_endpoint = Graded_research.Research_endpoint in
+      let module Research_buffers = Graded_research.Research_buffers in
       (* A language server for the same root, of any build speaking the same
          bridge protocol, serves research from its own engine; without one, or
          while it is away, this process runs the same service itself. A
@@ -53,7 +64,7 @@ let () =
                 ["--jobs"; "--memory-limit"; "--research-grace"; "--ml-sdk"; "--ocamlc"; "--ml-timeout"; "--artefacts"; "--artefact-cache"] with
         | [] -> ()
         | ignored ->
-            let authority = match endpoint with Socket.Editor -> "language server" | Headless -> "headless research server" in
+            let authority = Research_endpoint.description endpoint in
             let settings_notice = if !require_shared then "must be configured on that shared authority; standalone fallback is disabled"
               else "take effect only if it goes away and this process serves research itself" in
             Printf.eprintf "graded_mcp: attached to the %s for %s, which uses its own settings; %s %s\n%!"
@@ -62,21 +73,29 @@ let () =
         close_out_noerr protocol;
         let service = create_service ~headless:true () in
         Fun.protect ~finally:(fun () -> Service.close service) (fun () ->
-            let stopped = Atomic.make false in
-            let stop _ = Atomic.set stopped true in
+            let stopped = Atomic.make false and signalled = Atomic.make false in
+            (* A first signal begins an orderly stop, which may wait for
+               operations that are slow to be cancelled; a second ends the
+               process at once, as does the stop itself outlasting
+               [shutdown_seconds]. *)
+            let stop _ =
+              Atomic.set stopped true;
+              if Atomic.exchange signalled true then (
+                (try prerr_endline "graded_mcp: interrupted again; exiting without finishing the orderly stop" with _ -> ());
+                Unix._exit 130) in
             let interrupt = Sys.signal Sys.sigint (Sys.Signal_handle stop)
             and terminate = Sys.signal Sys.sigterm (Sys.Signal_handle stop) in
             Fun.protect ~finally:(fun () -> Sys.set_signal Sys.sigint interrupt; Sys.set_signal Sys.sigterm terminate) (fun () ->
                 let listener = try Socket.listen ~endpoint:Headless ~root:options.root ~build
-                      ~unsaved:(fun _ -> failwith "a headless authority does not supply editor buffers")
+                      ~unsaved:(fun _ -> Graded.Refusal.refuse "a headless authority does not supply editor buffers")
                       (fun () -> Service.tools service)
                   with Socket.Occupied -> raise (Runtime_options.Usage "a shared headless authority already serves this root") in
                 Fun.protect ~finally:(fun () -> Socket.close listener) (fun () ->
-                    Printf.eprintf "graded_mcp: shared headless authority listening at %s\n%!" (Socket.endpoint_path Headless ~root:options.root);
+                    Printf.eprintf "graded_mcp: shared headless authority listening at %s\n%!" (Research_endpoint.endpoint_path Headless ~root:options.root);
                     (* Whether anything still needs the authority, looked at
                        about once a second, as asking editors costs a
                        directory listing. *)
-                    let busy () = Socket.connected listener > 0 || not (Service.idle service) || Socket.editors ~root:options.root in
+                    let busy () = Socket.connected listener > 0 || not (Service.idle service) || Research_buffers.editors ~root:options.root in
                     let needed = ref (Unix.gettimeofday ()) and looked = ref 0. in
                     while not (Atomic.get stopped) do
                       (try Unix.sleepf 0.2 with Unix.Unix_error (Unix.EINTR, _, _) -> ());
@@ -88,7 +107,14 @@ let () =
                             else if now -. !needed >= seconds then (
                               Printf.eprintf "graded_mcp: no agent, operation, job or editor has needed the authority for %g s; stopping\n%!" seconds;
                               Atomic.set stopped true))) !idle_seconds
-                    done))))
-      else Socket.serve_agent ~attach_to_authority:(not !standalone) ~require_shared:!require_shared ~on_attached ~root:options.root ~build
+                    done;
+                    (* From here the stop awaits the connections and the
+                       service, whatever they are doing. *)
+                    ignore (Graded.Domain_budget.spawn (fun () ->
+                        Unix.sleepf shutdown_seconds;
+                        (try prerr_endline (Printf.sprintf "graded_mcp: the orderly stop took longer than %g s; exiting" shutdown_seconds)
+                         with _ -> ());
+                        Unix._exit 1))))))
+      else Graded_research.Research_bridge.serve_agent ~attach_to_authority:(not !standalone) ~require_shared:!require_shared ~require_build_match:!require_build_match ~on_attached ~root:options.root ~build
           ~standalone:standalone_service stdin protocol;
       0)

@@ -40,8 +40,8 @@ val give : worker -> (unit -> unit) -> unit
 (** [give worker work] hands [work] to the worker's domain, which starts it
     at once. It allocates nothing once the work is published, so either the
     domain runs the work or [give] raises before publishing it. Raises
-    [Failure] if the worker's domain ended while it waited to be given
-    work, as when an interrupt reached it, and [Invalid_argument] if the
+    {!Internal_error.Violated} if the worker's domain ended while it waited to
+    be given work, as when an interrupt reached it, and [Invalid_argument] if the
     worker has already been given work or put back. *)
 
 val put_back : worker -> unit

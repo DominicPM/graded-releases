@@ -26,6 +26,12 @@ and nesting = private {
       (** {!Container_map.contents_map} for [mapping]. *)
   injective : thm;  (** {!Container_map.injective} for [mapping]. *)
   lift : thm;  (** {!Container_map.lift} for [mapping]. *)
+  injective_on : thm;
+      (** {!Container_map.injective_on} for [mapping]: injectivity on the
+          values a predicate holds of. *)
+  lift_on : thm;
+      (** {!Container_map.lift_on} for [mapping]: lifting through a
+          function injective on the values a predicate holds of. *)
   related_map : thm;  (** {!Container_map.related_map} for [mapping]. *)
   map : term;
       (** The public map, a closed term of the type of [mapping] built
@@ -132,7 +138,7 @@ val relation_laws : relation -> thm list
 val nesting :
   equal_by:Container_interface_registry.operation option -> compare_by:Container_interface_registry.operation option ->
   total:Container_interface_registry.operation option -> relation:(relation, string) result -> container:Container_certificate.t -> mapping:term -> target:simple_type -> contents_map:thm -> injective:thm ->
-  lift:thm -> related_map:thm -> map:term -> map_law:thm -> every:term -> every_law:thm -> member:term ->
+  lift:thm -> injective_on:thm -> lift_on:thm -> related_map:thm -> map:term -> map_law:thm -> every:term -> every_law:thm -> member:term ->
   member_law:thm -> composition:thm -> identity:thm -> congruence:thm -> member_map:thm -> every_member:thm ->
   member_equations:thm list -> paths:thm list -> nesting
 (** A nested argument, checked for the agreements the datatype package

@@ -75,6 +75,8 @@ type completion_item = {
 
 type completion = { incomplete : bool; items : completion_item list }
 type symbol = { name : string; kind : int; location : Source.range; container : string option }
+type site = { range : Source.range; introduces : bool }
+
 type notation = { name : string; kind : string; text : string; location : Source.range option }
 type entity_markdown = { value : string; code_spans : rendered option list }
 
@@ -144,6 +146,11 @@ let proof_state_json = function
                  "goals", goals_json goals])
 
 let locations_json ranges = Array (List.map Lsp_json.location ranges)
+
+let highlights_json sites = Array (List.map (fun ({range; introduces} : site) ->
+    Object ["range", Lsp_json.range range; "kind", integer (if introduces then 3 else 2)]) sites)
+
+let renamed_range_json (range, placeholder) = Object ["range", Lsp_json.range range; "placeholder", String placeholder]
 
 let hover_json = or_null (fun ({value; range} : hover) ->
     Object ["contents", markdown value; "range", Lsp_json.range range])

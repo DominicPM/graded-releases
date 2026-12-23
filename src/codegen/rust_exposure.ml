@@ -29,7 +29,7 @@ let check lowering =
         match source with
         | Type_variable _ -> expose audience required rest
         | _ when type_equal source prop_type -> expose audience required rest
-        | _ when Option.is_some (carrier context source) -> expose audience required (Option.get (carrier context source) :: rest)
+        | _ when Option.is_some (carrier context source) -> expose audience required (Internal_error.expected "carrier" (carrier context source) :: rest)
         | _ when lowering.unsigned source -> expose audience required rest
         | _ when opaque_quotient context source -> expose audience required rest
         | _ when native_natural context source -> expose audience required rest

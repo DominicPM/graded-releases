@@ -7,7 +7,10 @@
    pool below. *)
 let default_jobs () = Domain_budget.cores
 
-module Indices = Stdlib.Set.Make (Int)
+(* The results probed before the coordinator publishes those found. It
+   bounds what a run of warm results holds unpublished, and is a few
+   theories because probing one is a lookup, not work worth batching. *)
+let probe_batch = 16
 
 (* Ranked tasks, of a priority and canonical index: highest priority first,
    and then the earliest index. *)
@@ -236,7 +239,7 @@ module Pool = struct
      never collecting under the lock. *)
   let pause_locked () =
     Mutex.unlock lock;
-    match Runtime_memory.reclaim (); Unix.sleepf admission_poll_seconds with
+    match Runtime_memory.relieve (); Runtime_memory.reclaim (); Unix.sleepf admission_poll_seconds with
     | () -> Mutex.lock lock
     | exception error -> Mutex.lock lock; raise error
 
@@ -362,7 +365,7 @@ module Pool = struct
     Condition.broadcast ready;
     stranded
 
-  let unavailable = Search_control.Resource_limit "the shared theory pool has no available worker after startup failed"
+  let unavailable = Control_exception.limit "the shared theory pool has no available worker after startup failed"
 
   type starter = {
     started : bool ref;
@@ -404,7 +407,7 @@ module Pool = struct
   let submit ~lane ~priority ~register task =
     let ticket, starter = Mutex.protect lock (fun () ->
         if queued () >= Domain_budget.theory_workers * (Domain_budget.operations + 2) then
-          raise (Search_control.Resource_limit "the shared theory queue reached its bounded capacity");
+          Search_control.exceeded "the shared theory queue reached its bounded capacity";
         let ticket = {priority; arrival = !arrivals + 1; queued_at = Unix.gettimeofday ()} in
         let queue = Order.add ticket task lane.queue in
         (* A lane without work joins the back of the rotation, its class read
@@ -717,8 +720,11 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
     (* Cold tasks wait for dispatch highest priority first, and then in
        canonical order. A task's priority is asked once, when it turns cold. *)
     let ranks = Array.make count 0 in
-    let probing = ref Indices.empty and cold = ref Ranked.empty in
-    Array.iteri (fun index remaining -> if remaining = 0 then probing := Indices.add index !probing) remaining;
+    let probing = ref Ranked.empty and cold = ref Ranked.empty in
+    let ready_now index =
+      ranks.(index) <- priority index;
+      probing := Ranked.add (ranks.(index), index) !probing in
+    Array.iteri (fun index remaining -> if remaining = 0 then ready_now index) remaining;
     let skip_descendants index =
       let pending = Queue.create () in
       List.iter (fun child -> Queue.push child pending) successors.(index);
@@ -726,7 +732,7 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
         let child = Queue.pop pending in
         if states.(child) = Waiting then (
           states.(child) <- Skipped;
-          probing := Indices.remove child !probing;
+          probing := Ranked.remove (ranks.(child), child) !probing;
           cold := Ranked.remove (ranks.(child), child) !cold;
           List.iter (fun child -> Queue.push child pending) successors.(child))
       done in
@@ -763,7 +769,7 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
           complete index result;
           List.iter (fun child ->
               remaining.(child) <- remaining.(child) - 1;
-              if remaining.(child) = 0 then probing := Indices.add child !probing) successors.(index)
+              if remaining.(child) = 0 then ready_now child) successors.(index)
       | Ok _ when independent -> skip_descendants index
       | Ok _ | Error _ -> Atomic.set cutoff (min index (Atomic.get cutoff)) in
     match Control_exception.cleanup_first ~finally:close (fun () ->
@@ -823,7 +829,7 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
         (* Take in the tasks that have finished, probe the results at hand
            they make ready, and dispatch cold work into the places freed.
            A cold task beyond the cutoff can never run and is dropped. *)
-        let advance () =
+        let advance ~probe =
           let ended = Mutex.protect lock (fun () ->
               let ended = Queue.fold (fun ended index -> index :: ended) [] finished_tasks in
               Queue.clear finished_tasks;
@@ -837,15 +843,22 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
               | Running, Some outcome -> decr active; finished index outcome
               | (Waiting | Running | Skipped | Finished _ | Published), None | (Waiting | Skipped | Finished _ | Published), Some _ -> ()) ended;
           (* Probe each dependency-ready result once, even while this load's
-             cold tasks occupy its places. Warm chains need no pool work. *)
-          while not (Indices.is_empty !probing) && Indices.min_elt !probing <= Atomic.get cutoff do
-            let index = Indices.min_elt !probing in
-            probing := Indices.remove index !probing;
-            match ready index with
-            | Some result -> finished index (Ok result)
-            | None ->
-                ranks.(index) <- priority index;
-                cold := Ranked.add (ranks.(index), index) !cold
+             cold tasks occupy its places. Warm chains need no pool work.
+             Probing goes by priority and stops after a batch, so that the
+             results it finds are published, and a publication may release
+             them, before it finds more: a library of warm theories would
+             otherwise be held whole until the last was probed. A
+             publication only dispatches into the places it frees. *)
+          let probed = ref 0 in
+          while probe && !probed < probe_batch && not (Ranked.is_empty !probing) do
+            let (_, index) as entry = Ranked.min_elt !probing in
+            probing := Ranked.remove entry !probing;
+            if index <= Atomic.get cutoff then begin
+              incr probed;
+              match ready index with
+              | Some result -> finished index (Ok result)
+              | None -> cold := Ranked.add entry !cold
+            end
           done;
           while free () && not (Ranked.is_empty !cold) do
             let (_, index) as entry = Ranked.min_elt !cold in
@@ -860,7 +873,7 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
             published.(index) <- true;
             states.(index) <- Published;
             Atomic.set replies.(index) None);
-          advance () in
+          advance ~probe:false in
         (* Each finished result due for publication, in the order it finished. *)
         let rec publish_finished () =
           match Queue.take_opt publishable with
@@ -875,7 +888,7 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
           Search_control.poll control;
           deliver ();
           Search_control.poll control;
-          advance ();
+          advance ~probe:true;
           (* Publication runs on the coordinator after dispatch, so that a
              slow publication never leaves this load's places empty; the
              work finishing meanwhile is dispatched for between results. *)
@@ -892,7 +905,7 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
             | Skipped | Published -> incr next
             | Waiting | Running -> advancing := false
           done;
-          if !active > 0 && !next < count && !next <= Atomic.get cutoff then
+          if !active > 0 && Ranked.is_empty !probing && !next < count && !next <= Atomic.get cutoff then
             (try ignore (Unix.select [wake_read] [] [] 0.01) with Unix.Unix_error (Unix.EINTR, _, _) -> ())
         done;
         deliver ();

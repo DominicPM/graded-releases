@@ -77,7 +77,7 @@ let () =
       check "target origin retained" (List.for_all (fun (request : R.request) -> Option.is_some request.origin) package.requests);
       let original = (Theory.environment checked.theory).target_mappings in
       check "unchanged origin mapping preserves metadata sharing" (Target_mapping_registry.map_origins Fun.id original == original);
-      fails_with "bare parser request has no registration authority"
+      refused_with "bare parser request has no registration authority"
         "native mapping: use checked source declaration processing to reconstruct its width evidence"
         (fun () -> let text = request () in
           let text = String.sub text (String.index text '\n' + 1) (String.length text - String.index text '\n' - 1) in

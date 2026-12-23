@@ -83,6 +83,12 @@ type completion = { incomplete : bool; items : completion_item list }
 type symbol = { name : string; kind : int; location : Source.range; container : string option }
 (** An LSP SymbolInformation; [kind] is its SymbolKind. *)
 
+type site = {
+  range : Source.range;  (** The name as written, with its qualifier, or a notation's literal. *)
+  introduces : bool;  (** The declaration itself, rather than a use of it. *)
+}
+(** A place a declaration is named. *)
+
 type notation = { name : string; kind : string; text : string; location : Source.range option }
 
 type entity_markdown = { value : string; code_spans : rendered option list }
@@ -95,6 +101,12 @@ val goals_json : goal list -> Graded_wire.Json.t
 val context_json : context -> Graded_wire.Json.t
 val proof_state_json : proof_state -> Graded_wire.Json.t
 val locations_json : Source.range list -> Graded_wire.Json.t
+val highlights_json : site list -> Graded_wire.Json.t
+(** LSP DocumentHighlights: a declaration as a write, a use as a read. *)
+
+val renamed_range_json : Source.range * string -> Graded_wire.Json.t
+(** What a new name would replace, and the text now there. *)
+
 val hover_json : hover option -> Graded_wire.Json.t
 val completion_json : completion -> Graded_wire.Json.t
 val symbols_json : symbol list -> Graded_wire.Json.t

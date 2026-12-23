@@ -14,7 +14,7 @@ let path representation item = [module_name representation; item]
    all others by an empty line. An empty item is absent. *)
 let items parts =
   let single text = not (String.contains text '\n') in
-  let kind text = List.hd (String.split_on_char ' ' (String.trim text)) in
+  let kind text = Graded.Internal_error.head (String.split_on_char ' ' (String.trim text)) in
   let rec join = function
     | first :: (second :: _ as rest) ->
         first ^ (if single first && single second && kind first = kind second then "\n" else "\n\n") ^ join rest

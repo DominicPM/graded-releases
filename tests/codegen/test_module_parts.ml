@@ -293,7 +293,9 @@ let () =
     ["Upper.Top.thrice"; "Lower.Middle.twice"; "Upper.Base.flip"]
     ~check:(fun text _ ->
         check "the base of Upper is an earlier part, included by Upper"
-          (contains text "module Upper1 = struct" && contains text "include Upper1"))
+          (contains text "module Upper_part_1 = struct" && contains text "include Upper_part_1");
+        check "a part says which module it is a part of"
+          (contains text "(* Upper_part_1 holds the members of Upper that the code before the rest of Upper needs; Upper includes it. *)"))
     ~ocaml:"let () = assert (Upper.Top.thrice Low = High);\n\
             assert (Lower.Middle.twice High = High);\n\
             assert (Upper.Base.flip High = Low)"
@@ -303,7 +305,7 @@ let () =
     ["Pair.Top.top"; "Pair.Middle.middle"; "Link.Second.second"; "Link.First.settle"]
     ~check:(fun _ interface ->
         check "the middle part names the first part's datatype through the first part"
-          (contains interface "val middle : Pair2.Base.bit -> Pair2.Base.bit"))
+          (contains interface "val middle : Pair_part_2.Base.bit -> Pair_part_2.Base.bit"))
     ~ocaml:"let () = assert (Pair.Top.top Pair.Base.Low = Pair.Base.Low);\n\
             assert (Pair.Middle.middle Pair.Base.High = Pair.Base.High)"
     ~rust:"fn main() { assert!(matches!(pair::top::top(Bit::Low), Bit::Low)); }";
@@ -320,7 +322,7 @@ let () =
     ["Pile.Bag.Bind.bind"; "Heap.Sum.sum_twice"; "Heap.Sum.settle"; "Pile.Bag.Basic.swap"]
     ~check:(fun text interface ->
         check "the later piece of Pile.Bag includes the earlier one"
-          (contains text "include Pile1.Bag" && contains interface "include Pile1.Bag"))
+          (contains text "include Pile_part_1.Bag" && contains interface "include Pile_part_1.Bag"))
     ~ocaml:"let () = assert (Pile.Bag.Bind.bind Pile.Bag.Basic.Red = Pile.Bag.Basic.Blue);\n\
             assert (Heap.Sum.sum_twice Pile.Bag.Basic.Blue = Pile.Bag.Basic.Blue);\n\
             assert (Pile.Bag.Basic.swap Pile.Bag.Basic.Blue = Pile.Bag.Basic.Red)"
@@ -340,4 +342,18 @@ let () =
     ~ocaml:"let () = assert (sized { tint = Light } { top = Light; middle = Light; size = Dark } = Dark)"
     ~rust:"fn main() { let parcel = Parcel { top: Shade::Light, middle: Shade::Light, size: Shade::Dark };\n\
            assert!(matches!(sized(Label { tint: Shade::Light }, parcel), Shade::Dark)); }";
+  (* Placing a hundred thousand independent members of one module scales
+     with their number: a ready list appended to member by member took
+     minutes here, the scheduler a fraction of a second. *)
+  (let count = 100_000 in
+   let items = List.init count (fun index ->
+       {Ocaml_scope.modules = ["Wide"]; name = "member" ^ string_of_int index; dependencies = []; value = index}) in
+   let started = Sys.time () in
+   let placed = Ocaml_scope.order items in
+   check "a hundred thousand independent members are placed in one module, in order"
+     (match placed with
+      | Ok [Ocaml_scope.Module ("Wide", children)] ->
+          children = List.init count (fun index -> Ocaml_scope.Declaration index)
+      | _ -> false);
+   check "placing them takes seconds at most" (Sys.time () -. started < 30.));
   finish ()

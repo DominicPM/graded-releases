@@ -50,7 +50,7 @@ let agreeing ?control ~natural (input : Functional_native.input) layout =
   match registration theory with
   | None -> []
   | Some (registry, registration) ->
-      let type_class = Option.get registration.type_class in
+      let type_class = Internal_error.expected "registration.type_class" registration.type_class in
       let natural = natural && natural_agrees theory input type_class in
       let derived (group : Datatype_layout.group) = match group.ty with
         | Type_application (symbol, _, _) ->

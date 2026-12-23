@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (** Recorders are domain-local; a process-wide count of installed recorders
     lets every hook return after one atomic read when there are none. *)
 
@@ -300,7 +302,7 @@ let outcome_of exn =
   match List.find_map (fun classify -> classify exn) (Atomic.get classifiers) with
   | Some outcome -> outcome
   | None -> match exn with
-    | Failure message | Kernel.Refused message | Refusal.Refused message -> Failed (summary message)
+    | Refusal.Refused message -> Failed (summary message)
     | exn -> Failed (summary (Printexc.to_string exn))
 
 let display = function Some location -> location.display () | None -> ""

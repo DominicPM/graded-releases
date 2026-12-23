@@ -70,6 +70,22 @@ val injective : Container.t -> t -> Kernel.thm
 (** [⊢ ∀g left right. (∀a b. g a = g b ⇒ a = b) ⇒ map g left = map g right ⇒
     left = right]: mapping an injective function is injective. *)
 
+val injective_on : Container.t -> t -> Kernel.thm
+(** [⊢ ∀P g left right. (∀a b. P a ⇒ P b ⇒ g a = g b ⇒ a = b) ⇒
+    (∀position x. contents left position x ⇒ P x) ⇒
+    (∀position x. contents right position x ⇒ P x) ⇒
+    map g left = map g right ⇒ left = right]: a function need only be
+    injective on what the two values store. {!injective} is its instance at
+    the predicate that holds everywhere. *)
+
+val lift_on : Container.t -> t -> Kernel.thm
+(** [⊢ ∀P g value. (∀a b. P a ⇒ P b ⇒ g a = g b ⇒ a = b) ⇒
+    (∀position y. contents value position y ⇒ ∃x. P x ∧ g x = y) ⇒
+    ∃source. map g source = value ∧ (∀position x. contents source position x ⇒ P x)]:
+    a value storing only images of values satisfying [P], on which [g] is
+    injective, is the image of a value storing only such values. {!lift} is
+    its instance at the predicate that holds everywhere. *)
+
 val lift : Container.t -> t -> Kernel.thm
 (** [⊢ ∀g value. (∀a b. g a = g b ⇒ a = b) ⇒
     (∀position y. contents value position y ⇒ ∃x. g x = y) ⇒

@@ -81,7 +81,7 @@ let separating (prepared : prepared) =
       else
         let shapes = if lefts = [] then [] else
           let injective = List.find_map (fun theorem ->
-            try Some (Rewrite.part_match left_side theorem (conclusion shape_equal)) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) shape.datatype.injective |> Internal_error.expected "the matching fact" in
+            try Some (Rewrite.part_match left_side theorem (conclusion shape_equal)) with Refusal.Refused _ -> None) shape.datatype.injective |> Internal_error.expected "the matching fact" in
           conjuncts (equality_modus_ponens injective shape_equal) in
         let fields = List.mapi (fun k (field : Container.t) ->
           let p = make_variable ("position",field.presentation.position_type) and x = make_variable ("entry",c.parameter) in
@@ -208,7 +208,7 @@ let relation_preserves signature (prepared : prepared) (relator : relator) ~fiel
     let expected = make_iterated_forall ([relation;left;right],make_implication (
       make_applications (Internal_error.nth (Internal_error.nth relator.fields i) j,[relation;left;right]),Container.related field.presentation relation left right)) in
     if not (admitted proof) then invalid_arg "container: polynomial relation proofs must be closed and in the current signature";
-    try by_normal expected proof with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+    try by_normal expected proof with Refusal.Refused _ ->
       invalid_arg "container: a polynomial field relation proof has the wrong conclusion") proofs) fields in
   let semantic = constructor_related prepared in
   let laws = List.mapi (fun i equation ->

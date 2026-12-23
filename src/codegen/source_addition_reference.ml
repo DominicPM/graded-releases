@@ -92,7 +92,7 @@ let create ?control ?(world = World.intuitionistic) ?(implementations = Equation
               refuse "derived source addition evidence is not closed in the selected signature and world";
             Ok {source; reference; normalisation; world; rule}))
   with Problems problems -> Error problems
-     | Refused message | Kernel.Refused message | Refusal.Refused message -> Error [problem message]
+     | Refused message | Refusal.Refused message -> Error [problem message]
 
 let validate ?control ?(world = World.intuitionistic) ?(implementations = Equation_bundle.empty)
     ?(contexts = []) theory receipt =

@@ -1,0 +1,693 @@
+/// Hood–Melville queues: first-in, first-out queues that rebuild their
+/// front incrementally, a few steps per operation, without laziness.
+///
+/// A [`hood_melville_queue`] keeps the front of the queue in the list
+/// [`outgoing`] and the back, newest first, in the list [`incoming`],
+/// together with their lengths, and a [`rotation`] in progress. When the
+/// back grows longer than the front, [`check`] starts a rotation that will
+/// produce the front followed by the reversed back. The rotation reverses
+/// the front and the back side by side ([`Reversing`]), then appends the
+/// reversed front back onto the reversed back ([`Appending`]), and each
+/// operation advances it by two steps ([`advance`]). Values popped meanwhile
+/// are served from the old front, and [`invalidate`] tells the rotation that
+/// one fewer value of the old front is still wanted; the counter of
+/// [`Reversing`] and [`Appending`] is the number of copied values still
+/// wanted. When the rotation is [`Done`], its result replaces the front.
+///
+/// The contents ([`contents`]) read a queue through the front that its
+/// rotation will produce ([`new_front`]). The invariant ([`invariant`])
+/// relates the rotation to the current front ([`consistent`]) and bounds
+/// the steps it has left ([`remaining`]) by twice the length of the front
+/// and by twice the excess of the front over the back. The first bound
+/// makes the rotation finish before the old front runs out, and the second
+/// before the back can grow long enough to need another rotation. With it
+/// Hood–Melville queues implement the queue interface
+/// `Data.Interface.Queue.Queue` ([`interpretation@Queue`]).
+///
+/// Every operation does a bounded amount of work, so the queue takes worst-
+/// case constant time per operation even under persistent use; that bound
+/// is not stated or proved here.
+theory Data.Queue.HoodMelville where
+
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.Interface.Queue
+open import Data.List.Basic
+open import Data.List.Prefix
+open import Data.Maybe.Basic
+open import Order.Linear
+
+/// Rotations, the representation and its operations.
+section Definitions
+
+/// The state of an incremental rotation of the back into the front.
+data rotation α
+  /// No rotation is in progress.
+  = Idle
+  /// Reversing the old front and the old back side by side: the number of
+  /// copied values still wanted, the rest of the old front, the reversed
+  /// part of the old front, the rest of the old back and the reversed part
+  /// of the old back.
+  | Reversing ℕ (list α) (list α) (list α) (list α)
+  /// Appending the reversed old front onto the reversed old back: the
+  /// number of values still wanted, the reversed old front not yet
+  /// appended, and the result so far.
+  | Appending ℕ (list α) (list α)
+  /// The rotation has finished with the new front.
+  | Done (list α)
+
+/// One step of a rotation; an idle or finished rotation stays as it is.
+fun step : rotation α → rotation α where
+  step (Reversing ok (x # f) f' (y # r) r') = Reversing (Suc ok) f (x # f') r (y # r') |
+  step (Reversing ok [] f' (y # []) r') = Appending ok f' (y # r') |
+  step (Appending Zero f' r') = Done r' |
+  step (Appending (Suc ok) (x # f') r') = Appending ok f' (x # r') |
+  step s = s
+
+/// Record that the first value of the old front has been popped, so that
+/// one fewer copied value is wanted.
+fun invalidate : rotation α → rotation α where
+  invalidate (Reversing ok f f' r r') = Reversing (ok - 1) f f' r r' |
+  invalidate (Appending Zero f' (x # r')) = Done r' |
+  invalidate (Appending ok f' r') = Appending (ok - 1) f' r' |
+  invalidate s = s
+
+/// The number of steps a rotation needs to finish.
+fun remaining : rotation α → ℕ where
+  remaining Idle = 0 |
+  remaining (Reversing ok f f' r r') = 2 ⋅ length f + ok + 2 |
+  remaining (Appending ok f' r') = ok + 1 |
+  remaining (Done f) = 0
+
+/// The front once the rotation has finished, given the current front: the
+/// copied values still wanted, back in order, then the rest of the old
+/// front, the reversed old back, and anything already appended.
+fun new_front : list α → rotation α → list α where
+  new_front f Idle = f |
+  new_front f (Reversing ok f₀ f' r r') = reverse (take ok f') ++ f₀ ++ reverse r ++ r' |
+  new_front f (Appending ok f' r') = reverse (take ok f') ++ r' |
+  new_front f (Done f'') = f''
+
+/// How a rotation in progress relates to the current front: the current
+/// front consists of the wanted copied values, back in order, followed by
+/// the rest of the old front while reversing, or by values already appended
+/// while appending; and while reversing, the rest of the old back is one
+/// longer than the rest of the old front.
+fun consistent : rotation α → list α → prop where
+  consistent Idle f = ⊤ |
+  consistent (Reversing ok f₀ f' r r') f =
+    (∃V W. f' = V ++ W ∧ ok = length V ∧ f = reverse V ++ f₀) ∧ length r = Suc (length f₀) |
+  consistent (Appending ok f' r') f = ∃V W A P. f' = V ++ W ∧ ok = length V ∧ f = reverse V ++ A ∧ r' = A ++ P |
+  consistent (Done f'') f = ⊤
+
+/// Queues held in a front and a back with their lengths, and a rotation.
+structure hood_melville_queue α = HoodMelvilleQueue
+  /// The length of the front once the rotation finishes.
+  outgoing_length : ℕ,
+  /// The current front of the queue, in order; the next value served is its
+  /// head.
+  outgoing : list α,
+  /// The rotation in progress.
+  state : rotation α,
+  /// The length of the back.
+  incoming_length : ℕ,
+  /// The back of the queue, most recently pushed first.
+  incoming : list α
+
+/// The values in the queue, from front to back.
+def contents : hood_melville_queue α → list α where
+  contents q = new_front (outgoing q) (state q) ++ reverse (incoming q)
+
+/// The conditions on the parts of a queue, allowing the rotation `slack`
+/// more steps than a settled queue.
+def balanced : ℕ → ℕ → list α → rotation α → ℕ → list α → prop where
+  balanced slack lf f s lr r =
+    lr = length r ∧ lr ≤ lf ∧ consistent s f ∧ lf = length (new_front f s) ∧
+      remaining s ≤ 2 ⋅ length f + slack ∧ remaining s ≤ 2 ⋅ (lf - lr) + slack
+
+/// The representation invariant: the parts are balanced, and a finished
+/// rotation has already replaced the front.
+def invariant : hood_melville_queue α → prop where
+  invariant q =
+    balanced 0 (outgoing_length q) (outgoing q) (state q) (incoming_length q) (incoming q) ∧
+      ∀f''. state q ≠ Done f''
+
+/// The queue with the given parts, replacing the front by the result of a
+/// finished rotation.
+fun settle : ℕ → list α → rotation α → ℕ → list α → hood_melville_queue α where
+  settle lf f (Done f'') lr r = HoodMelvilleQueue lf f'' Idle lr r |
+  settle lf f s lr r = HoodMelvilleQueue lf f s lr r
+
+/// The queue with the given parts after two steps of the rotation.
+def advance : ℕ → list α → rotation α → ℕ → list α → hood_melville_queue α where
+  advance lf f s lr r = settle lf f (step (step s)) lr r
+
+/// The queue with the given parts, starting a rotation when the back has
+/// grown longer than the front.
+def check : ℕ → list α → rotation α → ℕ → list α → hood_melville_queue α where
+  check lf f s lr r = if lr ≤? lf then advance lf f s lr r else advance (lf + lr) f (Reversing 0 f [] r []) 0 []
+
+/// The queue holding no values.
+def empty : hood_melville_queue α where
+  empty = HoodMelvilleQueue 0 [] Idle 0 []
+
+/// Push a value at the back.
+fun push : α → hood_melville_queue α → hood_melville_queue α where
+  push x (HoodMelvilleQueue lf f s lr r) = check lf f s (Suc lr) (x # r)
+
+/// The value at the front, or `Nothing` for the empty queue.
+def front : hood_melville_queue α → maybe α where
+  front q = head (outgoing q)
+
+/// Remove the value at the front; the empty queue stays empty.
+fun pop : hood_melville_queue α → hood_melville_queue α where
+  pop (HoodMelvilleQueue lf [] s lr r) = HoodMelvilleQueue lf [] s lr r |
+  pop (HoodMelvilleQueue lf (x # f) s lr r) = check (lf - 1) f (invalidate s) lr r
+
+/// A step of a consistent rotation keeps it consistent and keeps the front
+/// it will produce, and brings it one step nearer to finishing.
+section Rotation steps
+
+/// A step keeps the front the rotation will produce.
+lemma new_front_step:
+  shows new_front f (step s) = new_front f s
+by (induct s rule: step.induct) auto
+
+/// Copying one more value of the old front keeps a rotation consistent.
+lemma consistent_reversing_step:
+  assumes consistent (Reversing ok (x # f₀) f' (y # r) r') f
+    shows consistent (Reversing (Suc ok) f₀ (x # f') r (y # r')) f
+proof -
+  obtain V W where f' = V ++ W
+               and ok = length V
+               and f = reverse V ++ x # f₀
+               and length r = Suc (length f₀)
+    using assms
+    by auto
+  then have x # f' = (x # V) ++ W ∧ Suc ok = length (x # V) ∧ f = reverse (x # V) ++ f₀
+    by simp
+  then show ?thesis
+    using ‹length r = Suc (length f₀)›
+    by (simp only: consistent.simps; blast)
+qed
+
+/// Finishing the reversal keeps a rotation consistent, with nothing yet
+/// appended.
+lemma consistent_reversing_finish:
+  assumes consistent (Reversing ok [] f' (y # []) r') f
+    shows consistent (Appending ok f' (y # r')) f
+proof -
+  obtain V W where f' = V ++ W
+               and ok = length V
+               and f = reverse V
+    using assms
+    by auto
+  then have f' = V ++ W ∧ ok = length V ∧ f = reverse V ++ [] ∧ y # r' = [] ++ y # r'
+    by simp
+  then show ?thesis
+    by (simp only: consistent.simps; blast)
+qed
+
+/// Appending one more wanted value keeps a rotation consistent.
+lemma consistent_appending_step:
+  assumes consistent (Appending (Suc ok) (x # f') r') f
+    shows consistent (Appending ok f' (x # r')) f
+proof -
+  obtain V W A P where x # f' = V ++ W
+                   and Suc ok = length V
+                   and f = reverse V ++ A
+                   and r' = A ++ P
+    using assms
+    by auto
+  then obtain V' where V = x # V'
+    by (cases V) auto
+  then have f' = V' ++ W ∧ ok = length V' ∧ f = reverse V' ++ x # A ∧ x # r' = (x # A) ++ P
+    using ‹x # f' = V ++ W› ‹Suc ok = length V› ‹f = reverse V ++ A› ‹r' = A ++ P›
+    by simp
+  then show ?thesis
+    by (simp only: consistent.simps; blast)
+qed
+
+/// A step keeps a rotation consistent with the current front.
+lemma consistent_step:
+  assumes consistent s f
+    shows consistent (step s) f
+proof -
+  have finished: consistent (Done r') g for r' g
+    by simp
+  show ?thesis
+    using assms
+    by (induct s rule: step.induct)
+      (simp only: step.simps;
+        blast intro: consistent_reversing_step consistent_reversing_finish consistent_appending_step finished)
+qed
+
+/// A step of a consistent rotation removes one remaining step.
+lemma remaining_step:
+  assumes consistent s f
+    shows remaining (step s) = remaining s - 1
+using assms
+by (induct s rule: step.induct) auto
+
+/// Popping from the old front during a rotation tells the rotation that one
+/// fewer copied value is wanted.
+section Invalidation
+
+/// While reversing, the front the rotation will produce is the current front,
+/// the reversed rest of the old back and the reversed part of the old back.
+lemma new_front_reversing:
+  assumes consistent (Reversing ok f₀ f' r r') f
+    shows new_front g (Reversing ok f₀ f' r r') = f ++ reverse r ++ r'
+using assms
+by auto
+
+/// While appending, the front the rotation will produce is the wanted copied
+/// values back in order, then what has already been appended.
+lemma new_front_appending:
+  assumes f' = V ++ W
+      and ok = length V
+    shows new_front g (Appending ok f' r') = reverse V ++ r'
+using assms
+by simp
+
+/// A rotation in progress will produce a front beginning with the current
+/// front.
+lemma prefix_new_front:
+  assumes consistent s f
+      and ∀f''. s ≠ Done f''
+    shows prefix_of f (new_front f s)
+proof (cases s)
+  case Idle
+  then show ?thesis
+    by simp
+next
+  case (Reversing ok f₀ f' r r')
+  then have new_front f s = f ++ reverse r ++ r'
+    using assms new_front_reversing[of ok f₀ f' r r' f f]
+    by simp
+  moreover have prefix_of f (f ++ reverse r ++ r')
+    by (auto simp: prefix_of.def)
+  ultimately show ?thesis
+    by simp
+next
+  case (Appending ok f' r')
+  then obtain V W A P where f' = V ++ W
+                        and ok = length V
+                        and f = reverse V ++ A
+                        and r' = A ++ P
+    using assms
+    by auto
+  then have new_front f s = f ++ P
+    using Appending
+    by simp
+  moreover have prefix_of f (f ++ P)
+    by (auto simp: prefix_of.def)
+  ultimately show ?thesis
+    by simp
+next
+  case (Done f'')
+  then show ?thesis
+    using assms
+    by blast
+qed
+
+/// Only an idle or finished rotation has no steps left.
+lemma remaining_zero:
+  assumes remaining s = 0
+      and ∀f''. s ≠ Done f''
+    shows s = Idle
+using assms
+by (cases s) auto
+
+/// Invalidating a value while reversing keeps the rotation consistent with
+/// the rest of the front, since enough values have been copied.
+lemma invalidate_reversing:
+  assumes consistent: consistent (Reversing ok f₀ f' r r') (x # f)
+      and bound: remaining (Reversing ok f₀ f' r r') ≤ 2 ⋅ length (x # f)
+    shows consistent (Reversing (ok - 1) f₀ f' r r') f ∧ 0 < ok
+proof -
+  obtain V W where f' = V ++ W
+               and ok = length V
+               and x # f = reverse V ++ f₀
+               and length r = Suc (length f₀)
+    using consistent
+    by auto
+  have length (x # f) = length (reverse V ++ f₀)
+    by (simp only: ‹x # f = reverse V ++ f₀›)
+  then have Suc (length f) = length V + length f₀
+    by simp
+  then have 2 ⋅ length f₀ + ok + 2 ≤ 2 ⋅ (length V + length f₀)
+    using bound
+    by simp
+  then have 0 < ok
+    using ‹ok = length V›
+    by arith
+  then obtain V' v where V = V' ++ [v]
+    using ‹ok = length V› snoc_cases[of V]
+    by auto
+  then have f' = V' ++ v # W ∧ ok - 1 = length V' ∧ f = reverse V' ++ f₀
+    using ‹f' = V ++ W› ‹ok = length V› ‹x # f = reverse V ++ f₀›
+    by simp
+  then show ?thesis
+    using ‹length r = Suc (length f₀)› ‹0 < ok›
+    by (simp only: consistent.simps; blast)
+qed
+
+/// Invalidating a value while appending keeps the rotation consistent with
+/// the rest of the front, removes the first value of the front it will
+/// produce, and removes one remaining step.
+lemma invalidate_appending:
+  assumes consistent (Appending ok f' r') (x # f)
+    shows consistent (invalidate (Appending ok f' r')) f ∧
+      new_front f (invalidate (Appending ok f' r')) = tail (new_front (x # f) (Appending ok f' r')) ∧
+        remaining (invalidate (Appending ok f' r')) = ok
+proof -
+  obtain V W A P where f' = V ++ W
+                   and ok = length V
+                   and x # f = reverse V ++ A
+                   and r' = A ++ P
+    using assms
+    by auto
+  have V = [] ∨ (∃V' v. V = V' ++ [v])
+    by (rule snoc_cases)
+  then show ?thesis
+  proof
+    assume V = []
+    then have A = x # f
+      using ‹x # f = reverse V ++ A›
+      by simp
+    then have ok = 0 ∧ r' = x # (f ++ P)
+      using ‹V = []› ‹ok = length V› ‹r' = A ++ P›
+      by simp
+    then show ?thesis
+      by simp
+  next
+    assume ∃V' v. V = V' ++ [v]
+    then obtain V' v where V = V' ++ [v]
+      by blast
+    then have shape: ok = Suc (length V') ∧ f' = V' ++ v # W ∧ f = reverse V' ++ A
+      using ‹f' = V ++ W› ‹ok = length V› ‹x # f = reverse V ++ A›
+      by simp
+    have consistent (Appending (length V') f' r') f
+      using shape ‹r' = A ++ P›
+      by (simp only: consistent.simps; blast)
+    moreover have take (Suc (length V')) (V' ++ v # W) = V' ++ [v]
+      using take_append_length[of (V' ++ [v]) W]
+      by simp
+    ultimately show ?thesis
+      using shape ‹V = V' ++ [v]› ‹f' = V ++ W› ‹r' = A ++ P›
+      by simp
+  qed
+qed
+
+/// Invalidating a value of a rotation in progress, with enough copied
+/// values, keeps it consistent with the rest of the front, removes the
+/// first value of the front it will produce, and removes one remaining step.
+lemma invalidate_correct:
+  assumes consistent s (x # f)
+      and ∀f''. s ≠ Done f''
+      and remaining s ≤ 2 ⋅ length (x # f)
+    shows consistent (invalidate s) f ∧ new_front f (invalidate s) = tail (new_front (x # f) s) ∧
+      remaining (invalidate s) = remaining s - 1
+proof (cases s)
+  case Idle
+  then show ?thesis
+    by simp
+next
+  case (Reversing ok f₀ f' r r')
+  have consistent (Reversing (ok - 1) f₀ f' r r') f ∧ 0 < ok
+    using assms Reversing invalidate_reversing[of ok f₀ f' r r' x f]
+    by simp
+  then show ?thesis
+    using assms Reversing new_front_reversing[of ok f₀ f' r r' (x # f)]
+      new_front_reversing[of (ok - 1) f₀ f' r r' f]
+    by (simp; arith)
+next
+  case (Appending ok f' r')
+  then show ?thesis
+    using assms invalidate_appending[of ok f' r' x f]
+    by simp
+next
+  case (Done f'')
+  then show ?thesis
+    using assms
+    by blast
+qed
+
+/// Each operation advances the rotation by two steps and settles a
+/// finished one.
+section Advancing
+
+/// Balanced parts from their conditions.
+lemma balanced_intro:
+  assumes lr = length r
+      and lr ≤ lf
+      and consistent s f
+      and lf = length (new_front f s)
+      and remaining s ≤ 2 ⋅ length f + slack
+      and remaining s ≤ 2 ⋅ (lf - lr) + slack
+    shows balanced slack lf f s lr r
+using assms
+by (simp only: balanced.def; blast)
+
+/// Settling balanced parts gives a queue satisfying the invariant, with
+/// the contents the parts describe.
+lemma settle_correct:
+  assumes balanced 0 lf f s lr r
+    shows invariant (settle lf f s lr r) ∧ contents (settle lf f s lr r) = new_front f s ++ reverse r
+using assms
+by (cases s) (auto simp: invariant.def balanced.def contents.def)
+
+/// Advancing parts balanced with two steps of slack gives a queue satisfying
+/// the invariant, with the contents the parts describe.
+lemma advance_correct:
+  assumes balanced 2 lf f s lr r
+    shows invariant (advance lf f s lr r) ∧ contents (advance lf f s lr r) = new_front f s ++ reverse r
+proof -
+  have parts: lr = length r ∧ lr ≤ lf ∧ consistent s f ∧ lf = length (new_front f s) ∧
+      remaining s ≤ 2 ⋅ length f + 2 ∧ remaining s ≤ 2 ⋅ (lf - lr) + 2
+    using assms
+    by (auto simp: balanced.def)
+  then have current: consistent s f
+    by blast
+  then have following: consistent (step s) f
+    by (rule consistent_step)
+  have stepped: consistent (step (step s)) f ∧ new_front f (step (step s)) = new_front f s ∧
+      remaining (step (step s)) = remaining s - 1 - 1
+    using consistent_step[OF following] remaining_step[OF current] remaining_step[OF following]
+    by (simp add: new_front_step)
+  have remaining (step (step s)) ≤ 2 ⋅ length f ∧ remaining (step (step s)) ≤ 2 ⋅ (lf - lr)
+    using parts stepped
+    by arith
+  then have balanced 0 lf f (step (step s)) lr r
+    using parts stepped
+    by (simp add: balanced.def; arith)
+  then show ?thesis
+    using settle_correct[of lf f (step (step s)) lr r] stepped
+    by (simp add: advance.def)
+qed
+
+/// A front and a back one longer than it start a balanced rotation that
+/// will produce the front followed by the reversed back.
+lemma start_correct:
+  assumes length r = Suc (length f)
+    shows balanced 2 (length f + length r) f (Reversing 0 f [] r []) 0 [] ∧
+      new_front f (Reversing 0 f [] r []) = f ++ reverse r
+proof -
+  have [] = [] ++ [] ∧ 0 = length ([] : list α) ∧ f = reverse [] ++ f
+    by simp
+  then have consistent (Reversing 0 f [] r []) f
+    using assms
+    by (simp only: consistent.simps; blast)
+  then show ?thesis
+    by (simp add: balanced.def; arith)
+qed
+
+/// The operations act on the contents as on lists.
+section Contents
+
+/// The empty queue holds no values and satisfies the invariant.
+lemma empty_correct:
+  shows invariant (empty : hood_melville_queue α) ∧ contents (empty : hood_melville_queue α) = []
+by (simp add: empty.def invariant.def balanced.def contents.def)
+
+/// Pushing appends at the back and keeps the invariant.
+lemma push_correct:
+  assumes invariant q
+    shows invariant (push x q) ∧ contents (push x q) = contents q ++ [x]
+proof (cases q)
+  case (HoodMelvilleQueue lf f s lr r)
+  have parts: lr = length r ∧ lr ≤ lf ∧ consistent s f ∧ lf = length (new_front f s) ∧
+      remaining s ≤ 2 ⋅ length f ∧ remaining s ≤ 2 ⋅ (lf - lr) ∧ ∀f''. s ≠ Done f''
+    using assms HoodMelvilleQueue
+    by (auto simp: invariant.def balanced.def)
+  show ?thesis
+  proof (cases (Suc lr ≤ lf))
+    case True
+    have balanced 2 lf f s (Suc lr) (x # r)
+      using parts True
+      by (simp add: balanced.def; arith)
+    then show ?thesis
+      using True HoodMelvilleQueue advance_correct[of lf f s (Suc lr) (x # r)]
+      by (simp add: check.def contents.def)
+  next
+    case False
+    have remaining s = 0
+      using parts False
+      by arith
+    then have s = Idle
+      using parts remaining_zero[of s]
+      by simp
+    then have lf = length f ∧ length (x # r) = Suc (length f)
+      using parts False
+      by (simp; arith)
+    then show ?thesis
+      using False HoodMelvilleQueue ‹s = Idle› parts start_correct[of (x # r) f]
+        advance_correct[of (length f + length (x # r)) f (Reversing 0 f [] (x # r) []) 0 ([])]
+      by (simp add: check.def contents.def)
+  qed
+qed
+
+/// Under the invariant, the front of the queue is the head of its contents.
+lemma front_correct:
+  assumes invariant q
+    shows front q = head (contents q)
+proof (cases q)
+  case (HoodMelvilleQueue lf f s lr r)
+  have parts: lr = length r ∧ lr ≤ lf ∧ consistent s f ∧ lf = length (new_front f s) ∧
+      remaining s ≤ 2 ⋅ length f ∧ ∀f''. s ≠ Done f''
+    using assms HoodMelvilleQueue
+    by (auto simp: invariant.def balanced.def)
+  show ?thesis
+  proof (cases f)
+    case Nil
+    then have s = Idle
+      using parts remaining_zero[of s]
+      by simp
+    then have lf = 0
+      using Nil parts
+      by simp
+    then have r = []
+      using parts
+      by simp
+    then show ?thesis
+      using Nil parts HoodMelvilleQueue ‹s = Idle›
+      by (simp add: front.def contents.def)
+  next
+    case (Cons y ys)
+    then obtain P where new_front f s = y # ys ++ P
+      using parts prefix_new_front[of s f]
+      by (auto simp: prefix_of.def)
+    then show ?thesis
+      using HoodMelvilleQueue Cons
+      by (simp add: front.def contents.def)
+  qed
+qed
+
+/// Under the invariant, popping removes the head of the contents and keeps
+/// the invariant.
+lemma pop_correct:
+  assumes invariant q
+    shows invariant (pop q) ∧ contents (pop q) = tail (contents q)
+proof (cases q)
+  case (HoodMelvilleQueue lf f s lr r)
+  have parts: lr = length r ∧ lr ≤ lf ∧ consistent s f ∧ lf = length (new_front f s) ∧
+      remaining s ≤ 2 ⋅ length f ∧ remaining s ≤ 2 ⋅ (lf - lr) ∧ ∀f''. s ≠ Done f''
+    using assms HoodMelvilleQueue
+    by (auto simp: invariant.def balanced.def)
+  show ?thesis
+  proof (cases f)
+    case Nil
+    then have s = Idle
+      using parts remaining_zero[of s]
+      by simp
+    then have lf = 0
+      using Nil parts
+      by simp
+    then have r = []
+      using parts
+      by simp
+    then have pop q = q ∧ contents q = []
+      using Nil parts HoodMelvilleQueue ‹s = Idle›
+      by (simp add: contents.def)
+    then show ?thesis
+      using assms
+      by simp
+  next
+    case (Cons y ys)
+    show ?thesis
+    proof (cases (remaining s))
+      case Zero
+      then have s = Idle
+        using parts remaining_zero[of s]
+        by simp
+      show ?thesis
+      proof (cases (lr ≤ lf - 1))
+        case True
+        have balanced 2 (lf - 1) ys Idle lr r
+          using parts True ‹s = Idle› Cons
+          by (simp add: balanced.def; arith)
+        then show ?thesis
+          using True HoodMelvilleQueue Cons ‹s = Idle› advance_correct[of (lf - 1) ys Idle lr r]
+          by (simp add: check.def contents.def)
+      next
+        case False
+        have length r = Suc (length ys) ∧ lf - 1 + lr = length ys + length r
+          using parts False ‹s = Idle› Cons
+          by (simp; arith)
+        then show ?thesis
+          using False HoodMelvilleQueue Cons ‹s = Idle› start_correct[of r ys]
+            advance_correct[of (length ys + length r) ys (Reversing 0 ys [] r []) 0 ([])]
+          by (simp add: check.def contents.def)
+      qed
+    next
+      case (Suc k)
+      then have 0 < remaining s
+        by simp
+      then have lr ≤ lf - 1
+        using parts
+        by arith
+      have invalidated: consistent (invalidate s) ys ∧
+          new_front ys (invalidate s) = tail (new_front (y # ys) s) ∧ remaining (invalidate s) = remaining s - 1
+        using parts Cons invalidate_correct[of s y ys]
+        by simp
+      obtain P where new_front f s = y # ys ++ P
+        using parts Cons prefix_new_front[of s f]
+        by (auto simp: prefix_of.def)
+      have new_front ys (invalidate s) = ys ++ P
+        using invalidated Cons ‹new_front f s = y # ys ++ P›
+        by simp
+      moreover have lf = Suc (length ys + length P)
+        using parts ‹new_front f s = y # ys ++ P›
+        by simp
+      ultimately have size: lf - 1 = length (new_front ys (invalidate s))
+        by simp
+      have length f = Suc (length ys)
+        using Cons
+        by simp
+      then have bounds: remaining (invalidate s) ≤ 2 ⋅ length ys + 2 ∧
+          remaining (invalidate s) ≤ 2 ⋅ (lf - 1 - lr) + 2
+        using parts invalidated ‹lr ≤ lf - 1›
+        by arith
+      have balanced 2 (lf - 1) ys (invalidate s) lr r
+        using parts invalidated size bounds ‹lr ≤ lf - 1›
+        by (blast intro: balanced_intro)
+      then show ?thesis
+        using ‹lr ≤ lf - 1› HoodMelvilleQueue Cons invalidated ‹new_front f s = y # ys ++ P›
+          advance_correct[of (lf - 1) ys (invalidate s) lr r]
+        by (simp add: check.def contents.def)
+    qed
+  qed
+qed
+
+/// Hood–Melville queues as an implementation of the queue interface.
+section Queues
+
+/// Hood–Melville queues, read through their contents, implement first-in,
+/// first-out queues.
+interpretation Queue: Queue (empty : hood_melville_queue α) push front pop contents invariant
+  using empty_correct push_correct pop_correct front_correct
+  by auto

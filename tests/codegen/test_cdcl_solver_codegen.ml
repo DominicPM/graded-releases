@@ -70,7 +70,7 @@ end
 let timed name f =
   let start = Sys.time () in
   f ();
-  Printf.printf "%s: %.3f s of processor time\n%!" name (Sys.time () -. start)
+  measure "%s: %.3f s of processor time" name (Sys.time () -. start)
 
 let () =
   run "the CDCL program answers the bytes of a DIMACS file" (fun () ->

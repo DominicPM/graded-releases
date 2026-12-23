@@ -91,7 +91,7 @@ module Addition = struct
       let receipt = {model;relation;definition;schema;rule} in
       List.iter (check control signature bound) (evidence receipt);
       Ok receipt
-    with Refused message | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.ReferenceAddition message]
+    with Refused message | Refusal.Refused message -> Error [Problem.make Problem.ReferenceAddition message]
   let validate ?control ?(world=World.intuitionistic) theory receipt =
     let control = Search_control.resolve control in
     Search_control.observe control @@ fun () ->

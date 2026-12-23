@@ -105,4 +105,4 @@
     accept owned callback parameters or named functions and propagate these
     requirements. Escaping source closures, unsupported stored callable
     arguments and borrowed recursive captures remain unsupported. *)
-include Generator.S with type settings = Rust_backend.settings
+include Generator.S with type settings = Rust_backend.settings and type program = Rust_ir.program

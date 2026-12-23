@@ -70,6 +70,69 @@ let internal name = String.length name > 0 && name.[0] = '_'
 let apply_path path term =
   List.fold_left (fun term (value, variable) -> substitute [ (value, variable) ] term) term path
 
+(* The name a datatype declares for the [index]th field of [constructor], if
+   it names its fields. *)
+let declared_field (syntax : Syntax_context.t) constructor index =
+  let name = constructor_name constructor in
+  let state = syntax.datatypes in
+  Option.bind (Datatype_registry.datatype_of_constructor_opt state (Ident.of_string name)) (fun datatype ->
+      let key = List.find_map (fun (key, (known : Datatype_registry.t)) ->
+          if type_equal known.ty datatype.Datatype_registry.ty then Some key else None) (Datatype_registry.datatypes state) in
+      Option.bind (Option.bind key (Datatype_registry.field_names state)) (fun fields ->
+          Option.bind (List.find_index (fun (c : Datatype_registry.constructor) -> Ident.to_string c.name = name)
+                         datatype.constructors) (fun position ->
+              Option.bind (List.nth_opt fields.Datatype_registry.names position) (fun names ->
+                  Option.map Ident.basename (Option.join (List.nth_opt names index))))))
+
+(* A name without its trailing primes, unless nothing would be left. *)
+let unprimed name =
+  let rec bare name = if String.ends_with ~suffix:"'" name then bare (String.sub name 0 (String.length name - 1)) else name in
+  match bare name with "" -> name | stripped -> stripped
+
+let subscripts = [| "₀"; "₁"; "₂"; "₃"; "₄"; "₅"; "₆"; "₇"; "₈"; "₉" |]
+
+(* A name without its trailing primes and subscript digits, unless nothing
+   would be left. *)
+let stem name =
+  let rec strip name =
+    let length = String.length name in
+    if length > 0 && name.[length - 1] = '\'' then strip (String.sub name 0 (length - 1))
+    else if length > 3 && Array.exists (fun digit -> String.ends_with ~suffix:digit name) subscripts then
+      strip (String.sub name 0 (length - 3))
+    else name in
+  match strip name with "" -> name | stripped -> stripped
+
+let completion_variable syntax ~written ~assigned ~path variable =
+  let declared = List.find_map (fun (value, _) ->
+      let head, fields = strip_applications value in
+      if not (is_constant head) then None
+      else Option.bind (List.find_index (term_equal variable) fields) (declared_field syntax head)) path in
+  let candidate = match declared with
+    | Some name -> name
+    | None -> unprimed (fst (destruct_variable variable)) in
+  let taken name = List.mem name written || List.exists (fun v -> fst (destruct_variable v) = name) assigned in
+  let rec numbered base index =
+    let name = base ^ String.concat "" (List.map (fun digit -> subscripts.(Char.code digit - Char.code '0'))
+                                          (List.of_seq (String.to_seq (string_of_int index)))) in
+    if taken name then numbered base (index + 1) else name in
+  make_variable ((if taken candidate then numbered (stem candidate) 1 else candidate), type_of variable)
+
+let presented_names syntax ~avoid ~fixed ~path ~bindings variables =
+  let desired = List.filter_map (fun (value, variable) ->
+      let value = apply_path path value in
+      if is_variable value && not (internal variable.var_name) then Some (value, variable.var_name) else None) bindings in
+  let wildcard v = List.exists (fun (value, variable) ->
+      internal variable.var_name && term_equal (apply_path path value) v) bindings in
+  let written = List.map snd desired in
+  snd (List.fold_left (fun (assigned, presented) v ->
+      if term_member v fixed then (assigned, presented)
+      else
+        let fresh = match assoc_term v desired with
+          | Some name -> apart assigned name (type_of v)
+          | None when wildcard v -> apart assigned (unprimed (fst (destruct_variable v))) (type_of v)
+          | None -> completion_variable syntax ~written ~assigned ~path v in
+        (fresh :: assigned, presented @ [ (fresh, to_variable v) ])) (avoid, []) variables)
+
 (* Whether a term binds a variable. Only such a term can be alpha-equivalent
    to another that is not structurally equal to it. *)
 let rec binds = function
@@ -278,7 +341,7 @@ let compile_match (syntax : Syntax_context.t) ?control ?(fixed = []) ?(cancelled
     Search_control.step control;
     incr nodes;
     if !nodes > 100000 then
-      raise (Search_control.Resource_limit "pattern matching exceeds 100000 decision nodes")
+      Search_control.exceeded "pattern matching exceeds 100000 decision nodes"
   in
   let subst path term = apply_path path term in
   let guard path equation =
@@ -377,25 +440,8 @@ let compile_match (syntax : Syntax_context.t) ?control ?(fixed = []) ?(cancelled
               (first_occurrences (List.map free_variables arguments @ List.map (fun g -> g.variables) guards))
           in
           let guards = List.map (fun g -> g.equation) guards in
-          let desired =
-            List.filter_map
-              (fun (value, v) ->
-                let value = subst path value and name = v.var_name in
-                if is_variable value && not (internal name) then Some (value, name)
-                else None)
-              bindings
-          in
-          let _, presented =
-            List.fold_left
-              (fun (assigned, acc) v ->
-                if term_member v prefix then (assigned, acc)
-                else
-                  let name = Option.value ~default:(fst (destruct_variable v)) (assoc_term v desired) in
-                  let fresh = apart assigned name (type_of v) in
-                  (fresh :: assigned, acc @ [ (fresh, to_variable v) ]))
-              (function_ :: prefix, [])
-              variables
-          in
+          let presented =
+            presented_names syntax ~avoid:(function_ :: prefix) ~fixed:prefix ~path ~bindings variables in
           let i = !leaf_count in
           incr leaf_count;
           leaves := { equation = index; arguments; body; path; guards; variables; presented } :: !leaves;

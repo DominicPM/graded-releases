@@ -81,3 +81,12 @@ let render ?jobs ?draw ?accept ~output {snapshot; root} =
 
 let write ?jobs ?draw ?catalogue ?tags ?asset_root ?cache ?accept ~base ~output ~roots theories =
   render ?jobs ?draw ?accept ~output (freeze ?jobs ?catalogue ?tags ?asset_root ?cache ~base ~roots theories)
+
+let files directory =
+  let rec walk path =
+    if Sys.is_directory path then
+      Sys.readdir path |> Array.to_list |> List.sort String.compare
+      |> List.concat_map (fun child -> walk (Filename.concat path child))
+    else [path, In_channel.with_open_bin path In_channel.input_all] in
+  List.map (fun (path, contents) ->
+      String.sub path (String.length directory) (String.length path - String.length directory), contents) (walk directory)

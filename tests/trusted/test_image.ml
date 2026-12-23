@@ -235,6 +235,44 @@ let () =
              | _ -> false
              | exception Kernel.Refused message -> String.starts_with ~prefix:"image: " message)
             (List.init (String.length bytes) Fun.id)));
+  run "mutated images are refused or admit only what the kernel checks, and raise nothing else" (fun () ->
+      let random = Random.State.make [|20261222|] in
+      let outcomes = ref (0, 0) in
+      let settle mutated =
+        (* A mutation that still decodes must still be admitted or refused by the kernel, theorem by theorem. *)
+        match Image.decode mutated with
+        | image ->
+            for index = 0 to Image.size image - 1 do
+              match Image.theorem authority signature image index with
+              | admitted -> check "an admitted theorem is admitted by its signature" (Signature.admits signature admitted)
+              | exception Kernel.Refused _ -> ()
+            done;
+            outcomes := (fst !outcomes + 1, snd !outcomes)
+        | exception Kernel.Refused message ->
+            check "a refusal says it concerns the image" (String.starts_with ~prefix:"image: " message);
+            outcomes := (fst !outcomes, snd !outcomes + 1) in
+      let length = String.length bytes in
+      for position = 0 to length - 1 do
+        List.iter (fun mutation ->
+            let mutated = Bytes.of_string bytes in
+            Bytes.set mutated position (Char.chr (mutation (Char.code (Bytes.get mutated position))));
+            settle (Bytes.to_string mutated))
+          [(fun byte -> byte lxor 1); (fun byte -> byte lxor 0x80); (fun _ -> 0); (fun _ -> 0xff); (fun byte -> (byte + 1) land 0xff)]
+      done;
+      for _ = 1 to 400 do
+        let mutated = Bytes.of_string bytes in
+        for _ = 0 to Random.State.int random 4 do
+          Bytes.set mutated (Random.State.int random length) (Char.chr (Random.State.int random 256))
+        done;
+        settle (Bytes.to_string mutated)
+      done;
+      for _ = 1 to 100 do
+        let first = Random.State.int random length and second = Random.State.int random length in
+        let low = min first second and high = max first second in
+        settle (String.sub bytes 0 low ^ String.sub bytes high (length - high));
+        settle (String.sub bytes 0 high ^ String.sub bytes low (length - low))
+      done;
+      check "the mutations include both refused images and ones that still decode" (fst !outcomes > 0 && snd !outcomes > 0));
   run "a theorem outside the signature cannot be recorded" (fun () ->
       refused_by_kernel "encoding a theorem over undeclared constants" "image: a theorem uses declarations outside the signature" (fun () -> Image.encode Signature.initial [hypothetical]));
   run "type and term roots round-trip without admitting a theorem" (fun () ->
@@ -396,6 +434,21 @@ let () =
       let other = share other_definition in
       check "distinct nominal declarations are not combined by the batch"
         (Image.recorded_alike other_definition other && not (Signature.admits signature other)));
+  run "sharers on separate domains meet at one canonical node for each structure" (fun () ->
+      let build () =
+        (* Each domain builds its own copy of the same structure, so that only interning can unite them. *)
+        let x = make_variable ("interned_x", prop_type) and y = make_variable ("interned_y", prop_type) in
+        List.fold_left (fun term _ -> make_conjunction (term, make_disjunction (x, y))) (make_implication (x, y)) (List.init 200 Fun.id) in
+      let work () =
+        let share = Kernel.make_sharer () in
+        let shared = List.init 50 (fun _ -> share (Kernel.reflexivity (build ()))) in
+        List.map conclusion shared in
+      let domains = List.init 4 (fun _ -> Domain.spawn work) in
+      let results = List.map Domain.join domains in
+      let reference = List.hd (List.hd results) in
+      check "every conclusion, on every domain, is physically the one canonical node"
+        (List.for_all (List.for_all (fun conclusion -> conclusion == reference)) results);
+      check "and it is the structure that was built" (term_equal reference (conclusion (Kernel.reflexivity (build ())))));
   run "the authority to admit stored theorems is claimed once" (fun () ->
       fails_with "a second claim" "image: the authority to admit stored theorems is already held" Image.claim);
   run "disabling images refuses every later admission" (fun () ->

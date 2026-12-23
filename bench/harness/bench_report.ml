@@ -75,8 +75,10 @@ let model record = match text "answer" record with
   | Some "sat" -> text "model_check" record
   | _ -> None
 
-(* An unsat answer whose independent check did not finish within its bound. *)
-let unaudited record = text "answer" record = Some "unsat" && text "independent" record = Some "timeout"
+(* An unsat answer whose independent check did not finish within its bound, or
+   did not run since the two exports were generated for different equations. *)
+let unaudited record = text "answer" record = Some "unsat"
+  && (match text "independent" record with Some ("timeout" | "stale") -> true | Some _ | None -> false)
 
 let solved ?(statuses = no_statuses) record =
   decisive (text "answer" record) && not (wrong ~statuses record)

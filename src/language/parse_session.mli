@@ -100,6 +100,17 @@ type state = {
   pending : (string * simple_type list * simple_type) list;
   scope : Namespace.t;
   mutable declaring_type : (string * pretype list) list;
+  mutable declaring_member : string option;
+  (** The member of a type being declared whose type is being read, as a
+      diagnostic about a recursive occurrence in it names it: “constructor
+      Cons”, say. *)
+  mutable nonuniform : bool;
+  (** Whether a recursive occurrence of a type being declared may apply it
+      to other arguments than its declared parameters when it is the whole
+      type read, as a datatype's constructor field may be: [seq (α × α)] in
+      a declaration of [seq α]. The declaration's package decides which such
+      fields it supports; any other such occurrence, inside another type or
+      in codata, is refused while the type is read. *)
   mutable type_parameters : string list option;
   mutable defining : (string list * string * pretype * (string * pretype) list) list;
   mutable pattern_variables : bool;

@@ -1579,7 +1579,7 @@ using assms by (simp add: odd.cases)
           Check.check (name ^ ": a closed constructive proof") (closed_constructive theorem))
         ["one_odd"; "odd_successor"; "parity"; "odd_cases"];
       Check.check "each relation publishes its own facts and the first the joint induction"
-        (List.for_all (fun name -> match Theory.fact result.theory (Ident.of_string name) with _ -> true | exception Failure _ -> false)
+        (List.for_all (fun name -> match Theory.fact result.theory (Ident.of_string name) with _ -> true | exception Refusal.Refused _ -> false)
            ["even.intros"; "even.cases"; "even.induct"; "odd.intros"; "odd.cases"; "odd.induct"; "even.mutual_induct"]
          && List.length (Theory.fact result.theory (Ident.of_string "odd.intros")).theorems = 1));
   run "datatypes declared together are used through their own facts and their joint induction" (fun () ->
@@ -1605,7 +1605,7 @@ qed
       let theorem = List.hd (Theory.fact result.theory (Ident.of_string "shapes_by_induction")).theorems in
       Check.check "joint induction reconstructs a closed constructive proof" (closed_constructive theorem);
       Check.check "each type publishes its own facts and the first the joint induction and recursion"
-        (List.for_all (fun name -> match Theory.fact result.theory (Ident.of_string name) with _ -> true | exception Failure _ -> false)
+        (List.for_all (fun name -> match Theory.fact result.theory (Ident.of_string name) with _ -> true | exception Refusal.Refused _ -> false)
            ["tree.induct"; "tree.cases"; "tree.recursion"; "tree.injective"; "tree.inhabited"; "tree.case.simps";
             "forest.induct"; "forest.cases"; "forest.recursion"; "forest.injective"; "forest.distinct"; "forest.inhabited";
             "tree.mutual_induct"; "tree.mutual_recursion"]));
@@ -1652,7 +1652,7 @@ qed
         ["mirror_involution"; "mirror.simps"; "mirror_forest.simps"; "count.simps";
          "count_forest.induct"; "mirror_forest.cases"; "mirror.mutual_induct"; "count.mutual_induct"];
       Check.check "each function publishes its own equations and rules"
-        (List.for_all (fun name -> match Theory.fact result.theory (Ident.of_string name) with _ -> true | exception Failure _ -> false)
+        (List.for_all (fun name -> match Theory.fact result.theory (Ident.of_string name) with _ -> true | exception Refusal.Refused _ -> false)
            ["mirror.simps"; "mirror.induct"; "mirror.cases"; "mirror_forest.simps"; "mirror_forest.induct"; "mirror_forest.cases"]));
   run "functions defined together that do not recurse structurally are refused" (fun () ->
       let refused name ~message body = match check body with
@@ -2105,7 +2105,7 @@ lemmas rewritten = rule[simplified]
       Check.check "metadata cannot change the underlying checked theorem" (Syntax.compare_thm renamed.theorem value.theorem = 0);
       let name = Ident.of_string "Shared.rule" in
       let left = Theory.publish_values initial name [value] and right = Theory.publish_values initial name [renamed] in
-      fails_with "conflicting metadata cannot silently depend on import order" "conflicting imported fact Shared.rule"
+      refused_with "conflicting metadata cannot silently depend on import order" "conflicting imported fact Shared.rule"
         (fun () -> Theory.import ~name:(Theory_name.of_string "Joined") Fixture.theory [left; right]));
   run "user case names preserve induction roles through aliases and locale transport" (fun () ->
       let checked = check {|
@@ -2159,7 +2159,12 @@ qed
       List.iter (fun (annotation, message) ->
           rejects ("case_names " ^ annotation) ~code:"proof.fact_transformation" ~message
             ("lemmas invalid = nat.induct[case_names " ^ annotation ^ "]"))
-        ["only_one", branches; "same same", "case_names: case names must be nonempty and distinct"; "one two three", branches]);
+        ["only_one", branches; "one two three", branches];
+      (* A name may repeat over adjacent branches, as one group, but not
+         apart from its group. *)
+      rejects "case_names repeated apart" ~code:"proof.fact_transformation"
+        ~message:"case_names: case names must be nonempty, and a repeated name must name adjacent branches"
+        "data three = One | Two | Three\nlemmas invalid = three.induct[case_names a b a]");
   run "proof-local bundles capture facts and activate declarations only on inclusion" (fun () ->
       let checked = check {|
 lemma (at grade I) captured:
@@ -2189,7 +2194,7 @@ qed
       let th = List.hd (Theory.fact checked.theory (Ident.of_string "captured")).theorems in
       Check.check "captured hypotheses are discharged by the enclosing theorem"
         (Kernel.hypotheses th = [] && Kernel.context th = [] && Kernel.grade th = World.intuitionistic);
-      fails_with "proof-local bundles are not published" "unknown declaration bundle Local"
+      refused_with "proof-local bundles are not published" "unknown declaration bundle Local"
         (fun () -> Theory.execute checked.theory "include Local"));
   run "bundle definitions do not activate or escape lexical proof scopes" (fun () ->
       let unknown = "unknown declaration bundle Local" in
@@ -2964,6 +2969,44 @@ lemma use:
     fixes α : {strong}
     shows carried (weakly : α → prop) = (∀x. strongly x ∨ weakly x)
 by (simp only: conclude[OF based])|}));
+  run "an OF meets a premise through a derived instance's superclass route" (fun () ->
+      (* [consumer[OF reflexive]]: [reflexive] is stated over [sub], whose
+         [base] operation it reaches through [sub]'s superclass, while
+         [consumer]'s premise reaches the same operation through [other]'s.
+         The [sub] dictionary resolves at the goal's type through the
+         instance [other α ⇒ sub α], whose superclass projection is
+         [other]'s own, as [rule] resolves it. *)
+      check_ok "the supplied fact's dictionary resolves through the instance" (check {|class base α where
+  op : α → prop
+  satisfying
+    stable: op x ⇒ op x
+class base α ⇒ sub α where
+  narrow : α → prop
+  satisfying
+    narrowed: narrow x ⇒ narrow x
+class base α ⇒ other α where
+  wide : α → prop
+  satisfying
+    widened: wide x ⇒ wide x
+instance other α ⇒ sub α where
+  def narrow : α → prop where
+    narrow x = wide x
+by (simp add: narrow.def)
+def holds : (α → prop) → prop where holds P = (∀x. P x ⇒ P x)
+lemma reflexive:
+    fixes α : {sub}
+    shows holds (op : α → prop)
+by (simp add: holds.def)
+lemma consumer:
+    fixes α : {other}
+  assumes given: holds (op : α → prop)
+    shows holds (op : α → prop)
+using given
+by assumption
+lemma use:
+    fixes α : {other}
+    shows holds (op : α → prop)
+by (rule consumer[OF reflexive])|}));
   run "an unconstrained existential witness is an inhabitant of its type" (fun () ->
       (* A witness no conjunct constrains is a variable of the context at its
          type or a constructor without arguments; a type known to have

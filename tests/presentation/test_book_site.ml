@@ -8,7 +8,7 @@ let write path text =
   Out_channel.with_open_bin path (fun channel -> output_string channel text)
 let read path = In_channel.with_open_bin path In_channel.input_all
 let contains text part = Option.is_some (Text.find text part)
-let rejects action = match action () with _ -> false | exception Failure _ | exception Unix.Unix_error _ | exception Figure_assets.Rejected _ -> true
+let rejects action = match action () with _ -> false | exception Publication_error.Failed _ | exception Unix.Unix_error _ | exception Figure_assets.Rejected _ -> true
 
 let () =
   run "standalone Markdown retains exact source coordinates" (fun () ->

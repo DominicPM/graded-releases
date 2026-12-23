@@ -149,6 +149,88 @@ by arith|} in
       check "the generated rational weights were kernel replayed" replayed;
       check "the representative contradiction did not first depend on Fourier elimination"
         (not exact));
+  run "a goal's bound variable is fresh for the hypotheses its proof rests on" (fun () ->
+      (* The chained fact [v + v = 1] rests on [A t ∧ v + v = 1], whose
+         [t] is free: the goal's bound [t] is another variable, introduced
+         fresh for it, and generalised over a proof that still rests on
+         that hypothesis. *)
+      proves "a contradictory hypothesis under ∀" {|lemma contradiction_under_forall:
+    fixes v t : ℕ
+      and A B : ℕ → prop
+  assumes A t ∧ v + v = 1
+    shows ∀t. B t
+using assms
+by arith|};
+      proves "a contradictory hypothesis under ∀ and ⇒" {|lemma contradiction_under_binders:
+    fixes v t : ℕ
+      and P Q : prop
+      and A : ℕ → prop
+      and B C : ℕ → ℕ → prop
+  assumes A t ∧ v + v = 1
+    shows (P ⇒ Q) ∧ (∀t rest. B t rest ⇒ C t rest)
+using assms
+by arith|};
+      proves "a linear goal under ∀" {|lemma linear_under_forall:
+    fixes v t : ℕ
+      and A : ℕ → prop
+  assumes A t ∧ v ≤ 3
+    shows ∀t. t + v ≤ t + 3
+using assms
+by arith|};
+      (* [¬A t] at the free [t] says nothing of [A] at the bound one. *)
+      refuses "a held atom at the free variable" ~message:"found no linear arithmetic" {|lemma captured:
+    fixes t : ℕ
+      and A : ℕ → prop
+  assumes ¬A t
+    shows ∀t. A t ⇒ ⊥
+using assms
+by arith|});
+  run "a goal's bound variable is fresh for the fixed variables of its context" (fun () ->
+      (* The fixed [x] of the context is another variable than the goal's
+         bound [x], whatever the body mentions: the generalisation over the
+         bound one must not capture it. *)
+      proves "a bound variable named like an unmentioned fixed one" {|lemma bound_fresh_for_context:
+    fixes x : ℕ
+    shows ∀x : ℕ. x ≤ x + 1
+by arith|};
+      proves "a bound variable named like a fixed one the hypotheses mention" {|lemma bound_fresh_for_hypothesis:
+    fixes x y : ℕ
+  assumes x ≤ y
+    shows ∀x. x + y ≤ x + y + 1
+using assms
+by arith|};
+      proves "an implication under the bound variable" {|lemma bound_fresh_under_implication:
+    fixes x : ℕ
+    shows ∀x : ℕ. x ≤ 3 ⇒ x ≤ 4
+by arith|};
+      refuses "the fixed variable is not the bound one" ~message:"found no" {|lemma bound_is_not_fixed:
+    fixes x : ℕ
+  assumes x ≤ 3
+    shows ∀x : ℕ. x ≤ 3
+using assms
+by arith|});
+  run "a refusal lists its facts and names the limit of a generated search that the problem reached" (fun () ->
+      let variables = List.init 70 (fun at -> Printf.sprintf "x%d" at) in
+      let chain = String.concat " ∧ " (List.init 69 (fun at -> Printf.sprintf "x%d ≤ x%d" at (at + 1))) in
+      let lemma = Printf.sprintf "lemma long_chain:\n    fixes %s : ℚ\n  assumes %s\n    shows x69 ≤ x0\nusing assms\nby arith"
+          (String.concat " " variables) chain in
+      match check_lemmas lemma with
+      | Error (diagnostic : Diagnostic.t), _ ->
+          check ("the facts are listed: " ^ diagnostic.message)
+            (contains diagnostic.message "found no contradiction among 70 linear facts (" &&
+             contains diagnostic.message "; and 64 more)");
+          check ("the limit reached is named outside any trace: " ^ diagnostic.message)
+            (contains diagnostic.message
+               "limits reached: the generated simplex was not tried: 70 variables exceed its limit of 64")
+      | Ok _, _ -> check "a chain does not give its reverse" false);
+  run "variables named like the method's own scaffolding are variables of the goal" (fun () ->
+      proves "the names arith uses for its laws" {|lemma scaffolding:
+    fixes arith_x arith_y arith_a arith_b arith_e arith_k arith_z arith_w : ℕ
+  assumes arith_x ≤ arith_y
+      and arith_a - arith_b ≤ arith_e
+    shows arith_x + (arith_a - arith_b) ≤ arith_y + arith_e + arith_k + arith_z + arith_w
+using assms
+by arith|});
   run "the hypotheses are the chained facts and the goal's premises" (fun () ->
       refuses "an assumption not cited" ~message:"found no contradiction" {|lemma uncited:
     fixes x y : ℕ
@@ -251,6 +333,24 @@ by arith|});
     match Library_fixture.load_with (Foundation.create (Bootstrap.create ())) name text with
     | _ -> "proved"
     | exception Failure message -> message in
+  run "a comparison over an arbitrary ordered ring is a sum of the hypotheses case by case" (fun () ->
+      (* Such a ring's order is not decided by cases, so the goal is not
+         refuted in its negation. The cases of each absolute value are
+         hypotheses, and in every combination of them the goal is a sum of
+         the bounds. *)
+      let imports = [ "open import Algebra.Group.Basic"; "open import Algebra.Monoid"; "open import Algebra.OrderedSemiring";
+                      "open import Algebra.Ring.Absolute"; "open import Algebra.Ring.Basic"; "open import Algebra.Ring.Ordered";
+                      "open import Algebra.Semiring"; "open import Order.Linear" ] in
+      let body = {|lemma triangle:
+    fixes α : {linear_ordered_comm_ring}
+      and x y z w : α
+  assumes x - y ≤ w and y - x ≤ w and y - z ≤ w and z - y ≤ w and z - x ≤ w and x - z ≤ w
+    shows |x - y| + |y - z| + |z - x| ≤ 2 ⋅ w
+using assms abs_cases[of (x - y)] abs_cases[of (y - z)] abs_cases[of (z - x)]
+by arith
+|} in
+      let proved = loaded "CasewiseSums" imports body in
+      check ("proved at grade I: " ^ proved) (proved = "proved"));
   run "a product needs the semiring laws, and a refusal names the theory that gives them" (fun () ->
       (* Read without its products, [2 ⋅ a] is an atom, and the refusal says
          why the rationals were so read and which import gives the laws;

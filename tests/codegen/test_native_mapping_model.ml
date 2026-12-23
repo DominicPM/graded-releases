@@ -55,7 +55,7 @@ let attempt name =
     ~requests:[{Native_mapping_registry.backend="example";containers=[32];origin=None}] ~origin:None
 let () =
   run "same-spelling model has no authority" (fun () ->
-      fails_reporting "legacy true predicate grants no source view" "model" (fun () -> attempt "bogus");
+      refused_reporting "legacy true predicate grants no source view" "model" (fun () -> attempt "bogus");
       refused_reporting "true view and constant maps fail actual roundtrip laws" "source model" (fun () -> attempt "bogus_view");
       let certificate = fact "bogus_model" in
       refused_reporting "fake powers/remainder cannot inherit model meaning" "constructor laws" (fun () ->

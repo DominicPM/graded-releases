@@ -723,7 +723,7 @@ let reify ?control ?(world = World.intuitionistic) ?dispatch ?(mappings = Mappin
                       []
                   | None when Option.is_some (Mapping.representation mappings ty)
                       && Option.is_some (Source_quotient.find theory ty) ->
-                      let quotient = Option.get (Source_quotient.find theory ty) in
+                      let quotient = Internal_error.expected "Source_quotient.find" (Source_quotient.find theory ty) in
                       (match Source_quotient.validate ~world theory quotient with
                        | Ok () -> List.map (fun ty -> Nested, ty) arguments
                        | Error problems -> raise (Mapping_refused problems))
@@ -818,7 +818,7 @@ let reify ?control ?(world = World.intuitionistic) ?dispatch ?(mappings = Mappin
       let count = List.length eliminated.constructors in
       if List.length arguments <= count then None else
       let handlers = List.filteri (fun index _ -> index < count) arguments
-      and scrutinee = List.nth arguments count
+      and scrutinee = Internal_error.nth arguments count
       and operands = List.filteri (fun index _ -> index > count) arguments in
       let rec distinct = function
         | [] -> true
@@ -845,7 +845,7 @@ let reify ?control ?(world = World.intuitionistic) ?dispatch ?(mappings = Mappin
                     let fresh = Extraction_proof.apart avoid variable.var_name variable.var_ty in
                     take (index + 1) (fresh :: avoid) (fresh :: taken) (substitute [fresh, variable] body)
                 | Abstraction (variable, body, _) ->
-                    let operand = List.nth operands (index - fields) in
+                    let operand = Internal_error.nth operands (index - fields) in
                     if not (type_equal variable.var_ty (type_of operand)) then None
                     else take (index + 1) avoid taken (substitute [operand, variable] body)
                 | _ ->
@@ -867,7 +867,7 @@ let reify ?control ?(world = World.intuitionistic) ?dispatch ?(mappings = Mappin
             let opened = List.map2 (fun constructor handler ->
                 Option.map (fun taken -> constructor, taken) (take constructor handler)) datatype.constructors handlers in
             if List.exists Option.is_none opened then None
-            else Some (head, scrutinee, operands, List.map Option.get opened)
+            else Some (head, scrutinee, operands, List.map (Internal_error.expected "an entry of opened") opened)
         | _ -> None
       end in
     let rec pure ?(passed = false) guards scope value =
@@ -925,7 +925,7 @@ let reify ?control ?(world = World.intuitionistic) ?dispatch ?(mappings = Mappin
          subtype presentation. *)
       match Source_subtype.represent theory value with
       | Some (_, element) when Option.is_none (view (type_of element)) ->
-          let subtype = Option.get (subtype_of (type_of element)) in
+          let subtype = Internal_error.expected "subtype_of" (subtype_of (type_of element)) in
           {ty = type_of value; node = Represent (subtype, pure guards scope element)}
       | _ ->
       match if Option.is_some (view (type_of value)) then None
@@ -934,7 +934,7 @@ let reify ?control ?(world = World.intuitionistic) ?dispatch ?(mappings = Mappin
           (match Source_subtype.validate ~world theory ~guards ~element:value ~value:restriction.value
                    ~characterisation:restriction.characterisation ~membership:restriction.membership with
            | Ok () -> () | Error problems -> raise (Mapping_refused problems));
-          let subtype = Option.get (subtype_of (type_of value)) in
+          let subtype = Internal_error.expected "subtype_of" (subtype_of (type_of value)) in
           {ty = type_of value; node = Restrict {subtype; value = pure guards scope restriction.value;
               element = value; characterisation = restriction.characterisation; membership = restriction.membership}}
       | None ->

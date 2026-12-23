@@ -106,7 +106,7 @@ let inductive_existence (c : Container.presentation) ~shapes:(shape_datatype : D
         let specialized = specialise restricted theorem in
         let condition,_ = destruct_implication (conclusion specialized) in
         if matches condition domain then Some (modus_ponens specialized (transport condition domain)) else None
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) assumptions |> Internal_error.expected "the matching fact" in
+        with Refusal.Refused _ -> None) assumptions |> Internal_error.expected "the matching fact" in
       transport expected child) (Internal_error.nth children index) (Internal_error.tail expected) in
     let proof = modus_ponens applied (list_conj (transport (Internal_error.head expected) root :: proofs)) in
     Tactics.accept_tac (transport goal.w proof) goal in

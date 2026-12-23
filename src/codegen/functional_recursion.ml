@@ -46,7 +46,7 @@ let visible ~kind ~project ~name ~admit control world ?context theory =
          (List.map (fun entry -> Ident.to_string (name entry)) candidates))
   | [entry] ->
       (try admit ~control ~bound:world (Theory.signature theory) entry
-       with Kernel.Refused message | Refusal.Refused message -> refuse Problem.RecursionModel message);
+       with Refusal.Refused message -> refuse Problem.RecursionModel message);
       entry
 let model = visible ~kind:"recursion" ~project:Native_recursion_package.project
     ~name:(fun (entry : Native_recursion_package.entry) -> entry.name)
@@ -362,7 +362,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
     else match Functional_ir.expand_callbacks ~control ~callee:code.source
         ~helpers:helpers.code code with
       | Ok result -> result
-      | Error problems -> raise (Refused (List.hd problems)) in
+      | Error problems -> raise (Refused (Internal_error.head problems)) in
   let helpers = List.map (fun (used : Functional_ir.t) ->
       match Helper_terms.find_opt used.source helpers.selected with
       | Some (Selected_helper helper) when helper.code == used ->
@@ -416,7 +416,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
     (* Only the parameter's own binding passes it unchanged; a shadowing
        binder of the same name holds another value. *)
     let[@warning "-4"] passes index (argument : Functional_ir.expression) = match argument.node with
-      | Local binding -> binding.id = (List.nth code.parameters index).id
+      | Local binding -> binding.id = (Internal_error.nth code.parameters index).id
       | _ -> false in
     let fixed_count = if List.is_empty bound then List.length arguments else arity - List.length bound in
     let fixed = List.filteri (fun index _ -> index < fixed_count) arguments
@@ -436,8 +436,8 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
     let found = ref None and pending = ref [analysis] in
     while not (List.is_empty !pending) do
       Search_control.step control;
-      let expression = List.hd !pending in
-      pending := List.tl !pending;
+      let expression = Internal_error.head !pending in
+      pending := Internal_error.tail !pending;
       (* Only a global applied to an operation and a value is a map. *)
       (match[@warning "-4"] strip expression [] with
        | {node = Global _; _}, [operation; _] ->
@@ -466,7 +466,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
        it. *)
     List.for_all (fun arguments -> List.length arguments = index ||
         (List.length arguments = arity || curried && List.length arguments > index) &&
-        let argument = List.nth arguments index in
+        let argument = Internal_error.nth arguments index in
         (* Only a local or family member can be a field. *)
         match[@warning "-4"] argument.Functional_ir.node, family_member argument with
         | Local binding, _ -> among fields binding
@@ -502,7 +502,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
      parameter that some self call changes: one passed through unchanged,
      such as a fixed base, cannot be the input that descends. *)
   let changing (index, (parameter : Functional_ir.binding), _) = List.exists (fun arguments ->
-      List.length arguments = arity && not (passes_parameter parameter (List.nth arguments index))) self_calls in
+      List.length arguments = arity && not (passes_parameter parameter (Internal_error.nth arguments index))) self_calls in
   (* Of the changing parameters, prefer one the body matches on: the step is
      defined at its constructors, and the functional induction's cases are
      its cases. Euclid's [gcd a b] matches on [b], which descends, while [a]
@@ -557,20 +557,20 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
      paired with the structural input as the state each step receives. *)
   let others = List.filteri (fun index _ -> index < position || (index > position && List.is_empty trailing)) code.parameters in
   let unchanged index (parameter : Functional_ir.binding) = List.for_all (fun arguments ->
-      List.length arguments <> arity || passes_parameter parameter (List.nth arguments index)) self_calls in
+      List.length arguments <> arity || passes_parameter parameter (Internal_error.nth arguments index)) self_calls in
   let accumulating = List.filteri (fun index parameter ->
       index <> position && List.memq parameter others && not (unchanged index parameter)) code.parameters in
   let syntax = Option.value ~default:(Theory.syntax (Option.value ~default:theory context)) syntax in
   let syntax = {syntax with Syntax_context.signature = signature} in
   let facts = ref [] in
   let add theorem = evidence theorem; facts := theorem :: !facts in
-  List.iter (fun (helper : helper) -> List.iter add (Extraction_proof.complete_equations syntax helper.equations)) helpers;
+  List.iter (fun (helper : helper) -> List.iter add (Extraction_proof.complete_equations ~control syntax helper.equations)) helpers;
   (* Calls on the children [k r] of a function-space field [k] form a
      family indexed by the field's domain, which runs by the branching
      model; every other recursion runs by the finite model. *)
   let families = family_fields datatype input.variable in
   let index = List.find_map (fun arguments ->
-      match family_member (List.nth arguments position) with
+      match family_member (Internal_error.nth arguments position) with
       | Some field when among families field -> Some (fst (destruct_function_type field.ty))
       | _ -> None) (List.filter (fun arguments -> List.length arguments = arity) self_calls) in
   let branching = Option.map (fun index -> index, branching_model control world ?context theory) index in
@@ -614,7 +614,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
   let computation = try (match branching with
       | Some (index, branching) -> make_type signature (branching.computation, [state_ty; result_ty; index])
       | None -> make_type signature ((Lazy.force finite).computation, [state_ty; result_ty]))
-    with Kernel.Refused _ | Refusal.Refused _ -> refuse Problem.RecursionModel "the checked recursion computation type is unavailable" in
+    with Refusal.Refused _ -> refuse Problem.RecursionModel "the checked recursion computation type is unavailable" in
   let relation = match branching with
     | Some (_, branching) -> branching.relation
     | None -> (Lazy.force finite).relation in
@@ -662,9 +662,9 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
     match[@warning "-4"] branching, strip body [] with
     | Some _, ({node = Global self; _}, arguments) when term_equal self code.source && List.length arguments = arity ->
         let passes index (argument : Functional_ir.expression) = index = position || match argument.node with
-          | Local local -> local.id = (List.nth code.parameters index).id
+          | Local local -> local.id = (Internal_error.nth code.parameters index).id
           | _ -> false in
-        (match (List.nth arguments position).node with
+        (match (Internal_error.nth arguments position).node with
          | Apply ({node = Local field; _} as family, {node = Local member; _})
            when member.id = binding.id && field.id <> binding.id && List.for_all Fun.id (List.mapi passes arguments) ->
              Some family
@@ -700,9 +700,9 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
            own calls are searched as any operand's are. *)
         let leading = List.filteri (fun index _ -> index < width) arguments
         and applied = List.filteri (fun index _ -> index >= width) arguments in
-        let argument = List.nth arguments position in
+        let argument = Internal_error.nth arguments position in
         let accumulators = List.filteri (fun index _ ->
-            List.exists (( == ) (List.nth code.parameters index)) accumulating) leading in
+            List.exists (( == ) (Internal_error.nth code.parameters index)) accumulating) leading in
         List.iter (fun accumulator ->
             if not (List.is_empty (calls accumulator)) then
               refuse Problem.RecursionDecrease
@@ -788,7 +788,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
     visit ();
     if List.mem_assq expression !sequenced_calls then None else
     let accumulators = if not (pending expression) then [] else
-        List.filteri (fun index _ -> List.exists (( == ) (List.nth code.parameters index)) accumulating)
+        List.filteri (fun index _ -> List.exists (( == ) (Internal_error.nth code.parameters index)) accumulating)
           (snd (strip expression [])) in
     let within accumulator = match dependency accumulator with
       | Some call -> Some call
@@ -870,9 +870,9 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
       if List.exists recursive arguments then
         refuse Problem.RecursionSequence
           "a bound call's recursive operands must be sequenced before the call";
-      let argument = List.nth arguments position in
+      let argument = Internal_error.nth arguments position in
       let accumulators = List.filteri (fun index _ ->
-          List.exists (( == ) (List.nth code.parameters index)) accumulating) arguments in
+          List.exists (( == ) (Internal_error.nth code.parameters index)) accumulating) arguments in
       law Bind;
       bind, argument_state available argument accumulators in
     match matching, local_binding expression with
@@ -1020,7 +1020,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
               let continuation = make_abstractions ([first; results],
                   unpack results [first_call, first] others) in
               make model.calls [argument; inputs; continuation] computation
-          | _ -> assert false in
+          | _ -> Internal_error.violated "a mutual recursion step has the shape of its two calls" in
   let step = compile [] analysis in
   let body = match accumulating with
     | [] -> make_abstraction (input.variable, step)
@@ -1155,7 +1155,7 @@ let prepare_as ~curried control world ?context ?syntax ~contexts ~helpers ~equat
   (* Overlapping selected equations as their disjoint instances, so that
      none rewrites a call before its arguments are taken apart as far as
      the first equation that matches needs. *)
-  List.iter add (Extraction_proof.complete_equations syntax equations);
+  List.iter add (Extraction_proof.complete_equations ~control syntax equations);
   List.iter constructor_facts !splits;
   {body; exact; total; quantified; value; existence; datatype; facts = List.rev !facts; distinctness = List.rev !bases;
    step; defining; general;
@@ -1240,7 +1240,7 @@ let tested_scrutinee ~computation ~analysis term =
   (* Only a constant applied to a scrutinee is a case. *)
   else match[@warning "-4"] strip_applications term with
     | Constant _ as head, (_ :: _ as arguments) ->
-        let scrutinee = List.nth arguments (List.length arguments - 1) in
+        let scrutinee = Internal_error.nth arguments (List.length arguments - 1) in
         if Option.map fst (analysis (type_of scrutinee)) = Some (fst (destruct_constant head))
         then Some scrutinee else None
     | _ -> None
@@ -1320,7 +1320,7 @@ let branches control ss ~computation ~inputs:input_types ~analysis =
   let facts (goal : Tactics.goal) = goal.w :: List.map (fun (_, theorem) -> conclusion theorem) goal.asl in
   let rule ss ty = List.find_opt (fun theorem -> match Simp.split_of_thm theorem with
       | split -> Option.is_some (type_match_opt (Simp.split_type split) ty [])
-      | exception (Kernel.Refused _ | Refusal.Refused _) -> false) (Simp.splits ss) in
+      | exception Refusal.Refused _ -> false) (Simp.splits ss) in
   let introduced (before : Tactics.goal) (after : Tactics.goal) =
     let known = Tactics.goal_frees before in
     List.filter (fun variable -> not (List.exists (alpha_equal variable) known)) (Tactics.goal_frees after) in
@@ -1333,7 +1333,7 @@ let branches control ss ~computation ~inputs:input_types ~analysis =
           Option.bind (rule ss (type_of variable)) (fun rule ->
               match Tactics.conv_tac (Simp.split_conversion rule variable) simplified with
               | state -> Some state
-              | exception (Kernel.Refused _ | Refusal.Refused _) -> None) in
+              | exception Refusal.Refused _ -> None) in
         let tested () = Option.bind (pending_test ~computation ~analysis:tests simplified.w) explicitly in
         (* A first test on a variable is split here: the simplifier keeps a
            variable outside its scope, and would split the tests in that
@@ -1354,12 +1354,12 @@ let branches control ss ~computation ~inputs:input_types ~analysis =
           | Some _ -> first
           | None -> match Tactics.changed (Simp.asm_simp_tac_ss (scoped 1)) simplified with
             | state -> Some state
-            | exception (Kernel.Refused _ | Refusal.Refused _) -> tested () in
+            | exception Refusal.Refused _ -> tested () in
         match split with
         | Some state -> Tactics.then_ (fun _ -> state) (Tactics.then_ strip (fun case ->
             branch ss inputs (Simp.widen_split_scope ss scope ~fresh:(introduced simplified case) (facts case)) case)) simplified
         | None -> match pointwise simplified with
-          | exception (Kernel.Refused _ | Refusal.Refused _) -> prove control ss simplified
+          | exception Refusal.Refused _ -> prove control ss simplified
           | state -> Tactics.then_ (fun _ -> state) (fun case ->
               let arguments = introduced simplified case in
               let ss = List.fold_left (fun ss argument ->
@@ -1381,7 +1381,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax ?(contexts
        values the induction takes apart. *)
     let branches = let analysis = case_analysis control world ?context ?syntax theory
       and computation = snd (destruct_function_type (type_of prepared.body))
-      and input = type_of (List.nth prepared.quantified prepared.fixed_count) in
+      and input = type_of (Internal_error.nth prepared.quantified prepared.fixed_count) in
       fun control ss -> branches control ss ~computation ~inputs:[input] ~analysis in
     let induction statement = checked control world theory statement
         (Tactics.then_ Tactics.beta_tac
@@ -1396,7 +1396,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax ?(contexts
     let stepwise () =
       let variables, body = strip_forall prepared.general in
       let defining, claim = destruct_implication body in
-      let result = List.nth variables (List.length prepared.quantified) in
+      let result = Internal_error.nth variables (List.length prepared.quantified) in
       let fixed = List.filteri (fun index _ -> index < prepared.fixed_count) prepared.quantified
       and ranging = List.filteri (fun index _ -> index >= prepared.fixed_count) prepared.quantified in
       let statement = make_iterated_forall (fixed @ [prepared.step],
@@ -1488,7 +1488,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax ?(contexts
                  (Tactics.disch_then (fun defining ->
                       Tactics.then_ (Datatype.induction_tactic prepared.datatype)
                         (branches control (Simp.addsimps ss (Logic.conjuncts defining))))))) in
-          let input = List.nth prepared.quantified (List.length through.fixed_variables) in
+          let input = Internal_error.nth prepared.quantified (List.length through.fixed_variables) in
           let defining = make_conjunctions prepared.defining in
           Logic.specialise_list (through.fixed_variables @ [prepared.step]) mapped
           |> Logic.undischarge
@@ -1520,7 +1520,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax ?(contexts
         totality; correctness; correspondence = code.correspondence; functional_induction = prepared.functional_induction;
         group = [code.source]; helpers = prepared.helpers}
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
 
 let validate ?control ?(world = World.intuitionistic) ?context ?syntax ?(contexts = []) ?(helpers = empty_helper_index) ~equations theory code receipt =
   let control = Search_control.resolve control in
@@ -1546,7 +1546,7 @@ let validate ?control ?(world = World.intuitionistic) ?context ?syntax ?(context
     verify prepared.exact receipt.correctness; verify prepared.total receipt.totality;
     Ok receipt
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
 
 (* {1 Functions that call one another}
 
@@ -1609,7 +1609,7 @@ let prepare_group control world ?syntax theory (members : member list) =
   let agreeing (first : Datatype.t) =
     let fits (other : Datatype.t) = same_group first other || type_equal other.ty first.ty in
     let chosen = Array.map (List.find_opt (fun (_, _, datatype) -> fits datatype)) candidates in
-    if Array.for_all Option.is_some chosen then Some (Array.map Option.get chosen) else None in
+    if Array.for_all Option.is_some chosen then Some (Array.map (Internal_error.expected "an entry of chosen") chosen) else None in
   let inputs = match List.find_map (fun (_, _, datatype) -> agreeing datatype) candidates.(0) with
     | Some inputs -> inputs
     | None -> refuse Problem.RecursionMutual "functions that call one another recurse on datatypes declared apart" in
@@ -1621,7 +1621,7 @@ let prepare_group control world ?syntax theory (members : member list) =
     | _ -> [first.ty], first.induct in
   evidence rule;
   let sort_of ty = List.find_index (type_equal ty) sorts in
-  let sort index = Option.get (sort_of (datatype index).ty) in
+  let sort index = Internal_error.expected "sort_of" (sort_of (datatype index).ty) in
   (* Every other parameter is part of the state each step receives. *)
   let accumulating = Array.mapi (fun index member ->
       let position, _, _ = inputs.(index) in
@@ -1639,7 +1639,7 @@ let prepare_group control world ?syntax theory (members : member list) =
   let states = Array.init count (fun index -> type_of (state_of (input index).variable (variables index))) in
   let results = Array.map (fun member -> member.code.body.ty) members in
   let list ty = try make_type signature (model.list, [ty])
-    with Kernel.Refused _ | Refusal.Refused _ -> refuse Problem.RecursionModel "the checked recursion list type is unavailable" in
+    with Refusal.Refused _ -> refuse Problem.RecursionModel "the checked recursion list type is unavailable" in
   let nil ty = apply signature model.nil [] (list ty) in
   let cons_at ty = apply signature model.cons [] (make_function_type (ty, make_function_type (list ty, list ty))) in
   let cons value tail = apply signature model.cons [value; tail] (type_of tail) in
@@ -1649,7 +1649,7 @@ let prepare_group control world ?syntax theory (members : member list) =
       if other = index then cons value (nil ty) else nil ty) (Array.to_list types)) in
   let inject_state = inject states and inject_result = inject results in
   let computation = try make_type signature (model.computation, [state_ty; result_ty])
-    with Kernel.Refused _ | Refusal.Refused _ -> refuse Problem.RecursionModel "the checked recursion computation type is unavailable" in
+    with Refusal.Refused _ -> refuse Problem.RecursionModel "the checked recursion computation type is unavailable" in
   let make name arguments result = apply signature name arguments result in
   let syntax = Option.value ~default:(Theory.syntax (Option.value ~default:theory context)) syntax in
   let syntax = {syntax with Syntax_context.signature = signature} in
@@ -1680,7 +1680,7 @@ let prepare_group control world ?syntax theory (members : member list) =
         if List.length arguments <> List.length members.(target).code.parameters then
           refuse Problem.RecursionCall "every selected recursive call must be fully applied to all explicit parameters";
         let position, _, _ = inputs.(target) in
-        let argument = List.nth arguments position in
+        let argument = Internal_error.nth arguments position in
         let accumulators = List.filteri (fun index _ -> index <> position) arguments in
         List.iter (fun accumulator ->
             if not (List.is_empty (calls accumulator)) then
@@ -1814,7 +1814,7 @@ let prepare_group control world ?syntax theory (members : member list) =
               let continuation = make_abstractions ([first; results],
                   decode target first (fun element -> unpack results [first_call, element] others)) in
               make model.calls [argument; inputs; continuation] computation
-          | _ -> assert false in
+          | _ -> Internal_error.violated "a mutual recursion step has the shape of its two calls" in
   (* The joint step runs the function whose list holds a state. *)
   let state = fresh "state" state_ty in
   let rec dispatch index =
@@ -1866,8 +1866,8 @@ let prepare_group control world ?syntax theory (members : member list) =
       {agreement = make_iterated_forall (inputs @ [result],
            make_equation (evaluated body index, make_equation (result, application index)));
        finite = make_iterated_forall (inputs, witness); inputs; application = application index; witness;
-       sort = sort index; position = Option.get (List.find_index (( = ) index) positions.(sort index))}) in
-  Array.iter (fun member -> List.iter add (Extraction_proof.complete_equations syntax member.equations)) members;
+       sort = sort index; position = Internal_error.expected "List.find_index" (List.find_index (( = ) index) positions.(sort index))}) in
+  Array.iter (fun member -> List.iter add (Extraction_proof.complete_equations ~control syntax member.equations)) members;
   let bases = ref [] in
   let constructor_facts = constructor_facts (Environment.datatypes environment) evidence add bases in
   Array.iteri (fun index _ ->
@@ -1902,7 +1902,7 @@ let certify_group ?control ?(world = World.intuitionistic) ?syntax theory member
     let computation = snd (destruct_function_type (type_of joint.joint_body)) in
     let steps = checked control world theory steps (Tactics.then_ Tactics.beta_tac
         (branches control ss ~computation ~analysis:(case_analysis control world ?syntax theory)
-           ~inputs:(List.map (fun claim -> type_of (List.hd claim.inputs)) joint.claims))) in
+           ~inputs:(List.map (fun claim -> type_of (Internal_error.head claim.inputs)) joint.claims))) in
     let concluded = Logic.conj_parts (List.length joint.predicates) (Logic.modus_ponens instance steps) in
     (* The actual body satisfies its own defining equations by reflexivity. *)
     let defined = Logic.list_conj (List.map (fun equation ->
@@ -1911,10 +1911,10 @@ let certify_group ?control ?(world = World.intuitionistic) ?syntax theory member
         Logic.generalise_list variables (Conversion.reflexive (fst (destruct_equation body)))) joint.joint_defining) in
     let receipts = List.map2 (fun (member : member) claim ->
         let shared = List.length (List.filter (fun other -> other.sort = claim.sort) joint.claims) in
-        let property = Logic.specialise (List.hd claim.inputs) (List.nth concluded claim.sort)
-          |> Logic.conj_parts shared |> Fun.flip List.nth claim.position in
+        let property = Logic.specialise (Internal_error.head claim.inputs) (Internal_error.nth concluded claim.sort)
+          |> Logic.conj_parts shared |> Fun.flip Internal_error.nth claim.position in
         let correctness = Logic.generalise_list (claim.inputs @ [joint.joint_result])
-            (Logic.modus_ponens (Logic.specialise_list (List.tl claim.inputs @ [joint.joint_result; joint.joint_body]) property)
+            (Logic.modus_ponens (Logic.specialise_list (Internal_error.tail claim.inputs @ [joint.joint_result; joint.joint_body]) property)
                defined) in
         if not (alpha_equal (conclusion correctness) claim.agreement) then
           refuse Problem.RecursionProof "the joint execution proof does not state the actual selected computation";
@@ -1928,7 +1928,7 @@ let certify_group ?control ?(world = World.intuitionistic) ?syntax theory member
         members joint.claims in
     Ok receipts
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
 
 let validate_group ?control ?(world = World.intuitionistic) ?syntax theory members receipts =
   let control = Search_control.resolve control in
@@ -1955,7 +1955,7 @@ let validate_group ?control ?(world = World.intuitionistic) ?syntax theory membe
       (List.combine members joint.claims) receipts;
     Ok ()
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
 
 (* {1 Partial functions} *)
 
@@ -2011,7 +2011,7 @@ let partial ?control ?(world = World.intuitionistic) theory function_constant =
       "unfold does not unfold the convergence of the function";
     Ok {function_constant; fixpoint; step; converges; graph; definition; step_definition; convergence; unfold}
   with Refused problem -> Error [problem]
-     | Kernel.Refused message | Refusal.Refused message -> Error [Problem.make Problem.RecursionPartial message]
+     | Refusal.Refused message -> Error [Problem.make Problem.RecursionPartial message]
 
 (* {1 Guarded corecursion}
 

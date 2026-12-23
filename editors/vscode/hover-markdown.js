@@ -24,18 +24,41 @@ function decode(text) {
   try { return decodeURIComponent(text); } catch { return undefined; }
 }
 
+/** The longest alternative text kept for a formula, in characters; a longer one ends in an ellipsis. */
+const longestAlternative = 300;
+
 /**
- * Rewrite the markers in `value`: `maths(tex, display)` gives an image URI,
- * or `null` to show the TeX as code instead; `link(kind, name)` gives the
- * link's target.
+ * The alternative text of a typeset formula: its source, which a screen
+ * reader or a Markdown renderer that shows no images can still read, in
+ * place of the picture. Brackets and backslashes are escaped so that the
+ * text cannot end the image early.
  */
-function rewrite(value, { maths, link }) {
+function alternative(source, display) {
+  const flat = source.replace(/\s+/g, ' ').trim();
+  const shown = flat.length > longestAlternative ? `${[...flat].slice(0, longestAlternative - 1).join('')}…` : flat;
+  return `${display ? 'display' : 'inline'} mathematics: ${shown.replace(/[\\[\]]/g, '\\$&')}`;
+}
+
+/**
+ * Rewrite the markers in `value`: `maths(tex, display)` gives, or promises,
+ * an image URI, or `null` to show the TeX as code instead; `link(kind,
+ * name)` gives the link's target. An image keeps the formula's source as its
+ * alternative text.
+ */
+async function rewrite(value, { maths, link }) {
+  const typeset = new Map();
+  for (const [, , mode, tex] of value.matchAll(mathsMarker)) {
+    const source = decode(tex);
+    const key = `${mode},${tex}`;
+    if (source !== undefined && !typeset.has(key)) typeset.set(key, Promise.resolve(maths(source, mode === 'display')));
+  }
+  const images = new Map(await Promise.all([...typeset].map(async ([key, uri]) => [key, await uri])));
   return value
     .replace(mathsMarker, (marker, _alt, mode, tex) => {
       const source = decode(tex);
       if (source === undefined) return marker;
-      const uri = maths(source, mode === 'display');
-      return uri ? `![${mode} mathematics](${uri})` : code(source);
+      const uri = images.get(`${mode},${tex}`);
+      return uri ? `![${alternative(source, mode === 'display')}](${uri})` : code(source);
     })
     .replace(linkMarker, (marker, kind, name) => {
       const decoded = decode(name);

@@ -84,11 +84,13 @@ that uses the second lemma needs a grade that permits classical logic.
   [four-colour development](src/mathematics/Geometry/Graph/Critical/FourColour/Core.grd)
   reduces a hypothetical straight-edge counterexample to a critical graph of
   minimum degree at least five. [Fermat’s last theorem](src/mathematics/Numbers/FermatLast/Exponents.grd)
-  is proved for every positive exponent divisible by 3, 4, 5 or 7, but the
-  general case, which adapts the spectral argument of
+  is proved for every positive exponent divisible by 3, 4, 5 or 7. The general
+  case, which adapts the spectral argument of
   [OpenAI’s Lean proof](https://github.com/openai/math/blob/d8a83e95f2784780115951f4e26343f0de305676/lean/OAI/NumberTheory/Beal/FermatLastTheorem.lean),
-  remains open until the [spectral height inequality](src/mathematics/Numbers/FermatLast/Spectral.grd)
-  on which it rests is proved.
+  is [proved conditionally](src/mathematics/Numbers/FermatLast/Conditional.grd):
+  every exponent n ≥ 3 follows from the
+  [spectral inequality](src/mathematics/Numbers/Spectral/Statement.grd), which is
+  stated but not yet proved. Fermat’s last theorem therefore remains open here.
 - **OpenAI mathematics releases.** Graded formalises
   [Seymour's second-neighbourhood theorem](src/mathematics/Combinatorics/Graph/SecondNeighbourhood/Seymour.grd)
   and the [generalised star-height bound of three](src/mathematics/Computability/FormalLanguage/Regular/StarHeight/Bound.grd)

@@ -103,7 +103,7 @@ let shared_map ?control program =
           && Option.is_none (Mapping.operation program.mappings constant) ->
         let name, _ = Syntax.destruct_constant constant in
         (match make_constant signature (name, []) with
-         | exception (Kernel.Refused _ | Refusal.Refused _) -> None
+         | exception Refusal.Refused _ -> None
          | declared when term_equal declared constant -> None
          | declared when List.exists (fun placed -> List.exists (term_equal constant) placed
                && not (List.exists (term_equal declared) placed)) program.placements -> None
@@ -332,11 +332,11 @@ let validate_execution ?control program =
         let group = Option.fold ~none:[] ~some:Functional_recursion.group definition.recursion in
         (match self, definition.recursion with
          | true, None when Option.is_some definition.corecursion ->
-             (match Functional_recursion.validate_guarded ~control definition.code (Option.get definition.corecursion) with
+             (match Functional_recursion.validate_guarded ~control definition.code (Internal_error.expected "definition.corecursion" definition.corecursion) with
               | Ok () -> () | Error failed -> problems := List.rev_append failed !problems)
          | _, Some _ when List.compare_length_with group 1 > 0 ->
              (* A cycle is rechecked once, at its first function. *)
-             if term_equal constant (List.hd group) then begin
+             if term_equal constant (Internal_error.head group) then begin
                let members = List.filter_map (fun source -> List.find_opt (fun (other : definition) ->
                    term_equal other.code.source source) program.order) group in
                if List.compare_lengths members group <> 0 then
@@ -658,7 +658,7 @@ let build ?control ?(world = World.intuitionistic) ?(on_event = fun _ -> ()) ?me
     | Constant _ ->
         let name, _ = Syntax.destruct_constant constant in
         (match make_constant signature (name, []) with
-         | exception (Kernel.Refused _ | Refusal.Refused _) -> []
+         | exception Refusal.Refused _ -> []
          | declared -> match Terms.find_opt declared !known with
            | Some symbol when symbol.shared && not (term_equal declared constant) -> [declared]
            | _ -> [])
@@ -801,7 +801,7 @@ let build ?control ?(world = World.intuitionistic) ?(on_event = fun _ -> ()) ?me
         | Some results -> results
         | None ->
             let results = match Functional_recursion.certify_group ~control ~world theory
-                (List.map (fun (item : item) -> {Functional_recursion.code = (Option.get item.definition).code;
+                (List.map (fun (item : item) -> {Functional_recursion.code = (Internal_error.expected "item.definition" item.definition).code;
                                                  equations = item.symbol.equations; context = item.symbol.context}) members) with
               | Ok receipts -> List.map Result.ok receipts
               | Error problems -> List.map (fun _ -> Error problems) cycle in
@@ -812,7 +812,7 @@ let build ?control ?(world = World.intuitionistic) ?(on_event = fun _ -> ()) ?me
           let constant = item.symbol.constant in
           match result with
           | Ok receipt ->
-              let definition = {(Option.get item.definition) with recursion = Some receipt} in
+              let definition = {(Internal_error.expected "item.definition" item.definition) with recursion = Some receipt} in
               items := Terms.add constant {item with definition = Some definition} !items;
               emit {item with state = Recursion_certified; problems = []}
           | Error problems ->
@@ -881,7 +881,7 @@ let build ?control ?(world = World.intuitionistic) ?(on_event = fun _ -> ()) ?me
     else begin
       List.iter (fun member ->
           ready := Terms.remove member !ready; waiting := Terms.remove member !waiting;
-          order := Option.get (Terms.find member !items).definition :: !order;
+          order := Internal_error.expected "Terms.find" (Terms.find member !items).definition :: !order;
           remaining := Terms.remove member !remaining) members;
       List.iter (fun member -> List.iter (fun caller ->
           Search_control.step control;
@@ -907,7 +907,7 @@ let build ?control ?(world = World.intuitionistic) ?(on_event = fun _ -> ()) ?me
     | Constant _ ->
         let name, _ = Syntax.destruct_constant constant in
         (match make_constant signature (name, []) with
-         | exception (Kernel.Refused _ | Refusal.Refused _) -> []
+         | exception Refusal.Refused _ -> []
          | declared -> match Terms.find_opt declared !items with
            | Some item when item.symbol.shared && Terms.mem declared placed -> [declared]
            | _ -> [])

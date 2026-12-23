@@ -184,11 +184,11 @@ let start ?(jobs = 1) ?(catalogue = []) ?(tags = []) ?asset_root ?cache ~bodies 
   match Parallel.pool ~workers:jobs ~capacity:jobs ~budget:freeze_budget () with
   | exception error -> Snapshot.Bodies.abandon store; raise error
   | pool ->
-      let index = Entity_index.create () in
+      let index = Entity_index.create () and scopes = Entity_scope.create () in
       let tagged = Tag_index.create tags in
       {store; pool; cache; keys = Hashtbl.create 1024; tags; roots; diagnostic_source; source_fingerprint; documentation_fingerprint;
        active = Hashtbl.create jobs;
-       index; scopes = Entity_scope.create (); tagged; site = Entity_card.site index ~base ~tags:tagged ~store;
+       index; scopes; tagged; site = Entity_card.site index ~base ~tags:tagged ~store ~scopes;
        uses = Cross_reference.create (); figures = Figure_assets.collector ?asset_root (); lock = Mutex.create ();
        added = Hashtbl.create 1024; headers = Hashtbl.create 256; frozen = Hashtbl.create 1024;
        graded = grading catalogue; introduction = None; roots_added = []}
@@ -218,11 +218,11 @@ let render extraction ?overview ?prepared name (checked : Theory_document.Presen
 
 (* A theory whose fragment is cached under its key is not written again:
    what its cards added to the site is added as they added it. *)
-let fragment extraction ?overview ?prepared ?key name checked =
+let fragment extraction ?overview ?prepared ?key name (checked : Theory_document.Presentation.t) =
   match extraction.cache, key with
   | Some cache, Some key ->
       (match Fragment_cache.find cache ~theory:name key with
-       | Some fragment -> Entity_card.contribute extraction.site name fragment.contribution; fragment
+       | Some fragment -> Entity_card.contribute extraction.site (Theory.Presentation.of_theory checked.theory) fragment.contribution; fragment
        | None ->
            let fragment = render extraction ?overview ?prepared name checked in
            Fragment_cache.add cache ~theory:name key fragment;
@@ -280,7 +280,7 @@ let write_headers extraction name (checked : Theory_document.Presentation.t) =
     let prepared = Theory_page.source index checked in
     let commands = Array.of_list checked.document.commands in
     let linker : Documentation_html.linker = {
-      href = Entity_index.href index; popups = true; referenced = Entity_card.cite extraction.site ~fallback:name; deferred = true} in
+      href = Entity_index.href index; popups = true; referenced = Entity_card.cite extraction.site ~fallback:(Theory.Presentation.of_theory checked.theory); deferred = true} in
     let headers = List.filter_map (fun entity ->
         Option.bind (Entity_index.command index entity) (fun (_, position) ->
             Option.map (fun (range : Source.range) ->
@@ -356,15 +356,16 @@ let add extraction name (checked : Theory_document.Presentation.t) =
       not (Hashtbl.mem extraction.added key) && (Hashtbl.add extraction.added key (); true)) in
   if fresh then begin
     let site = extraction.site in
-    let summarise index theory documentation =
+    let scope = Theory.Presentation.of_theory checked.theory in
+    let summarise index _ documentation =
       Documentation_html.summary
-        {href = Entity_index.href index; popups = true; referenced = Entity_card.cite site ~fallback:theory; deferred = true}
+        {href = Entity_index.href index; popups = true; referenced = Entity_card.cite site ~fallback:scope; deferred = true}
         (Documentation.parse documentation) in
     Entity_index.declare extraction.index ~summarise name checked;
     (* A theory outside the prelude imports it without saying so. *)
     let imports = List.map (fun (import : Theory_syntax.import) -> import.path) checked.document.imports in
     let imports = if Namespace.in_prelude name then imports else Namespace.prelude :: imports in
-    Entity_scope.add extraction.scopes name checked.theory ~imports;
+    Entity_scope.add extraction.scopes extraction.index name checked.theory ~imports;
     record_grades extraction name checked.theory ~imports;
     let key = key extraction name ~imports checked in
     Tag_index.add extraction.tagged name checked;
@@ -459,16 +460,16 @@ let complete extraction ~catalogue =
       {frozen with pages = List.map finished frozen.pages}) theories in
   let rows = Hashtbl.create 64 in
   List.iter (fun frozen -> List.iter (fun (key, row) -> Hashtbl.replace rows key row) frozen.rows) frozen;
-  let first_theory () = match theories with
-    | (theory : Entity_index.theory) :: _ -> theory.name
-    | [] -> invalid_arg "no theories" in
+  let first_scope () = match Entity_scope.first extraction.scopes with
+    | Some scope -> scope
+    | None -> invalid_arg "no theories" in
   let front, catalogued = Library_index.content index ~grades:grade ~tags:tagged ~roots ~catalogue
       ~introduction:extraction.introduction
-      ~referenced:(fun entity -> Entity_card.cite site ~fallback:(first_theory ()) entity) in
+      ~referenced:(fun entity -> Entity_card.cite site ~fallback:(first_scope ()) entity) in
   (* The front page is the last to cite a declaration: the cited cards are
      written now, and with them the last use of the printing scopes, which
      are released before the rest of the library's pages are written. *)
-  let cited, unattributed = Entity_card.cited site ~scopes:extraction.scopes in
+  let cited, unattributed = Entity_card.cited site in
   Entity_scope.release extraction.scopes;
   let page = page store in
   let frozen_pages = page front :: List.concat_map (fun frozen -> frozen.pages) frozen

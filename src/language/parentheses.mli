@@ -5,10 +5,11 @@
     notation in scope.
 
     A reader knows the relative precedence of the notation one theory or
-    bundle declares, its family, as its author arranged it, as [a + b ⋅ c]
-    and [n mod b ^ k] are read; that operators of one precedence group from
-    the left, as [a - b + c]; that application binds tightest, as
-    [f x + 1]; and that a relation, notation at
+    bundle declares, its family, at different precedences, as its author
+    arranged it, as [a + b ⋅ c] and [n mod b ^ k] are read; that an
+    operator repeated at one precedence groups as it associates, as
+    [a + b + c]; that application binds more tightly than any infix
+    operator, as [f x + 1]; and that a relation, notation at
     {!Mixfix.relation_precedence}, binds more loosely than any operation
     and more tightly than any connective, as [x ∈ A ∧ y ∈ B] and
     [a + b ≤ c] are read, whatever their families. A binder, a λ or a
@@ -22,9 +23,10 @@
     - those around an infix expression, one written from an operand on its
       left to another after it, that is a prefix operator's operand, as in
       [¬(p - 1 ∣ k)], [-(a ^ b)] or [¬(S ⊨ {P} c {Q})], and around an
-      application that is the operand of a prefix operator spelled as a
-      word, which reads as one more argument otherwise, as in
-      [notb (inside v)];
+      application that is a prefix operator's operand, which reads
+      otherwise as the operator applied to the function alone, or as one
+      more argument after an operator spelled as a word, as in
+      [↑(Suc n)], [-(f x)] or [notb (inside v)];
     - those that close a binder's body before text that follows it, as in
       [(↑(Σa < p. f a) : ℚ)] or [[m ..< m + (Σn ← ns. n)]], unless it is
       a group's closing parenthesis or the literal closing a notation whose
@@ -34,12 +36,17 @@
       [(Σi ∈ s. f i) = (Σi ∈ s. g i)];
     - those around an application before a bracket its notation opens,
       which a reader takes for the neighbour of the last argument alone,
-      as in [(map_coefficients g Q)(b) = 0];
-    - those that separate an infix expression from an infix operator of
-      the same rank, connective, relation or operation, around it, of
-      another family, as in [(m + k) # xs], or of its family at one
-      precedence but grouped to the right, as in [x # (ys ++ zs)], unless
-      it is the same operator, as in [xs ++ (ys ++ zs)].
+      as in [(map_coefficients g Q)(b) = 0], and those around such a
+      notation, an update, subscript or substitution, written as an
+      application's argument, which a reader takes to apply to the whole
+      application without them, as in [map ((g x)(i := a)) xs];
+    - those that separate an infix expression from a different infix
+      operator of the same rank, connective, relation or operation, around
+      it, of another family, as in [(m + k) # xs], or of its family at the
+      same precedence, which only the precedence table groups, on either
+      side, as in [(x mod p) ⋅ y], [(a ⋅ b) mod p] or [x # (ys ++ zs)]; the
+      same operator repeated is grouped as it associates, as in
+      [(a + b) + c] or [xs ++ (ys ++ zs)].
     Type syntax, whose few operators have their conventional precedence, is
     decided by reading alone. *)
 
@@ -74,7 +81,8 @@ val find :
     within another group is decided by reading that group's text alone, as
     the grammar reads it whatever surrounds it. A pair the readings
     certainly need is not read again: an application, abstraction or
-    notation looser than an atom written as an application's argument, an
+    notation looser than an atom, or a notation opening a bracket after its
+    left operand, written as an application's argument, an
     applied type as a type constructor's argument, an operand at either
     edge of a notation looser than its slot there, or a binder on its left,
     and the pairs a reader needs, as above, unless the pair holds only

@@ -50,10 +50,12 @@ let relocate (range : Source.range) =
 
 let position (position : Source.position) = J.Object ["line", J.integer position.line; "character", J.integer position.character]
 
-let location range = Option.map (fun (place, (range : Source.range)) ->
-    J.Object [(match place with Argument argument -> "argument", J.String argument | File uri -> "uri", J.String uri);
-              "range", J.Object ["start", position (Source.position range.source range.start);
-                                 "end", position (Source.position range.source range.stop)]]) (relocate range)
+let place_member = function Argument argument -> "argument", J.String argument | File uri -> "uri", J.String uri
+
+let range_json (range : Source.range) =
+  J.Object ["start", position (Source.position range.source range.start); "end", position (Source.position range.source range.stop)]
+
+let location range = Option.map (fun (place, range) -> J.Object [place_member place; "range", range_json range]) (relocate range)
 
 let message (diagnostic : Diagnostic.t) =
   let detail = function
@@ -63,27 +65,50 @@ let message (diagnostic : Diagnostic.t) =
     | Goals _ | Proof_state _ -> None in
   String.concat "\n" (Lsp_json.sentence diagnostic.message :: List.filter_map detail diagnostic.details)
 
+(* A goal in a large development can have thousands of assumptions, which
+   would bury the diagnostic they accompany. Those nearest the goal, the last
+   introduced, are shown, with how many were left out. *)
+let context_limit = 50
+
 let goals (diagnostic : Diagnostic.t) =
-  let pairs key values = match values with
-    | [] -> []
-    | values -> [key, J.Array (List.map (fun (name, value) -> J.Array [J.String name; J.String value]) values)] in
+  let pairs key values =
+    let count = List.length values in
+    let omitted = max 0 (count - context_limit) in
+    let shown = List.filteri (fun index _ -> index >= omitted) values in
+    (match shown with
+     | [] -> []
+     | values -> [key, J.Array (List.map (fun (name, value) -> J.Array [J.String name; J.String value]) values)])
+    @ (if omitted = 0 then [] else ["omitted" ^ String.capitalize_ascii key, J.integer omitted]) in
   List.concat_map (function
       | Diagnostic.Goals goals -> List.map (fun goal -> J.Object ["conclusion", J.String goal]) goals
       | Proof_state goals -> List.map (fun (goal : Diagnostic.goal) ->
-          J.Object (pairs "variables" goal.variables @ pairs "assumptions" goal.assumptions
+          let variables = pairs "variables" goal.variables and assumptions = pairs "assumptions" goal.assumptions in
+          J.Object (variables @ assumptions
+                    @ (if List.exists (fun (key, _) -> String.starts_with ~prefix:"omitted" key) (variables @ assumptions)
+                       then ["inspect", J.String "graded_inspect on the branch lists every variable and assumption of its goals"]
+                       else [])
                     @ ["conclusion", J.String goal.conclusion])) goals
       | Expected_actual _ | Candidates _ | Explanation _ -> []) diagnostic.details
 
-(* The checker's suggested fixes, each edit located as the diagnostic is;
-   a fix any of whose edits lies outside the agent's text and the workspace
-   files is left out. *)
+(* The checker's suggested fixes. Each edit is located as the diagnostic is,
+   and the edits of one fix are grouped by the file or argument they lie in,
+   which is named once, so that a fix does not repeat a long file URI at
+   every edit. A fix any of whose edits lies outside the agent's text and the
+   workspace files is left out. *)
 let fixes (diagnostic : Diagnostic.t) =
   List.filter_map (fun (suggestion : Diagnostic.suggestion) ->
       let edits = List.map (fun (edit : Diagnostic.edit) ->
-          Option.map (fun place -> J.Object (J.as_object place @ ["newText", J.String edit.replacement]))
-            (location edit.range)) suggestion.edits in
+          Option.map (fun (place, range) -> place, J.Object ["range", range_json range; "newText", J.String edit.replacement])
+            (relocate edit.range)) suggestion.edits in
       if suggestion.edits = [] || List.exists Option.is_none edits then None
-      else Some (J.Object ["title", J.String suggestion.title; "edits", J.Array (List.filter_map Fun.id edits)]))
+      else
+        let edits = List.filter_map Fun.id edits in
+        let places = List.fold_left (fun places (place, _) -> if List.mem place places then places else places @ [place]) [] edits in
+        Some (J.Object ["title", J.String suggestion.title;
+                        "files", J.Array (List.map (fun place ->
+                            J.Object [place_member place;
+                                      "edits", J.Array (List.filter_map (fun (other, edit) -> if other = place then Some edit else None) edits)])
+                            places)]))
     diagnostic.suggestions
 
 let render (diagnostic : Diagnostic.t) =

@@ -170,6 +170,7 @@ let () =
       let arguments (constructor : Datatype_spec.constructor) = List.map (function
           | Datatype_spec.Rec s -> "Rec " ^ string_of_int s
           | Field _ -> "Field"
+          | Instance _ -> "Instance"
           | Nested _ -> "Nested") constructor.arguments in
       check_eq "each type with its constructors, a later type mentioned before it is declared" ~show:Fun.id
         "term: Variable(Field) Apply(Rec 0, Rec 1); arguments: Last(Rec 0) More(Rec 0, Rec 1)"

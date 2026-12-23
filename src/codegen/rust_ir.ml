@@ -367,7 +367,7 @@ let rec spelled value =
     | Match (_, branches) -> List.concat_map (fun (_, fields, _) -> List.map (fun (field : local) -> field.name) fields) branches
     | Closure closure -> List.map (fun ((local : local), _) -> local.name) closure.parameters @
         List.map (fun ((local : local), _) -> local.name) closure.initializers
-    | Call (name, _) -> [List.nth (String.split_on_char ':' name) (List.length (String.split_on_char ':' name) - 1)]
+    | Call (name, _) -> [Internal_error.nth (String.split_on_char ':' name) (List.length (String.split_on_char ':' name) - 1)]
     | _ -> [] in
   own @ List.concat_map spelled (children value)
 
@@ -489,7 +489,7 @@ let recursion_loop (definition : definition) =
       | Let (local, bound, body) when not (mentions bound) -> Bind (local, bound, walk body)
       | Let (local, bound, call) when not !accumulating && resumed_last call ->
           let arguments = match self_arguments bound with Some arguments -> arguments | None -> raise Unsupported in
-          let last = List.nth (children call) (List.length (children call) - 1) in
+          let last = Internal_error.nth (children call) (List.length (children call) - 1) in
           (match[@warning "-4"] last with
            | Local result when result.id = local.id -> ()
            | _ -> raise Unsupported);
@@ -523,7 +523,7 @@ let recursion_loop (definition : definition) =
           accumulating := true;
           Then (Push_back element, walk rest)
       | (Call (_, (_ :: _ as arguments)) | Invoke (_, (_ :: _ as arguments))) as call when not !accumulating ->
-          frame_site call (fun () -> walk (List.nth arguments (List.length arguments - 1)))
+          frame_site call (fun () -> walk (Internal_error.nth arguments (List.length arguments - 1)))
       | _ -> raise Unsupported in
   match walk definition.body with
   | exception Unsupported -> None
@@ -544,7 +544,7 @@ let recursion_loop (definition : definition) =
         let rec next index = let name = Layout.numbered base index in
           if Names.mem name !taken then next (index + 1) else (taken := Names.add name !taken; name) in
         next 0 in
-      let template = List.hd parameters in
+      let template = Internal_error.head parameters in
       let introduced = ref 0 in
       let local name = decr introduced; {template with id = !introduced; name = fresh name; boxed = false} in
       let accumulator = if !accumulating then Some (fresh "result") else None in
@@ -561,7 +561,7 @@ let recursion_loop (definition : definition) =
             | Call (name, _), _ -> Call (name, resumed)
             | Invoke (callee, _), _ -> Invoke (callee, resumed)
             | Invoke_value _, callee :: arguments -> Invoke_value (callee, arguments)
-            | _ -> assert false in
+            | _ -> Internal_error.violated "a resumed call has the operands of its callee" in
           fresh "pending", binders, resume) !frame in
       let shape = match body with
         | Pop (list, head, Exit final, cons) when Option.is_none !frame || not (exits cons) -> While (list, head, cons, final)
@@ -577,7 +577,7 @@ let recursion_loop (definition : definition) =
                   | Closure closure -> Some (position, List.length closure.parameters, closure.repeatable)
                   | Let (_, _, value) -> closure value
                   | _ -> None in
-                List.find_map (fun saved -> closure (List.nth saved position)) !sites)
+                List.find_map (fun saved -> closure (Internal_error.nth saved position)) !sites)
               (List.init (List.length first) Fun.id) in
       Some {updated = !updated; accumulator; frames; boxed; result; shape; iterated = !iterated}
 

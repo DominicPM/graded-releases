@@ -329,6 +329,17 @@ let () =
         (not (List.exists (contains shown) ["@c("; "@v("; "@ty("; "@tv("; "@abs("]));
       check "each operand carrier reads back faithfully"
         (Kernel.alpha_equal term (Parser.parse_prop ~scope syntax shown)));
+  run "only the polymorphic values nothing determines are ascribed their types" (fun () ->
+      let syntax = Theory.syntax theory in
+      let scope = List.fold_left (fun scope name -> Namespace.open_namespace (Ident.of_string name) scope)
+          (Theory.scope theory) ["Arithmetic.Natural.Basic"; "Data.Boolean.Basic"; "Data.List.Basic"] in
+      (* The first empty list is fixed by its neighbour in the append; the
+         second, the argument of a polymorphic function at a closed
+         instance, is fixed by nothing, so it alone needs its type. *)
+      let term = Parser.parse_prop ~scope syntax "length ([] ++ [True]) = Suc (length ([] : list bool))" in
+      let shown = Printer.string_of_term_in (Printer.options syntax) scope term in
+      check_eq "one ascription" ~show:Fun.id "length ([] ++ [True]) = Suc (length ([] : list bool))" shown;
+      check "the display reads back" (Kernel.alpha_equal term (Parser.parse_prop ~scope syntax shown)));
   run "binder and closed-carrier annotations combine without kernel escapes" (fun () ->
       let syntax = Theory.syntax theory in
       let scope = Namespace.open_namespace (Ident.of_string "Data.List.Basic") (Theory.scope theory) in
@@ -555,7 +566,7 @@ notation bumped : postfix "⁺" at 1001 = bump
             (match Work_budget.with_limit ~steps:max_int ~poll:ignore ~observe:(fun () -> raise fault)
                 (fun () -> Printer.string_of_term options foreign) with
              | _ -> false | exception error -> error == fault))
-        [Control_exception.Cancelled; Control_exception.Resource_limit "display parent";
+        [Control_exception.Cancelled; Control_exception.limit "display parent";
          Work_budget.Exhausted; Out_of_memory];
       let machine = Printer.Round_trip.string_of_term options admitted in
       check "the separately selected source printer still reads back to the admitted identity"

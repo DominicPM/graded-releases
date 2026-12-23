@@ -7,12 +7,20 @@ type token_class = Name | Type_variable | String_literal
   | Character_literal  (** A character literal, as ['a']. *)
   | Numeral  (** A decimal numeral of at least 2, without leading zeros. *)
 
+(** A set of words, kept as a table that sets of nearly the same words share
+    ({!Shared_table}): a grammar may exclude every literal of its notation. *)
+type words
+
+val words : ?near:words -> string list -> words
+(** The set of these words, whatever [near] is: one that nearly agrees with
+    it, as the earlier grammar's does, makes the set cheaper to build. *)
+
 type terminal =
   | Literal of string
   | Literals of string list  (** Any one of several spellings of one token. *)
   | Class of token_class
-  | Name_except of string list
-  | Any_except of string list
+  | Name_except of words
+  | Any_except of words
   | Attached of terminal
       (** The terminal, at a token that is left-bound: one touching the token
           before it, where that token ends an operand, as [\[] does in
@@ -37,9 +45,16 @@ val grammar : 'label production list -> 'label grammar
 (** Check unique production names and reject references to undefined
     categories. *)
 
-type limits = { max_states : int; max_nodes : int; max_edges : int }
-
-val default_limits : limits
+val extend : same_label:('label -> 'label -> bool) -> 'label grammar -> 'label production list -> 'label grammar
+(** [extend ~same_label earlier productions] parses exactly as
+    [grammar productions] does, in the same order and with the same
+    diagnostics, and shares with [earlier] everything the two have in
+    common: a production of the same name, category, symbols and label (by
+    [same_label]) is [earlier]'s own, with what was prepared of it, and so
+    are the tables of each category whose productions are unchanged. So a
+    grammar that adds a few productions to another takes storage for those,
+    and for a word for each production. Productions of [earlier] that are not
+    given again are dropped. *)
 
 type 'label forest
 
@@ -54,7 +69,7 @@ type failure = {
           that a caller need not read them back from its message. *)
 }
 
-val parse : ?limits:limits -> ?cancelled:(unit -> bool) -> ?unlisted:string list -> 'label grammar -> start:string ->
+val parse : ?allowance:Parse_allowance.t -> ?cancelled:(unit -> bool) -> ?unlisted:string list -> 'label grammar -> start:string ->
   Source.range -> Lexer.token array -> ('label forest, failure) result
 (** Preserve every derivation in shared nodes. Failure is reported at the
     farthest input position the parse reached, naming the token found there
@@ -65,7 +80,11 @@ val parse : ?limits:limits -> ?cancelled:(unit -> bool) -> ?unlisted:string list
     construct that opened with a literal and wants only its closing one, as
     [\[a; b] does, the innermost such construct is reported unclosed at its
     opening, with the closings it could take. All tokens must belong to the
-    supplied source range, in source order. Parsing polls [cancelled] and
+    supplied source range, in source order. Every state, node and edge built
+    spends an item of [allowance], by default that of an input of as many
+    tokens ({!Parse_allowance.for_tokens}); an input that needs more is
+    refused at the text read so far with [parse.resource], as an exhausted
+    budget and not a verdict on the input ({!Diagnostic.exhaustion}). Parsing polls [cancelled] and
     raises {!Control_exception.Cancelled} once it answers [true]. *)
 
 (** A reading of the input: each branch with the production it reads by,

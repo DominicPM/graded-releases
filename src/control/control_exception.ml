@@ -1,8 +1,20 @@
+[@@@warning "+4"]
+
 (** Exceptions that carry control; see the interface. *)
 
 exception Cancelled
 
-exception Resource_limit of string
+type cause = Steps | Memory | Allowance
+
+type limit = { cause : cause; message : string }
+
+exception Resource_limit of limit
+
+let limit ?(cause = Allowance) message = Resource_limit {cause; message}
+
+let exceeded ?cause message = raise (limit ?cause message)
+
+let extend limit text = {limit with message = limit.message ^ text}
 
 let is_control = function
   | Cancelled | Resource_limit _ | Graded_trusted.Work_budget.Exhausted | Out_of_memory | Stack_overflow | Sys.Break
@@ -19,7 +31,7 @@ let exhaustion = function
       Some {code = "resource.memory_exhausted";
             message = "the process could not allocate the memory this work needed, as when other work holds most of it";
             transient = true}
-  | Resource_limit message -> Some {code = "request.resource_limit"; message; transient = false}
+  | Resource_limit {message; _} -> Some {code = "request.resource_limit"; message; transient = false}
   | Graded_trusted.Work_budget.Exhausted ->
       Some {code = "request.resource_limit"; message = "the kernel work budget was exhausted"; transient = false}
   | _ -> None

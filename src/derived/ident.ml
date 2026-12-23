@@ -1,7 +1,7 @@
 (** Checked hierarchical names, shared by syntax and declaration packages.
     Names come from sources, so an invalid one is rejected input: every check
     raises [Refusal.Refused]. *)
-type t = string list
+type t = string * string list
 
 [@@@warning "+4"]
 
@@ -39,27 +39,29 @@ let valid s = s <> "" && letter s.[0] && continues s 1
 
 let word s = s <> "" && mark s 0 = 0 && continues s 0
 
-let valid_path parts = parts <> [] && List.for_all valid parts
+let of_components parts = match parts with
+  | first :: rest when List.for_all valid parts -> Some (first, rest)
+  | [] | _ :: _ -> None
 
-let make parts =
-  if not (valid_path parts) then
-    Refusal.refuse (Printf.sprintf "\u{201C}%s\u{201D} is not a name: each dot-separated component begins with a letter or _ \
-                              and continues with letters, digits, subscript digits, _, ' or combining marks" (String.concat "." parts));
-  parts
+let components (first, rest) = first :: rest
+
+let make parts = match of_components parts with
+  | Some t -> t
+  | None ->
+      Refusal.refuse (Printf.sprintf "\u{201C}%s\u{201D} is not a name: each dot-separated component begins with a letter or _ \
+                              and continues with letters, digits, subscript digits, _, ' or combining marks" (String.concat "." parts))
 
 let of_string s = make (String.split_on_char '.' s)
 
-let of_string_opt s =
-  let parts = String.split_on_char '.' s in
-  if valid_path parts then Some parts else None
+let of_string_opt s = of_components (String.split_on_char '.' s)
 
-let equal = List.equal String.equal
+let equal (first, rest) (other_first, other_rest) = String.equal first other_first && List.equal String.equal rest other_rest
 
-let compare = List.compare String.compare
+let compare (first, rest) (other_first, other_rest) = match String.compare first other_first with
+  | 0 -> List.compare String.compare rest other_rest
+  | order -> order
 
-let components t = t
-
-let to_string t = String.concat "." t
+let to_string t = String.concat "." (components t)
 
 (* The spelling read a character at a time: a component's characters, then
    the dot before the next component. *)
@@ -76,20 +78,24 @@ let compare_spelling left right =
     | Some (a, left_text, left_index, left_rest), Some (b, right_text, right_index, right_rest) ->
         if a <> b then Char.compare a b
         else walk (next left_text left_index left_rest) (next right_text right_index right_rest) in
-  let start = function [] -> None | first :: rest -> next first 0 rest in
+  let start (first, rest) = next first 0 rest in
   walk (start left) (start right)
 
-let basename t = List.hd (List.rev t)
+let basename (first, rest) =
+  let rec last name = function [] -> name | following :: rest -> last following rest in
+  last first rest
 
 let short_spelling s =
   match of_string_opt s with
   | Some t -> basename t
   | None -> s
 
-let namespace_refusal t =
-  if List.for_all (fun s -> upper s.[0]) t then None
+let namespace_refusal_of parts =
+  if List.for_all (fun s -> upper s.[0]) parts then None
   else Some (Printf.sprintf "%s is not a namespace: each component of a namespace begins with an uppercase letter"
-               (to_string t))
+               (String.concat "." parts))
+
+let namespace_refusal t = namespace_refusal_of (components t)
 
 let namespace t =
   match namespace_refusal t with
@@ -97,15 +103,20 @@ let namespace t =
   | None -> t
 
 let block_namespace t =
-  match List.rev t with
+  match List.rev (components t) with
   | [] -> t
-  | _ :: enclosing -> ignore (namespace (List.rev enclosing)); t
+  | _ :: enclosing ->
+      Option.iter Refusal.refuse (namespace_refusal_of (List.rev enclosing));
+      t
 
-let qualify prefix name = namespace prefix @ name
+let qualify prefix (first, rest) = let prefix_first, prefix_rest = namespace prefix in
+  prefix_first, prefix_rest @ first :: rest
 
-let qualified prefix name =
+let qualified prefix (first, rest) =
   match namespace_refusal prefix with
   | Some reason -> Error reason
-  | None -> Ok (prefix @ name)
+  | None -> let prefix_first, prefix_rest = prefix in Ok (prefix_first, prefix_rest @ first :: rest)
 
-let sibling name spelling = make (List.rev (List.tl (List.rev name)) @ [spelling])
+let sibling name spelling =
+  let rec enclosing = function [] | [_] -> [] | part :: rest -> part :: enclosing rest in
+  make (enclosing (components name) @ [spelling])

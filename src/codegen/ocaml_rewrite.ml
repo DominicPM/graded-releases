@@ -35,12 +35,12 @@ let case_template ~control (definition : definition) =
             let arguments = List.map (function Local field -> position field 0 fields | _ -> None) arguments in
             (match head with
              | Some head when List.for_all Option.is_some arguments ->
-                 Some (form, List.length fields, head, List.map Option.get arguments)
+                 Some (form, List.length fields, head, List.map (Internal_error.expected "an entry of arguments") arguments)
              | _ -> None)
         | _ -> None in
       let branches = List.map branch branches in
       if List.for_all Option.is_some branches then
-        Some {arity = List.length definition.parameters; branches = List.map Option.get branches}
+        Some {arity = List.length definition.parameters; branches = List.map (Internal_error.expected "an entry of branches") branches}
       else None
   | _ -> None
 
@@ -212,7 +212,8 @@ let strict_fields ~control ~parameters body =
         | Some dot -> String.sub name (dot + 1) (String.length name - dot - 1) | None -> name) found
     | value -> let found = ref found in
         ignore (map_children (fun child -> found := globals !found child; child) value); !found in
-  let used = ref (Names.union (Names.of_list (parameters @ binders body)) (globals (local_uses body) body)) in
+  let used = ref (Names.union (Names.of_list (Ocaml_backend.stdlib_values @ parameters @ binders body))
+                    (globals (local_uses body) body)) in
   let fresh hint =
     let rec find index =
       Search_control.step control;
@@ -231,12 +232,12 @@ let strict_fields ~control ~parameters body =
     match map_children rewrite value with
     | Match (scrutinee, [(Record_constructor (labels, annotation), fields, body)]) when late fields body ->
         named "record" fields scrutinee (fun record ->
-            project fields (fun index -> Project (record, List.nth labels index, annotation)) body)
+            project fields (fun index -> Project (record, Internal_error.nth labels index, annotation)) body)
     | Match (scrutinee, [(Tuple_constructor, ([_; _] as fields), body)])
     | Let_tuple (([_; _] as fields), scrutinee, body)
       when (match scrutinee with Construct (Tuple_constructor, _) -> false | _ -> true) && late fields body ->
         named "pair" fields scrutinee (fun pair ->
-            project fields (fun index -> External_call (List.nth projections index, [pair])) body)
+            project fields (fun index -> External_call (Internal_error.nth projections index, [pair])) body)
     | value -> value in
   rewrite body
 
@@ -371,7 +372,8 @@ let hoist_closures ~control ~parameters body =
         | Some dot -> String.sub name (dot + 1) (String.length name - dot - 1) | None -> name) found
     | value -> let found = ref found in
         ignore (map_children (fun child -> found := globals !found child; child) value); !found in
-  let used = ref (Names.union (Names.of_list (parameters @ binders body)) (globals (local_uses body) body)) in
+  let used = ref (Names.union (Names.of_list (Ocaml_backend.stdlib_values @ parameters @ binders body))
+                    (globals (local_uses body) body)) in
   let fresh hint =
     let rec find index =
       Search_control.step control;
@@ -531,7 +533,7 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
       let reserved () = match !used with
         | Some found -> found
         | None -> reserve (List.fold_left (fun found name -> Names.add name found)
-            Names.empty definition.parameters) definition.body in
+            (Names.of_list Ocaml_backend.stdlib_values) definition.parameters) definition.body in
       let fresh hint =
         let found = reserved () in
         let rec find index =
@@ -569,14 +571,14 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
                       Local name, Some (name, operand)) arguments) in
               let handlers, scrutinee = match List.rev operands with
                 | scrutinee :: handlers -> List.rev handlers, scrutinee
-                | [] -> assert false in
+                | [] -> Internal_error.violated "a case helper application has a scrutinee" in
               let body = match List.map (fun (form, count, head, arguments) ->
                   let fields = List.init count (fun _ -> fresh "case_field") in
-                  let arguments = List.map (List.nth fields) arguments in
+                  let arguments = List.map (Internal_error.nth fields) arguments in
                   form, fields, match head with
-                  | Handler index -> selected (List.nth handlers index) arguments
+                  | Handler index -> selected (Internal_error.nth handlers index) arguments
                   | Field index -> List.fold_left (fun f field -> apply f (Local field))
-                                     (Local (List.nth fields index)) arguments) branches with
+                                     (Local (Internal_error.nth fields index)) arguments) branches with
                 | [Tuple_constructor, fields, body] -> Let_tuple (fields, scrutinee, body)
                 | branches -> Match (scrutinee, branches) in
               List.fold_right (fun capture body -> match capture with

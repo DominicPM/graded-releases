@@ -53,12 +53,27 @@ val matchers : Search.env -> term -> term list -> (Search.env -> (Search.env * (
 (** The ways {!matchers} offers, each tried in the environment given. *)
 val matches : Search.env -> term -> term list -> (unit -> (Search.env * (Search.env -> thm)) option) list
 
+(** The assumptions with each one that is equal, under the metavariables
+    of the environment, to an earlier one left out: what {!chain} takes as
+    its assumptions, so that a copy is not matched as a second way. *)
+val distinct : Search.env -> term list -> term list
+
+(** [ways ?limit control env ant asms] is {!matches} run, with the ways that
+    leave the metavariables [env] has fixed just as another leaves them
+    counted once, as duplicate assumptions or a symmetric equation make
+    several, and with no more than [limit] of them found.  Each way gives
+    the environment reached and the antecedent's proof; each match polls
+    [control]. *)
+val ways : ?limit:int -> Search_control.t -> Search.env -> term -> term list -> (Search.env * (Search.env -> thm)) list
+
 (** [chain control env ps asms tm proof] is the instance [tm] of a
     universal, under the metavariables of [env] and proved by [proof], taken
     as far as it goes without a choice: an antecedent that exactly one
     assumption of [asms] matches is discharged and the consequent taken, and
     a universal consequent instantiated at its prefix, over the parameters
-    [ps], for as long as either applies.  An antecedent that matches nothing
+    [ps], for as long as either applies.  The assumptions must be
+    {!distinct}, and an antecedent is matched by one assumption when all
+    the ways of matching it ({!ways}) leave the metavariables alike.  An antecedent that matches nothing
     yet, or more than one assumption, is passed over while the rest are
     matched, and tried again once they have fixed what they could.  An
     existential antecedent is read as its body at a fresh metavariable, and

@@ -126,6 +126,31 @@ val execute : ?abbreviations:(string * Kernel.term) list -> ?finish:bool -> ?max
     itself if nothing else is recording, for {!Proof_trace.take_local}; the
     modifier is no argument of the method. *)
 
+type timed_call = {
+  range : Source.range;  (** The call's script. *)
+  name : string;  (** The method's name as written. *)
+  seconds : float;  (** Wall-clock seconds the call ran, a failed or stopped call included. *)
+  steps : int;  (** Search steps it charged to its control. *)
+  budget : int;  (** The step allowance of that control, {!Search_control.maximum_steps}. *)
+}
+(** One call of a method in a script, as {!recording_calls} measures it. *)
+
+type timed_calls = {
+  slowest : timed_call list;  (** At most three calls, longest first. *)
+  seconds : float;  (** The seconds of all calls recorded. *)
+  count : int;  (** How many were recorded. *)
+}
+(** The calls made while recording. A call inside a macro's body belongs to
+    the macro's own call, which is the one recorded. *)
+
+val recording_calls : (unit -> 'a) -> 'a * timed_calls
+(** Run the action, timing each outermost method call that {!execute}
+    makes on this domain meanwhile: two clock reads and a step count per call,
+    nothing when no recording is open. Recordings nest, each receiving only
+    the calls made within it; a call made on another domain is not recorded.
+    The recording is closed on every exit; an exception the action raises
+    propagates, and its calls are not returned. *)
+
 val requested_work : Source.range -> Ident.t -> Proof_script.argument list -> int option
 (** The work a call of a built-in method explicitly requests by its options,
     read by the reader the method itself uses: [(work n)] of [smt], [sat] and

@@ -45,7 +45,8 @@ val create : ?phase:phase -> ?load:(unit -> Graded_wire.Json.t) -> version:strin
     results and descriptions: from [2025-06-18], a result carries its value
     as [structuredContent] beside its text and a tool declares its
     [outputSchema]; before it, neither appears. The tools capability
-    declares [listChanged], since a bridged session can move to an
+    declares [listChanged], and [logging], since a bridge sends its client
+    [notifications/message] warnings; a bridged session can move to an
     authority whose tools differ, and its bridge then says so with
     [notifications/tools/list_changed].
     A call refused for capacity before it reaches its tool carries [load]'s
@@ -57,7 +58,10 @@ val error : Graded_wire.Json.t -> int -> string -> Graded_wire.Json.t
 (** [error id code message]: a JSON-RPC error response to the request [id]. *)
 
 val result_limit : int
-(** Maximum encoded tool value, allowing for both content copies and escaping. *)
+(** Maximum encoded tool value, allowing for both content copies and escaping.
+    A value beyond it is sent with its longest strings and arrays cut short
+    and a [truncated] note ({!Research_truncate.fit}); only one that cannot be
+    made to fit becomes a [response.unencodable] failure. *)
 
 val receive : t -> Graded_wire.Json.t -> Graded_wire.Json.t option
 (** Dispatch a JSON-RPC message. Notifications produce no response. This is
@@ -86,7 +90,7 @@ val report_progress : string -> unit
     [_meta.progressToken], so that a client awaiting a long call sees it is
     alive. Without a token, or outside a tool call, nothing is sent. *)
 
-type handoff = Register_call | Enqueue_task | Take_task | Run_task
+type handoff = Call_pool.handoff = Register_call | Enqueue_task | Take_task | Run_task
 (** Constructor-only fault-injection checkpoints immediately before queue or
     call ownership changes. They are not protocol options. *)
 
@@ -142,53 +146,28 @@ val handle : connection -> string -> unit
 val oversized : connection -> unit
 (** Answer a line that exceeded 16 MiB with a parse error. *)
 
-val disconnect : connection -> unit
+val disconnect_seconds : float
+(** How long {!disconnect} awaits the calls it cancels: 45 seconds, beyond
+    the longest grace period of a research operation. *)
+
+val disconnect : ?seconds:float -> connection -> unit
 (** Withdraw every queued call, and cancel every running call and await its
-    end. The connection no longer counts among those open. *)
-
-type line = Line of string | Oversized
-
-val read_lines : ?stopped:(unit -> bool) -> in_channel -> (line -> unit) -> unit
-(** Deliver each newline-delimited line of the input until its end, a line
-    longer than 16 MiB as {!Oversized}. Without [stopped], blocking behavior
-    is unchanged. Supplying a cheap, thread-safe stop query requires exclusive
-    transport ownership: it sets the input descriptor nonblocking, polls while
-    idle, and drops unfinished or not-yet-delivered lines when stopped. Channel
-    buffers are consumed before descriptor waits; interrupted waits retry.
-    Flags are not restored: duplicated socket descriptors share them, and a
-    writer may still require nonblocking I/O. Callback exceptions
-    propagate to the owning transport scope. *)
+    end for up to [seconds] (default {!disconnect_seconds}). A call still
+    running then is reported on standard error and left to end on its own.
+    The connection no longer counts among those open. *)
 
 val encoded : Graded_wire.Json.t -> string
 (** A message's JSON text within 16 MiB; a response that cannot be encoded
     becomes its request's error instead. *)
 
-val write_all : ?seconds:float -> Unix.file_descr -> string -> unit
-(** Write a complete payload with a ten-second default deadline; [infinity]
-    waits for as long as the reader takes. Sets the descriptor nonblocking.
-    A timeout raises [Unix_error (ETIMEDOUT, _, _)]; a closed reader raises
-    the write's own error, such as [EPIPE]. *)
-
-val writer : out_channel -> (string -> unit)
-(** Write one line at a time whichever domain writes, using nonblocking I/O,
-    waiting for as long as the reader takes to make room: a slow or paused
-    reader is never a failure. A write error, as when the reader has closed
-    its end, shuts down a socket transport and leaves the writer failed,
-    raising [Sys_error] on every later line. {!read_lines} also accepts the
-    nonblocking input descriptor of a bidirectional socket. *)
-
-val output_limit : int
-(** The most protocol output, in bytes, that {!serve} keeps for a client
-    that is not reading: four times the message limit. *)
-
 val serve : t -> in_channel -> out_channel -> unit
-(** Bounded newline-delimited transport: {!read_lines} into {!handle}, with
+(** Bounded newline-delimited transport: {!Mcp_transport.read_lines} into {!handle}, with
     nonblocking input. Protocol output is written only to the supplied
     channel, through a queue of its own: sending a response or progress
     report never waits for the client, so a call worker, shared by every
     connection of the process, is never held by one that reads slowly. What
     the descriptor does not accept at once is written by the reading domain
-    as the client drains it. Only a write error or more than {!output_limit}
+    as the client drains it. Only a write error or more than {!Mcp_transport.output_limit}
     bytes left unread end the connection, shutting it down. At end of input
     every running call is cancelled and joined, and queued output is written
     for up to ten seconds more. *)

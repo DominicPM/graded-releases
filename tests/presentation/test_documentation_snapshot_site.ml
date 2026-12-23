@@ -147,10 +147,11 @@ let () =
         (Sys.file_exists (Filename.concat output "assets/cards.js")
          && Sys.file_exists (Filename.concat output "assets/library-tree.js")
          && Sys.file_exists (Filename.concat output "assets/search-index.js")
+         && Sys.file_exists (Filename.concat output "assets/search/entries.js")
          && Sys.file_exists (Filename.concat output "assets/search/text/0.js"));
       check "the library tree bytes are canonical"
         (read (Filename.concat output "assets/library-tree.js")
-         = "window.gradedTree=[[\"Example\",1]];\n");
+         = "window.gradedTree=([[\"Example\",1]]);\n");
       check "the search spool is removed before publication"
         (not (Array.exists (String.starts_with ~prefix:".graded-search-spool-") (Sys.readdir parent))));
 
@@ -168,7 +169,7 @@ let () =
       check "the stale snapshot is refused"
         (match render ~root ~output ~accept guarded with
          | _ -> false
-         | exception Failure message -> contains message "documentation inputs changed");
+         | exception Publication_error.Failed message -> contains message "documentation inputs changed");
       check "the previous publication remains byte-identical"
         (read (Filename.concat output "index.html") = before));
 

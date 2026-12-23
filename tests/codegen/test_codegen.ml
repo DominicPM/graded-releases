@@ -278,7 +278,7 @@ module Toy = struct
   type settings = unit
   let id = "test-language"
   let profiles = [Compatibility.make ~id:"test-v1" ~backend:id ~semantic_model:None ~edition:None
-      ~minimum:"1.0" ~tested:[] ~capabilities:[]]
+      ~minimum:"1.0" ~capabilities:[]]
   let settings ~profile:_ _ = Ok ()
   let toolchain = Toolchain.make ~backend:id ~program:"test-compiler" ~arguments:["--version"]
       ~parse:(fun _ -> Ok (Compatibility.version "1.0"))
@@ -2570,21 +2570,17 @@ fields = [["value", "public", "ExportExample.unbox_generic"]]
       let parsed = match Profile.parse (source profile) with Ok parsed -> parsed | Error problems -> failwith (String.concat "; " (List.map Problem.text problems)) in
       check "both targets parsed" (List.length parsed.targets = 2);
       check "constructive default" (World.equal parsed.world World.intuitionistic);
-      check "minimum accepted but not falsely tested" (Compatibility.compiler Compatibility.ocaml (Compatibility.version "5.5.1") = Ok false);
+      check "minimum accepted" (Compatibility.compiler Compatibility.ocaml (Compatibility.version "5.5.1") = Ok ());
       check "older compiler refused" (Result.is_error (Compatibility.compiler Compatibility.rust (Compatibility.version "1.91.0")));
       let version = Compatibility.version in
       check "build qualifier read and kept" ((version "5.5.1+flambda").qualifier = "+flambda"
                                              && Compatibility.version_string (version "5.5.1+flambda") = "5.5.1+flambda");
-      check "build qualifier meets its release's minimum" (Compatibility.compiler Compatibility.ocaml (version "5.5.1+flambda") = Ok false);
+      check "build qualifier meets its release's minimum" (Compatibility.compiler Compatibility.ocaml (version "5.5.1+flambda") = Ok ());
       check "a later nightly meets the minimum" (Result.is_ok (Compatibility.compiler Compatibility.rust (version "1.93.0-nightly")));
       check "a pre-release precedes its release" (Compatibility.compare_version (version "5.6.0~alpha1") (version "5.6.0") < 0
                                                   && Compatibility.compare_version (version "5.6.0~alpha1") (version "5.5.9") > 0);
       check "a pre-release of the minimum is refused" (Result.is_error (Compatibility.compiler Compatibility.rust (version "1.92.0-beta.3")));
       check "a build qualifier does not reorder" (Compatibility.compare_version (version "5.5.1+flambda") (version "5.5.1") = 0);
-      let tested = Compatibility.make ~id:"t" ~backend:"ocaml" ~semantic_model:None ~edition:None ~minimum:"5.5.0"
-          ~tested:["5.5.1"] ~capabilities:[] in
-      check "an exact tested release matches" (Compatibility.compiler tested (version "5.5.1") = Ok true);
-      check "a qualified build of a tested release is not that release" (Compatibility.compiler tested (version "5.5.1+flambda") = Ok false);
       let shape = "expected major.minor[.patch][+build|~pre|-pre], not " in
       List.iter (fun (text, expected) ->
           invalid_with ("malformed version " ^ text ^ " refused") expected (fun () -> version text))
@@ -2682,7 +2678,7 @@ targets.ml.implementations = ['fast']
         let id = "versioned"
         let profiles = List.map (fun (id, edition) ->
             Compatibility.make ~id ~backend:"versioned" ~semantic_model:None ~edition
-              ~minimum:"1.0" ~tested:[] ~capabilities:[])
+              ~minimum:"1.0" ~capabilities:[])
             ["versioned-legacy", None; "versioned-next", Some "next"]
         let toolchain = Toolchain.make ~backend:id ~program:"test-compiler" ~arguments:["--version"]
             ~parse:(fun _ -> Ok (Compatibility.version "1.0"))
@@ -2801,7 +2797,7 @@ targets.ml.implementations = ['fast']
         let toolchain = Toolchain.make ~backend:id ~program:"test-compiler" ~arguments:["--version"]
             ~parse:(fun _ -> Ok (Compatibility.version "1.0"))
         let profiles = [Compatibility.make ~id:"restricted-v1" ~backend:id ~semantic_model:None ~edition:None
-            ~minimum:"1.0" ~tested:[] ~capabilities:[]]
+            ~minimum:"1.0" ~capabilities:[]]
         let requirements ~profile:_ entry = if String.equal entry.Code_registry.symbol.name "ExportExample.flip" then ["unavailable"] else []
       end in
       let registry = Backend.register Backend.defaults (module Restricted) in

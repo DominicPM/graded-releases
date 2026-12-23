@@ -33,6 +33,7 @@ val derive :
   ?invariance:thm -> Environment.t -> scope:Namespace.t -> type_class:(Ident.t -> Type_class.t) ->
   define_instance:(Type_class.t -> Instance_spec.t -> thm -> Type_class.instance) -> tuple:(module Tuple.S) ->
   register_container:(Environment.t -> name:Ident.t -> Container_interface_spec.t -> facts:thm list -> unit) option ->
+  containers:(Environment.t -> name:Ident.t -> hole:simple_type -> simple_type -> Datatype_registry.nesting) option ->
   facts:thm list -> Derivation_spec.request -> (Derivation_registry.registration * Derivation_handler.product) list
 (** Make the derivations a request asks for at its datatype, in the order
     written, recording each, and return what each makes for publication.
@@ -47,7 +48,10 @@ val derive :
     either: each derivation sees one sort, and would read its siblings as
     fields whose instances do not exist yet. The derivations are
     made together or not at all: a failure leaves the environment as it
-    was. Derived declarations are named in [scope].
+    was. Derived declarations are named in [scope]. [containers], where
+    the theory resolves containers, gives each derivation the resolution
+    of a field's type to its certified container in a parameter, at the
+    environment it is made in.
 
     A request at a comprehension type, rather than a datatype, adopts the
     four operations of {!Functor_derivation.comprehension} and registers

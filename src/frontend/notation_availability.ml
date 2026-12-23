@@ -41,19 +41,22 @@ let groupings (written : Parser.written) display =
   if parenthesised then ["(" ^ display ^ ")"; display] else [display; "(" ^ display ^ ")"]
 
 (* A display with the variables that stand for abbreviations spelled as the
-   source spells those. *)
-let spelled abbreviations display =
+   source spells those. The display is lexed with the spellings of the
+   notation it was read under, as the source was, so that a literal of the
+   notation is one token there. *)
+let spelled (written : Parser.written) abbreviations display =
   if abbreviations = [] then display else
+  let symbols = Math_syntax.lexicon_symbols (Math_syntax.lexicon written.syntax.notation) in
   let source = Source.make ~uri:"memory:///display.grd" ~version:0 display in
   let written, last = Array.fold_left (fun (written, from) (token : Lexer.token) ->
       match List.assoc_opt (Lexer.spelling token) abbreviations with
       | Some spelling ->
           written ^ String.sub display from (token.range.start - from) ^ spelling, token.range.stop
-      | None -> written, from) ("", 0) (Lexer.scan (Source.whole source)) in
+      | None -> written, from) ("", 0) (Lexer.scan ~symbols (Source.whole source)) in
   written ^ String.sub display last (String.length display - last)
 
 let information place code message =
-  {(Diagnostic.warning ~code ~phase:Diagnostic.Elaboration place message) with severity = Diagnostic.Information}
+  Diagnostic.information ~code ~phase:Diagnostic.Elaboration place message
 
 (* A hint whose fix writes [text] in the term's place. *)
 let replaced (written : Parser.written) text hint =
@@ -67,7 +70,7 @@ let application_hint constant (written : Parser.written) =
                replaced written text (information written.place Diagnostic.Notation_available
                  (Printf.sprintf "write %s with the notation %s rather than applying %s by name"
                     (Syntax_error.quoted text) (Ident.to_string notation.name) (Ident.basename (Ident.of_string constant)))))
-             (in_place written (groupings written (spelled abbreviations display)))))
+             (in_place written (groupings written (spelled written abbreviations display)))))
 
 (* The lambda as written, within no parentheses and its blanks collapsed,
    where it is short. *)
@@ -90,7 +93,7 @@ let lambda_hint (written : Parser.written) =
                     (match lambda_text written with
                      | Some lambda -> "the lambda " ^ Syntax_error.quoted lambda
                      | None -> "a lambda"))))
-             (in_place written [spelled abbreviations display])))
+             (in_place written [spelled written abbreviations display])))
 
 (* Whether the term a lambda elaborated to is one the display writes as a
    section, which only is then displayed and read again. *)
@@ -114,7 +117,7 @@ let notated_hint (written_with : Mixfix.t) (written : Parser.written) =
                      (Printf.sprintf "write %s with the notation %s, which writes more of the term than %s"
                         (Syntax_error.quoted text) (Ident.to_string notation.name)
                         (Ident.to_string written_with.name))))
-               (in_place written (groupings written (spelled abbreviations display)))))
+               (in_place written (groupings written (spelled written abbreviations display)))))
 
 (* A constant written with a qualified name that a shorter spelling, which
    the scope resolves to the same constant and which is no literal of the

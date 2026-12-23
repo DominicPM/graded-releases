@@ -166,14 +166,25 @@ val no_roots : roots -> bool
     own dictionary, as a class-generic fact does, meets a pattern whose
     dictionary is a projection of a stronger one only once its dictionary
     is that projection: each choice takes every such variable to a root of
-    [pattern]'s dictionaries coerced to the variable's class, and its type
-    variables, which must not be among [fixed], to the root's carrier.  Each
+    [pattern]'s dictionaries coerced to the variable's class, or, where no
+    route of coercions leads there, to the dictionary the resolver gives
+    the variable's class at the root's carrier over the root's free
+    dictionaries, as an instance with a context does; and its type
+    variables, which must not be among [fixed], to the root's carrier.  A
+    value that several roots give, as an instance at a concrete carrier
+    does from each of the carrier's roots, is one choice.  Each
     is an instantiation for the target, as {!term_match} gives one; a
     variable no root reaches is left as it is, and none is given when no
-    variable is settled. Choices are produced lazily and charge [control]
-    while roots, routes and combinations are explored. *)
+    variable is settled. Given [aligned], the pattern and the target as
+    they stand, an instance is consulted only at a root of the pattern's
+    dictionaries that stands where the target has a dictionary over the
+    variable, where the two have the same shape, so that a variable is not
+    settled at the carrier of some other part of the pattern; a variable
+    the alignment reaches nowhere may still take any root. Choices are
+    produced lazily and charge [control] while roots, routes and
+    combinations are explored. *)
 val settlements :
-  ?control:Search_control.t -> dictionaries -> fixed:simple_type list -> flexible:term list -> roots -> ((term * var) list * (simple_type * type_variable) list) Seq.t
+  ?control:Search_control.t -> ?aligned:term * term -> dictionaries -> fixed:simple_type list -> flexible:term list -> roots -> ((term * var) list * (simple_type * type_variable) list) Seq.t
 
 (** {1 Matching} *)
 

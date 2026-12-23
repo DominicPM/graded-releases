@@ -23,11 +23,11 @@ exception Unfollowable
 
 (** Failures while resolving an OCaml module or method are its own errors. *)
 let declaring range action =
-  try action () with Failure message | Kernel.Refused message | Refusal.Refused message -> reject range message
+  try action () with Refusal.Refused message -> reject range message
 
 (** Failures in other scope commands belong to the checker. *)
 let following action =
-  try action () with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise Unfollowable
+  try action () with Refusal.Refused _ -> raise Unfollowable
 
 let plan base documents =
   let visibility = ref Names.empty and exported = ref Names.empty and stages = ref [] in
@@ -158,8 +158,8 @@ let methods runtime theory =
             let theorem =
               try Extension_worker.prove ~cancelled:runtime.cancelled ~deadline:(deadline runtime) ~arguments runtime.worker name goal
               with
-              | Extension_worker.Method_failed message -> failwith message
-              | Extension_worker.Error message | Worker_process.Error message | Failure message | Kernel.Refused message | Refusal.Refused message ->
+              | Extension_worker.Method_failed message -> Refusal.refuse message
+              | Extension_worker.Error message | Worker_process.Error message | Refusal.Refused message ->
                   raise (Proof_method.Extension_error message) in
             Tactics.accept_as ("method " ^ Ident.to_string name) theorem goal))
 

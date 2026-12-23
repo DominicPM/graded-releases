@@ -54,7 +54,7 @@ let close ?(dictionaries = Dictionary_matching.no_dictionaries) ~control theorem
          routes does not match it syntactically; it is taken as it stands,
          and the dictionaries bridge it below. *)
       let substitution = try Dictionary_matching.higher_match ~fixed protected result goal.w
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ when Option.is_some (Rewrite.dictionaries_equal dictionaries result goal.w) -> [], [] in
+        with Refusal.Refused _ when Option.is_some (Rewrite.dictionaries_equal dictionaries result goal.w) -> [], [] in
       let instance = Conversion.instantiate_substitution substitution instance |> Conversion.beta_rule in
       let premises, result = Syntax.strip_n_implications (List.length premises) (Kernel.conclusion instance) in
       (* Matching is up to eta: the instance may name a function outright
@@ -72,7 +72,7 @@ let close ?(dictionaries = Dictionary_matching.no_dictionaries) ~control theorem
           let claim = List.fold_right (fun p c -> Syntax.make_implication (p, c)) premises goal.w in
           match Rewrite.dictionaries_bridge dictionaries claim instance with
           | bridged -> bridged, goal.w
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> instance, result in
+          | exception Refusal.Refused _ -> instance, result in
       if not (Kernel.alpha_equal result goal.w) then Refusal.refuse "exported result does not match the claim";
       let th = List.fold_left (fun th p ->
           let fact = List.find_opt (fun (_, fact) -> Kernel.alpha_equal (Kernel.conclusion fact) p) goal.asl in
@@ -81,8 +81,8 @@ let close ?(dictionaries = Dictionary_matching.no_dictionaries) ~control theorem
           | None when Kernel.alpha_equal p Syntax.truth_term -> Logic.modus_ponens th Logic.truth
           | None -> Refusal.refuse "an exported assumption has no matching premise in the enclosing claim") instance premises in
       Tactics.accept_tac th goal in
-    try Tactics.accept_tac theorem goal with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
-    try direct () with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+    try Tactics.accept_tac theorem goal with Refusal.Refused _ ->
+    try direct () with Refusal.Refused _ ->
     match (Syntax.as_forall goal.w) with
     | Some _ -> Tactics.then_ Tactics.gen_tac (solve (depth + 1)) goal
     | None ->
@@ -90,7 +90,7 @@ let close ?(dictionaries = Dictionary_matching.no_dictionaries) ~control theorem
          | Some _ -> Tactics.then_ Tactics.disch_tac (solve (depth + 1)) goal
          | None -> Refusal.refuse "the exported result cannot discharge this claim or its premises") in
   fun (goal : Tactics.goal) ->
-    try solve 0 goal with Failure _ | Kernel.Refused _ | Refusal.Refused _ as mismatch ->
+    try solve 0 goal with Refusal.Refused _ as mismatch ->
       (* Export may have reduced a lambda application that the enclosing
          obligation still writes explicitly. Retry on its beta-normal form,
          then reconstruct the exact original conclusion through the kernel.
@@ -104,7 +104,7 @@ let close ?(dictionaries = Dictionary_matching.no_dictionaries) ~control theorem
 let refinements ?dictionaries ~control theorem goal =
   (* Two candidates suffice to establish ambiguity. Never choose a conjunct
      merely because it happened to occur first in the statement. *)
-  let has_shape dest term = try ignore (dest term); true with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> false in
+  let has_shape dest term = try ignore (dest term); true with Refusal.Refused _ -> false in
   let two xs = match xs with a :: b :: _ -> [a; b] | _ -> xs in
   let rec find depth goal =
     Search_control.step control;
@@ -114,7 +114,7 @@ let refinements ?dictionaries ~control theorem goal =
         if pending <> [] then None else
         let th = Tactics.finalise goal (justify []) in
         Some ([], (function [] -> th | _ -> Internal_error.violated "a closed refinement's justification received theorems"))
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+      with Refusal.Refused _ -> None in
     match closed with
     | Some result -> [result]
     | None ->

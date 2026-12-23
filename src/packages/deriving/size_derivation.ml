@@ -87,7 +87,7 @@ let accept environment ~scope ~type_class ~terms ~facts =
   let proved statement =
     match Tactics.prove ~bound statement (Reasoner.auto ~ss facts) with
     | theorem -> theorem
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> fail ("the facts cited do not prove " ^ show statement) in
+    | exception Refusal.Refused _ -> fail ("the facts cited do not prove " ^ show statement) in
   let left, step, self, right = statements ~plus ~less ~successor ty in
   let left = proved left in
   let step = proved step in
@@ -138,12 +138,12 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
         let member = Kernel.instantiate [ natural, to_type_variable nesting.hole ] nesting.member in
         let values = substitute_types [ natural, to_type_variable nesting.hole ] nesting.body in
         let constant = try Syntax.at_type operation.constant (Syntax.make_function_type (values, natural))
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse ("the total of the container of " ^ shown ^ " does not total naturals") in
+          with Refusal.Refused _ -> refuse ("the total of the container of " ^ shown ^ " does not total naturals") in
         let n = make_variable ("n", natural) and v = make_variable ("v", values) in
         let law = Syntax.make_iterated_forall ([ n; v ], Syntax.make_implication (
             Syntax.make_applications (member, [ n; v ]), apply less [ n; suc (make_application (constant, v)) ])) in
         let law = try Container_proof.derive operation.laws law
-          with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+          with Refusal.Refused _ ->
             refuse (Printf.sprintf "the laws recorded with the total of the container of %s do not show %s" shown
                       (Printer.string_of_term_in (Printer.options syntax) context.scope law)) in
         totals := (nesting, (constant, law)) :: !totals;
@@ -194,7 +194,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
       innermost (List.rev (List.init index Fun.id)) in
   let compared what statement tactic =
     try Tactics.prove ~bound:context.bound statement tactic
-    with Failure message | Kernel.Refused message | Refusal.Refused message -> refuse ("the size of " ^ what ^ " could not be compared: " ^ message) in
+    with Refusal.Refused message -> refuse ("the size of " ^ what ^ " could not be compared: " ^ message) in
   (* Each recursive field is below its value, and so is each value stored
      in a nested field: [size t < size (C … ts …)] where [member t ts]. *)
   let child_facts, member_facts = List.split (List.map (fun (constructor : Datatype.constructor) ->

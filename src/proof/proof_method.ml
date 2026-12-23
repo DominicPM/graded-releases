@@ -42,7 +42,7 @@ let sections = ["simp"; "cong"; "split"; "intro"; "elim"; "dest"; "sep"; "wp"; "
 
 type observation = { range : Source.range; before : Tactics.goal; after : Tactics.goal list option }
 
-let refuse name condition = failwith (name ^ ": " ^ condition)
+let refuse name condition = Refusal.refuse (name ^ ": " ^ condition)
 
 let within_grade name (goal : Tactics.goal) grade =
   if not (World.leq grade goal.bound) then
@@ -81,14 +81,14 @@ let quotient_laws theory (goal : Tactics.goal) projection =
             (* The type is a quotient whose laws are hidden, not no quotient. *)
             match Theory.hidden_note theory fact with
             | "" -> None
-            | note -> failwith ("quotient: the law " ^ Ident.to_string fact ^ " is not visible" ^ note)) in
+            | note -> Refusal.refuse ("quotient: the law " ^ Ident.to_string fact ^ " is not visible" ^ note)) in
       (match law "eq_iff", law "represented" with
        | Some eq_iff, Some represented ->
            Tactics.admit "quotient" goal eq_iff;
            Tactics.admit "quotient" goal represented;
            Some {Quotient.eq_iff; represented}
        | _ -> None)
-  | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | _ | exception Refusal.Refused _ -> None
 
 let lift_through_quotients theory (goal : Tactics.goal) =
   if not (Syntax.is_unique_exists goal.w) then refuse "quotient" "the goal is not a unique existence claim";
@@ -183,11 +183,51 @@ let reading_assumptions {hygienic; _} goal = if hygienic then [] else Tactics.go
 
 let guarded {control; _} tactic goal = Search_control.step control; tactic goal
 
+type timed_call = { range : Source.range; name : string; seconds : float; steps : int; budget : int }
+
+type timed_calls = { slowest : timed_call list; seconds : float; count : int }
+
+(* The calls a recording domain is timing, the outermost of each script
+   only: a macro's body runs inside its call. *)
+type recorder = { mutable kept : timed_call list; mutable total : float; mutable counted : int; mutable running : bool }
+
+let recorder_key : recorder option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+
+let slowest_calls = 3
+
+let recording_calls action =
+  let previous = Domain.DLS.get recorder_key in
+  let recorder = {kept = []; total = 0.; counted = 0; running = false} in
+  Domain.DLS.set recorder_key (Some recorder);
+  let value = Control_exception.cleanup_first ~finally:(fun () -> Domain.DLS.set recorder_key previous) action in
+  value, {slowest = recorder.kept; seconds = recorder.total; count = recorder.counted}
+
+let remember_call (recorder : recorder) (call : timed_call) =
+  recorder.total <- recorder.total +. call.seconds;
+  recorder.counted <- recorder.counted + 1;
+  let longer (first : timed_call) (second : timed_call) = Float.compare second.seconds first.seconds in
+  recorder.kept <- List.filteri (fun index _ -> index < slowest_calls) (List.stable_sort longer (call :: recorder.kept))
+
+(* Time one call of a script, as the recorder of the calling domain, if
+   it has one, measures it. A call that fails or is stopped is measured
+   too. *)
+let time_call {control; _} range name run goal =
+  match Domain.DLS.get recorder_key with
+  | Some recorder when not recorder.running ->
+      recorder.running <- true;
+      let started = Unix.gettimeofday () and steps = Search_control.used control in
+      Control_exception.cleanup_first ~finally:(fun () ->
+          recorder.running <- false;
+          remember_call recorder {range; name; seconds = Float.max 0. (Unix.gettimeofday () -. started);
+                                  steps = Search_control.used control - steps;
+                                  budget = Search_control.maximum_steps control}) (fun () -> run goal)
+  | Some _ | None -> run goal
+
 (* A diagnostic on what a method was given, at the argument it is about. *)
 let reject range message = raise (Elaboration (error Diagnostic.Proof_argument range message))
 
 let elaborate range action =
-  try action () with Failure message | Kernel.Refused message | Refusal.Refused message ->
+  try action () with Refusal.Refused message ->
     raise (Elaboration (error Diagnostic.Proof_method range message))
 
 let restore (goal : Tactics.goal) = {goal with asl = goal.asl @ goal.ambient; ambient = []}
@@ -261,7 +301,7 @@ let assumption ({control; _} as invocation) goal =
      met by assumptions that agree on one instantiation. *)
   let instantiated dictionaries facts (goal : Tactics.goal) =
     let variables, body = Syntax.strip_exists goal.w in
-    if variables = [] then failwith "assumption: no assumption proves the goal";
+    if variables = [] then Refusal.refuse "assumption: no assumption proves the goal";
     let fixed = Kernel.term_type_variables goal.w in
     let lconsts = List.filter (fun v -> not (List.exists (Kernel.alpha_equal v) variables)) (Kernel.free_variables body) in
     let rec parts t = match Syntax.as_conjunction t with
@@ -291,7 +331,7 @@ let assumption ({control; _} as invocation) goal =
       | None -> None in
     match (match attempt [body] with Some th -> Some th | None -> attempt (parts body)) with
     | Some th -> accept_tac th goal
-    | None -> failwith "assumption: no assumption proves the goal" in
+    | None -> Refusal.refuse "assumption: no assumption proves the goal" in
   on_premises invocation (fun (goal : Tactics.goal) ->
       let dictionaries = dictionaries_at invocation goal in
       let facts = goal.asl @ List.filter assumed goal.ambient in
@@ -301,7 +341,7 @@ let assumption ({control; _} as invocation) goal =
       let accept (_, th) goal =
         accept_tac (Rewrite.dictionaries_bridge dictionaries goal.w th) goal in
       try first (List.map accept facts) goal
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> instantiated dictionaries facts goal) goal
+      with Refusal.Refused _ -> instantiated dictionaries facts goal) goal
 
 let record {observing; observations; _} range before after =
   if observing then observations := {range; before; after} :: !observations
@@ -354,7 +394,7 @@ let evaluate_fact ~annotate ({theory; hygienic; control; environment; theory_sim
   let stated proposition = if hygienic then None else List.find_map (fun (_, th) ->
       if Kernel.alpha_equal (Kernel.conclusion th) proposition then Some (local_value ~annotate invocation th) else None)
       (goal.asl @ goal.ambient) in
-  try Proof_facts.evaluate_values ~elaboration_failure:(function Elaboration _ | Failure _ | Kernel.Refused _ | Refusal.Refused _ -> true | _ -> false) ~unknown:(fun name -> match Proof_cases.missing_prems_note ~bound:(fun case -> List.mem_assoc case goal.asl) name with
+  try Proof_facts.evaluate_values ~elaboration_failure:(function Elaboration _ | Refusal.Refused _ -> true | _ -> false) ~unknown:(fun name -> match Proof_cases.missing_prems_note ~bound:(fun case -> List.mem_assoc case goal.asl) name with
           | Some note -> note | None -> Theory.unknown_fact theory name) ~syntax:(Theory.syntax theory) ~scope:(Theory.scope theory) ~calculation:environment.calculation ~fixed:goal.ctx
         ~coherence:(coherence_facts invocation goal) ~stated ~control ~resolve ~term
         ~simplifier:theory_simplifier [reference]
@@ -425,7 +465,7 @@ let exact_implicit ({theory; _} as invocation) name theorem (goal : Tactics.goal
   let dictionary v = Option.is_some (Dictionary.class_of (Theory.syntax theory) (Kernel.type_of v)) in
   let instance theorem =
     if Matching.eta_equal (Kernel.conclusion theorem) goal.w then Some theorem
-    else try Some (Rules.implicit_instance ~dictionaries ~implicit:dictionary theorem goal) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None in
+    else try Some (Rules.implicit_instance ~dictionaries ~implicit:dictionary theorem goal) with Refusal.Refused _ -> None in
   let theorem = match instance theorem with
     | Some instance -> instance
     | None ->
@@ -437,7 +477,7 @@ let exact_implicit ({theory; _} as invocation) name theorem (goal : Tactics.goal
      it, as [assumption] accepts it. *)
   let theorem =
     if Matching.eta_equal (Kernel.conclusion theorem) goal.w then theorem
-    else try Rewrite.dictionaries_bridge dictionaries goal.w theorem with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> theorem in
+    else try Rewrite.dictionaries_bridge dictionaries goal.w theorem with Refusal.Refused _ -> theorem in
   exact name theorem goal
 
 (* Facts chained into a rule method discharge the rule's premises in order,
@@ -456,15 +496,15 @@ let supply ({theory; chained_values; _} as invocation) name goal facts rule =
              variable's name may be wanted at another type: it is tried
              as stated too. *)
           let discharge fact = Rules.discharge_premise ~dictionaries ~fixed:goal.ctx rule fact in
-          match (try discharge fact with Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure ->
+          match (try discharge fact with Refusal.Refused _ as failure ->
                    match Fact_value.general fact chained_values with
-                   | Some law -> (try discharge law with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise failure)
+                   | Some law -> (try discharge law with Refusal.Refused _ -> raise failure)
                    | None ->
                        match cohered invocation goal fact with
-                       | plain when plain != fact -> (try discharge plain with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise failure)
+                       | plain when plain != fact -> (try discharge plain with Refusal.Refused _ -> raise failure)
                        | _ -> raise failure) with
           | rule -> index + 1, rule
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+          | exception Refusal.Refused _ ->
               let fact_shown = fact_text () and premise_shown = show invocation goal premise in
               refuse name (Printf.sprintf "the %s chained fact %s does not match the rule's premise %s%s"
                              (Proof_facts.ordinal index) fact_shown premise_shown
@@ -490,16 +530,16 @@ let introduce_with ({theory; control; _} as invocation) facts rule (goal : Tacti
   (* A rule that fails for want of an instance its conclusion needs at the
      goal's types, one that no import makes visible, says so. *)
   let explained () =
-    try as_stated () with Failure message | Kernel.Refused message | Refusal.Refused message as failure ->
+    try as_stated () with Refusal.Refused message as failure ->
       let _, body = Syntax.strip_forall (Kernel.conclusion rule) in
       let missing = Proof_facts.missing_instance ~scope:(Theory.scope theory) (Theory.syntax theory) rule
           (snd (Syntax.strip_implications body)) goal.w in
-      if missing = "" || Text.contains message missing then raise failure else failwith (message ^ missing) in
+      if missing = "" || Text.contains message missing then raise failure else Refusal.refuse (message ^ missing) in
   if facts = [] then explained ()
   else match Rules.conclude ~dictionaries rule goal with
     | concluded -> (try Rules.rule_tactic ~dictionaries ~step:(fun () -> Search_control.step control) (supply invocation "rule" goal facts concluded) goal
-                    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> explained ())
-    | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> explained ()
+                    with Refusal.Refused _ -> explained ())
+    | exception Refusal.Refused _ -> explained ()
 
 (* A rule method with no rule named takes the first registered introduction
    rule that applies. *)
@@ -508,7 +548,7 @@ let any_introduction ({reasoner; _} as invocation) facts (goal : Tactics.goal) =
     | [] -> refuse "rule" (if facts = [] then "no introduction rule applies to the goal"
                            else "no introduction rule applies to the goal and the chained facts")
     | candidate :: rest ->
-        (try introduce_with invocation facts (Rules.thm_of candidate) goal with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> attempt rest) in
+        (try introduce_with invocation facts (Rules.thm_of candidate) goal with Refusal.Refused _ -> attempt rest) in
   attempt (Rules.intro_candidates reasoner goal)
 
 (* [intro] on a goal with no parameter or premise of its own, as a defined
@@ -526,7 +566,7 @@ let introduce_structure ~guarded ({reasoner; _} as invocation) (goal : Tactics.g
   let applicable = List.filter_map (fun candidate ->
       match introduce_with invocation [] (Rules.thm_of candidate) goal with
       | introduced -> Some introduced
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+      | exception Refusal.Refused _ -> None)
       (Rules.intro_candidates reasoner goal) in
   match applicable with
   | [ introduced ] -> then_ (fun _ -> introduced) (try_ (repeat (guarded (gen_tac <|> disch_tac)))) goal
@@ -742,7 +782,7 @@ let parse_coinduct ({theory; _} as invocation) {site; arguments; _} =
   | [Proof_script.Term invariant; Name (using, _); principle] when Ident.to_string using = "using" ->
       fun goal ->
         let theorem = match named_fact invocation goal principle with
-          | [theorem] -> theorem | _ -> failwith "coinduct: expected exactly one principle" in
+          | [theorem] -> theorem | _ -> Refusal.refuse "coinduct: expected exactly one principle" in
         let syntax = Theory.syntax theory in
         let expected = Proof_induction.coinduction_type ~syntax theorem goal in
         Proof_induction.coinduct ~syntax (read_term invocation ?expected goal invariant) theorem goal
@@ -763,8 +803,8 @@ let parse_cases ({theory; control; _} as invocation) {site; arguments; _} =
    where it never does, the failure is the one the goal as stated gave. *)
 let introduce_under invocation facts rule =
   let rec attempt (goal : Tactics.goal) =
-    try introduce_with invocation facts rule goal with Failure _ | Kernel.Refused _ | Refusal.Refused _ as failure when Syntax.is_forall goal.w ->
-      (try then_ (guarded invocation gen_tac) attempt goal with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> raise failure) in
+    try introduce_with invocation facts rule goal with Refusal.Refused _ as failure when Syntax.is_forall goal.w ->
+      (try then_ (guarded invocation gen_tac) attempt goal with Refusal.Refused _ -> raise failure) in
   attempt
 
 let parse_rule invocation ({facts; arguments; _} as call) =
@@ -813,7 +853,7 @@ let parse_smt ({theory; control; computation; _} as invocation) ({facts; _} as c
     match Smt_route.prove ~control ~signature ~arithmetic ~computation:(computation arithmetic)
             ~interfaces ~datatypes ?vocabulary ~search facts goal with
     | Proved theorem | Classical theorem -> Tactics.accept_as "smt" theorem goal
-    | Refused reason -> failwith ("smt: " ^ reason)
+    | Refused reason -> Refusal.refuse ("smt: " ^ reason)
     | Defect reason -> Internal_error.violated ("smt: the engine route has a defect: " ^ reason) in
   on_premises invocation (Tactics.then_ (Tactics.repeat Tactics.gen_tac) (Smt_witness.existential ~find attempt))
 
@@ -916,7 +956,7 @@ let parse_certify ({theory; names; computation; _} as invocation) ({site; argume
   let entry name range =
     let exists key = Option.is_some (registered names (Ident.of_string key)) in
     match Namespace.resolve (Theory.scope names) ~exists name with
-    | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> reject range message
+    | exception Refusal.Refused message -> reject range message
     | None -> reject range ("certify: " ^ Ident.to_string name ^ " is not a registered reflection")
     | Some canonical ->
         match registered theory canonical with
@@ -979,15 +1019,19 @@ let parse_sat ({theory; control; reasoner; computation; _} as invocation) {facts
       let rec solve goal =
         match direct goal with
         | state -> state
-        | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+        | exception Refusal.Refused message ->
             if not (Bitvector_route.has_equation ~control interfaces goal) then
-              failwith message;
+              Refusal.refuse message;
             let decompose tactic = Tactics.then_ tactic solve goal in
             if Syntax.is_forall goal.Tactics.w then decompose Tactics.gen_tac
             else if Syntax.is_implication goal.w || Syntax.is_negation goal.w then
               decompose Tactics.disch_tac
             else if Syntax.is_conjunction goal.w then decompose Tactics.conj_tac
-            else failwith message in
+            else Refusal.refuse message in
+      (* The engine and the word procedures are generated code, called only
+         where it was generated for the library's own equations. *)
+      Option.iter (fun reason -> Refusal.refuse ("sat: " ^ reason))
+        (Native_providers.stale (algebra invocation goal) ~exports:["smt_engine"; "bitvector_compiler"; "bitwise"]);
       solve goal)
 
 (* Both methods use only chained facts and the goal's premises. They are
@@ -1367,7 +1411,7 @@ and method_call ({names; extensions; _} as invocation) ~facts range name argumen
                                                 (Printf.sprintf "method %s did not justify its refinement: %s" (Ident.to_string name) reason))) in
                 subgoals, fun theorems ->
                   match justify theorems with
-                  | exception (Failure reason | Kernel.Refused reason | Refusal.Refused reason) -> fault reason
+                  | exception Refusal.Refused reason -> fault reason
                   | theorem ->
                       match Tactics.finalisation_failure goal theorem with
                       | Some failure -> fault (Tactics.explain_finalisation_failure failure)
@@ -1392,6 +1436,7 @@ and compile ({theory; steps; max_steps; observations; _} as invocation) ~facts (
             (fun () -> guarded invocation tactic goal))
         else guarded invocation tactic goal in
       let run = if requested then fun goal -> Proof_trace.local ~label ~location (fun () -> run goal) else run in
+      let run = time_call invocation script.range label run in
       fun goal ->
         Hashtbl.replace invocation.reached (script.range.start, script.range.stop) ();
         incr steps;
@@ -1413,15 +1458,19 @@ and compile ({theory; steps; max_steps; observations; _} as invocation) ~facts (
          | Elaboration diagnostic -> raise (Elaboration (Proof_report.attach theory [goal] diagnostic))
          | Extension_error message -> raise (Elaboration
              (Proof_report.attach theory [goal] (Diagnostic.error ~code:Diagnostic.Extension_execution ~phase:Diagnostic.Extension script.range message)))
-         | Failure message | Kernel.Refused message | Refusal.Refused message ->
+         | Refusal.Refused message ->
              record invocation script.range goal None;
              raise (Method_failure (error Diagnostic.Proof_failed script.range (noting message), [goal]))
-         | Search_control.Resource_limit message ->
+         | Search_control.Resource_limit {cause; message} ->
              (* What a source can do: the work options are the only way a
                 proof's text raises its theory's step allowance. *)
-             let message = if message <> Search_control.step_budget_exhausted then message
-               else message ^ "; in a source theory, a method's work option, (work n), (limit n), \
-                               (steps n) or (nodes n), raises the theory's step allowance by n" in
+             let message = match cause with
+               | Control_exception.Steps ->
+                   message ^ "; in a source theory, a method's work option, (work n), (limit n), \
+                              (steps n) or (nodes n), raises the theory's step allowance by n; before raising it, repeat \
+                              the step in graded_experiment with trace: true to see where the steps go, and prefer \
+                              splitting the goal or citing fewer facts"
+               | Control_exception.(Memory | Allowance) -> message in
              raise (Resource_limit (exhausted script.range message, [goal]))
          | Internal_error.Violated _ as fault ->
              (* A fault of the checker, such as a search whose proof the
@@ -1453,7 +1502,7 @@ and compile ({theory; steps; max_steps; observations; _} as invocation) ~facts (
       let rec iterate tactic goal =
         let saved = !observations in
         let next = match tactic goal with
-          | result -> (try Some (changed (fun _ -> result) goal) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None)
+          | result -> (try Some (changed (fun _ -> result) goal) with Refusal.Refused _ -> None)
           | exception Method_failure _ -> None in
         match next with
         | None -> observations := saved; all_tac goal
@@ -1466,7 +1515,7 @@ let execute ?abbreviations ?finish ?max_steps ?extensions ?chained ?values ?on_i
   | exception Elaboration diagnostic -> Error (Proof_report.attach theory (Proof_state.goals state) diagnostic)
   | exception (Method_failure (diagnostic, goals) | Resource_limit (diagnostic, goals)) ->
       Error (Proof_report.attach theory (if goals = [] then Proof_state.goals state else goals) diagnostic)
-  | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+  | exception Refusal.Refused message ->
       Error (Proof_report.attach theory (Proof_state.goals state) (error Diagnostic.Proof_failed script.range message))
 
 let check_macro ?(extensions = []) ?on_occurrences theory name script =

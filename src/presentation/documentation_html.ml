@@ -67,7 +67,7 @@ let resolve_theories ~written ?(json = false) text =
             | '\\' -> Buffer.add_string buffer "\\\\"
             | character -> Buffer.add_char buffer character) tag
         else Buffer.add_string buffer tag in
-      let malformed () = failwith "documentation: a malformed deferred theory reference" in
+      let malformed () = Publication_error.fail "documentation: a malformed deferred theory reference" in
       let rec copy from =
         match Text.find ~from text "<!--graded-theory" with
         | None -> Buffer.add_substring buffer text from (length - from)
@@ -79,7 +79,7 @@ let resolve_theories ~written ?(json = false) text =
               let name = String.sub marker (String.length prefix) (String.length marker - String.length prefix) in
               match Theory_name.of_string name with
               | theory -> theory
-              | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> malformed () in
+              | exception Refusal.Refused _ -> malformed () in
             let reference theory = Documentation.theory_entity theory in
             let href theory = if written theory then Some (Entity_index.page theory) else None in
             (if String.starts_with ~prefix:deferred_closing marker then
@@ -181,11 +181,7 @@ let rec block heading anchor link linker context = function
       (* A linked title keeps its own link; nesting it inside a permalink
          would produce invalid, inaccessible anchors. The outline still
          provides the section's permalink. *)
-      let linked = String.contains shown '<' &&
-        let pattern = "<a " in
-        let rec find offset = offset + String.length pattern <= String.length shown &&
-          (String.sub shown offset (String.length pattern) = pattern || find (offset + 1)) in
-        find 0 in
+      let linked = Text.contains shown "<a " in
       write context Html.(markup "<h" ++ int level ++ markup " id=\"" ++ attribute id ++ markup "\">");
       if not linked then write context Html.(markup "<a href=\"" ++ attribute (anchor id) ++ markup "\">");
       Cmarkit_renderer.Context.string context shown;

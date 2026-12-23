@@ -4,20 +4,51 @@ open Graded
 open Graded_codegen
 module J = Graded_wire.Json
 
-let synopsis = "graded_cli export plan --root DIRECTORY --profile FILE [--jobs N] [--quiet] [--json FILE] [--events FILE]\n       graded_cli export generate --root DIRECTORY --profile FILE --output DIRECTORY --external-contract [--jobs N] [--quiet] [--target NAME] [--validate [--compiler PROGRAM] [--compiler-timeout SECONDS] [--include DIRECTORY]...] [--json FILE] [--events FILE]\n       graded_cli export toolchain --profile FILE [--target NAME] [--compiler PROGRAM] [--compiler-timeout SECONDS] [--json FILE]"
+let synopsis = "graded_cli export plan --root DIRECTORY --profile FILE [--jobs N] [--quiet] [--json FILE] [--events FILE]\n       graded_cli export status --root DIRECTORY --profile FILE --exports DIRECTORY [--jobs N] [--quiet]\n       graded_cli export generate --root DIRECTORY --profile FILE --output DIRECTORY --external-contract [--jobs N] [--quiet] [--target NAME] [--validate | --no-validate] [--compiler PROGRAM] [--compiler-timeout SECONDS] [--include DIRECTORY]... [--json FILE] [--events FILE]\n       graded_cli export toolchain --profile FILE [--target NAME] [--compiler PROGRAM] [--compiler-timeout SECONDS] [--json FILE]"
 
 let output_path path =
   let path = Filename.concat (Unix.realpath (Filename.dirname path)) (Filename.basename path) in
   if Sys.file_exists path then raise (Runtime_options.Usage ("output already exists: " ^ path));
   path
 
-let complete_report path text =
-  let temporary, channel = Filename.open_temp_file ~temp_dir:(Filename.dirname path) ".graded-export-" ".json" in
-  Fun.protect ~finally:(fun () -> close_out_noerr channel; Sys.remove temporary) (fun () ->
-      output_string channel text; output_char channel '\n'; close_out channel;
-      (* Linking the complete temporary file refuses concurrent overwrites,
-         and readers never observe a partly written report. *)
-      Unix.link temporary path)
+(* An exclusive write refuses concurrent overwrites, and readers never
+   observe a partly written report. *)
+let complete_report path text = Atomic_file.write ~exclusive:true path (text ^ "\n")
+
+(* Compare the digest the plan gives the definitions and laws of the profile's
+   OCaml target with the one in the header of the checked-in export that the
+   profile is named for, which generating it recorded. Nothing is generated. *)
+let status ~exports ~profile_path ~configuration theory plans =
+  let role = Filename.remove_extension (Filename.basename profile_path) in
+  let path = Filename.concat exports (role ^ ".ml") in
+  match List.assoc_opt "ocaml" plans with
+  | None -> prerr_endline (profile_path ^ " has no target named ocaml, whose export could be compared"); false
+  | Some (Error problems) ->
+      List.iter (fun problem -> prerr_endline ("ocaml: " ^ Problem.text problem)) problems; false
+  | Some (Ok plan) ->
+      match In_channel.with_open_bin path In_channel.input_all with
+      | exception Sys_error message -> prerr_endline message; false
+      | source ->
+          let regenerate = Printf.sprintf "make regenerate-exports EXPORT=%s" role in
+          match Native_assumptions.header_digest source with
+          | None -> Printf.printf "%s: stale: %s records no digest; regenerate it with: %s\n" role path regenerate; false
+          | Some recorded ->
+              match Source_semantics.digest ~configuration theory plan with
+              | exception Refusal.Refused message ->
+                  Printf.printf "%s: cannot digest the library's definitions and laws: %s\n" role message; false
+              | current when current = recorded -> Printf.printf "%s: current (%s)\n" role current; true
+              | current ->
+                  Printf.printf "%s: stale: %s records digest %s, the library's is %s; regenerate it with: %s\n"
+                    role path recorded current regenerate; false
+
+(* Run one phase of one target, turning a fault of Graded itself into a
+   problem of that target, so that the report of every other target and of this
+   one's earlier phases is still written. Control exceptions, and an exhausted
+   budget, which the callers report as such, pass through. *)
+let confined ~target ~phase action =
+  try action () with
+  | exn when Control_exception.is_control exn || Option.is_some (Control_exception.exhaustion exn) -> raise exn
+  | exn -> Error [Problem.internal ~target ~phase exn]
 
 let toolchains registry (profile : Profile.t) ~target ~compiler ~seconds ~json_path =
   let targets = match target with
@@ -43,9 +74,11 @@ let toolchains registry (profile : Profile.t) ~target ~compiler ~seconds ~json_p
 let run () =
   let profile_path = ref None and json_path = ref None and events_path = ref None in
   let target = ref None and compiler = ref None and compiler_seconds = ref 5. in
-  let output = ref None and external_contract = ref false and validate = ref false and quiet = ref false in
-  let includes = ref [] in
+  let output = ref None and external_contract = ref false and validate = ref false and no_validate = ref false
+  and quiet = ref false in
+  let includes = ref [] and exports = ref None in
   let extra = [
+    "--exports", Arg.String (fun path -> exports := Some path), "DIRECTORY Compare the checked-in exports in DIRECTORY (export status)";
     "--quiet", Arg.Set quiet, " Write no progress to standard error";
     "--profile", Arg.String (fun path -> profile_path := Some path), "FILE Read a version-one TOML export profile";
     "--json", Arg.String (fun path -> json_path := Some path), "FILE Write the complete report";
@@ -54,7 +87,8 @@ let run () =
     "--compiler", Arg.String (fun program -> compiler := Some program), "PROGRAM Override the selected target compiler";
     "--output", Arg.String (fun path -> output := Some path), "DIRECTORY Atomically publish a new generated package";
     "--external-contract", Arg.Set external_contract, " Publish native candidates with explicit unverified target obligations";
-    "--validate", Arg.Set validate, " Compile every generated unit using the selected compiler/profile";
+    "--validate", Arg.Set validate, " Require every generated unit to compile with the selected compiler/profile, refusing a target whose compiler is missing (the default validates each target whose compiler is found and warns about the others)";
+    "--no-validate", Arg.Set no_validate, " Publish without compiling the generated units";
     "--include", Arg.String (fun directory ->
         if not (Sys.file_exists directory && Sys.is_directory directory) then
           raise (Runtime_options.Usage ("--include names no directory: " ^ directory));
@@ -64,14 +98,18 @@ let run () =
         if not (Float.is_finite seconds) || seconds <= 0. then raise (Runtime_options.Usage "--compiler-timeout must be positive and finite");
         compiler_seconds := seconds), "SECONDS Bound the processor time of each native compiler invocation (default 5)"] in
   let options, arguments = Runtime_options.parse ~usage:synopsis ~extra () in
-  let mode = match arguments with ["export"; ("plan" | "toolchain" | "generate" as mode)] -> mode
-    | _ -> raise (Runtime_options.Usage "export takes plan, generate or toolchain") in
+  let mode = match arguments with ["export"; ("plan" | "toolchain" | "generate" | "status" as mode)] -> mode
+    | _ -> raise (Runtime_options.Usage "export takes plan, generate, status or toolchain") in
+  if mode = "status" && Option.is_none !exports then raise (Runtime_options.Usage "export status requires --exports DIRECTORY");
+  if mode <> "status" && Option.is_some !exports then raise (Runtime_options.Usage "--exports belongs to export status");
+  if mode = "status" && (Option.is_some !json_path || Option.is_some !events_path) then
+    raise (Runtime_options.Usage "export status writes no --json or --events report");
   if mode = "toolchain" && Option.is_some !events_path then raise (Runtime_options.Usage "--events belongs to export plan and export generate");
-  if mode = "plan" && List.exists (fun name -> List.mem name options.given) ["--target"; "--compiler"; "--compiler-timeout"] then
+  if (mode = "plan" || mode = "status") && List.exists (fun name -> List.mem name options.given) ["--target"; "--compiler"; "--compiler-timeout"] then
     raise (Runtime_options.Usage "--target, --compiler and --compiler-timeout belong to export toolchain");
   if mode <> "generate" && List.exists (fun name -> List.mem name options.given)
-      ["--output"; "--external-contract"; "--validate"; "--include"] then
-    raise (Runtime_options.Usage "--output, --external-contract, --validate and --include belong to export generate");
+      ["--output"; "--external-contract"; "--validate"; "--no-validate"; "--include"] then
+    raise (Runtime_options.Usage "--output, --external-contract, --validate, --no-validate and --include belong to export generate");
   if mode = "generate" && Option.is_none !output then raise (Runtime_options.Usage "export generate requires --output DIRECTORY");
   (* Checked native publication needs a target semantic model and
      final-byte evidence, which no target has yet; refuse before loading
@@ -79,9 +117,13 @@ let run () =
   if mode = "generate" && not !external_contract then
     raise (Runtime_options.Usage "export generate requires --external-contract, which selects uncertified native \
                                   candidates: checked native publication needs a target semantic model and final-byte evidence");
-  if mode = "generate" && not !validate && (Option.is_some !compiler || List.mem "--compiler-timeout" options.given) then
-    raise (Runtime_options.Usage "--compiler and --compiler-timeout require --validate when generating code");
-  if mode = "generate" && not !validate && not (List.is_empty !includes) then raise (Runtime_options.Usage "--include requires --validate");
+  if !validate && !no_validate then raise (Runtime_options.Usage "--validate and --no-validate are alternatives");
+  if mode = "generate" && !no_validate && (Option.is_some !compiler || List.mem "--compiler-timeout" options.given) then
+    raise (Runtime_options.Usage "--compiler and --compiler-timeout have no effect with --no-validate");
+  if mode = "generate" && !no_validate && not (List.is_empty !includes) then raise (Runtime_options.Usage "--include has no effect with --no-validate");
+  (* Naming a compiler or a runtime directory asks for validation. *)
+  let validation = if !no_validate then `Skip
+    else if !validate || Option.is_some !compiler || not (List.is_empty !includes) then `Required else `Auto in
   let includes = List.rev !includes in
   let profile_path = match !profile_path with Some path -> path | None -> raise (Runtime_options.Usage ("export " ^ mode ^ " requires --profile FILE")) in
   let json_path = Option.map output_path !json_path and events_path = Option.map output_path !events_path in
@@ -100,6 +142,9 @@ let run () =
              | None -> raise (Runtime_options.Usage ("unknown configured target " ^ name))) else profile in
       if mode = "generate" && Option.is_some !compiler && List.length profile.targets <> 1 then
         raise (Runtime_options.Usage "--compiler requires one generated target; use --target NAME");
+      (* Loading the library may need proofs that call the very exports this
+         command compares or regenerates. *)
+      Native_search.tolerate_stale_exports ();
       let registry = Backend.defaults in
       let configuration = List.concat_map (fun (target : Profile.target) ->
           match Backend.profile registry target.profile with
@@ -170,7 +215,8 @@ let run () =
                  is a problem of the target naming the phase. *)
               let control = control () in
               let phase_of name action =
-                try action () with exn when Option.is_some (Control_exception.exhaustion exn) ->
+                try confined ~target:target.name ~phase:name action
+                with exn when Option.is_some (Control_exception.exhaustion exn) ->
                   Error [Problem.phase_resource_limit ~target:target.name ~phase:name ~max_steps:profile.max_steps exn] in
               let implementations = phase_of "selecting its implementations" (fun () ->
                   Profile.implementation_selection entry.theory profile target) in
@@ -202,6 +248,9 @@ let run () =
                               | Ok plan -> Ok (target, plan)))) profile.targets in
           let plans = List.map (fun (name, result) -> name, Result.map snd result) prepared in
           phase (if mode = "generate" then "planning done; generating" else "planning done");
+          let current = mode <> "status" || status ~exports:(Option.get !exports) ~profile_path
+                          ~configuration:profile.text entry.theory plans in
+          if mode <> "status" then
           List.iter (fun (name, plan) -> match plan with
               | Ok plan -> Printf.printf "Target %s\n%s\n" name (Plan.text plan)
               | Error problems -> List.iter (fun p -> prerr_endline (name ^ ": " ^ Problem.text p)) problems) plans;
@@ -213,6 +262,7 @@ let run () =
               target.name, match prepared with
                 | Error problems -> Error problems
                 | Ok (target, plan) ->
+                    confined ~target:target.name ~phase:"generating" @@ fun () ->
                     let generate ?memo plan = Generation.build ~control:(control ()) ~world:profile.world ?memo ~jobs:options.jobs
                         ~configuration:profile.text
                         ~on_event:(fun event -> emit target.name (Generation.event_json event); report (fun progress -> Export_progress.generation progress event))
@@ -230,13 +280,37 @@ let run () =
                     Option.to_result ~none:[Problem.make Problem.PartialEmpty "partial publication refused every root of this target"]
                       result.generation) profile.targets in
           let refusals = List.rev !refusals in
-          let publication_problems = ref [] and validations = ref [] in
+          let publication_problems = ref [] and validations = ref [] and skipped = ref [] in
           let publication = if mode <> "generate" then None else
             let complete = List.filter_map (function name, Ok result when Generation.successful result -> Some (name, result) | _ -> None) generations in
             if (if profile.partial then List.is_empty complete else List.length complete <> List.length generations) then None else
             let targets = complete in
             let validate ~directory =
-              if not !validate then Ok (J.Object ["requested", J.Bool false; "validated", J.Bool false]) else begin
+              (* Each target whose compiler is found is compiled, unless
+                 validation was declined; one whose compiler is missing is
+                 refused when validation was demanded, and otherwise
+                 published unvalidated under a warning that says so. *)
+              let found (name, _) = match validation with
+                | `Required -> true
+                | `Skip -> false
+                | `Auto ->
+                    let target = List.find (fun (target : Profile.target) -> target.name = name) profile.targets in
+                    let compatibility = Option.get (Backend.profile registry target.profile) in
+                    let (module B : Backend.S) = Option.get (Backend.find registry compatibility.backend) in
+                    match Toolchain.probe ?program:!compiler ~seconds:!compiler_seconds B.toolchain compatibility with
+                    | Ok _ -> true
+                    | Error problems ->
+                        let reason = String.concat "; " (List.map Problem.text problems) in
+                        skipped := (name, reason) :: !skipped;
+                        prerr_endline ("warning: no usable compiler was found for target " ^ name ^ ", so its generated code was \
+                                        published WITHOUT being compiled or validated (" ^ reason ^ "); install the toolchain, \
+                                        name it with --compiler PROGRAM, or pass --no-validate to publish unvalidated deliberately");
+                        false in
+              let validated_targets = List.filter found targets in
+              if validated_targets = [] then
+                Ok (J.Object ["requested", J.Bool (validation <> `Skip); "validated", J.Bool false;
+                              "skipped", J.Array (List.rev_map (fun (name, reason) -> J.Object ["target", J.String name; "reason", J.String reason]) !skipped)])
+              else begin
                 validations := List.map (fun (name, generation) ->
                     let target = List.find (fun (target : Profile.target) -> target.name = name) profile.targets in
                     let result = Native_validation.run ?compiler:!compiler ~seconds:!compiler_seconds ~includes ~sdk:options.sdk ~registry ~target
@@ -244,14 +318,16 @@ let run () =
                     List.iter (fun (root : Generation.root) -> emit name (J.Object ["kind", J.String "validation";
                         "symbol", Plan.reference root.constant; "state", J.String (if result.validated then "validated" else "failed");
                         "problems", J.Array (List.map Problem.json result.problems)])) generation.roots;
-                    name, result) targets;
+                    name, result) validated_targets;
                 let problems = List.concat_map (fun (_, result) -> result.Native_validation.problems) !validations in
                 if List.is_empty problems && List.for_all (fun (_, result) -> result.Native_validation.validated) !validations then
-                  Ok (J.Object ["requested", J.Bool true; "validated", J.Bool true;
+                  Ok (J.Object ["requested", J.Bool true; "validated", J.Bool (List.is_empty !skipped);
+                    "skipped", J.Array (List.rev_map (fun (name, reason) -> J.Object ["target", J.String name; "reason", J.String reason]) !skipped);
                     "targets", J.Array (List.map (fun (name, result) -> J.Object ["name", J.String name; "validation", Native_validation.json result]) !validations)])
                 else Error (if List.is_empty problems then [Problem.make Problem.CompilerBuild "native validation did not validate every generated unit"] else problems)
               end in
-            match Publication.publish_external ~output:(Option.get output) ~targets ~validate () with
+            match confined ~target:"every target" ~phase:"publishing" (fun () ->
+                Publication.publish_external ~output:(Option.get output) ~targets ~validate ()) with
             | Error problems -> publication_problems := problems; None
             | Ok published ->
                 List.iter (fun (name, generation) -> List.iter (fun (root : Generation.root) ->
@@ -292,9 +368,12 @@ let run () =
                       "path", J.String published.Publication.path; "storage", J.String published.storage;
                       "mode", J.String "external-contract"; "certified", J.Bool false]) publication;
                     "validation", J.Array (List.map (fun (name, result) -> J.Object ["target", J.String name;
-                      "validation", Native_validation.json result]) !validations)]))) json_path;
+                      "validation", Native_validation.json result]) !validations);
+                    "validationSkipped", J.Array (List.rev_map (fun (name, reason) -> J.Object [
+                      "target", J.String name; "reason", J.String reason]) !skipped)]))) json_path;
           report Export_progress.summary;
           (* The detailed package manifest is independent of this optional
              report. Never infer publication or native certification from a plan. *)
           if mode = "generate" then (if Option.is_some publication then 0 else 1)
+          else if not current then 1
           else if List.for_all (function _, Ok plan -> Plan.successful plan | _, Error _ -> false) plans then 0 else 1)

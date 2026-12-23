@@ -251,6 +251,29 @@ let () =
              | Some (Runtime_memory.Near_budget _ | Runtime_memory.Host_live _ | Runtime_memory.Host_available _)
              | None -> false)));
 
+  run "pressure asks the registered owners to drop disposable state, once a second, and forgets collected owners" (fun () ->
+      Fun.protect ~finally:without_host (fun () ->
+          Runtime_memory.configure ~mebibytes:0;
+          let relieved = ref 0 in
+          let owner = ref (Some (ref 0)) in
+          (match !owner with Some owner -> Runtime_memory.register_relief owner (fun _ -> incr relieved) | None -> ());
+          host 10;
+          Runtime_memory.relieve ();
+          check "no pressure drops nothing" (!relieved = 0);
+          host 50;
+          Runtime_memory.relieve ();
+          check "a footprint under relief pressure asks the owner" (!relieved = 1);
+          Runtime_memory.relieve ();
+          check "and not again within the second" (!relieved = 1);
+          Unix.sleepf 1.1;
+          Runtime_memory.relieve ();
+          check "but again after it" (!relieved = 2);
+          owner := None;
+          Gc.full_major ();
+          Unix.sleepf 1.1;
+          Runtime_memory.relieve ();
+          check "a collected owner is not asked" (!relieved = 2)));
+
   run "a host short of available memory restrains work, whoever holds it" (fun () ->
       (* Physical memory far beyond this process, of which the injected
          share is available: neither live data nor the footprint restrains. *)

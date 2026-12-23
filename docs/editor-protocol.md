@@ -8,9 +8,9 @@ positions and incremental synchronisation. For editor use, see the
 
 The initialisation response advertises `experimental.gradedProofProtocol: 13`.
 Check that version before sending Graded-specific requests. Standard LSP
-capabilities include diagnostics, Markdown hover, definition, completion and
-resolution, document and workspace symbols, folding, semantic tokens and code
-actions.
+capabilities include diagnostics, Markdown hover, definition, references,
+document highlights, rename, completion and resolution, document and
+workspace symbols, folding, semantic tokens and code actions.
 
 The executable sets `serverInfo.version` to its build stamp. It also supplies
 optional `experimental.gradedRuntime` metadata with its `frontendIdentity`
@@ -105,6 +105,29 @@ A printed type-alias span also carries its substituted `expansion`. Its
 entity still names the alias declaration. Navigate by entity because a
 printed name can resolve to different declarations in different scopes.
 
+### Find and rename uses of a declaration
+
+`textDocument/references`, `textDocument/documentHighlight` and
+`textDocument/rename` use the occurrences recorded when a theory was checked,
+the same data as the published "Used by" lists. They do not match spellings.
+Resolved documentation links count as uses. A use written with notation
+belongs to the notation, so ask at its literal. A position on a variable
+gives an empty reply.
+
+References cover the open documents that have been checked, together with the
+declaration itself when `includeDeclaration` is set. The server does not
+retain the occurrences of closed theories and so omits their uses. A highlight
+has kind 3 (write) at the declaration and 2 (read) elsewhere.
+
+`textDocument/prepareRename` returns the `range` of the name's last component
+and its `placeholder`. A rename returns versioned `documentChanges` for the
+open documents. It covers constants, types, classes and facts, and rewrites
+members of the declaration such as `twice.def`. Prose and unlinked code spans
+stay as they are. The server refuses a rename that could change what a theory
+means and gives the reason with code `-32803`. In particular, every theory
+that imports the declaring one, directly or not, must be open and checked
+without errors, unless its file contains none of the names involved.
+
 ## Handle edits and stale requests
 
 Hover, definition, completion and syntax may use the last checked snapshot while
@@ -118,7 +141,7 @@ are unchanged, the next check can reuse those loaded by its predecessor.
 
 Some requests replay a proof within a step limit to recover observations.
 Cancellation returns `-32800`. A separate OCaml domain handles hover,
-definition, completion, code actions, `graded/syntax`, `graded/search` and
+definition, references, highlights, rename, completion, code actions, `graded/syntax`, `graded/search` and
 `graded/goals` in sequence. Each request uses the document snapshot taken
 on arrival. Other requests can finish first, so match replies by request ID.
 
@@ -168,6 +191,7 @@ invalid requests use the standard JSON-RPC codes.
 | `-32002` | The client has yet to initialise the server. |
 | `-32801` | The source or proof state has changed. |
 | `-32800` | The client cancelled a search or proof query. |
+| `-32803` | The server cannot carry out a valid request. The message gives the reason. |
 | `-32603` | An internal error occurred. The session remains open. |
 
 Source diagnostics include `fact.unknown`, `proof.unknown_method`,
@@ -188,3 +212,21 @@ offer fixes for warnings and hints.
 
 The last three diagnostics are hints. After applying a fix, wait for the
 server to check the edited document.
+
+A checked document also carries `performance.slow_proof` at each declaration
+that took at least 5 s to check, and `performance.slow_theory` at the first
+line of a theory that is slow as a whole. They are information, or a warning
+from 30 s for a declaration, and have no fix: the message says where the time
+went and what to do, and a related location marks the slowest method call.
+See [slow declarations and theories](mcp.md#slow-declarations-and-theories).
+
+The server advertises the kinds `quickfix` and `source.fixAll` in
+`codeActionProvider.codeActionKinds`. A request whose `context.only` names
+other kinds receives no action of the kind it did not name. For a checked
+document, `source.fixAll` is a single action whose edit applies the first
+suggestion of every warning and hint of the file, so that an editor can run
+it on save. A fix that edits another document, or whose edit overlaps that of
+a fix already chosen, is left to the individual quick fixes. The server offers
+no references, rename or document-highlight requests, because it keeps no index
+of where each declaration is used; `textDocument/definition` and `graded/definition`
+resolve one name at a time.

@@ -282,7 +282,10 @@ val zero_term : term
 (** The successor of a natural number. *)
 val make_successor : term -> term
 
-(** Union of two variable contexts, as sets sorted by {!Kernel.term_compare}. *)
+(** Union of two variable contexts, as sets sorted by {!Kernel.term_compare}.
+    A context that holds every term of the other is returned itself, and
+    otherwise the result shares what tails of the inputs it can, so that
+    importing a theory's context into one that extends it copies nothing. *)
 val context_union : term list -> term list -> term list
 
 (** Variables as a context: sorted by {!Kernel.term_compare}, each once, so

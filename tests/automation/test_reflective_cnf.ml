@@ -196,7 +196,7 @@ let () =
           ~numerals:numeric ~dimension:3 descriptor source) in
     let theorem, replay_work = work (fun () -> Reflective_cnf.reconstruct ~control:(control ()) prepared
         (Clausal_refutation.Untrimmed [Engine_step.Add (n 2, [], [n 0; n 1])])) in
-    Printf.eprintf "source clause proof work: preparation=%d replay=%d\n%!" preparation_work replay_work;
+    measure "source clause proof work: preparation=%d replay=%d" preparation_work replay_work;
     check "preparation reads the source while demanded replay pays for its wide-clause proof"
       (preparation_work < replay_work);
     check "deferred repeated-literal proofs retain exact constructive source semantics"

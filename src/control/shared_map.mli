@@ -31,8 +31,10 @@ module Make (Key : Map.OrderedType) : sig
       [combine key value value] must be [Some value], so that a map joined
       with itself is that map, which the union returns without visiting it.
       [combine] may be called more than once on a key, so it must not have
-      effects; a conflict it refuses with [Failure] is refused as a union
-      by splitting would meet it. *)
+      effects; a conflict it refuses by raising any exception that is not a
+      control exception ({!Control_exception.is_control}) is raised by the
+      union as the splitting would meet it, whichever side's check runs
+      first.  Cancellation and exhausted budgets propagate from either. *)
 
   val map_shared : ('a -> 'a) -> ('a t -> 'a t)
   (** One partial application maps each distinct input node once, retaining

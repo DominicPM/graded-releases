@@ -257,15 +257,14 @@ compilation, the runtime and serialisation. The report distinguishes
 checked source equations from compiler acceptance and certification of
 the final bytes. Native candidates always report `certified: false`.
 
-Add `--validate` to probe and compile the actual staged native units. The measured
+By default, and with `--validate`, the generator probes and compiles the actual staged native units of each target whose compiler is found; `--validate` also refuses a target whose compiler is missing, and `--no-validate` skips compilation. A target left uncompiled is reported in the warning, the manifest and the report. The measured
 compiler must satisfy the profile minimum; Rust compilation explicitly passes
 `--edition=2024`. `--target NAME --compiler PROGRAM` selects and overrides one
 compiler. `--compiler-timeout SECONDS` bounds the processor time of each
 invocation (default five), so that a loaded machine does not refuse a
 compiler that is working; a child that stops computing, waiting on a pipe or a
 lock, is refused after ten times that in elapsed time.
-Validation retains actual arguments, measured versions and diagnostics without
-changing a profile's exact-tested list. A failed build prevents publication,
+Validation retains actual arguments, measured versions and diagnostics. A failed build prevents publication,
 and each problem of a refused publication is printed as a `problem:` line
 with its code, a failed compilation's quoting the compiler's first lines.
 Validation compiles the units against the external modules they name.
@@ -294,13 +293,15 @@ graded_cli export generate --root src/mathematics \
 ```
 
 The output is an atomic no-overwrite symlink to a new private sibling generation
-directory. Keep that sibling when moving or removing the link. Files are staged
-and validated before the public link appears. Every final source/document file
+directory, `.graded-generation-` and random characters. Keep that sibling when
+moving or removing the link, and copy the package with `cp -rL`, since `cp -r`
+copies the link. Files are staged and validated before the public link appears. Every final source/document file
 is compared byte-for-byte against its candidate, unrecorded outputs are refused,
 and the manifest records BLAKE2b-256 digests. Build products are removed. These
 host checks are useful integrity checks, not kernel byte-evidence proofs.
-Existing outputs, including dangling links, are never replaced. Failure or
-cancellation removes the private stage.
+Existing outputs, including dangling links, are never replaced. Failure,
+cancellation and the signals SIGINT, SIGTERM and SIGHUP remove the private
+stage; after SIGKILL the next export beside the same output removes it.
 
 ## Trust and evidence
 
@@ -1224,6 +1225,7 @@ A missing implementation for a required role prevents generation.
 | `index`, `of_index` | Convert a natural to an optional array index and an index back to a natural. An index too large for the target gives `None`. |
 | `slot` | Convert to an OCaml array index, using `max_int` for an out-of-range natural. |
 | `decimal` | Write decimal digits for an OCaml term codec. |
+| `is_small`, `to_small` | For a hybrid OCaml representation: test whether a natural is held as an unboxed `int`, and read such a natural as that `int`. |
 
 When `small_literal` is available, the generator uses it for literals that
 fit the native type, avoiding a run-time parse.
@@ -1238,7 +1240,10 @@ not a proof that the runtime implements it. Matching a mapped natural uses the
 An OCaml natural table may also say `representation = "hybrid"` (the default
 is `"external"`). The model's type must then hold every natural that fits an
 `int` as that `int` itself, unboxed, and no other value unboxed, as Zarith's
-integers and `Graded_rational.natural` do. The generated unit declares a
+integers and `Graded_rational.natural` do, and the table must give the
+`is_small`, `to_small` and `small_literal` roles, so that the generated code
+asks the runtime, and never reinterprets a value of the model's type itself.
+The generated unit declares a
 support module, `Hybrid_natural`, first among its items and in its interface,
 and every natural role except the decimal `literal` calls it. Each of its
 operations tests whether its operands are unboxed and computes on them with
@@ -1354,6 +1359,19 @@ lowering, serialisation and mapping-provider support under the selected profile.
 All selected entries pass the actual generator's support hook; support grants
 no source proof or native execution authority. There is no frontend target
 switch or separate Boolean native generator.
+
+Before it is written, each native form is checked for well-formedness. The
+form keeps paths and literals as strings and operands as lists, so a defect of
+lowering could otherwise surface only as output that does not compile.
+`Ocaml_check` states the invariants of the OCaml form. `Rust_check` states
+those of the Rust form: locals read where they are bound and captured, paths
+that name generated items, operand counts, values used as the kind of value
+they are, matches covering each constructor once, no use of a value after its
+move, distinct names, and layouts that fit their constructors. A faulty Rust
+form is refused with `export.rust.form`, naming the generated item and its
+source declaration. The check is no type checker: what the form does not
+determine, such as the result of an external function, it leaves to the
+compiler.
 
 The initial `Ocaml_functional` implementation emits ordinary algebraic datatype
 groups, curried functions, helper calls, closures and constructor matches. It
@@ -1906,6 +1924,13 @@ whose root scope declares a module `T`, `Term_view` or `Term_codec`, a type
 `codec` or `root`, or a record field named after a `Term_view` label is
 refused, as is a root printed as one of the functor's own local names.
 
+An export that its host calls directly, without term codecs, can record the
+same digests: the OCaml option `equation_table = true` publishes, beside a
+single unit `NAME.ml`, a file `NAME.equations` with the digest of each reached
+constant's own equations and its qualified name, one constant to a line. A
+host compares it with the library (`Native_search.export_staleness`) before
+it calls the unit. The option excludes `term_codec`.
+
 ### Layout and path spelling
 
 Both printers use `Pretty`, a shared layout engine that chooses line breaks
@@ -2000,9 +2025,9 @@ syntax unnoticed.
 ## Versions, editions and reproducibility
 
 Profiles separate semantic-model revision, language edition, minimum compiler,
-required features and exact tested compiler versions. The initial planning
+required features. The initial planning
 profiles are `ocaml-5.5-v1` (minimum 5.5.1) and `rust-2024-v1` (edition 2024,
-minimum 1.92.0). Both have empty tested-version lists and no semantic model.
+minimum 1.92.0). Neither has a semantic model.
 They are declared requirements, not assertions of native validation. The host
 compiler used to build Graded is independent of the selected target compiler.
 
@@ -2016,7 +2041,7 @@ arguments, raw output and reported stable release. Preserving the invocation nam
 multicall executables. Pre-release versions are rejected by these initial
 stable-release drivers instead of being silently treated as final releases.
 A version observation explicitly records that edition testing, native build
-validation and certification have not occurred. It never updates a tested list.
+validation and certification have not occurred.
 Observed entrypoint snapshots compare canonical paths, file metadata and
 BLAKE2b-256 content digests before and after the version probe and every build
 command. Capturing a regular executable has a 256 MiB byte limit, request
@@ -2056,8 +2081,7 @@ and semantic-model changes require explicit new profiles; existing identities
 must not silently acquire new meanings. Build-tool pins and lockfiles are
 separate from compatibility requirements. Validation records observed entrypoint
 snapshots, reported version, selected profile/edition, actual argument lists,
-bounded compiler diagnostics and artefact digests. A compiler below the minimum fails; an untested newer release is
-reported distinctly from an exact tested version. Formatter output must be
+bounded compiler diagnostics and artefact digests. A compiler below the minimum fails. Formatter output must be
 revalidated before it replaces certified bytes.
 
 ## Diagnostics and publication

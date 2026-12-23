@@ -11,7 +11,8 @@ val total : int
 
 val reserved : int
 (** Those kept for the few domains no limit here counts: the main domain,
-    the research socket's listener, a bridged agent's reader and the language
+    the research socket's listener, a bridged agent's reader and its output
+    writer, the headless authority's shutdown watchdog and the language
     server's two check workers, one for open documents and one for closed
     theories, and a command-line run's heartbeat: 8. *)
 
@@ -26,7 +27,15 @@ val cores : int
     collection. [GRADED_CORES], when set, names fewer: a positive integer,
     taken at most up to the processor's count, so that processes sharing a
     machine can divide its cores between them. This divides no domains; it
-    is no limit of the budget. *)
+    is no limit of the budget. A setting that is no positive integer is
+    ignored here, and refused by {!check_environment}. *)
+
+val check_environment : unit -> unit
+(** Refuse, with {!Refusal.Refused}, the environment's current
+    [GRADED_CORES] setting if it is not a positive integer. {!cores} ignores
+    such a setting, so that merely linking the library never raises: a
+    program's entry point calls this first, to report the setting in its own
+    usage message. *)
 
 val call_workers : int
 (** The fixed pool of domains that run tool calls, shared by every

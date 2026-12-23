@@ -10,7 +10,8 @@ type t
 
 val after : float -> t
 (** [after seconds] is [seconds] from now. A negative or zero duration has
-    already expired; an infinite one is {!never}. *)
+    already expired; an infinite one is {!never}. A [nan] duration is no
+    duration at all: it raises [Invalid_argument]. *)
 
 val never : t
 (** No limit: it never expires. *)

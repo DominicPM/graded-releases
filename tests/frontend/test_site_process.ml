@@ -96,7 +96,8 @@ let () = match Site_process.current () with
               Unix.putenv receipt_variable receipt;
               Unix.putenv behavior_variable "killed";
               check_eq "SIGKILL is status 137" ~show:string_of_int 137
-                (Site_process.dispatch ~beside:site ~check:check_phase ~render:render_phase);
+                (reporting ["the checking process was stopped by SIGKILL, which is how the operating system ends a process when memory runs out"]
+                   (fun () -> Site_process.dispatch ~beside:site ~check:check_phase ~render:render_phase));
               match List.map fields (lines receipt) with
               | [["check"; _; directory]] -> check "the killed check's spool was removed" (not (Sys.file_exists directory))
               | _ -> check "rendering did not start" false));

@@ -155,7 +155,7 @@ let () =
              | _ -> false | exception error -> error == marker))
         [Failure "passive producer fault"; Invalid_argument "passive producer fault";
          Out_of_memory; Stack_overflow; Search_control.Cancelled;
-         Search_control.Resource_limit "passive producer allowance"];
+         Control_exception.limit "passive producer allowance"];
       let cancelled = ref false in
       let control = Search_control.start {Search_control.default with cancelled = (fun () -> !cancelled)} in
       let env = environment ~control () in

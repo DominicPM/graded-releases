@@ -162,7 +162,7 @@ let constant_schema control constant theorem =
       let rest, index = destruct_application left in
       let operation, value = destruct_application rest in
       operation, value, index
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "ReadConstant must read a constant array at an index" in
+    with Refusal.Refused _ -> refuse "ReadConstant must read a constant array at an index" in
   let head, prefix = strip_applications operation in
   require (same_head constant head && compatible control (type_of head) (type_of (fst (strip_applications constant))))
     "ReadConstant uses another nominal or typed constant operation";
@@ -308,7 +308,7 @@ let store ~control descriptor value =
   | operation, array, index, element
       when operation_matches descriptor operation && compatible control descriptor.carrier (type_of array) ->
       Some (array, index, element)
-  | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+  | _ | exception Refusal.Refused _ -> None
 
 let constant_array ~control descriptor value =
   Search_control.step control;
@@ -326,7 +326,7 @@ let store_read control descriptor read =
   | operation, array, index, _, at
       when operation_matches descriptor operation && compatible control descriptor.carrier (type_of array) ->
       index, at
-  | _ | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> refuse "the read is not of a store of the bound update"
+  | _ | exception Refusal.Refused _ -> refuse "the read is not of a store of the bound update"
 
 let read_same ?(limits = default_limits) ~control descriptor read =
   Search_control.observe control @@ fun () ->
@@ -348,7 +348,7 @@ let read_constant ?(limits = default_limits) ~control descriptor read =
       let constant, index = destruct_application read in
       let operation, value = destruct_application constant in
       constant, index, operation, value
-    with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> refuse "ReadConstant needs a read of a constant array" in
+    with Refusal.Refused _ -> refuse "ReadConstant needs a read of a constant array" in
   require (constant_matches (bound, schema) operation && compatible control descriptor.carrier (type_of constant))
     "the read is not of a constant array of the bound constant role";
   let _, prefix = strip_applications operation in

@@ -483,12 +483,8 @@
      directory's entries are written only when it is opened, so that the
      page does not grow with the library. */
   let treeLoading = null;
-  const loadTree = () => treeLoading ??= new Promise(resolve => {
-    const script = document.createElement('script');
-    script.src = 'assets/library-tree.js';
-    script.onload = () => { script.remove(); resolve(); };
-    script.onerror = () => { script.remove(); treeLoading = null; resolve(); };
-    document.head.appendChild(script);
+  const loadTree = () => treeLoading ??= loadAsset('assets/library-tree.js').then(loaded => {
+    if (!loaded) { window.gradedTree = undefined; treeLoading = null; }
   });
   const filter = sidebar && sidebar.querySelector('.tree .filter');
   /* A filter opens the directories of what it finds when that is few enough
@@ -775,11 +771,12 @@
      search is next used. */
   const load = () => {
     if (rows || loading) return loading;
-    loading = fetchScript('assets/search-index.js').then(loaded => {
+    loading = Promise.all([fetchScript('assets/search-index.js'), loadParts('assets/search/entries.js', fetchScript)]).then(([loaded, entriesLoaded]) => {
       const index = window.gradedSearch;
-      failed = !loaded || !Array.isArray(index?.entries) || !Array.isArray(index.terms) || !(index.text > 0);
+      const entries = window.gradedSearchEntries;
+      failed = !loaded || !entriesLoaded || !Array.isArray(entries) || !Array.isArray(index?.terms) || !(index.text > 0);
       if (failed) { loading = null; return; }
-      rows = decode(index);
+      rows = decode({ ...index, entries });
       lowered = rows.map(row => [row[1].toLowerCase(), (row[4] || []).map(tag => tag.toLowerCase())]);
       terms = new Set(index.terms);
       perText = index.text;
@@ -1060,7 +1057,7 @@
       return `<li role="option" id="graded-result-${position}" aria-selected="false"><a href="${escape(row[2])}" tabindex="-1">`
         + `<span class="kind">${escape(row[3])}</span><span class="name"><span class="qualifier">${mark(qualifier, plain)}</span><b>${mark(base, plain)}</b></span>${badges}`
         + `${statement}${gloss}</a></li>`;
-    }).join('') + (found.length > limit ? '<li role="option" id="graded-result-more" class="more" aria-selected="false">Show more</li>' : '');
+    }).join('') + (found.length > limit ? '<li role="option" id="graded-result-more" class="more" aria-selected="false" aria-label="Show more matches, ' + (found.length - limit) + ' remaining">Show more</li>' : '');
     searchStatus.innerHTML = shown.length
       ? (found.length > limit ? `<p class="count">The first ${limit} of ${found.length} matches</p>` : '')
         + (failure ? `<p class="count">${failure}</p>` : '') + (progress ? `<p class="count">${progress}</p>` : '')

@@ -32,6 +32,9 @@ module Terms : Hashtbl.S with type key = term
     term alpha-equivalent to it is another key.  A key is hashed by its whole
     structure, in constant time. *)
 
+module Alpha : Hashtbl.S with type key = term
+(** Terms up to the names of their bound variables. *)
+
 val hash_ints : int list -> int
 (** A hash of a whole list of integers, however long: the keys met while
     two sums merge share long prefixes, which a hash of a bounded part

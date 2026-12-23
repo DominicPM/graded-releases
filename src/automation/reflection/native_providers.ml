@@ -130,3 +130,7 @@ let install () =
           register ~export:"rsst_reducibility" (module Graded_solvers.Rsst_reducibility);
           Atomic.set installed true
         end)
+
+let stale environment ~exports =
+  install ();
+  List.find_map (fun export -> Native_search.export_staleness environment ~export) exports

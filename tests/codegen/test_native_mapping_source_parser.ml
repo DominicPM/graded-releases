@@ -22,7 +22,7 @@ let () =
       check "map terms have no unresolved dictionary variables" (Kernel.free_variables spec.encode=[] && Kernel.free_variables spec.decode=[]);
       check "model and certificate origins remain distinct"
         (spec.model_source.start < spec.certificate_source.start);
-      fails_reporting "raw command application cannot publish a package" "checked source" (fun () -> Theory.apply theory command));
+      refused_reporting "raw command application cannot publish a package" "checked source" (fun () -> Theory.apply theory command));
   run "malformed request has source diagnostic" (fun () ->
       let text = "native_mapping field : word 4 where unsigned_bitvector 0" in
       check "zero width refused during parsing" (match parse text with Error diagnostic ->

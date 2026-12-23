@@ -244,7 +244,7 @@ let check_natural_result context kind source_type =
   let comparison () = refuse Problem.MappingNaturalResult "natural comparison requires its selected native Boolean layout" in
   match kind with
   | Natural_operation.Equal | Compare ->
-      let truth = (Mapping_natural.entry (Option.get context.natural_view)).truth in
+      let truth = (Mapping_natural.entry (Internal_error.expected "context.natural_view" context.natural_view)).truth in
       (match Datatype_layout.find (datatype_layout context) result_type, truth with
        | Some group, Some truth -> (match group.binding.representation with
            | Some (Native_boolean polarity) when term_equal polarity.true_constructor truth -> ()

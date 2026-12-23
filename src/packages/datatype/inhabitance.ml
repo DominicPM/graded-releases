@@ -80,7 +80,7 @@ let search syntax ~values ~functions variables ty =
                      apply term in
                    match attempt () with
                    | value -> value
-                   | exception (Not_found | Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+                   | exception (Not_found | Refusal.Refused _) ->
                        try_candidates ~polymorphic ~application depth rest in
              match try_candidates ~polymorphic:true ~application:false depth (applicable values target) with
              | value -> value

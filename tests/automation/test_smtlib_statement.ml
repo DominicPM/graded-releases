@@ -292,6 +292,17 @@ let () =
   refused "push and pop"
     "(set-logic QF_LIA)\n(declare-const x Int)\n(push 1)\n(assert (< x 0))\n(check-sat)\n(pop 1)\n(check-sat)\n"
     "incremental script";
+  refused "a quoted push is the push"
+    "(set-logic QF_LIA)\n(declare-const x Int)\n(|push| 1)\n(assert (< x 0))\n(check-sat)\n(|pop| 1)\n"
+    "incremental script";
+  refused "a quoted check-sat-assuming is the command"
+    "(set-logic QF_LIA)\n(declare-const p Bool)\n(|check-sat-assuming| (p))\n" "incremental script";
+  refused "a quoted check-sat is a query"
+    "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (< x 0))\n(check-sat)\n(|check-sat|)\n"
+    "incremental script";
+  refused "a comment after the parenthesis does not hide the name"
+    "(set-logic QF_LIA)\n(declare-const x Int)\n(; a comment\n push 1)\n(assert (< x 0))\n(check-sat)\n(pop 1)\n"
+    "incremental script";
   refused "two queries"
     "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (< x 0))\n(check-sat)\n(check-sat)\n"
     "incremental script";

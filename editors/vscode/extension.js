@@ -5,7 +5,8 @@ const vscode = require('vscode');
 const languageClient = require('vscode-languageclient/node');
 const view = require('./proof-view');
 const launch = require('./server-launch');
-const { Sessions, protocolVersion } = require('./session');
+const { Sessions } = require('./session');
+const { protocolVersion, requests } = require('./server-protocol');
 const { Progress } = require('./progress');
 const { createTheoryTracking } = require('./theory-tracking');
 const { createCheckingPersistence } = require('./checking-persistence');
@@ -21,6 +22,9 @@ const themeColours = require('./theme-colours');
 const { messages, states } = require('./media/protocol');
 const { createProofActions, entityKinds } = require('./proof-actions');
 const { createProofReader } = require('./proof-reader');
+
+/** Checking more theories than this, or stopping as many, is confirmed first, since checking them takes a long time and every core. */
+const largeFolder = 500;
 
 /** The settings a server reads when it starts. */
 const serverSettings = ['graded.serverPath', 'graded.jobs', 'graded.memoryLimit', 'graded.artefacts', 'graded.artefactCache', 'graded.ocamlc', 'graded.mlSdk', 'graded.theoryRoot'];
@@ -48,6 +52,8 @@ function activate(context) {
   let lastEditor;
   let disposed = false;
   let revealed = false;
+  // The open theories whose checking is paused, by URI.
+  const paused = new Set();
 
   const isTheory = editor => editor?.document.languageId === 'graded'
     && !editor.document.isClosed && editor.document.uri.scheme === 'file';
@@ -115,13 +121,13 @@ function activate(context) {
     middleware: {
       provideHover: async (document, position, token, next) => {
         const hover = await next(document, position, token);
-        return hover && new vscode.Hover(hover.contents.map(content => documentation.markdown(content, document, position)), hover.range);
+        return hover && new vscode.Hover(await Promise.all(hover.contents.map(content => documentation.markdown(content, document, position))), hover.range);
       },
       resolveCompletionItem: async (item, token, next) => {
         const resolved = await next(item, token);
         const active = editor();
         if (resolved?.documentation && active) {
-          resolved.documentation = documentation.markdown(resolved.documentation, active.document, active.selection.active);
+          resolved.documentation = await documentation.markdown(resolved.documentation, active.document, active.selection.active);
         }
         return resolved;
       }
@@ -129,6 +135,9 @@ function activate(context) {
     // Checking reports its progress with the same state many times over; only a
     // new state of a document shown can change what the views have read.
     status: (message, before) => {
+      // An unfinished document says whether it is paused; a finished one leaves that as it was asked.
+      if (message.state === states.paused) paused.add(message.uri);
+      else if (message.state === states.pending || message.state === states.checking) paused.delete(message.uri);
       progress.status(message); statusBar.update();
       const changed = before?.state !== message.state || before?.version !== message.version || before?.generation !== message.generation;
       if (changed && (editor()?.document.uri.toString() === message.uri || goals.pins.some(pin => pin.snapshot.uri === message.uri))) schedule();
@@ -149,11 +158,13 @@ function activate(context) {
       const folder = inFolder(key);
       const affected = uri => contains(uri) || folder(uri);
       if (outdateProofs(affected)) reader.supersede();
+      for (const uri of [...paused]) if (affected(uri)) paused.delete(uri);
       statusBar.forgetChecks(key);
       progress.forgetWhere(affected);
       statusBar.update();
     },
-    started: (key, settings) => persistence.started(key, settings),
+    started: (key, settings) => { persistence.started(key, settings); documentation.prepare(); },
+    health: () => statusBar.update(),
     restarted: () => { notation.invalidate(); schedule(); },
     lost: (key, message) => {
       notation.invalidate();
@@ -161,7 +172,7 @@ function activate(context) {
       if (active && sessions.keyOf(active.document) === key) clearProof(message);
       statusBar.update();
     }
-  });
+  }, { setTimeout, clearTimeout });
 
   /** Outdate what is shown from the documents [affected] selects, and say whether that includes the active one. */
   function outdateProofs(affected) {
@@ -172,7 +183,7 @@ function activate(context) {
     return true;
   }
 
-  const statusBar = createStatusBar({ vscode, sessions, progress, editor, isTheory });
+  const statusBar = createStatusBar({ vscode, sessions, progress, editor, isTheory, paused: uri => paused.has(uri) });
   const notation = createNotation({ sessions, symbols, goals, editor, output, isDisposed: () => disposed, token: () => freshToken(tools.notation) });
 
   /** The editor group theories are edited in, so that views never open files in the panel. */
@@ -239,14 +250,15 @@ function activate(context) {
 
   /**
    * A server reads its settings when it starts, so when one changes for a
-   * folder whose server has started, offer to start it again.
+   * folder whose server has started, or could not with the old value, offer
+   * to start it again.
    */
   function offerRestart(event) {
-    const keys = (vscode.workspace.workspaceFolders || []).filter(folder => sessions.started(folder.uri.toString())
+    const keys = (vscode.workspace.workspaceFolders || []).filter(folder => (sessions.started(folder.uri.toString()) || sessions.failure(folder.uri.toString()))
       && serverSettings.some(setting => event.affectsConfiguration(setting, folder.uri))).map(folder => folder.uri.toString());
     if (!keys.length) return;
     Promise.resolve(notify('Information', 'The Graded server settings changed. Restart the server to use them.', 'Restart Server'))
-      .then(choice => { if (choice === 'Restart Server' && !disposed) return restart(keys.filter(key => sessions.started(key))); })
+      .then(choice => { if (choice === 'Restart Server' && !disposed) return restart(keys.filter(key => sessions.started(key) || sessions.failure(key))); })
       .catch(error => output.error(String(error)));
   }
 
@@ -300,11 +312,28 @@ function activate(context) {
     const named = folder => vscode.workspace.asRelativePath(folder, false);
     const place = folders.length === 1 ? named(folders[0]) : `the ${folders.length} folders chosen`;
     if (!theories.length) { notify('Information', `${folders.length === 1 ? `${place} holds` : `${place} hold`} no theories beneath the theory root.`); return; }
+    if (theories.length > largeFolder) {
+      const choice = await vscode.window.showWarningMessage(
+        `Graded: ${place} holds ${theories.length} theories. Checking them all can take a long time and keep every processor core busy. Check them?`,
+        { modal: true }, 'Check Theories');
+      if (choice !== 'Check Theories') return;
+    }
     const refused = await sessions.checkTheories(theories);
     if (refused.length) {
       output.warn(`Some theories in ${place} could not be checked:\n${refused.join('\n')}`);
       notify('Warning', `${refused.length} of the ${theories.length} theories in ${place} could not be checked; the Graded output channel says why.`);
     }
+  }
+
+  /** Withdraw the closed theories still to be checked, asking first when they are many, since a queue cannot be put back. */
+  async function stopCheckingTheories() {
+    const remaining = statusBar.remaining();
+    if (remaining > largeFolder) {
+      const choice = await vscode.window.showWarningMessage(
+        `Graded: ${remaining} theories are still to be checked. Stop checking them? What has been checked is kept.`, { modal: true }, 'Stop Checking');
+      if (choice !== 'Stop Checking') return;
+    }
+    await sessions.cancelChecks(statusBar.checking());
   }
 
   context.subscriptions.push(output, statusBar, progress,
@@ -343,8 +372,7 @@ function activate(context) {
     register('graded.clearSearch', () => { tools.search.waiting = undefined; library.clearResults(); }),
     register('graded.refreshNotation', () => notation.request()),
     register('graded.checkFolder', checkFolder),
-    register('graded.stopCheckingTheories', () =>
-      sessions.cancelChecks(statusBar.checking())),
+    register('graded.stopCheckingTheories', stopCheckingTheories),
     vscode.window.onDidChangeActiveTextEditor(select),
     // Moving the cursor in the editor already shown asks only for the proof state there.
     vscode.window.onDidChangeTextEditorSelection(event => {
@@ -374,6 +402,7 @@ function activate(context) {
       const uri = document.uri.toString();
       sessions.forgetDocument(uri);
       progress.closed(uri);
+      paused.delete(uri);
       reader.closed(uri);
       goals.invalidate(only(uri));
       if (lastEditor?.document === document) {
@@ -403,6 +432,7 @@ function activate(context) {
     disposed = true;
     reader.stop();
     for (const tool of Object.values(tools)) tool.cancellation?.cancel();
+    documentation.dispose();
     await Promise.all([saved, sessions.stopAll()]);
   };
   for (const [name, actionName, purpose] of [['pauseChecking', 'pause', 'pause its checking'],
@@ -411,8 +441,11 @@ function activate(context) {
       const active = editor();
       if (!active) { notify('Information', `Open a Graded theory to ${purpose}.`); return; }
       const session = await sessions.require(active.document);
-      await session.client.sendRequest('graded/checking', { textDocument: { uri: active.document.uri.toString() }, action: actionName });
-      goals.invalidate(only(active.document.uri.toString())); schedule();
+      const uri = active.document.uri.toString();
+      await session.client.sendRequest(requests.checking, { textDocument: { uri }, action: actionName });
+      if (actionName === 'pause') paused.add(uri); else paused.delete(uri);
+      statusBar.update();
+      goals.invalidate(only(uri)); schedule();
     }));
   }
   // A reference in documentation opens the declaration it names. Its
@@ -446,7 +479,7 @@ function activate(context) {
     output.show();
   }));
   const persistence = createCheckingPersistence({ vscode, context, output, model: progress.model, inFolder, timers: { setTimeout, clearTimeout } });
-  persistence.restore();
+  const restored = persistence.restore();
   tracking.track();
   context.subscriptions.push(persistence);
   for (const document of vscode.workspace.textDocuments) progress.opened(document);
@@ -456,7 +489,7 @@ function activate(context) {
   styleViews();
   select(vscode.window.activeTextEditor);
   if (context.extensionMode !== vscode.ExtensionMode.Test) return undefined;
-  return { proofState: () => goals.message ?? view.render(goals.current ?? { state: states.pending, goals: [] }), snapshot: () => goals.current, checking: () => progress.model };
+  return { proofState: () => goals.message ?? view.render(goals.current ?? { state: states.pending, goals: [] }), snapshot: () => goals.current, checking: () => progress.model, restored };
 }
 
 async function deactivate() { await stopAll(); }

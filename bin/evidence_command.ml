@@ -78,7 +78,7 @@ let run () =
       let kernel_agrees what result term native =
         let evaluator = Computation.evaluator environment goal [] in
         match timed (fun () -> Syntax.right_side (Kernel.conclusion (Computation.evaluate evaluator term))) with
-        | exception Search_control.Resource_limit message ->
+        | exception Search_control.Resource_limit {message; _} ->
             Printf.eprintf "kernel %s: no %s within --steps: %s\n%!" what result message;
             false
         | computed, seconds ->
@@ -88,10 +88,10 @@ let run () =
             same in
       match request with
       | `Evaluate text ->
-          let term = try Theory.parse_term theory text with Failure message | Kernel.Refused message | Graded.Refusal.Refused message ->
+          let term = try Theory.parse_term theory text with Graded.Refusal.Refused message ->
             raise (Runtime_options.Usage ("the term does not read in " ^ Theory_name.to_string theory_name ^ ": " ^ message)) in
           (match timed (fun () -> Native_search.evaluate ~allowance:!work environment goal term) with
-           | exception Search_control.Resource_limit message -> prerr_endline ("no native value: " ^ message); 1
+           | exception Search_control.Resource_limit {message; _} -> prerr_endline ("no native value: " ^ message); 1
            | Unregistered, _ -> prerr_endline "no native provider is registered for the function the term applies"; 1
            | (Unavailable reason | Exhausted reason | Refused reason | Stale reason), _ -> prerr_endline ("no native value: " ^ reason); 1
            | Proposed (value, reading), native_seconds ->
@@ -104,10 +104,10 @@ let run () =
             | Some entry -> entry
             | None -> raise (Runtime_options.Usage ("no registration " ^ registration ^ " is visible in " ^ Theory_name.to_string theory_name)) in
           let search, _ = Reflective_search.search entry in
-          let problem = try Kernel.make_constant (Theory.signature theory) (problem, []) with Failure message | Kernel.Refused message | Graded.Refusal.Refused message ->
+          let problem = try Kernel.make_constant (Theory.signature theory) (problem, []) with Graded.Refusal.Refused message ->
             raise (Runtime_options.Usage ("no closed constant " ^ problem ^ ": " ^ message)) in
           match timed (fun () -> Native_search.propose ~allowance:!work ~accept:Fun.id environment goal ~search problem) with
-          | exception Search_control.Resource_limit message -> prerr_endline ("no native certificate: " ^ message); 1
+          | exception Search_control.Resource_limit {message; _} -> prerr_endline ("no native certificate: " ^ message); 1
           | Unregistered, _ -> prerr_endline ("no native provider is registered for the search of " ^ registration); 1
           | (Unavailable reason | Exhausted reason | Refused reason | Stale reason), _ -> prerr_endline ("no native certificate: " ^ reason); 1
           | Proposed (certificate, reading), native_seconds ->
@@ -120,8 +120,8 @@ let run () =
                 let candidate = {Reflective.problem; certificate; reification = Conversion.reflexive target.w} in
                 match timed (fun () -> Reflective.reconstruct environment procedure candidate target) with
                 | _, seconds -> Printf.eprintf "kernel check: %.3f s, accepted\n%!" seconds; true
-                | exception (Failure message | Kernel.Refused message | Graded.Refusal.Refused message) -> Printf.eprintf "kernel check: refused: %s\n%!" message; false
-                | exception Search_control.Resource_limit message ->
+                | exception Graded.Refusal.Refused message -> Printf.eprintf "kernel check: refused: %s\n%!" message; false
+                | exception Search_control.Resource_limit {message; _} ->
                     Printf.eprintf "kernel check: no verdict within --steps: %s\n%!" message; false
               end in
               let agreed = not !kernel || kernel_agrees "search" "certificate" (Kernel.make_application (search, problem)) certificate in

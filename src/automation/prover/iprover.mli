@@ -23,14 +23,32 @@
     {!Search.eliminable} says.  Since a type may be empty, a proof whose
     witness the search never fixed is no proof, and is refused.
 
+    A goal that is a proposition variable, free in no rule and in no
+    assumption but the clauses [∀xs. a₁ ⇒ … ⇒ aₙ ⇒ thesis] that conclude
+    it, as the thesis of an [obtain] is, is proved as the disjunction of
+    the clauses' existentials [∃xs. a₁ ∧ … ∧ aₙ], and with no clause as
+    [⊥] ({!Thesis}): the two are equivalent, and the existential meets a
+    universal that concludes it at the instance it makes.  An existential
+    goal whose conjuncts the assumptions match all at once is closed in one
+    choice; a conjunct that is itself an existential, such as an obtained
+    condition [∃x ∈ S. P x] whose assumed counterpart the left rules have
+    already opened, is taken apart and its parts matched with the rest,
+    and a conjunct that is a disjunction, such as an obtained condition
+    [d = 1 ∨ d = -1] whose assumed counterpart the left rules have already
+    split into cases, is matched whole or by either disjunct.  A condition
+    that is an equivalence, an implication from a conjunction, or [⊤] is
+    matched against the assumption it restates as that was stated, which
+    the left rules have since split into implications, curried or dropped.
+
     A universal that concludes a conjunction or an equivalence goal whole,
     with every antecedent settled by one assumption, proves it outright
     before the goal is taken apart ({!Instances.close_whole}).  An instance
     of a universal is not taken again where it, or an equal one, is already
     assumed, which would only put a copy of its case splits beside it under
     new parameters.  A search that has used about 20,000 steps without a
-    proof reports a warning to the trace, and one that exhausts its budget
-    says how far it went.
+    proof reports a warning to the trace and, if it ends without one, says
+    how far it went and what to try in its refusal; one that exhausts its
+    budget says so too.
 
     Nothing here is trusted: the search only decides which rules to apply,
     and the theorem is built afterwards through the kernel. *)
@@ -42,7 +60,9 @@ open Kernel
 (** Prove the goal from its assumptions and the supplied theorems. [depth]
     defaults to 8 and bounds the number of choice steps along a branch
     (disjuncts, witnesses, universal instances and implication choices).
-    At depth zero only deterministic rules apply. [control] shares the enclosing request’s work budget,
+    At depth zero only rules that choose nothing apply: the invertible
+    rules, and closing a goal by an assumption or by reflexivity.
+    [control] shares the enclosing request’s work budget,
     cancellation predicate and trace sink. Failure to find a proof is distinct
     from cancellation or resource exhaustion. Without [control], each tactic
     invocation allocates a fresh budget. Kernel work during the tactic also

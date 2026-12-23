@@ -145,8 +145,7 @@ val transport_exported : ?pristine:Kernel.term -> generalised:Kernel.term list -
     inferences besides the generalisation of the target's parameters,
     instead of one for each parameter and assumption of the locales.
     [pristine] is as for {!restore_binders}. A template that does not fit
-    the interpretation is refused with {!Kernel.Refused} or
-    {!Refusal.Refused}, and the caller falls back on {!transport}; an
+    the interpretation is refused with {!Refusal.Refused}, and the caller falls back on {!transport}; an
     interpretation that is not bridged is a defect of the caller, raising
     [Invalid_argument]. *)
 

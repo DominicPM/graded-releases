@@ -247,6 +247,28 @@ let relation_at (layer : t) ~target = Result.map (fun (relation,law) ->
     let retarget = [target,to_type_variable layer.mapping.target_parameter] in
     instantiate retarget relation,instantiate_type_variables retarget law) (Deferred.force layer.relation)
 
+(* [⊢ ∀R S left right. (∀x y. R x y ⇒ S x y) ⇒ lifting R left right ⇒
+   lifting S left right] for a layer whose relation lift is exact: the lift
+   implies the container's relation, which strengthens with the relation
+   and then implies the exact lift, the layer's own. [None] for a layer
+   with no exact lift, or whose exact lift is another term. *)
+let lifting_monotone (layer : t) =
+  let c = layer.container.presentation in
+  match relation_at layer ~target:c.parameter with
+  | Error _ -> None
+  | Ok (_,law) ->
+      let relation_type = make_function_type (c.parameter,make_function_type (c.parameter,prop_type)) in
+      let r = make_variable ("R",relation_type) and s = make_variable ("S",relation_type) in
+      let left = make_variable ("left",c.value_type) and right = make_variable ("right",c.value_type) in
+      let x = make_variable ("x",c.parameter) and y = make_variable ("y",c.parameter) in
+      let stronger = make_iterated_forall ([x;y],make_implication (make_applications (r,[x;y]),make_applications (s,[x;y]))) in
+      let lifted relation = make_applications (layer.lifting,[relation;left;right]) in
+      let statement = make_iterated_forall ([r;s;left;right],
+          make_implication (stronger,make_implication (lifted r,lifted s))) in
+      match Container_proof.derive [layer.preserves;Container.related_mono c;law] statement with
+      | monotone -> Some monotone
+      | exception Refusal.Refused _ -> None
+
 (* Layers without a public form yet state membership semantically. *)
 let semantic (container : Container.t) =
   let c = container.presentation in
@@ -450,7 +472,7 @@ let internal_constant term = List.find_opt Generated_name.is_internal (constants
 
 let rec eta_reduce term =
   match Matching.eta_conversion term with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> term
+  | exception Refusal.Refused _ -> term
   | th ->
       let reduced = right_side (conclusion th) in
       if alpha_equal reduced term then term else eta_reduce reduced
@@ -474,7 +496,7 @@ let unapplied equation =
 
 let tidy operation law =
   match Rewrite.rewrite_conversion [] operation with
-  | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> operation,law
+  | exception Refusal.Refused _ -> operation,law
   | simplified ->
       let tidied = right_side (conclusion simplified) in
       if alpha_equal tidied operation then operation,law
@@ -491,7 +513,7 @@ let public_map (layer : t) =
   let equations = layer.unfold_rules @ layer.map_equations in
   let unfold = then_conversion (Rewrite.rewrite_conversion (equations @ List.filter_map unapplied equations))
       (then_conversion beta_normalise_conversion Matching.binder_eta_conversion) in
-  let unfolded = try unfold applied with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> reflexive applied in
+  let unfolded = try unfold applied with Refusal.Refused _ -> reflexive applied in
   let map = eta_reduce (make_abstractions ([f;value],right_side (conclusion unfolded))) in
   let left = make_applications (map,[f;value]) in
   map,generalise_list [f;value] (transitivity (beta_normalise_conversion left) (sym unfolded))
@@ -574,9 +596,32 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
     Environment.transaction environment (fun () ->
       from_composite environment ~datatype ~fields (composite environment ~name ~related_name ~parameter datatype ~fields))
 
-  let recursive environment ~name ~related_name ~parameter datatype = Environment.transaction environment (fun () ->
+  (* Whether a field holds the live parameter under a function, a product
+     or another datatype. *)
+  let held_inside ~parameter ty = type_member parameter (type_variables ty) && not (type_equal ty parameter)
+
+  (* A field layer as the structural container of a datatype nesting
+     itself in containers reads it. *)
+  let field_of (layer : t) =
+    {Container_recursive_datatype.container=layer.container;mapping=layer.mapping;lifting=layer.lifting;
+     preserves=layer.preserves;relation=(fun ~target -> relation_at layer ~target)}
+
+  (* The layers of the fields of [datatype] holding the live parameter
+     inside other types, for each constructor and argument. *)
+  let field_layers ~create environment ~name ~parameter (datatype : Datatype.t) =
+    List.mapi (fun i (constructor : Datatype.constructor) -> List.mapi (fun j -> function
+      | Datatype.Field ty when held_inside ~parameter ty ->
+          Some (create environment ~name:(Generated_name.internal ("field_" ^ string_of_int i ^ "_" ^ string_of_int j) name)
+                  ~parameter ty)
+      | Field _ | Rec | Nested _ -> None) constructor.arguments) datatype.constructors
+
+  (* The structural container of a recursive datatype, nested in
+     containers or not, whose [fields] hold the live parameter inside other
+     types with layers of their own. *)
+  let recursive environment ~name ~related_name ~parameter ?(fields=[]) datatype = Environment.transaction environment (fun () ->
     let generated role = Generated_name.internal role name in
-    let prepared = Recursive_layers.prepare environment ~name:(generated "container") ~parameter datatype in
+    let prepared = Recursive_layers.prepare environment ~name:(generated "container") ~parameter
+        ~fields:(List.map (List.map (Option.map field_of)) fields) datatype in
     let container = Recursive_layers.certify (Environment.signature environment) prepared in
     let mapping = Container_map.define environment ~name:(generated "map") container in
     let map_equations = Container_recursive_datatype.mapping_equations prepared ~container ~mapping in
@@ -584,21 +629,29 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
     let preserves = Container_recursive_datatype.relation_preserves prepared relator in
     let layer = from_interface (Environment.signature environment) ~datatype ~container ~mapping
         ~lifting:relator.constant ~preserves ~map_equations ~related_equations:relator.equations in
-    {layer with observation_rules=layer.map_equations @ relator.equations})
+    let components = List.concat_map (List.filter_map Fun.id) fields in
+    {layer with components;rules=layer.rules @ List.concat_map (fun (field : t) -> field.rules) components;
+     observation_rules=layer.map_equations @ relator.equations
+                       @ List.concat_map (fun (field : t) -> field.observation_rules) components})
 
   (* Whether a field of the datatype holds the live parameter under a
      function, a product or another datatype. *)
   let composite_fields ~parameter (datatype : Datatype.t) =
     List.exists (fun (constructor : Datatype.constructor) -> List.exists (function
-      | Datatype.Field ty -> type_member parameter (type_variables ty) && not (type_equal ty parameter)
+      | Datatype.Field ty -> held_inside ~parameter ty
       | Rec | Nested _ -> false) constructor.arguments) datatype.constructors
 
+  let nested (datatype : Datatype.t) = List.exists (fun (constructor : Datatype.constructor) ->
+    List.exists (function Datatype.Nested _ -> true | Field _ | Rec -> false) constructor.arguments) datatype.constructors
+
   (* The derivations the public operations of a registered datatype are
-     checked against: those of its structural container where each field
-     holds the parameter itself, holds none of it or recurses directly, and
-     otherwise those assembled from the layers of its fields. *)
+     checked against: those of its structural container where it is nested
+     in containers or each field holds the parameter itself, holds none of
+     it or recurses directly, with the layers of the fields holding it
+     inside other types, and otherwise those assembled from the layers of
+     its fields. *)
   type derivation =
-    | Structural of Container_recursive_datatype.prepared
+    | Structural of Container_recursive_datatype.prepared * t list
     | Composite of composite * t list
 
   let reconstruct ~create environment ~name ~parameter value_type (entry : Container_interface_registry.entry) =
@@ -609,19 +662,22 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         let datatype = Datatype.instantiate (type_match datatype.ty value_type []) datatype in
         let signature () = Environment.signature environment in
         let derivation,container,derived =
-          if composite_fields ~parameter datatype then
+          if composite_fields ~parameter datatype && not (nested datatype) then
             let fields = List.mapi (fun i (constructor : Datatype.constructor) -> List.mapi (fun j -> function
               | Datatype.Field ty -> Some (create environment ~name:(generated ("field_" ^ string_of_int i ^ "_" ^ string_of_int j))
                   ~parameter ty)
               | Rec -> None
-              | Nested _ -> Refusal.refuse "container: a nested datatype is not a container") constructor.arguments)
+              | Nested _ -> assert false) constructor.arguments)
                 datatype.constructors in
             let parts = composite environment ~name ~related_name:(generated "related") ~parameter datatype ~fields in
             Composite (parts,List.concat_map (List.filter_map Fun.id) fields),parts.certified,parts.derived
           else
-            let prepared = Recursive_layers.prepare environment ~name:(generated "container") ~parameter datatype in
+            let fields = field_layers ~create environment ~name ~parameter datatype in
+            let prepared = Recursive_layers.prepare environment ~name:(generated "container") ~parameter
+                ~fields:(List.map (List.map (Option.map field_of)) fields) datatype in
             let container = Recursive_layers.certify (signature ()) prepared in
-            Structural prepared,container,Container_map.define environment ~name:(generated "map") container in
+            Structural (prepared,List.concat_map (List.filter_map Fun.id) fields),container,
+            Container_map.define environment ~name:(generated "map") container in
         let source_variables = type_variables entry.value_type in
         let auxiliaries = List.sort_uniq type_compare (List.concat_map term_type_variables
             (entry.mapping :: entry.lifting :: entry.member :: entry.every
@@ -644,20 +700,21 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         (* Fields' layers compute their own operations, and an equation
            of the public operations whose last argument is a variable of its
            own also unfolds where the operation is passed unapplied. *)
-        let field_rules,derived_equations,public_equations = match derivation with
-          | Structural prepared ->
-              [],Container_recursive_datatype.mapping_equations prepared ~container ~mapping:derived,map_equations
-          | Composite (parts,components) ->
-              let rules = List.concat_map (fun (component : t) -> component.unfold_rules @ component.rules) components in
-              rules @ List.filter_map unapplied rules,parts.derived_equations,
-              map_equations @ List.filter_map unapplied map_equations in
+        let components = match derivation with Structural (_,components) | Composite (_,components) -> components in
+        let field_rules = let rules = List.concat_map (fun (component : t) -> component.unfold_rules @ component.rules) components in
+          rules @ List.filter_map unapplied rules in
+        let public_equations = if components = [] then map_equations
+          else map_equations @ List.filter_map unapplied map_equations in
+        let derived_equations = match derivation with
+          | Structural (prepared,_) -> Container_recursive_datatype.mapping_equations prepared ~container ~mapping:derived
+          | Composite (parts,_) -> parts.derived_equations in
         let compatible = Container_compatibility.mapping datatype ~derived ~rules:(derived_equations @ field_rules)
             ~constant ~equations:public_equations in
         let computation = Rewrite.pure_rewrite_rule [compatible] derived.computation in
         let mapping = Container_map.certify (signature ()) container ~target_parameter:derived.target_parameter
             ~constant ~computation in
         let relator,relator_equations,preserves = match derivation with
-          | Structural prepared ->
+          | Structural (prepared,_) ->
               let derived = Recursive_layers.relator environment ~name:(generated "related") prepared in
               derived.constant,derived.equations,Container_recursive_datatype.relation_preserves prepared derived
           | Composite (parts,_) -> parts.relator,parts.relator_equations,parts.preserved in
@@ -672,19 +729,18 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         let member_equations = List.map equation entry.member_equations
         and every_equations = List.map equation entry.every_equations in
         let c = container.presentation in
-        let member_law = match derivation with
-          | Structural prepared ->
-              Container_compatibility.member datatype c
-                ~rules:(prepared.equations @ Container_recursive_datatype.nested_readings prepared) ~fields:[] ~constant:member
-                ~equations:member_equations
-          | Composite (parts,components) ->
-              Container_compatibility.member datatype c ~rules:parts.contents_equations
-                ~fields:(List.map (fun (component : t) -> component.member_law) components)
-                ~constant:member ~equations:member_equations in
-        let every_member = Container_compatibility.every datatype c ~every ~member
+        let rules = match derivation with
+          | Structural (prepared,_) -> prepared.equations @ Container_recursive_datatype.nested_readings prepared
+          | Composite (parts,_) -> parts.contents_equations in
+        let member_law = Container_compatibility.member datatype c ~rules
+            ~fields:(List.map (fun (component : t) -> component.member_law) components)
+            ~constant:member ~equations:member_equations in
+        let every_member = Container_compatibility.every ~fields:(List.map every_member components) datatype c ~every ~member
             ~every_equations ~member_equations in
         (* Monotonicity, which only registration records, is proved on demand. *)
-        let related_monotone = lazy (Container_compatibility.relator_monotone datatype ~derived:relator
+        let related_monotone = lazy (
+          let fields = List.filter_map lifting_monotone components in
+          Container_compatibility.relator_monotone ~fields datatype ~derived:relator
             ~rules:(relator_equations @ field_rules) ~constant:lifting ~compatible) in
         (* A lift polymorphic in its target relates values at the map's
            target exactly. *)
@@ -700,7 +756,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
           | None -> Error "its relation lift is not a constant"
           | Some (name,_) ->
               match make_constant_at_type (signature ()) (name,relation_type) with
-              | exception (Failure message | Kernel.Refused message | Refusal.Refused message) ->
+              | exception Refusal.Refused message ->
                   Error ("its relation lift " ^ name ^ " does not relate values at two element types: " ^ message)
               | relation ->
                   (* A lift whose equations do not settle the equivalence
@@ -717,12 +773,12 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
                       (match Container_compatibility.relation datatype container.presentation ~constant:relation
                                ~equations:related_equations ~same ~different ~fields with
                        | law -> Ok (relation,law)
-                       | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message))
-                  | Structural prepared ->
+                       | exception Refusal.Refused message -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message))
+                  | Structural (prepared,_) ->
                       match Container_recursive_datatype.relation_equivalence prepared ~constant:relation
                               ~equations:related_equations with
                       | law -> Ok (relation,law)
-                      | exception (Failure message | Kernel.Refused message | Refusal.Refused message) -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message) in
+                      | exception Refusal.Refused message -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message) in
         from_interface (signature ()) ~datatype ~container ~mapping ~lifting ~preserves ~exact
           ~map_equations ~related_equations ~public_membership:(member,member_law,every,every_member),
         (related_equations,member_equations,every_equations,related_monotone))
@@ -755,7 +811,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
     let signature () = Environment.signature environment in
     let host_type = snd (destruct_function_type (type_of subtype.Subtype.rep)) in
     let shown ty = Printer.string_of_type (Printer.options (Environment.syntax environment)) ty in
-    let host = try create environment ~name:(generated "host") ~parameter host_type with Failure message | Kernel.Refused message | Refusal.Refused message ->
+    let host = try create environment ~name:(generated "host") ~parameter host_type with Refusal.Refused message ->
       Refusal.refuse ("container: the comprehension " ^ shown value_type ^ " is of " ^ shown host_type
                 ^ ", which has no certified container: " ^ message) in
     let map,map_law = public_map host in
@@ -831,7 +887,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         | [equation] -> law equation
         | _ -> invalid_arg "container: a comprehension's interface records one equation for each operation" in
       let stored statement theorem =
-        try Conversion_proof.by_normal statement theorem with Failure _ | Kernel.Refused _ | Refusal.Refused _ ->
+        try Conversion_proof.by_normal statement theorem with Refusal.Refused _ ->
           Refusal.refuse "container: the comprehension's registered operations no longer agree with its host type's" in
       let laws (statements : term operations) =
         {map=stored statements.map (single entry.map_equations);
@@ -854,6 +910,10 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
             | _ -> None) with
         | Some _ as layer -> layer
         | None ->
+            (* The interface is reconstructed with those of its fields'
+               types that its own theory saw, whether or not they are
+               visible here. *)
+            Environment.with_supporting_interfaces environment @@ fun () ->
             let layer = match entry.invariance,comprehension environment value_type with
               | Some _,Some subtype ->
                   let layer,_,_ = reconstruct_comprehension ~create environment ~name ~parameter value_type subtype entry in layer
@@ -884,7 +944,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         let function_type,remaining = destruct_function_type (type_of spec.mapping) in
         let parameter,target_parameter = destruct_function_type function_type in
         parameter,target_parameter,fst (destruct_function_type remaining)
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse "container: map must take one element function and one value of the comprehension" in
+        with Refusal.Refused _ -> Refusal.refuse "container: map must take one element function and one value of the comprehension" in
       if not (is_type_variable parameter && is_type_variable target_parameter)
           || type_member target_parameter (type_variables value_type) then
         Refusal.refuse "container: map needs one independent source and target element type variable";
@@ -895,7 +955,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
        | Some _ -> Refusal.refuse "container: a public interface is already registered for this type and live parameter"
        | None -> ());
       let at_type role operation expected = try instantiate (type_match (type_of operation) expected []) operation
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse ("container: " ^ role ^ " does not have the type of the comprehension's " ^ role) in
+        with Refusal.Refused _ -> Refusal.refuse ("container: " ^ role ^ " does not have the type of the comprehension's " ^ role) in
       let lifting = at_type "related" spec.lifting (make_function_type (make_function_type (parameter,make_function_type (parameter,prop_type)),
           make_function_type (value_type,make_function_type (value_type,prop_type))))
       and member = at_type "member" spec.member (make_function_type (parameter,make_function_type (value_type,prop_type)))
@@ -905,7 +965,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
       let ss = Simp.addsimps Simp.basic_ss (facts @ Tuple.rewrites @ [Tuple.Product.pair_eta]) in
       let prove role statement =
         try Tactics.prove ~bound statement Tactics.(repeat gen_tac >> Reasoner.auto ~ss [] >> Reasoner.force ~ss [])
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse ("container: the facts given do not show that the " ^ role ^ " satisfies " ^ show statement) in
+        with Refusal.Refused _ -> Refusal.refuse ("container: the facts given do not show that the " ^ role ^ " satisfies " ^ show statement) in
       (* The invariance proved, at the type variables of this statement. *)
       let given statement =
         let quantified theorem = match strip_forall theorem with
@@ -917,7 +977,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
           Some matched -> matched
           | None -> Refusal.refuse ("container: the proof given does not state " ^ show statement) in
         try Conversion_proof.by_normal statement (instantiate_type_variables matching invariance)
-        with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse ("container: the proof given does not state " ^ show statement) in
+        with Refusal.Refused _ -> Refusal.refuse ("container: the proof given does not state " ^ show statement) in
       let laws (statements : term operations) =
         {map=prove "map" statements.map;related=prove "relation lift" statements.related;
          member=prove "membership" statements.member;every=prove "universal predicate" statements.every;
@@ -965,12 +1025,12 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
       let parameter,target_parameter = destruct_function_type function_type in
       let value_type,target_type = destruct_function_type remaining in
       parameter,target_parameter,value_type,target_type
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse "container: map must take one element function and one datatype value" in
+      with Refusal.Refused _ -> Refusal.refuse "container: map must take one element function and one datatype value" in
     if not (is_type_variable parameter && is_type_variable target_parameter)
         || type_member target_parameter (type_variables value_type) then
       Refusal.refuse "container: map needs one independent source and target element type variable";
     let datatype = try Datatype.instantiate (type_match datatype.ty value_type []) datatype
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse "container: map must act on the named datatype" in
+      with Refusal.Refused _ -> Refusal.refuse "container: map must act on the named datatype" in
     if not (type_equal (substitute_types [target_parameter,to_type_variable parameter] value_type) target_type) then
       Refusal.refuse "container: map must change exactly its live parameter and preserve all fixed parameters";
     (match Container_interface_registry.find (Environment.container_interfaces environment) ~value_type ~parameter with
@@ -979,9 +1039,9 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
     let relation_type = make_function_type (parameter,make_function_type (parameter,prop_type)) in
     let expected = make_function_type (relation_type,make_function_type (value_type,make_function_type (value_type,prop_type))) in
     let lifting = try instantiate (type_match (type_of spec.lifting) expected []) spec.lifting
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse "container: related must lift element relations between values of the named datatype" in
+      with Refusal.Refused _ -> Refusal.refuse "container: related must lift element relations between values of the named datatype" in
     let at_type role operation expected = try instantiate (type_match (type_of operation) expected []) operation
-      with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> Refusal.refuse ("container: " ^ role ^ " must test elements of values of the named datatype") in
+      with Refusal.Refused _ -> Refusal.refuse ("container: " ^ role ^ " must test elements of values of the named datatype") in
     let member = at_type "member" spec.member (make_function_type (parameter,make_function_type (value_type,prop_type)))
     and every = at_type "every" spec.every
         (make_function_type (make_function_type (parameter,prop_type),make_function_type (value_type,prop_type))) in
@@ -1264,7 +1324,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         if type_member parameter (type_variables domain) then
           Refusal.refuse "container: an observation domain cannot contain the live parameter";
         function_ environment ~name ~domain (component "range" range)
-    | None -> match (try Some (Tuple.dest_product_type body) with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> None) with
+    | None -> match (try Some (Tuple.dest_product_type body) with Refusal.Refused _ -> None) with
     | Some (left,right) -> product environment ~name (component "left" left) (component "right" right)
     | None ->
     let datatype_name,arguments = destruct_type body in
@@ -1275,19 +1335,20 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         | Some datatype -> datatype
         | None -> Refusal.refuse "container: the nested observation needs a certified datatype layer" in
       Datatype.instantiate (type_match datatype.ty body []) datatype in
-    let nested (datatype : Datatype.t) = List.exists (fun (constructor : Datatype.constructor) ->
-      List.exists (function Datatype.Nested _ -> true | Field _ | Rec -> false) constructor.arguments) datatype.constructors in
     (* Fields holding the parameter under a function, a product or another
        datatype have certified layers of their own, and recursive children
-       are the layer's holes. *)
+       are the layer's holes; a datatype nested in containers reads them
+       through its structural container. *)
     let polynomial () =
       let datatype = datatype () in
-      if nested datatype then
-        Refusal.refuse ("container: " ^ datatype_name ^ " is a nested datatype with fields holding the parameter inside other types, "
-                  ^ "which is not a container");
       let related_name = Ident.make (Ident.components interface_name @ ["related"]) in
       let field i j ty = component ("field_" ^ string_of_int i ^ "_" ^ string_of_int j) ty in
-      if List.exists (fun (constructor : Datatype.constructor) -> List.mem Datatype.Rec constructor.arguments) datatype.constructors then
+      if nested datatype then
+        let fields = List.mapi (fun i (constructor : Datatype.constructor) -> List.mapi (fun j -> function
+          | Datatype.Field ty when held_inside ~parameter ty -> Some (field i j ty)
+          | Field _ | Rec | Nested _ -> None) constructor.arguments) datatype.constructors in
+        recursive environment ~name ~related_name ~parameter ~fields datatype
+      else if List.exists (fun (constructor : Datatype.constructor) -> List.mem Datatype.Rec constructor.arguments) datatype.constructors then
         let fields = List.mapi (fun i (constructor : Datatype.constructor) -> List.mapi (fun j -> function
           | Datatype.Field ty -> Some (field i j ty)
           | Rec -> None

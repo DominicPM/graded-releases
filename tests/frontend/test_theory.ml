@@ -136,9 +136,9 @@ let () =
       let equations = Theory.fact left (id "f.def") in
       check "generated fact name" (Ident.to_string equations.name = "Demo.f.def");
       check "fact checked in its theory" (List.for_all (Signature.admits (Theory.signature left)) equations.theorems);
-      fails_with "foreign facts rejected" "fact foreign requires a different signature" (fun () -> Theory.publish right (id "foreign") equations.theorems);
-      fails_with "parent has no child fact" "unknown fact f.def" (fun () -> Theory.fact base (id "f.def"));
-      fails_with "duplicate facts rejected" "fact Demo.f.def is already declared" (fun () -> Theory.publish left equations.name equations.theorems);
+      refused_with "foreign facts rejected" "fact foreign requires a different signature" (fun () -> Theory.publish right (id "foreign") equations.theorems);
+      refused_with "parent has no child fact" "unknown fact f.def" (fun () -> Theory.fact base (id "f.def"));
+      refused_with "duplicate facts rejected" "fact Demo.f.def is already declared" (fun () -> Theory.publish left equations.name equations.theorems);
       let member, _ = Theory.execute left
           "inductive reach (r:nat→nat→prop) : nat→nat→prop where r x y ⇒ reach x y" in
       check "relation parameters exported" (List.for_all (fun theorem ->
@@ -180,10 +180,10 @@ let () =
       check "including a bundle adds no logical declarations"
         (Signature.same_declarations (Theory.signature imported) (Theory.signature active));
       let conflicting = Theory.define_bundle definition (id "Rules") [Command.Attributes {name = id "origin.def"; attributes = [Attribute.Intro]}] in
-      fails_with "conflicting bundles are rejected on import" "conflicting declaration bundle Library.Rules" (fun () -> Theory.import ~name:(theory_name "Client") base [bundled; conflicting]);
-      fails_with "unknown inclusion is rejected" "unknown declaration bundle Missing" (fun () -> Theory.apply bundled (Command.Include [id "Missing"]));
+      refused_with "conflicting bundles are rejected on import" "conflicting declaration bundle Library.Rules" (fun () -> Theory.import ~name:(theory_name "Client") base [bundled; conflicting]);
+      refused_with "unknown inclusion is rejected" "unknown declaration bundle Missing" (fun () -> Theory.apply bundled (Command.Include [id "Missing"]));
       (* Inclusion is all or nothing: a known bundle named first does not
          let an unknown one through. *)
-      fails_with "a partly unknown inclusion is rejected whole" "unknown declaration bundle Missing" (fun () ->
+      refused_with "a partly unknown inclusion is rejected whole" "unknown declaration bundle Missing" (fun () ->
           Theory.apply bundled (Command.Include [id "Rules"; id "Missing"])));
   finish ()

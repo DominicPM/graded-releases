@@ -37,7 +37,7 @@ let evidence receipt =
 exception Refused of Problem.t list
 (* A definitive refusal of the candidate itself: its source equation does not
    have the addition shape, it has none to select, or its checked proof fails.
-   Every other refusal is [Refused], [Kernel.Refused] or [Refusal.Refused]. *)
+   Every other refusal is [Refusal.Refused]. *)
 exception Shape of string
 exception Not_candidate of Problem.t list
 type refusal = Not_addition of Problem.t list | Failed of Problem.t list
@@ -168,7 +168,7 @@ let attempt ?control ?(world = World.intuitionistic) ?(implementations = Equatio
   with Shape message -> Error (Not_addition [problem ?primary:!origin message])
      | Not_candidate problems -> Error (Not_addition problems)
      | Refused problems -> Error (Failed problems)
-     | Kernel.Refused message | Refusal.Refused message -> Error (Failed [problem ?primary:!origin message])
+     | Refusal.Refused message -> Error (Failed [problem ?primary:!origin message])
 
 let create ?control ?world ?implementations ?contexts theory ~entry operation =
   Result.map_error (function Not_addition problems | Failed problems -> problems)

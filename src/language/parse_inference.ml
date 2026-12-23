@@ -51,7 +51,7 @@ let most_specific range failures =
 let failures_of range = function
   | Unreadable failures -> Some failures
   | Rejected diagnostic | Diagnostic.Rejected diagnostic -> Some [diagnostic]
-  | Failure message | Kernel.Refused message | Refusal.Refused message ->
+  | Refusal.Refused message ->
       Some [Diagnostic.error ~code:Diagnostic.Elaboration_failed ~phase:Diagnostic.Elaboration range message]
   | _ -> None
 
@@ -148,15 +148,19 @@ let trace session st before identity value after solved =
       Int_map.bindings (Int_map.map fst (Int_map.remove identity !(session.decided))))
     (term value)
 
-(** The failure of a dictionary that no instance can supply at any type
+(** The failure of a dictionary that neither the dictionaries of the
+    scope, those of the reading's binders and the state's free variables,
+    nor any instance can supply at any type
     its inference variables may yet take, as a numeral's at a datatype
     without one: a reading that leaves a dictionary so fails wherever it
     is taken, though the dictionary is only resolved once the whole term
     is read ({!to_term}). Nothing for any other preterm. *)
-let unsupplied session = function
-  | Pdict (class_, ty, _, range) ->
-      let target = to_type session (fun n -> "?" ^ string_of_int n) ty in
-      (match Dictionary.satisfiable session.context target with
+let unsupplied session st = function
+  | Pdict (class_, ty, bound, range) ->
+      let name n = "?" ^ string_of_int n in
+      let target = to_type session name ty in
+      let scope = List.map (fun (variable, ty) -> (variable, to_type session name ty)) (bound @ st.frees) in
+      (match Dictionary.satisfiable session.context ~scope target with
        | Visible | Hidden_only -> None
        | Impossible -> Some (Diagnostic.error ~code:Diagnostic.Elaboration_dictionary ~phase:Diagnostic.Elaboration range
                     (Printf.sprintf "no instance of %s is declared at %s" (Ident.basename (Ident.of_string class_))
@@ -177,10 +181,11 @@ let rec carried = function
   | Pcomb (f, _, _) -> carried f
   | Pvar _ | Pconst _ | Pabs _ | Pdict _ | Pmatch _ -> []
 
-(** A dictionary of a reading that no instance can supply ({!unsupplied}). *)
-let unmet_dictionary session value =
+(** A dictionary of a reading that neither the scope nor any instance can
+    supply ({!unsupplied}). *)
+let unmet_dictionary session st value =
   let rec find = function
-    | Pdict _ as dictionary -> unsupplied session dictionary
+    | Pdict _ as dictionary -> unsupplied session st dictionary
     | Pcomb (f, x, _) -> (match find f with Some _ as found -> found | None -> find x)
     | Pabs (v, body) -> (match find v with Some _ as found -> found | None -> find body)
     | Pvar _ | Pconst _ | Pmatch _ -> None in
@@ -226,14 +231,13 @@ let unmet_dictionary session value =
     in every reading of the whole term that takes it here. Nothing later
     can supply the dictionary. Unification, declared type defaults and
     the defaulting of dictionaries to those of the scope only solve type
-    variables, and a closed type has none. At a constructor-headed type a
-    dictionary comes from instances alone, since the dictionaries of the
-    scope and the superclass coercions reaching them are candidates only
-    at a type variable; and {!Dictionary.satisfiable} consults every
-    instance resolution can use, the one at that type or at its head
-    constructor, one declared but not visible, and every conditional
-    instance at any carrier. So {!to_term} rejects the dictionary, lenient
-    or not. A dictionary the reading leaves open is not judged, since an
+    variables, and a closed type has none. {!Dictionary.satisfiable}
+    consults everything resolution can use at a constructor-headed type:
+    the dictionaries of the scope fixed at that very type and the
+    superclass coercions reaching them, the instance at that type or at
+    its head constructor, one declared but not visible, and every
+    conditional instance at any carrier. So {!to_term} rejects the
+    dictionary, lenient or not. A dictionary the reading leaves open is not judged, since an
     instance declared at a closed compound type supplies one only once
     its variables are solved. So the readings of a long chain of an
     operator whose symbol another notation shares, as [+] in [1 + 1 + 1],
@@ -250,7 +254,7 @@ let choose session st ?expected (choice : Math_syntax.term) identity readings el
     | Some (_, dictionaries, accept) -> fun reading ->
         let value = elaborate reading in
         accept value;
-        let unmet dictionary = if closed session (pretype_of dictionary) then unsupplied session dictionary else None in
+        let unmet dictionary = if closed session (pretype_of dictionary) then unsupplied session st dictionary else None in
         Option.iter (fun failure -> raise (Rejected failure)) (List.find_map unmet dictionaries);
         value in
   let commit index value = session.decided := Int_map.add identity (index, pretype_of value) !(session.decided); value in
@@ -275,7 +279,7 @@ let choose session st ?expected (choice : Math_syntax.term) identity readings el
         Fun.protect ~finally:(fun () -> search.trying <- search.trying - 1) (fun () ->
             match commit index (elaborate reading) with
             | value ->
-                (match unmet_dictionary session value with
+                (match unmet_dictionary session st value with
                  | Some failure -> Failed [failure]
                  | None when search.deferred > deferred -> Open
                  | None ->
@@ -509,7 +513,7 @@ let probed session st (syntax : Math_syntax.term) before value =
 let rec elaborate_term session ?expected st syntax =
   let tentative accept value =
     let bindings = !(session.bindings) and solving = !(session.solving) in
-    try accept value with Failure _ | Kernel.Refused _ | Refusal.Refused _ | Rejected _ -> session.bindings := bindings; session.solving := solving in
+    try accept value with Refusal.Refused _ | Rejected _ -> session.bindings := bindings; session.solving := solving in
   elaborate_applied session ?expected:(Option.map (fun (ty, accept) -> ty, [], accept) expected) st syntax
     (Option.map (fun (_, accept) -> tentative accept, 0) expected)
 
@@ -543,7 +547,7 @@ and elaborate_applied session ?expected st (syntax : Math_syntax.term) applied =
          let bindings = !(session.bindings) and solving = !(session.solving) in
          (match unify session (pretype_of value) (arrows arguments) with
           | () -> accept (Pvar ("?result", result))
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> session.bindings := bindings; session.solving := solving)
+          | exception Refusal.Refused _ -> session.bindings := bindings; session.solving := solving)
      | Some _, (Name _ | Abbreviation _ | Constant _ | Raw_constant _ | Typed_constant _ | Captured _ | Variable _
                | Bound _ | Application _ | Explicit_abstraction _ | Abstraction _ | Ascription _ | Case _ | Notated _
                | Choice _ | Pattern_or _ | Pattern_as _ | Pattern_when _)
@@ -1203,7 +1207,7 @@ let rec to_term session ?(lenient = false) ?(defaults = true) ?(abbreviated = fa
       | Ok dictionary -> dictionary
       | Error message -> (
           match leaving () with
-          | [] -> unresolved (Dictionary.satisfiable session.context target) message
+          | [] -> unresolved (Dictionary.satisfiable session.context ~scope target) message
           | taken -> explained undetermined_message taken) in
   let rec go pt =
     match pt with
@@ -1310,7 +1314,7 @@ and to_pattern session ?(lenient = false) ?(defaults = true) ?state name pp =
           Work_budget.step ();
           incr expanded;
           if !expanded > Math_syntax.max_expansion then
-            raise (Search_control.Resource_limit "pattern alias expansion exceeds the syntax budget");
+            Search_control.exceeded "pattern alias expansion exceeds the syntax budget";
           match p with
           | Match_spec.Variable v -> (
               match actual v with
@@ -1335,7 +1339,7 @@ let () =
   written_term := fun session st ~abbreviated value ->
     match to_term session ~defaults:false ~abbreviated ~state:st (namer session []) value with
     | term -> Some term
-    | exception (Rejected _ | Diagnostic.Rejected _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+    | exception (Rejected _ | Diagnostic.Rejected _ | Refusal.Refused _) -> None
 
 let abbreviation_types session st = List.fold_left (fun used (_, (_, value)) ->
     List.fold_left (fun used ty -> user_tyvars session (of_type ty) used) used (term_type_variables value)) [] st.abbreviations
@@ -1375,7 +1379,7 @@ let state_of session ?(scope = Namespace.empty) ?(pending = []) ?(abbreviations 
       alias, (make_variable (name, type_of value), value)) abbreviations in
   { source = input.Source.source; lexed; members = []; claimed_blocks = [];
     consumed = 0; frees = []; bound = []; coherent_parents = false; pending; scope;
-    declaring_type = []; type_parameters = None; defining = []; pattern_variables = false; patterned = []; abbreviations;
+    declaring_type = []; declaring_member = None; nonuniform = false; type_parameters = None; defining = []; pattern_variables = false; patterned = []; abbreviations;
     fixed_types = List.concat_map (fun v -> type_variables (type_of v)) avoid
                   @ List.concat_map term_type_variables assumptions
                   @ List.concat_map (fun (alias, (_, value)) -> if alias = "thesis" || alias = "case" then term_type_variables value else [])

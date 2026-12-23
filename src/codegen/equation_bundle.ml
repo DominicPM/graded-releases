@@ -120,7 +120,7 @@ let of_facts ?source ~name theory ~constant:written ~facts =
     let signature = Theory.signature theory in
     let canonical = try Namespace.resolve (Theory.scope theory) ~exists:(fun name ->
         Option.is_some (constant_type_opt signature name)) (Ident.of_string written)
-      with Kernel.Refused message | Refusal.Refused message -> refuse Problem.EquationSource message in
+      with Refusal.Refused message -> refuse Problem.EquationSource message in
     let constant = match canonical with
       | None -> refuse Problem.EquationSource ("unknown code-equation constant " ^ written ^ Theory.hidden_note theory (Ident.of_string written))
       | Some name -> make_constant signature (Ident.to_string name, []) in

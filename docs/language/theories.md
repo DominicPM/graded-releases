@@ -162,8 +162,8 @@ shadow the opens and aliases in force where a locale is opened.
 Locales can compose named parents, as in
 `locale Pair = Left: Assumed p + Right: Assumed q + …`. Each parent's assumptions
 remain obligations. `interpretation` creates a concrete or generic view;
-`sublocale` proves that one locale's context supplies another's. Neither is a
-textual renaming of unproved facts.
+`sublocale` proves that one locale's context supplies another's
+([below](#sublocales)). Neither is a textual renaming of unproved facts.
 
 Within a locale, use a relative name to cite a fact at the current
 parameters. In `Offset`, for example, `computation` refers to the theorem
@@ -177,6 +177,16 @@ its fact and `Logic.Deep.double` for its term. After `open Logic.Deep`,
 `double_eq` and `double` refer to those same instances. The usual rules
 apply to short names. Declarations in an enclosing namespace take precedence
 and conflicting names from several opens are ambiguous.
+
+A sublocale belongs to the locale it interprets into, wherever it was
+declared. A path of sublocales therefore reaches a definition or fact of
+any imported theory, even when a theory you do not import declared part of the
+path. Suppose `Logic.Deep` interprets `Middle`, whose sublocale `Inner`
+interprets `Base`, and another theory defines `extra` in `Base`. If you import
+`Logic` and that theory, `Logic.Deep.Inner.extra` names `extra` at the
+instance. You do not need to import the theory that declares `Inner`.
+Global interpretations are different: those that no import makes visible
+stay hidden.
 
 ### The header
 
@@ -247,8 +257,72 @@ both the grade the obligation's proof records and the support of the arguments
 is reported as `statement.excess_grade`. A locale composition admits the support
 of its parents' arguments in the same way.
 
-Use `notepad proof … qed` to check a piece of forward reasoning without
-publishing it. For the declarations that do publish results, continue with
+### Sublocales
+
+A `sublocale` is an interpretation written inside an open locale or `context`
+block, whose arguments are typically built from that locale's parameters and
+whose proof may use its assumptions. It has the form of an interpretation without a `for`
+clause, `sublocale (at grade G) Prefix: Locale arguments`, followed by `by` or
+`proof … qed`, and the prefix names the view as an interpretation's does.
+Its proof starts from the open locale's assumptions, whether or not it uses
+them, and the theorem it proves is exported under those assumptions. A
+sublocale outside a locale context is rejected.
+
+Where an interpretation fixes one instance, a sublocale makes the surrounding
+locale itself an instance of the other: the facts of the other locale, those
+it has and those added to it later, are transported to the surrounding
+locale's context, exported under its parameters and assumptions. A cycle of
+sublocales is rejected. A sublocale takes its class constraints from the
+locale it names, so it has no `for` clause.
+
+```text
+context TopologicalVectorSpace where
+  /// The vector carrier supplies the algebraic interface for finite interpolation.
+  sublocale Interpolation: ConvexSpace V plus z act
+    by (rule Module.structure)
+end
+
+context ComplexModulus where
+  /// Complex modulus is a submultiplicative ring seminorm.
+  sublocale Seminorm: RingSeminorm (norm sq : complex α → α)
+    using modulus_ring_seminorm
+    by auto
+end
+```
+
+These are from `Topology.Interpolation` and `Topology.Metric.Complex`. The
+facts of `ConvexSpace` are then available in `TopologicalVectorSpace` under
+the prefix `Interpolation`.
+
+### Notepads
+
+`notepad proof … qed` checks a piece of forward reasoning and publishes
+nothing. The body is an ordinary structured proof with no statement, so its
+steps are `fix`, `assume`, `have`, `show`, `obtain` and calculations as in a
+lemma, and the checker reports an error at the first step that fails. Nothing
+in a notepad is added to the theory: its variables, assumptions and facts end
+with `qed`, and it has no name or grade. It declares nothing, so a `///`
+comment directly before it is an error; document the section around it
+instead. Use it to try an argument, or to show how a proof goes before it is
+stated as a lemma.
+
+```text
+notepad proof
+  fix p : prop
+  assume paradox: p ⇔ ¬p
+  have false: ¬p
+    using paradox
+    by blast
+  then have p
+    using paradox
+    by blast
+  with false have ⊥
+    by blast
+qed
+```
+
+This is the notepad in `Foundations.Examples.ProofLanguage`. For the
+declarations that do publish results, continue with
 [statements and proofs](statements-and-proofs.md).
 
 ## Automation vocabularies

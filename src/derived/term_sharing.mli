@@ -1,15 +1,17 @@
 (** Maximal sharing of terms.
 
     The traversals that memoise by physical node ({!Term_nodes}, and the
-    kernel's own tables) hash a node by its structure but compare nodes
-    physically, so every physically distinct copy of one structure falls into
-    the same bucket. A term built afresh at each occurrence, as an elaborated
-    chain of string comparisons spells each character of each literal anew,
-    then costs those traversals time quadratic in the number of copies.
-    Sharing the copies first makes structurally equal subterms one node, so
-    a bucket holds only terms of different structure that happen to hash
-    alike. Sharing changes no term: the result is {!Kernel.term_equal} to
-    the input. *)
+    kernel's own tables) hash a compound node by its identity and compare
+    nodes physically, so each physically distinct copy of one structure is
+    visited, and kept in the memo, on its own.  A term built afresh at each
+    occurrence, as an elaborated chain of string comparisons spells each
+    character of each literal anew, is then traversed once for every copy
+    and not once for every structure, and its size as a graph is its size as
+    a tree.  Sharing the copies first makes structurally equal subterms one
+    node, so that those traversals visit each structure once.  This changes
+    the cost of later traversals and the memory a term holds, never a
+    result: the sharing is {!Kernel.term_equal} to the input, and it is
+    no inference. *)
 
 open Kernel
 

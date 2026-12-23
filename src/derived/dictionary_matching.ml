@@ -297,7 +297,7 @@ let superclass_equations dictionaries f x =
           match strip_applications (fst (equation_sides th)) with
           | Constant (head, _), [ _ ] -> symbol_equal head f
           | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> false
-          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false) (unfold instance.name)
+          | exception Refusal.Refused _ -> false) (unfold instance.name)
   | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> []
 
 let instance_equations dictionaries tm =
@@ -389,18 +389,83 @@ let roots ?control ?(scope = []) dictionaries pattern =
 
 let no_roots roots = List.is_empty roots
 
-let settlements ?control dictionaries ~fixed ~flexible roots =
+(** The roots of [pattern]'s dictionaries that stand where [target] has a
+    dictionary over [variable], read by walking the two terms together as
+    far as they have the same shape. *)
+let aligned_roots ~step dictionaries ~pattern ~target variable =
+  let found = ref [] in
+  let rec walk pattern target =
+    step ();
+    if is_dictionary dictionaries target && is_dictionary dictionaries pattern then begin
+      if term_member variable (free_variables target) then
+        let root, _ = chain dictionaries pattern in
+        if not (List.exists (alpha_equal root) !found) then found := root :: !found
+    end
+    else match pattern, target with
+      | Application (f, x, _), Application (g, y, _) -> walk f g; walk x y
+      | Abstraction (_, body, _), Abstraction (_, body', _) -> walk body body'
+      | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> () in
+  walk pattern target;
+  !found
+
+let settlements ?control ?aligned dictionaries ~fixed ~flexible roots =
   let control = Search_control.resolve control in
   let step () = Search_control.step control in
   let class_of_type ty = match ty with Type_application (s, [ _ ], _) -> Some s | Type_variable _ | Type_application _ -> None in
+  (* An instance resolves a class at any carrier it is declared at, so a
+     root of the pattern at another carrier than the one the variable
+     stands for would settle it at that carrier: [h (x ⋅ y) = h x ⋅ h y],
+     for [h] from ℕ, has a root at ℕ, and a semiring law met there would
+     take the semiring at ℕ although its own dictionaries stand where the
+     pattern has those of [h]'s range.  Where the pattern and the target
+     are aligned, an instance is consulted only at the roots the pattern
+     has where the target has a dictionary over the variable; a variable
+     the alignment does not reach may be settled at any root. *)
+  let instance_roots variable =
+    match aligned with
+    | None -> None
+    | Some (pattern, target) ->
+        match aligned_roots ~step dictionaries ~pattern ~target variable with
+        | [] -> None
+        | found -> Some found in
+  (* A root whose class has no route of coercions to the variable's may
+     still give its dictionary through an instance with a context, as a
+     complete ordered field [c] is Archimedean by the instance [i c]: the
+     variable's class is resolved at the root's carrier, with the root's
+     free dictionaries in scope, as {!Rules} settles a rule's dictionary
+     from a goal's. *)
+  let through_instance variable root =
+    match type_of variable, type_of root with
+    | (Type_application (_, [ carrier ], _) as ty), Type_application (_, [ carrier' ], _) ->
+        let ty = match carrier with
+          | Type_variable _ when not (List.exists (type_equal carrier) fixed) ->
+              substitute_types [ (carrier', to_type_variable carrier) ] ty
+          | Type_variable _ | Type_application _ -> ty in
+        resolve_dictionary dictionaries ~scope:(List.map destruct_variable (free_variables root)) ty
+    | (Type_variable _ | Type_application _), _ -> None in
   let options variable =
-    List.filter_map (fun root ->
+    let instance_roots = lazy (instance_roots variable) in
+    let admits root = match Lazy.force instance_roots with
+      | None -> true
+      | Some found -> List.exists (alpha_equal root) found in
+    (* Several roots may give one value: an instance at a concrete carrier
+       resolves the variable's class to the same dictionary from each of
+       the carrier's roots, [zero_real], [plus_real] and [times_real]
+       alike.  Each value is a choice once, or the combinations of a rule
+       with several dictionaries multiply by the number of roots each. *)
+    List.fold_left (fun chosen root ->
         step ();
-        match class_of_type (type_of variable), class_of_type (type_of root) with
-        | Some into, Some from ->
-            Option.map (fun route -> (variable, List.fold_left (fun d c -> coerce c d) root route))
-              (coercion_route ~step dictionaries ~from ~into)
-        | _ -> None) roots in
+        let value = match class_of_type (type_of variable), class_of_type (type_of root) with
+          | Some into, Some from -> (
+              match coercion_route ~step dictionaries ~from ~into with
+              | Some route -> Some (List.fold_left (fun d c -> coerce c d) root route)
+              | None when admits root -> through_instance variable root
+              | None -> None)
+          | _ -> None in
+        match value with
+        | Some value when not (List.exists (fun (_, known) -> alpha_equal known value) chosen) -> (variable, value) :: chosen
+        | Some _ | None -> chosen) [] roots
+    |> List.rev in
   let flexible = List.filter (is_dictionary dictionaries) flexible in
   let extend partial (variable, value) =
     Seq.filter_map (fun (chosen, tyi) ->
@@ -451,14 +516,14 @@ let rec canonical_route dictionaries root route whole =
               | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> raise Exit in
             (match instance (left_side body) current (type_match (type_of d) (type_of root) []) with
              | _ -> true
-             | exception (Exit | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> false)
+             | exception (Exit | Refusal.Refused _) -> false)
         | None -> false in
       let step = List.find_map (fun law ->
           if not (applies law) then None
           else match specialise_matching root law with
             | th when alpha_equal (left_side (conclusion th)) current -> Some th
             | _ -> None
-            | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None) dictionaries.coherence in
+            | exception Refusal.Refused _ -> None) dictionaries.coherence in
       match settled, step with
       | None, None -> None
       | Some th, None | None, Some th -> Some th
@@ -585,11 +650,11 @@ let grounded_routes dictionaries tm =
   let remaining = ref Search_control.default.max_steps in
   let step () =
     Work_budget.step ();
-    if !remaining = 0 then raise (Search_control.Resource_limit "dictionary grounding work budget exhausted");
+    if !remaining = 0 then Search_control.exceeded "dictionary grounding work budget exhausted";
     decr remaining in
   let rec visit tm seen stack =
     step ();
-    if Term_set.mem tm seen then raise (Search_control.Resource_limit "dictionary grounding cycle");
+    if Term_set.mem tm seen then Search_control.exceeded "dictionary grounding cycle";
     match Term_nodes.find_opt memo tm with
     | Some result -> deliver result stack
     | None ->

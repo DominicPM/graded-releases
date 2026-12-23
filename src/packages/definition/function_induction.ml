@@ -26,18 +26,11 @@ let order (compiled : P.t) =
   List.stable_sort (fun i j -> compare compiled.leaves.(i).P.equation compiled.leaves.(j).P.equation)
     (P.leaves_of compiled.tree)
 
-(** Branch names: [eqN] for the equation numbered [N], and [eqN_K] for the
-    [K]th of several instances that completion makes of it. *)
+(** Branch names: [eqN] for every instance of the equation numbered [N].
+    The order keeps the instances of one equation together, so they form
+    one group, entered in turn by [case eqN]. *)
 let names (compiled : P.t) order =
-  let counts = Hashtbl.create 8 in
-  List.iter (fun i -> let e = compiled.leaves.(i).P.equation in
-              Hashtbl.replace counts e (1 + Option.value ~default:0 (Hashtbl.find_opt counts e))) order;
-  let seen = Hashtbl.create 8 in
-  List.map (fun i ->
-      let e = compiled.leaves.(i).P.equation in
-      let k = 1 + Option.value ~default:0 (Hashtbl.find_opt seen e) in
-      Hashtbl.replace seen e k;
-      if Hashtbl.find counts e = 1 then Printf.sprintf "eq%d" (e + 1) else Printf.sprintf "eq%d_%d" (e + 1) k) order
+  List.map (fun i -> Printf.sprintf "eq%d" (compiled.leaves.(i).P.equation + 1)) order
 
 (** Every variable of the tree, which fresh names must avoid. *)
 let tree_variables (compiled : P.t) =
@@ -221,7 +214,7 @@ let structural environment (compiled : P.t) ~root ~constant order =
                       let holds = List.find_map (fun (nesting, field, every) ->
                           let goal = Subterm.membership element nesting c_p field in
                           match Container_proof.derive (reflexive c_p :: guards @ Subterm.projections nesting.paths guards) goal with
-                          | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None
+                          | exception Refusal.Refused _ -> None
                           | member -> Some (Subterm.member_holds element nesting q c_p field ~member ~every)) nested in
                       match holds with
                       | Some holds -> specialise_list c_others (beta_rule holds)

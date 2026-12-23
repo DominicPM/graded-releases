@@ -113,8 +113,59 @@ let resolve ?(coherent_parents = false) (context : Syntax_context.t) ~scope targ
             | [_, dictionary] -> Ok dictionary
             | candidates -> Error ("more than one generic instance can resolve " ^ show target ^ ": "
                 ^ String.concat ", " (List.map fst candidates)) in
+          (* The dictionaries of [scope] at the carrier itself, each
+             reached from a variable carrying the class or a subclass. A
+             variable already carrying the class is preferred to one
+             reached by coercion, so an order and a preorder on the same
+             carrier do not compete. *)
+          let local () =
+            let candidates =
+              List.filter_map
+                (fun (variable, ty) ->
+                  match (class_of context ty, ty) with
+                  | Some from, Type_application (_, [ carrier ], _) when type_equal carrier argument ->
+                      Some (variable, ty, from)
+                  | (Some _ | None), (Type_variable _ | Type_application _) -> None)
+                scope in
+            let exact = List.filter (fun (_, _, from) -> from = type_class) candidates in
+            let candidates = if exact = [] then candidates else exact in
+            let routes = List.rev (List.fold_left (fun found (variable, ty, from) ->
+                match Class_registry.coercion state ~from ~into:type_class with
+                | Unreachable -> found
+                | Unique route -> (variable, ty, route) :: found) [] candidates) in
+            (* A class declaration's parents agree by the equations its
+               package adds, and a sort's dictionaries by the coherence
+               premises a statement takes; any others may differ. *)
+            let agreed = coherent_parents
+              || List.for_all (fun (variable, ty, _) -> sorted context (variable, ty)) routes in
+            let routes = if agreed then canonical_order routes else routes in
+            let dictionaries =
+              List.map
+                (fun (variable, ty, route) -> variable, List.fold_left coerce (make_variable (variable, ty)) route)
+                routes in
+            (* A variable in scope twice offers one dictionary, not two. *)
+            let distinct = List.fold_left (fun kept (variable, dictionary) ->
+                if List.exists (fun (_, seen) -> Kernel.alpha_equal seen dictionary) kept then kept
+                else kept @ [variable, dictionary]) [] dictionaries in
+            match distinct with
+            | [] -> None
+            | [_, only] -> Some (Ok only)
+            | (_, first) :: _ when agreed -> Some (Ok first)
+            | candidates ->
+                let names = List.sort String.compare (List.map fst candidates) in
+                let rec listed = function
+                  | [] -> "" | [last] -> last | [one; two] -> one ^ " and " ^ two
+                  | name :: rest -> name ^ ", " ^ listed rest in
+                Some (Error ("more than one dictionary for " ^ show target ^ " is in scope: " ^ listed names)) in
           match argument with
           | Type_application ({ name = head; _ }, _, _) -> (
+              (* A dictionary the scope fixes at the carrier is the one the
+                 source means there, before any instance: it was fixed at
+                 this type to be used, and the reading must not change with
+                 which instances the imports make visible. *)
+              match local () with
+              | Some result -> result
+              | None ->
               match Class_registry.find_at state ~type_class argument with
               | Some instance -> apply instance
               | None ->
@@ -124,54 +175,14 @@ let resolve ?(coherent_parents = false) (context : Syntax_context.t) ~scope targ
                   match Class_registry.hidden_at state ~type_class argument with
                   | Some hidden -> Error (not_visible ~type_class ~at:(if Class_registry.is_closed hidden then show argument else head) hidden)
                   | None -> derive ("there is no instance " ^ Ident.basename type_class ^ " " ^ head))
-          | Type_variable _ ->
-              (* A variable already carrying the class is preferred to one
-                 reached by coercion, so an order and a preorder on the same
-                 type variable do not compete. *)
-              let candidates =
-                List.filter_map
-                  (fun (variable, ty) ->
-                    match (class_of context ty, ty) with
-                    | Some from, Type_application (_, [ carrier ], _) when type_equal carrier argument ->
-                        Some (variable, ty, from)
-                    | (Some _ | None), (Type_variable _ | Type_application _) -> None)
-                  scope in
-              let exact = List.filter (fun (_, _, from) -> from = type_class) candidates in
-              let candidates = if exact = [] then candidates else exact in
-              let* routes = List.fold_left (fun found (variable, ty, from) ->
-                  let* found = found in
-                  match Class_registry.coercion state ~from ~into:type_class with
-                  | Unreachable -> Ok found
-                  | Unique route -> Ok ((variable, ty, route) :: found)) (Ok []) candidates in
-              let routes = List.rev routes in
-              (* A class declaration's parents agree by the equations its
-                 package adds, and a sort's dictionaries by the coherence
-                 premises a statement takes; any others may differ. *)
-              let agreed = coherent_parents
-                || List.for_all (fun (variable, ty, _) -> sorted context (variable, ty)) routes in
-              let routes = if agreed then canonical_order routes else routes in
-              let dictionaries =
-                List.map
-                  (fun (variable, ty, route) -> variable, List.fold_left coerce (make_variable (variable, ty)) route)
-                  routes in
-              (* A variable in scope twice offers one dictionary, not two. *)
-              let distinct = List.fold_left (fun kept (variable, dictionary) ->
-                  if List.exists (fun (_, seen) -> Kernel.alpha_equal seen dictionary) kept then kept
-                  else kept @ [variable, dictionary]) [] dictionaries in
-              (match distinct with
-               | [] -> derive ("no dictionary for " ^ show target ^ " is in scope")
-               | [_, only] -> Ok only
-               | (_, first) :: _ when agreed -> Ok first
-               | candidates ->
-                   let names = List.sort String.compare (List.map fst candidates) in
-                   let rec listed = function
-                     | [] -> "" | [last] -> last | [one; two] -> one ^ " and " ^ two
-                     | name :: rest -> name ^ ", " ^ listed rest in
-                   Error ("more than one dictionary for " ^ show target ^ " is in scope: " ^ listed names)))
+          | Type_variable _ -> (
+              match local () with
+              | Some result -> result
+              | None -> derive ("no dictionary for " ^ show target ^ " is in scope")))
       | Type_variable _ | Type_application _ -> Error (show target ^ " is not a class") in
   (* A registry that disagrees with the signature makes the kernel's
      constructors fail; that is still an answer of this function's type. *)
-  try find 0 [] target with Failure message | Kernel.Refused message | Refusal.Refused message ->
+  try find 0 [] target with Refusal.Refused message ->
     Error ("cannot resolve a dictionary for " ^ show target ^ ": " ^ message)
 
 let coherence (context : Syntax_context.t) dictionaries =
@@ -239,7 +250,7 @@ let requirements (context : Syntax_context.t) target =
                       | [] -> Error ("there is no instance " ^ Ident.basename type_class ^ " " ^ head)
                       | _ -> Error ("more than one generic instance can resolve " ^ show target))))
       | Type_variable _ | Type_application _ -> Error (show target ^ " is not a class") in
-  try find 0 [] target with Failure message | Kernel.Refused message | Refusal.Refused message ->
+  try find 0 [] target with Refusal.Refused message ->
     Error ("cannot resolve a dictionary for " ^ show target ^ ": " ^ message)
 
 let hidden_route (context : Syntax_context.t) tm =
@@ -274,8 +285,18 @@ let rank = function Visible -> 2 | Hidden_only -> 1 | Impossible -> 0
 let better left right = if rank left >= rank right then left else right
 let worse left right = if rank left <= rank right then left else right
 
-let satisfiable (context : Syntax_context.t) target =
+let satisfiable (context : Syntax_context.t) ~scope target =
   let state = context.Syntax_context.classes in
+  (* A dictionary of the scope at a compound carrier gives the class there,
+     as {!resolve} takes it before any instance. *)
+  let scoped type_class argument =
+    List.exists (fun (_, ty) ->
+        match class_of context ty, ty with
+        | Some from, Type_application (_, [ carrier ], _) when type_equal carrier argument -> (
+            match Class_registry.coercion state ~from ~into:type_class with
+            | Unique _ -> true
+            | Unreachable -> false)
+        | (Some _ | None), (Type_variable _ | Type_application _) -> false) scope in
   (* An instance at a closed compound type is found only at that type, so a
      type with its head constructor and a variable in its arguments may yet
      reach it. *)
@@ -304,6 +325,7 @@ let satisfiable (context : Syntax_context.t) target =
                 (Class_registry.generic_instances state ~type_class) in
             match argument with
             | Type_variable _ -> Visible
+            | Type_application _ when scoped type_class argument -> Visible
             | Type_application _ -> (
                 match Class_registry.find_at state ~type_class argument with
                 | Some instance -> applies instance

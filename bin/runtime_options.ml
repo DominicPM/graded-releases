@@ -52,7 +52,7 @@ let setup options =
              (* An exiting process still writes the images it has queued. *)
              at_exit (fun () -> Graded.Theory_image.close images);
              Some images
-         | exception (Invalid_argument reason | Failure reason | Sys_error reason) when implicit ->
+         | exception (Graded.Refusal.Refused reason | Sys_error reason) when implicit ->
              Graded.Kernel.Image.disable (); unavailable reason
          | exception Unix.Unix_error (error, _, _) when implicit ->
              Graded.Kernel.Image.disable (); unavailable (Unix.error_message error)) in
@@ -252,6 +252,7 @@ let collect_for workload =
     Graded.Domain_budget.set_minor_heap spawned_heap)
 
 let tune_runtime ~workload () =
+  (try Graded.Domain_budget.check_environment () with Graded.Refusal.Refused reason -> raise (Usage reason));
   Graded_host.Process_memory.install ();
   (match Sys.getenv_opt "GRADED_MEMORY_LIMIT_MB" with
    | None -> ()
@@ -262,13 +263,15 @@ let tune_runtime ~workload () =
 
 let main ~program ~workload ~usage run =
   let report message = prerr_endline (program ^ ": " ^ fragment message) in
+  (* Ctrl-C raises [Sys.Break] where the program is, so that it unwinds to the
+     exit below and the exit handlers run, such as the one that writes the
+     theory images already queued. Without this the signal ends the process
+     where it stands. *)
+  Sys.catch_break true;
   match (tune_runtime ~workload (); run ()) with
   | code -> exit code
   | exception Usage reason -> report reason; prerr_endline ("usage: " ^ usage); exit 2
-  (* [Failure] and [Invalid_argument] are still how much input is refused,
-     as an unopenable root is (see {!Graded.Refusal}). *)
-  | exception (Invalid_argument message | Failure message | Graded.Kernel.Refused message | Graded.Refusal.Refused message
-              | Sys_error message) ->
+  | exception (Graded_presentation.Publication_error.Failed message | Graded.Refusal.Refused message | Sys_error message) ->
       report message; exit 1
   | exception Unix.Unix_error (error, operation, path) ->
       report ((if path = "" then operation else path) ^ ": " ^ fragment (Unix.error_message error)); exit 1

@@ -57,8 +57,10 @@ type property = string * Graded_wire.Json.t
 
 val property : 'a field -> property
 
-val object_schema : ?required:string list -> property list -> Graded_wire.Json.t
-(** An object of the given properties and no others. *)
+val object_schema : ?required:string list -> ?dependent:(string * string list) list -> property list -> Graded_wire.Json.t
+(** An object of the given properties and no others. Each [(name, names)] of
+    [dependent] states that the properties [names] are required whenever
+    [name] is present, as JSON Schema's [dependentRequired]. *)
 
 val check : property list -> string list -> Graded_wire.Json.t -> unit
 (** Check a call's arguments against a tool's properties and required

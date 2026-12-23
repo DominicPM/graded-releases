@@ -76,6 +76,8 @@ divrem = ["Graded_rational", "Unlimited", "divide_remainder_natural"]
 index = ["Graded_rational", "Unlimited", "natural_index"]
 of_index = ["Graded_rational", "Unlimited", "natural_of_index"]
 slot = ["Graded_rational", "Unlimited", "natural_slot"]
+is_small = ["Graded_rational", "Unlimited", "natural_is_small"]
+to_small = ["Graded_rational", "Unlimited", "natural_to_small"]
 representation = "hybrid"
 contract = "Exact unbounded naturals without arithmetic limits under the documented runtime contract; budget and cancellation are enforced by the work hook at loop heads, which each exact operation on an operand beyond one limb also charges for its size"
 [targets.test.symbols."ArrayBenchmark.run"]

@@ -140,6 +140,53 @@ constructor order into a mathematical order unless an instance is declared.
 enumeration into a propositional formula for `sat`; they are not
 simplification rules by default, since they enlarge the goal.
 
+### Nonuniform datatypes
+
+A recursive field may apply the datatype to other arguments than its declared
+parameters. The datatype is then *nonuniform*: a value of `seq α` below stores a
+`seq (α × α)`, which stores a `seq ((α × α) × (α × α))`, and so on.
+
+```text
+data seq α = Nil | Cons α (seq (α × α))
+
+data digit α = One α | Two α α | Three α α α | Four α α α α
+  deriving (map, member, every, related)
+
+data node α = Node2 α α | Node3 α α α
+  deriving (map, member, every, related)
+
+data finger α = Empty | Single α | Deep (digit α) (finger (node α)) (digit α)
+```
+
+A nonuniform declaration follows these rules:
+
+- Exactly one parameter varies. Each nonuniform occurrence replaces it by a
+  type that mentions it and keeps the other parameters, as `node α` replaces
+  `α` in `finger (node α)`.
+- That type is a certified container of the parameter: a product, a list, or
+  a datatype deriving `map`, `member`, `every` and `related`.
+- A field that stores the varying parameter in another type, as `digit α`
+  does, stores it in a certified container.
+- A nonuniform occurrence is a whole constructor field. Inside another type,
+  as in `list (seq (α × α))`, it is refused with `datatype.non_regular`, which
+  names the constructor and the expected form `seq α`. Codata observations
+  and the fields of codata views are refused in the same way.
+- The datatype is declared alone, not with `and`.
+
+Constructors, `T.distinct`, `T.injective`, `T.cases`, `T.case` with its
+equations and `T.inhabited` behave as for any datatype, at grade `I`. Because
+the field `seq (α × α)` has another type than `seq α`, structural recursion at
+the declared parameters does not reach it. `T.induct` therefore states case
+analysis, with no hypothesis for a nonuniform field, and `T.recursion` is the
+case principle.
+
+Graded constructs a nonuniform datatype without new axioms, following
+Minamide, Traytel and Blanchette. A regular datatype of trees records the
+value of the parameter at any depth of containers, and the datatype consists
+of the values whose trees have the depth that each field's position requires.
+
+### Inhabitance
+
 Datatypes must support their checked inhabitance construction. A declaration
 such as `data loop = Loop loop` has no constructor-generated starting value and
 is rejected. Use a comprehension to express an intentionally empty type.
@@ -237,9 +284,10 @@ container such as a list applies its map to a part of what it stores, as in
 `List.list (ℕ × tree α)` or `Maybe.maybe (ℕ → tree α)`. Graded cannot derive
 the laws for these shapes. Define the operations explicitly with `fun`.
 
-The recursive type must occur at its declared parameters and never to the
-left of an arrow. Constructor-based inhabitance is still checked: a branching
-type with a base constructor can be inhabited, whereas the fixture
+A nested recursive occurrence must apply the type to its declared parameters
+(a [nonuniform occurrence](#nonuniform-datatypes) is a field of its own),
+and never occur to the left of an arrow. Constructor-based inhabitance is still
+checked: a branching type with a base constructor can be inhabited, whereas the fixture
 `data stream = Grow (ℕ → stream)` is refused. If container operations are missing,
 [derive or adopt the interface](classes.md#deriving-instances)
 before nesting.
@@ -292,6 +340,11 @@ small (Branch ts) = List.all small ts
 Their induction rules have the hypotheses `∀t. t ∈ ts ⇒ …` for the stored
 children.
 
+A bounded quantifier over a container's members is its universal
+predicate, by the interface's law `every P v = (∀x. member x v ⇒ P x)`.
+So `small (Branch ts) = (∀t. t ∈ ts ⇒ small t)` is read as the clause
+above, and its call `small t` has the hypothesis `t ∈ ts`.
+
 A component of a stored pair also counts as stored. In
 `List.map (λ(extra, child). (Maybe.map m extra, m child)) xs`, the argument
 `child` comes from the second component of a member of `xs`. The other calls
@@ -310,6 +363,12 @@ For example, registering `(a, b) ∈ zip xs ys ⇒ a ∈ xs ∧ b ∈ ys` with
 `[recursion]` shows that `t` in `allb (λ(t, v). fits t v) (zip ts us)`
 belongs to `ts`. Without the law, Graded considers the lambda at every
 argument. You can supply a `termination` clause instead.
+
+The conclusion of a membership law may be a disjunction, and laws apply
+in sequence. With `x ∈ reverse xs ⇒ x ∈ xs` and
+`x ∈ xs ++ ys ⇒ x ∈ xs ∨ x ∈ ys` registered, a call on each `t` in
+`map f (reverse l ++ reverse r)` is accepted when `l` and `r` are nested
+arguments of the same constructor.
 
 ## Observational codata
 

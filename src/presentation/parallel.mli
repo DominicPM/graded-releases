@@ -13,9 +13,11 @@ val map : jobs:int -> ?budget:int * ('a -> int) -> 'a Seq.t -> ('a -> 'b) -> 'b 
     when none is under way. Items start in order. [f] must be safe to run
     on several domains at once. Once an
     item fails no further item is started, and the first failure is raised;
-    so is a failure forcing the sequence. Every spawned domain is joined
-    before returning or propagating a failure, including a failure while
-    spawning domains. *)
+    so is a failure forcing the sequence, and a failure to spawn a domain,
+    after which the domains already spawned take no further item. The results
+    are the value returned, so all are held until every item has finished.
+    Every spawned domain is joined before returning or propagating a
+    failure. *)
 
 type pool
 (** Domains running tasks as they are submitted, from any domain. *)

@@ -227,16 +227,19 @@ let open_documents environment =
       (Atomic.get environment.documents) in
   if Atomic.get environment.editor then own
   else
-    own @ (fst (Research_socket.open_buffers ~root:environment.root ()) |> List.filter_map (fun {Research_socket.uri; version; text} ->
+    own @ (fst (Research_buffers.open_buffers ~root:environment.root ()) |> List.filter_map (fun {Research_buffers.uri; version; text} ->
         match Workspace.name_of_uri environment.workspace uri with
         | exception Invalid_argument _ -> None
         | name when List.exists (fun (held, _, _) -> Theory_name.to_string held = Theory_name.to_string name) own -> None
         | name ->
-            let buffer = Source.make ~uri ~version text in
-            let source = match Workspace.read environment.workspace name with
-              | Ok saved when Source.text saved = text -> saved
-              | Ok _ | Error _ -> buffer in
-            Some (name, buffer, source)))
+            (* A buffer that is not valid UTF-8 cannot be checked; its file is left to the disk. *)
+            match Source.make ~uri ~version text with
+            | exception Refusal.Refused _ -> None
+            | buffer ->
+                let source = match Workspace.read environment.workspace name with
+                  | Ok saved when Source.text saved = text -> saved
+                  | Ok _ | Error _ -> buffer in
+                Some (name, buffer, source)))
 
 let captured_read environment =
   let overlays = open_documents environment in

@@ -45,7 +45,7 @@ let () =
         | Some path -> ("env", ["-u"; "SAIL_NO_PLUGINS"; "SAIL_PLUGIN_DIR=" ^ path;
                                 "GRADED_TEST_PLUGIN_MARKER=" ^ file "plugin-marker"; "sail"]) in
       let command = Filename.quote_command command ~stdout:log ~stderr:log
-        (prefix @ [flag; selected_plugin; "--graded"] @ args) in
+        (prefix @ [flag; selected_plugin; "--graded"; "--graded-allow-partial"] @ args) in
       let status = Sys.command command in
       (status, read log) in
     let run args = run_with_plugin plugin args in
@@ -325,7 +325,7 @@ let () =
     if functions paths_replay <> direct then
       failwith "a saved scattered clause changed the source-file literal";
     let sources output = read (Filename.concat output "sail_sources.tsv") in
-    let clause_digest = Digest.to_hex (Digest.file (file "path-clause.sail")) in
+    let clause_digest = Digest.BLAKE256.to_hex (Digest.BLAKE256.file (file "path-clause.sail")) in
     if not (contains (sources paths_direct) ("model\tpath-clause.sail\t" ^ clause_digest ^ "\n")) then
       failwith "the source inventory omitted the scattered clause or its digest";
     if not (contains (sources paths_direct) "model\toptional-path.sail\tabsent\n") then
@@ -345,7 +345,7 @@ let () =
     if assumptions diag_cold <> assumptions diag_selected then
       failwith "loading the same model changed its external assumptions";
     let translation_inputs output = read (Filename.concat output "translation_inputs.tsv") in
-    let library_digest = Digest.to_hex (Digest.file library) in
+    let library_digest = Digest.BLAKE256.to_hex (Digest.BLAKE256.file library) in
     if not (contains (translation_inputs diag_selected) ("table\tlibrary\t" ^ library_digest ^ "\n")) then
       failwith "the translation inventory omitted the library table digest";
     if translation_inputs diag_cold <> translation_inputs diag_selected then

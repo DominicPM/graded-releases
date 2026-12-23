@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 type ('key, 'value) t = {
   entries : ('key * 'value) list ref Domain.DLS.key;
   capacity : int;

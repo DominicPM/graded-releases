@@ -1,18 +1,33 @@
-(** The printing scopes of indexed theories, used for declaration cards
-    when all pages have been written. Release them after the final cards. *)
+(** The printing scopes of the theories a declaration card may be displayed
+    in, used for the cards written when all pages have been written.
+
+    A scope keeps the theory's whole fact table, so keeping every theory's
+    would hold a library's worth of theorems until the site was finished.
+    Only the theories a card can be displayed in are kept: a theory in the
+    prelude namespace or importing no indexed theory, one declaring an
+    interpretation, one holding a fact, definition or bundle that an
+    interpretation transported and no import holds, and the first theory by
+    name. The cards of what no theory owns are displayed in one of these, or
+    in a theory that cited them ({!Entity_card.cite}). Release the scopes
+    after the final cards. *)
 
 type t
 
 val create : unit -> t
 (** No theory yet. *)
 
-val add : t -> Graded.Theory_name.t -> Graded.Theory.t -> imports:Graded.Theory_name.t list -> unit
-(** Capture a theory's printing scope and the names of its imports. The
-    first scope added under a name is kept, matching {!Entity_index.declare}.
-    Safe to call from several domains. *)
+val add : t -> Entity_index.t -> Graded.Theory_name.t -> Graded.Theory.t -> imports:Graded.Theory_name.t list -> unit
+(** Record a theory and the names of its imports, and keep its printing
+    scope if a card may be displayed in it. The theory must be indexed
+    first, with the theories it imports already added. The first scope added
+    under a name is kept, matching {!Entity_index.declare}. Safe to call from
+    several domains. *)
 
 val theory : t -> Graded.Theory_name.t -> Graded.Theory.Presentation.t option
-(** The printing scope of a named indexed theory. *)
+(** The printing scope of a named theory, if it was kept. *)
+
+val first : t -> Graded.Theory.Presentation.t option
+(** The scope of the first theory by name added so far. *)
 
 val home : t -> Entity_index.t -> Graded.Documentation.entity -> Graded.Theory.Presentation.t option
 (** The theory in whose scope a declaration is displayed. What an

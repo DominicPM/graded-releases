@@ -314,6 +314,25 @@ let grade_problem planning name grade =
   error planning name Problem.Grade ("requires world " ^ World_name.name grade ^
     "; selected world is " ^ World_name.name world)
 
+(* The constructor and field type of a datatype's occurrence of itself at
+   arguments other than its own parameters, as [data seq α = Nil | Cons α
+   (seq (α × α))] has. *)
+let nonuniform_occurrence (datatype : Datatype.t) =
+  match datatype.ty with
+  | Type_application (head, parameters, _) ->
+      let rec other = function
+        | Type_variable _ -> false
+        | Type_application (symbol, arguments, _) ->
+            (symbol_equal symbol head && not (List.equal type_equal arguments parameters)) || List.exists other arguments in
+      List.find_map (fun (constructor : Datatype.constructor) ->
+          List.find_map (fun argument -> match argument with
+              | Datatype.Rec -> None
+              | Datatype.Field _ | Datatype.Nested _ ->
+                  let field = Datatype.argument_type datatype.ty argument in
+                  if other field then Some (Ident.to_string constructor.name, field) else None) constructor.arguments)
+        datatype.constructors
+  | Type_variable _ -> None
+
 let type_problems planning name types =
   let {State.control; world; max_symbols; theory; _} = planning.State.request in
   let {State.mappings; _} = planning.State.source in
@@ -325,7 +344,7 @@ let type_problems planning name types =
         Search_control.step control;
         if Positions.mem (ty, position) !seen then inspect pending else begin
           if Positions.cardinal !seen >= max_symbols then
-            raise (Search_control.Resource_limit "export type instance limit exceeded");
+            Search_control.exceeded "export type instance limit exceeded";
           seen := Positions.add (ty, position) !seen;
           let refuse code reason = problems := error planning name code
               (reason ^ ": " ^ show_type ty ^ " (" ^ String.concat " → " path ^ ")") :: !problems in
@@ -376,6 +395,15 @@ let type_problems planning name types =
                          (* A subtype is a nominal wrapper: its carrier stands where it does. *)
                          | None, Some subtype -> (path, position, snd (Syntax.destruct_function_type (type_of subtype.Subtype.rep))) :: arguments
                          | None, None -> refuse Problem.Type "no datatype representation or checked target mapping"; arguments))
+                | Some datatype when Option.is_some (nonuniform_occurrence datatype) ->
+                    (* Inspecting the instances of a recursive occurrence at other
+                       arguments would not end: each is the last one's pair. *)
+                    let constructor, field = Internal_error.expected "a nonuniform occurrence" (nonuniform_occurrence datatype) in
+                    refuse Problem.NonuniformDatatype
+                      (Printf.sprintf "%s is nonuniform: its constructor %s holds %s, an occurrence of the datatype at \
+                                       other arguments than its parameters, which no target program states"
+                         (show_type datatype.ty) constructor (show_type field));
+                    arguments
                 | Some datatype ->
                     (* Only the argument types are inspected, so only they are
                        instantiated, not the datatype's theorems. *)
@@ -555,7 +583,7 @@ let[@warning "-4"] record_representation planning actual =
                              let theta = Syntax.type_match (type_of generic.rep) (type_of actual) [] in
                              Some (instantiate_type_variables theta recorded)
                          | _ -> None
-                         | exception (Kernel.Refused _ | Refusal.Refused _) -> None)
+                         | exception Refusal.Refused _ -> None)
                  | _ -> None)
             | _ -> None)
        | Some _ -> None)
@@ -673,7 +701,7 @@ let[@warning "-4"] generic_form planning (node : symbol) =
         && Option.is_none (Mapping.operation !instantiated node.constant) ->
       let name, _ = Syntax.destruct_constant node.constant in
       (match make_constant signature (name, []) with
-       | exception (Kernel.Refused _ | Refusal.Refused _) -> None
+       | exception Refusal.Refused _ -> None
        | declared when term_equal declared node.constant -> None
        | declared when Option.is_some (Mapping.operation !instantiated declared) -> None
        | declared -> Some declared)
@@ -704,7 +732,7 @@ let implementation_node planning name (node : symbol) actual (selected : Equatio
    reflexivity, and its body an observation call. *)
 let observation_node planning name (node : symbol) actual =
   let {State.world; theory; _} = planning.State.request in
-  let codata, observation = Option.get (Source_codata.observation theory actual) in
+  let codata, observation = Internal_error.expected "Source_codata.observation" (Source_codata.observation theory actual) in
   let value = make_variable ("value", codata.ty) in
   let indices = List.mapi (fun position ty -> make_variable ("index_" ^ string_of_int position, ty))
       observation.indices in
@@ -718,7 +746,7 @@ let observation_node planning name (node : symbol) actual =
    equations, without unfolding its corecursor. *)
 let corecursion_node planning name (node : symbol) actual =
   let {State.world; theory; _} = planning.State.request in
-  match Option.get (Source_corecursion.find theory actual) with
+  match Internal_error.expected "Source_corecursion.find" (Source_corecursion.find theory actual) with
    | Error problems -> {node with state = Failed; problems}
    | Ok construction ->
        let dependencies, types = term_dependencies planning
@@ -841,7 +869,7 @@ let[@warning "-4"] presented planning name (node : symbol) actual =
   | Constant _ when Option.is_some (Source_codata.observation theory actual) -> observation_node planning name node actual
   | Constant _ when Option.is_some (Source_corecursion.find theory actual) -> corecursion_node planning name node actual
   | Constant (symbol, _) -> declared_node planning name node actual symbol
-  | _ -> assert false
+  | _ -> Internal_error.violated "a planned constant is a constant"
 
 let discover planning path actual =
   let {State.control; max_symbols; _} = planning.State.request in
@@ -851,7 +879,7 @@ let discover planning path actual =
   | Some _ -> []
   | None ->
       let name = constant_name actual in
-      if !count >= max_symbols then raise (Search_control.Resource_limit "export symbol limit exceeded");
+      if !count >= max_symbols then Search_control.exceeded "export symbol limit exceeded";
       incr count;
       (* Retaining full dependency paths has a real cost, even when graph
          traversal itself is iterative. Charge it to the request budget. *)
@@ -905,7 +933,7 @@ let theory_roots planning written =
               (match actual with
                | Constant (symbol, _) when Symbols.mem symbol constructors || presents_quotient planning actual -> None
                | _ -> discover_all planning [[], actual]; Some (actual, None))
-          | _ | exception (Kernel.Refused _ | Refusal.Refused _) -> None) (Theory.declared context)
+          | _ | exception Refusal.Refused _ -> None) (Theory.declared context)
 
 (* A typed root is its declaration at an exact instance, applied to the
    dictionaries of the declaration's class constraints there, if any, which
@@ -932,13 +960,13 @@ let named_root planning written =
   let {State.specialisations; root_problems; _} = planning.State.graph in
   let canonical = try Ok (Namespace.resolve (Theory.scope theory) ~exists:(fun name ->
       Option.is_some (constant_type_opt signature name)) (Ident.of_string written))
-    with Kernel.Refused message | Refusal.Refused message -> Error message in
+    with Refusal.Refused message -> Error message in
   match canonical with
   | Error message -> root_problems := Problem.make Problem.Root message :: !root_problems; None
   | Ok None ->
       let aliases = (Theory.syntax theory).aliases in
       let view = try Ok (Namespace.resolve (Theory.scope theory) ~exists:(fun name -> Term_alias.mem name aliases)
-          (Ident.of_string written)) with Kernel.Refused message | Refusal.Refused message -> Error message in
+          (Ident.of_string written)) with Refusal.Refused message -> Error message in
       (match view with
        | Error message -> root_problems := Problem.make Problem.Root message :: !root_problems; None
        | Ok None -> root_problems := Problem.make Problem.Root ("unknown entry constant " ^ written ^ Theory.hidden_note theory (Ident.of_string written)) :: !root_problems; None
@@ -1076,7 +1104,6 @@ let json plan =
     "semanticModel", Option.fold ~none:J.Null ~some:(fun s -> J.String s) plan.profile.semantic_model;
     "certified", J.Bool false; "successful", J.Bool (successful plan);
     "minimumCompiler", J.String (Compatibility.version_string plan.profile.minimum);
-    "testedCompilers", J.Array (List.map (fun v -> J.String (Compatibility.version_string v)) plan.profile.tested);
     "edition", Option.fold ~none:J.Null ~some:(fun s -> J.String s) plan.profile.edition;
     "inputs", Option.fold ~none:J.Null ~some:Source_inventory.json plan.inputs;
     "mappings", Mapping.json plan.mappings;

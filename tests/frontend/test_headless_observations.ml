@@ -217,7 +217,7 @@ end
           match command.node with
           | Lemma lemma when Ident.to_string lemma.name = "identity" ->
               check "the image gets the original proof ordinal" (ordinal = 0);
-              Some expected
+              Some {Theory_document.stored_theorem = expected; stored_occurrences = []}
           | _ -> None in
         let image_outcome _command ordinal hit = outcomes := (ordinal, hit) :: !outcomes in
         Theory_document.{image_theorem; image_outcome}, outcomes in

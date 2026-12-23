@@ -230,7 +230,7 @@ let through_nestings environment ?(definitions = fun _ -> []) ?(unfolded = ref [
     if rules = [] then None else
       match then_conversion (pure_rewrite_conversion rules) beta_normalise_conversion term with
       | expanded -> Some (right_side (conclusion expanded), unfoldings)
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None in
+      | exception Refusal.Refused _ -> None in
   let record unfoldings =
     unfolded := !unfolded @ List.filter (fun rule ->
         not (List.exists (fun known -> alpha_equal (conclusion known) (conclusion rule)) !unfolded)) unfoldings in
@@ -242,7 +242,7 @@ let through_nestings environment ?(definitions = fun _ -> []) ?(unfolded = ref [
         (free_variables n.field) pattern term in
     let matched = match matching term with
       | substitution -> Some substitution
-      | exception (Matching.Match_miss _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+      | exception (Matching.Match_miss _ | Refusal.Refused _) ->
           (* Only a term of the map's type that mentions the field can
              stand for its map. *)
           if Option.is_none (type_match_opt (type_of pattern) (type_of term) [])
@@ -251,7 +251,7 @@ let through_nestings environment ?(definitions = fun _ -> []) ?(unfolded = ref [
           | Some (expanded, unfoldings) ->
               (match matching expanded with
                | substitution -> record unfoldings; Some substitution
-               | exception (Matching.Match_miss _ | Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None)
+               | exception (Matching.Match_miss _ | Refusal.Refused _) -> None)
           | None -> None in
     match matched with
     | None -> None
@@ -316,7 +316,7 @@ let through_nestings environment ?(definitions = fun _ -> []) ?(unfolded = ref [
     eta-reduction under binders other than the quantifiers'. *)
 let by_rules rules =
   if rules = [] then by_beta else
-  let attempt conversion term = try conversion term with Failure _ | Kernel.Refused _ | Refusal.Refused _ -> reflexive term in
+  let attempt conversion term = try conversion term with Refusal.Refused _ -> reflexive term in
   let step = then_conversion (attempt beta_normalise_conversion) (attempt (pure_rewrite_conversion rules)) in
   let normal = then_conversion step (then_conversion step
       (then_conversion (attempt beta_normalise_conversion) (attempt Matching.binder_eta_conversion))) in
@@ -339,7 +339,7 @@ let composed_laws composed f =
       | law ->
           let others = List.filter (fun v -> not (is_free_in v f)) (free_variables g) in
           Some (generalise_list others (conversion_rule beta_normalise_conversion law))
-      | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _ | Matching.Match_miss _) -> None) composed
+      | exception (Refusal.Refused _ | Matching.Match_miss _) -> None) composed
 
 (** The nested arguments of a datatype's constructors. *)
 let nestings (dt : Datatype_registry.t) =
@@ -588,7 +588,7 @@ let validate ?(siblings = []) environment (spec : Definition_spec.t) =
                               equation (fst (destruct_variable v)))) (free_variables cl.body);
       let lhs = match make_applications (f, List.map Definition_spec.pattern_term cl.arguments) with
         | lhs -> lhs
-        | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) ->
+        | exception Refusal.Refused _ ->
             Refusal.refuse (Printf.sprintf "define: the arguments of equation %d do not fit the type of %s" equation name) in
       if not (type_equal (type_of lhs) (type_of cl.body)) then
         Refusal.refuse (Printf.sprintf "define: the right side of equation %d has another type than its left side" equation);
