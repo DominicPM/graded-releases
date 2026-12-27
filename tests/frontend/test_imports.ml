@@ -184,6 +184,21 @@ let () =
          join only theories loaded together, from the current sources"
         (fun () -> Theory.join context [user]));
 
+  (* Where several theories are reached through two checks, the refusal
+     names the least of them, whichever is met first. *)
+  run "of several theories checked twice, the least is named" (fun () ->
+      let source = "class pointed α where point : α" in
+      let alpha = branch "Alpha" source and alpha' = branch "Alpha" source in
+      let zeta = branch "Zeta" source and zeta' = branch "Zeta" source in
+      let earlier = Theory.import ~name:(theory_name "Earlier") base [zeta; alpha] in
+      let later = Theory.import ~name:(theory_name "Later") base [alpha'; zeta'] in
+      let refusal = "theory Alpha is reached through two separate checks of it, whose declarations are distinct: \
+                     join only theories loaded together, from the current sources" in
+      refused_with "whatever the order of the imports"
+        refusal (fun () -> Theory.import ~name:(theory_name "Join") base [zeta; zeta'; alpha; alpha']);
+      refused_with "whichever import holds which check" refusal (fun () -> Theory.join earlier [later]);
+      refused_with "and from either side" refusal (fun () -> Theory.join later [earlier]));
+
   run "notation conflicts do not silently shadow" (fun () ->
       let diamond constant = Mixfix.make ~name:(id "diamond") ~precedence:1001
           ~pattern:[Literal ["◇"]] ~expansion:(Mixfix.term_expansion (Constant constant)) () in
@@ -207,6 +222,98 @@ let () =
       let conjunction = Syntax.make_conjunction (Check.pv, Check.qv) in
       let print notation = Printer.string_of_term (Printer.options {context with notation}) conjunction in
       check_eq "whichever order it was registered in" ~show:Fun.id (print forwards) (print backwards));
+
+  run "a code registry join is the registration of each registry's entries in turn" (fun () ->
+      let count = 5 in
+      let theory = List.fold_left (fun theory index ->
+          fst (Theory.execute theory (Printf.sprintf "def f%d : prop → prop → prop where f%d p q = q" index index)))
+          (Theory.import ~name:(theory_name "Registry") base []) (List.init count Fun.id) in
+      let signature = Theory.signature theory in
+      let declared = List.filter (fun (entry : Code_registry.entry) ->
+          String.starts_with ~prefix:"Registry." entry.symbol.name) (Code_registry.entries (Theory.environment theory).code) in
+      (* Equations of each function besides its definition's: the definition
+         twice, and at ⊤ for its first parameter, once and twice. *)
+      let equations (entry : Code_registry.entry) =
+        let definition = entry.equations in
+        let top = Logic.specialise Syntax.truth_term definition in
+        definition, Logic.conj definition definition, top, Logic.conj top top in
+      let symbols = List.map (fun (entry : Code_registry.entry) -> entry.symbol) declared in
+      check_eq "every function is presented" ~show:string_of_int count (List.length declared);
+      (* For each function, presentations that coalesce, prevail or conflict,
+         and instance code equations at two calls, two conflicting sets at
+         each. *)
+      let presentations = List.map (fun (entry : Code_registry.entry) ->
+          let variant ?origin ?oracle ?(witnesses = []) ?(equations = entry.equations) () =
+            Code_registry.make ?origin ?oracle signature ~presentation:entry.presentation ~equations ~kind:entry.kind
+              ~witnesses in
+          let _, twice, _, _ = equations entry in
+          Array.of_list [entry; variant ~oracle:true (); variant ~origin:Code_equations ();
+                         variant ~origin:Code_equations ~witnesses:[twice] (); variant ~witnesses:[twice] ();
+                         variant ~origin:Code_equations ~oracle:true ~equations:twice ()]) declared |> Array.of_list in
+      let instances = List.map (fun (entry : Code_registry.entry) ->
+          let definition, twice, top, top_twice = equations entry in
+          let at_top = fst (Syntax.destruct_application (Syntax.left_side (snd (Syntax.strip_forall (Kernel.conclusion top))))) in
+          Array.of_list (List.map (fun (call, equations) -> Code_registry.make_instance signature ~call ~equations)
+                           [entry.constant, definition; entry.constant, twice; at_top, top; at_top, top_twice]))
+          declared |> Array.of_list in
+      let outcome join = match join () with
+        | registry -> Ok registry
+        | exception Refusal.Refused {reason; _} -> Error reason in
+      let distinct states = List.rev (List.fold_left (fun distinct state ->
+          if List.memq state distinct then distinct else state :: distinct) [] states) in
+      let sequential states = match distinct states with
+        | [] -> Code_registry.empty
+        | first :: rest -> List.fold_left (fun joined state ->
+            let joined = List.fold_left Code_registry.register joined (Code_registry.entries state) in
+            List.fold_left (fun joined symbol ->
+                List.fold_left Code_registry.register_instance joined (Code_registry.instances state symbol))
+              joined symbols) first rest in
+      let same_entry (left : Code_registry.entry) (right : Code_registry.entry) =
+        Kernel.symbol_equal left.symbol right.symbol && left.origin = right.origin && left.oracle = right.oracle
+        && left.equations == right.equations && List.equal ( == ) left.witnesses right.witnesses in
+      let same left right =
+        List.equal same_entry (Code_registry.entries left) (Code_registry.entries right)
+        && List.for_all (fun symbol ->
+            List.equal ( == ) (Code_registry.instances left symbol) (Code_registry.instances right symbol)) symbols in
+      let random = random_state [|40503; 65537|] in
+      let pick array = array.(Random.State.int random (Array.length array)) in
+      for round = 1 to 60 do
+        let pool = ref [|Code_registry.empty|] in
+        let picks () = List.init (1 + Random.State.int random 4) (fun _ -> pick !pool) in
+        for _ = 1 to 40 do
+          let built = match Random.State.int random 3 with
+            | 0 -> outcome (fun () -> Code_registry.register (pick !pool) (pick (pick presentations)))
+            | 1 -> outcome (fun () -> Code_registry.register_instance (pick !pool) (pick (pick instances)))
+            | _ -> outcome (fun () -> Code_registry.merge (picks ())) in
+          Result.iter (fun state -> pool := Array.append !pool [|state|]) built
+        done;
+        for join = 1 to 40 do
+          let states = picks () in
+          let show = function Ok _ -> "a join" | Error reason -> reason in
+          match outcome (fun () -> Code_registry.merge states), outcome (fun () -> sequential states) with
+          | Ok joined, Ok expected ->
+              check (Printf.sprintf "join %d of round %d holds the registered entries and instances" join round)
+                (same joined expected)
+          | joined, expected ->
+              check_eq (Printf.sprintf "join %d of round %d refuses as registration does" join round) ~show
+                ~equal:(fun left right -> match left, right with
+                    | Error left, Error right -> String.equal left right
+                    | (Ok _ | Error _), _ -> false) expected joined
+        done
+      done;
+      (* Directly, the two cases a join could get wrong by its shortcuts or
+         by the order in which its maps meet the keys. *)
+      let first = List.hd symbols in
+      let register_all = List.fold_left Code_registry.register_instance Code_registry.empty in
+      let at_top = instances.(0).(2) and plain = instances.(0).(0) in
+      let earlier = register_all [at_top] and later = register_all [plain; at_top] in
+      check "a join that holds a registry's instances in another order keeps the first's order"
+        (List.equal ( == ) (Code_registry.instances (Code_registry.merge [earlier; later]) first) [at_top; plain]);
+      let conflicting = register_all [instances.(count - 1).(0); instances.(0).(0)]
+      and against = register_all [instances.(count - 1).(1); instances.(0).(1)] in
+      refused_with "of two conflicting instance presentations, the least symbol's is refused"
+        ("code registry: conflicting instance presentations for " ^ first.name)
+        (fun () -> Code_registry.merge [against; conflicting]));
 
   run "a join keeps the code registry or rule bucket that holds all it joins" (fun () ->
       let source = branch "Executable" "def identity : prop → prop where identity p = p" in
@@ -276,4 +383,25 @@ let () =
       check (Printf.sprintf "an importer holds fewer than 20 words more for each further theory regrouped (%d for 4, %d for 32)"
                small large)
         (large - small < 20 * (32 - 4)));
+  run "a theory's public imports joined from several scopes are their union in increasing order" (fun () ->
+      let holder = id "Holder" in
+      let scope targets = List.fold_left (fun scope target -> Namespace.import ~opened:false ~public:true (id target) scope)
+          (Namespace.enter holder Namespace.empty) targets in
+      let exported scope = match List.assoc_opt (theory_name "Holder") (Namespace.exports scope) with
+        | Some targets -> List.map Theory_name.to_string targets | None -> [] in
+      let union lists = List.sort_uniq String.compare (List.concat lists) in
+      List.iter (fun lists ->
+          let joined = Namespace.inherit_exports (List.map scope lists) Namespace.empty in
+          check_eq ("the union of " ^ String.concat " and " (List.map (String.concat ",") lists))
+            ~show:(String.concat ",") (union lists) (exported joined))
+        [[["P1"; "P3"; "P5"]; ["P2"; "P3"; "P6"]];
+         [["P1"; "P3"]; ["P1"; "P2"; "P3"; "P4"]];
+         [["P1"; "P2"; "P3"; "P4"]; ["P2"; "P4"]];
+         [["P5"; "P6"]; ["P1"; "P2"]];
+         [["Q.A"; "P.B"]; ["P.B"; "Q"; "P"]; ["Q.A"; "R"]]];
+      (* A scope that already holds the other's imports is kept itself. *)
+      let large = scope ["P1"; "P2"; "P3"] and small = scope ["P2"] in
+      let joined = Namespace.inherit_exports [small] large in
+      check "a join adding nothing keeps the larger scope's imports"
+        (Namespace.exports joined = Namespace.exports large));
   finish ()

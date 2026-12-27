@@ -11,8 +11,15 @@ type combinations
     table owns: each is held weakly, with the imports it joined. *)
 
 type t = {
-  root : string;
+  root : string;  (** The workspace's {!Workspace.root}. *)
   workspace : Workspace.t;
+      (** Where theories are read and edits written: with libraries, edits
+          only to the theories of the libraries it writes ({!Workspace.writable}). *)
+  libraries : Library.t option;
+      (** The libraries {!workspace} reads and writes, when it was made by
+          {!Library.workspace}: an edit that changes a manifest is checked
+          against the libraries it proposes, and once applied makes them
+          the workspace's. *)
   base : Graded.Theory.t;  (** The foundation, whose nominal identity the workspace keeps. *)
   backend : Graded.Theory_document.backend option;
   jobs : int;  (** Concurrent theory checks of a load. *)
@@ -35,8 +42,9 @@ type t = {
 }
 
 val create : jobs:int -> ?authority:Graded.Theory_loader.authority -> ?backend:Graded.Theory_document.backend ->
+  ?libraries:Library.t ->
   before_install:(string -> unit) -> ?after_install:(string -> unit) -> ?after_remove:(string -> unit) ->
-  build:string -> root:string -> Graded.Theory.t -> t
+  build:string -> workspace:Workspace.t -> Graded.Theory.t -> t
 
 (** {1 The request on this domain} *)
 
@@ -128,6 +136,9 @@ val theory_of_uri : t -> string -> Graded.Theory_name.t
 (** The theory beneath the root that a tool argument's file URI names
     ({!Workspace.name_of_uri}), refusing any other URI with
     {!Tool_failure.invalid_argument}, its reason naming the rule it breaks. *)
+
+val index_roots : t -> (string * (Graded.Theory_name.t -> bool)) list
+(** {!Research_dependants.workspace_roots} of the workspace. *)
 
 val disk_read : t -> reading
 (** The workspace as it is on disk, which is what a commit changes. *)

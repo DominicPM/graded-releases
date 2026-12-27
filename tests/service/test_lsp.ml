@@ -6,6 +6,109 @@ open Check
 
 let encode json = Graded_wire.Json.encode json
 
+(* The editor protocol's schema, which the extension's tests read too: the
+   checking states and the shapes of the payloads beside the language server
+   protocol's own. *)
+let schema = parse (In_channel.with_open_bin "../editors/vscode/media/protocol.json" In_channel.input_all)
+
+(* Why [value] does not have the shape [shape] gives, each problem naming
+   where it was found; empty if it does. The schema uses type, enum,
+   properties, required, additionalProperties, items, anyOf and $ref. *)
+let rec problems shape value at =
+  let here = if at = "" then "the payload" else at in
+  match member_opt "$ref" shape, member_opt "anyOf" shape, member_opt "enum" shape with
+  | Some (String reference), _, _ ->
+      let prefix = "#/definitions/" in
+      let name = String.sub reference (String.length prefix) (String.length reference - String.length prefix) in
+      problems (member name (member "definitions" schema)) value at
+  | _, Some (Array options), _ ->
+      if List.exists (fun option -> problems option value at = []) options then []
+      else [here ^ " has none of its permitted shapes"]
+  | _, _, Some (Array values) when not (List.mem value values) ->
+      [Printf.sprintf "%s is %s, not one of %s" here (encode value) (String.concat ", " (List.map encode values))]
+  | _ ->
+      let kind = match value with
+        | Null -> "null" | Bool _ -> "boolean" | String _ -> "string" | Array _ -> "array" | Object _ -> "object"
+        | Number digits -> if String.exists (fun c -> c = '.' || c = 'e' || c = 'E') digits then "number" else "integer" in
+      match member_opt "type" shape, value with
+      | Some (String expected), _ when expected <> kind -> [Printf.sprintf "%s is a %s, not a %s" here kind expected]
+      | _, Array items ->
+          (match member_opt "items" shape with
+           | Some item -> List.concat (List.mapi (fun index value -> problems item value (Printf.sprintf "%s[%d]" at index)) items)
+           | None -> [])
+      | _, Object fields ->
+          (match member_opt "properties" shape with
+           | Some (Object properties) ->
+               let required = Option.fold ~none:[] ~some:(elements as_string) (member_opt "required" shape) in
+               let missing = List.filter_map (fun name ->
+                   if List.mem_assoc name fields then None else Some (Printf.sprintf "%s.%s is missing" at name)) required in
+               let open_ended = member_opt "additionalProperties" shape = Some (Bool true) in
+               let checked = List.concat_map (fun (name, value) -> match List.assoc_opt name properties with
+                   | Some property -> problems property value (at ^ "." ^ name)
+                   | None when open_ended -> []
+                   | None -> [Printf.sprintf "%s.%s is not in the protocol" at name]) fields in
+               missing @ checked
+           | _ -> [])
+      | _ -> []
+
+(* The notifications and results the schema describes that a session here
+   has sent, every one of them checked against its shape. *)
+let described = Hashtbl.create 8
+
+let conform method_ payload =
+  let shape = match member_opt method_ (member "notifications" schema) with
+    | Some shape -> Some shape
+    | None -> member_opt method_ (member "results" schema) in
+  Option.iter (fun shape ->
+      Hashtbl.replace described method_ ();
+      match problems shape payload "" with
+      | [] -> ()
+      | found -> check (Printf.sprintf "a %s payload has the protocol's shape: %s" method_ (String.concat "; " found)) false) shape
+
+(* [messages], each notification and the result answering [request] checked
+   against the schema. *)
+let conforming ?request messages =
+  List.iter (function
+      | Object fields ->
+          (match List.assoc_opt "method" fields, List.assoc_opt "params" fields, List.assoc_opt "id" fields with
+           | Some (String method_), Some params, None -> conform method_ params
+           | _, _, id ->
+               match request, List.assoc_opt "result" fields with
+               | Some (asked, method_), Some result when id = Some asked -> conform method_ result
+               | _ -> ())
+      | _ -> ()) messages;
+  messages
+
+(* The session, every message it sends checked against the protocol's schema. *)
+module Lsp_session = struct
+  include Lsp_session
+
+  (* A request's identifier and method; a test may send what is no request. *)
+  let request_of = function
+    | Object fields ->
+        (match List.assoc_opt "id" fields, List.assoc_opt "method" fields with
+         | Some id, Some (String method_) -> Some (id, method_)
+         | _ -> None)
+    | _ -> None
+
+  let receive ?cancelled state message =
+    let state, messages = receive ?cancelled state message in
+    state, conforming ?request:(request_of message) messages
+
+  let deferred state message =
+    Option.map (fun (state, compute) ->
+        state, fun ~cancelled -> conforming ?request:(request_of message) (compute ~cancelled)) (deferred state message)
+
+  let dropped state uri = let state, messages = dropped state uri in state, conforming messages
+  let next state = let state, job, messages = next state in state, job, conforming messages
+  let progress state job reached = conforming (progress state job reached)
+  let importing state job loading = let state, messages = importing state job loading in state, conforming messages
+  let finish state outcome = let state, messages = finish state outcome in state, conforming messages
+  let adopt state survey = let state, messages = adopt state survey in state, conforming messages
+  let next_background state = let state, background, messages = next_background state in state, background, conforming messages
+  let finish_background state outcome = let state, messages = finish_background state outcome in state, conforming messages
+end
+
 let bootstrap = Bootstrap.create ()
 
 let base = Foundation.create bootstrap
@@ -106,6 +209,28 @@ let () =
         (String.length (as_string (member "message" related)) <= 32 * 1024);
       check_eq "source locations remain honest" ~show:encode
         (Lsp_json.range primary) (member "range" json));
+  run "a goals reply has the protocol's shape and explains only what it must" (fun () ->
+      let source = Source.make ~uri ~version:4 "theory A where\nlemma broken: shows p by assumption\n" in
+      let diagnostic = Diagnostic.error ~code:Diagnostic.Proof_failed ~phase:Diagnostic.Proof
+          (Source.range source 15 21) "no assumption proves the goal" in
+      let reply ?diagnostic ?message state proof =
+        Goals_reply.encode {source; generation = 7; state; diagnostic; message; proof} in
+      let shape = member "graded/goals" (member "results" schema) in
+      let order = List.map fst (as_object (member "properties" shape)) in
+      List.iter (fun (name, json, message) ->
+          check_eq (name ^ ": shape") ~show:(String.concat "; ") [] (problems shape json "");
+          let fields = List.map fst (as_object json) in
+          check (name ^ ": fields in the schema's order")
+            (List.filter (fun field -> List.mem field fields) order = fields);
+          check_eq (name ^ ": message") ~show:(Option.fold ~none:"none" ~some:Fun.id) message
+            (Option.map as_string (member_opt "message" json));
+          check (name ^ ": the document and its generation")
+            (member "uri" json = String uri && member "version" json = integer 4 && member "generation" json = integer 7))
+        ["a pending document", reply `Pending Unavailable, None;
+         "a position no proof covers", reply `Checked (Selected Unobserved), Some "No proof at this position.";
+         "a failure with no checked prefix", reply ~diagnostic `Failed Unavailable, None;
+         "a checked part before a failure", reply ~diagnostic ~message:"This part of the theory checked; a later command failed."
+           `Failed (Selected Unobserved), Some "This part of the theory checked; a later command failed."]);
   run "editor-generated terms and types stay readable for awkward kernel names" (fun () ->
       let human label text =
         check label (not (List.exists (Text.contains text) ["@c("; "@v("; "@ty("; "@tv("; "@abs("])) in
@@ -257,6 +382,38 @@ let () =
       let state = initialize (initial ()) |> fun state -> open_document state text in
       let _, _, final = check_with_progress state in
       check_eq "failed, then pending" ~show:(String.concat ",") ["failed"; "pending"] (List.concat final));
+  run "a lemma running ahead is reported as ahead, never as checked or failed" (fun () ->
+      let text = "theory Example where\nlemma one: shows ⊤ by truth\nlemma two: shows ⊤ by truth\nlemma three: shows ⊤ by truth\n" in
+      let state = initialize (initial ()) |> fun state -> open_document state text in
+      let state, job = start state in
+      let document = success (parse_theory (Source.make ~uri ~version:1 text)) in
+      let range index = (List.nth document.commands index).Theory_syntax.range in
+      let reported = Lsp_session.progress state job
+          {Theory_document.document; checked = 1; next = Some (range 1); ahead = [range 2]} in
+      check_eq "checked, checking, then ahead" ~show:(String.concat ",") ["checked"; "checking"; "ahead"]
+        (List.concat (progress_states reported));
+      ignore (Lsp_session.finish state (Lsp_session.run job ~read)));
+  run "a document checked with forked proofs has the diagnostics and final states of an ordered check" (fun () ->
+      let lemmas = String.concat "" (List.init 12 (fun index ->
+          Printf.sprintf "lemma fact%d: fixes p q : prop shows p ⇒ q ⇒ q ∧ p by iprover\n" index)) in
+      let text = "theory Example where\n" ^ lemmas ^ "lemma unused: fixes p q : prop assumes extra: p shows q ⇒ q by iprover\n"
+                 ^ "lemma claim: fixes p q : prop shows p ⇒ q by iprover\n" ^ lemmas in
+      let checked jobs =
+        let state = initialize (initial ()) |> fun state -> open_document state text in
+        let state, job = start state in
+        let reports = ref [] in
+        let outcome = Lsp_session.run ~jobs ~on_progress:(fun report -> reports := report :: !reports) job ~read in
+        let during = List.concat_map (Lsp_session.progress state job) (List.rev !reports) in
+        let _, messages = Lsp_session.finish state outcome in
+        let diagnostics = List.filter (fun message ->
+            member_opt "method" message = Some (String "textDocument/publishDiagnostics")) messages in
+        List.concat (progress_states during), progress_states messages, List.map encode diagnostics in
+      let ordered_during, ordered_final, ordered_diagnostics = checked 1 in
+      let forked_during, forked_final, forked_diagnostics = checked 4 in
+      check "an ordered check reports nothing ahead" (not (List.mem "ahead" ordered_during));
+      check "no command is failed before the ordered check decides it" (not (List.mem "failed" forked_during));
+      check "the final command states are the ordered check's" (forked_final = ordered_final);
+      check "the diagnostics are the ordered check's" (forked_diagnostics = ordered_diagnostics && forked_diagnostics <> []));
   run "progress for a superseded version is not sent" (fun () ->
       let state = initialize (initial ()) |> fun state -> open_document state good in
       let state, job = start state in
@@ -879,8 +1036,15 @@ qed
       let state = initialize (initial ()) in
       let _, replies = Lsp_session.receive state (request 9 "textDocument/frobnicate" (Object [])) in
       check_eq "the reply is -32601, naming the method" ~show:encode
-        (Array [Lsp_json.error (integer 9) (-32601) "The server does not support textDocument/frobnicate."])
+        (Array [Lsp_json.error (integer 9) Lsp_json.Method_not_found "The server does not support textDocument/frobnicate."])
         (Array replies));
+
+  run "a ping is answered by the protocol loop itself, with no work asked of a checked view" (fun () ->
+      let state = initialize (initial ()) |> fun state -> open_document state good in
+      let ping = request 3 "graded/ping" (Object []) in
+      check "a ping is never deferred to the replaying domain" (Option.is_none (Lsp_session.deferred state ping));
+      check_eq "the reply is null, though the open document has not been checked" ~show:encode
+        (Array [Lsp_json.response (integer 3) Null]) (Array (snd (Lsp_session.receive state ping))));
 
   run "an oversized document is explained and checked again once it shrinks" (fun () ->
       let state = initialize (initial ()) |> fun state -> open_document state good in
@@ -998,30 +1162,46 @@ qed
               (as_array (member "theories" (member "params" message)))) messages in
       let theory name = "file:///theories/" ^ name ^ ".grd" in
       let texts = ["Library", "theory Library where\nlemma l: shows ⊤ by truth\n";
-                   "Other", "theory Other where\nlemma o: shows ⊤ by truth\n"] in
+                   "Other", "theory Other where\nlemma o: shows ⊤ by truth\n";
+                   "Third", "theory Third where\nlemma t: shows ⊤ by truth\n"] in
       let read name = match List.assoc_opt (Theory_name.to_string name) texts with
         | Some text -> Ok (Source.make ~uri:(theory (Theory_name.to_string name)) ~version:0 text)
         | None -> Error "missing" in
       let name_of_uri uri = if Filename.check_suffix uri ".grd" then name_of_uri uri else invalid_arg "This file has no theory name." in
       let authority = Theory_loader.authority base in
       let load name = ignore (Theory_loader.shared_load authority ~read (Theory_name.of_string name)) in
-      let state = initialize (Lsp_session.create ~authority ~read ~name_of_uri base) in
-      let state, _ = Lsp_session.receive state (notification "textDocument/didOpen" (Object [
+      let unopened = initialize (Lsp_session.create ~authority ~read ~name_of_uri base) in
+      let state, _ = Lsp_session.receive unopened (notification "textDocument/didOpen" (Object [
           "textDocument", Object ["uri", String uri; "version", integer 1; "languageId", String "graded";
                                   "text", String "theory Example where import Library\nlemma t: shows ⊤ by truth\n"]])) in
       let state, job = start state in
       let state, _ = Lsp_session.finish state (Lsp_session.run job ~read) in
+      (* The document's check kept its import only for importers, so a load
+         of the import itself checks it again for its commands' results,
+         under the identity importers hold but as a new theory. *)
+      let revision = Theory_loader.revision authority in
+      load "Library";
+      check "a load asking for an import's results checks it again" (Theory_loader.revision authority > revision);
+      check "which changes no state reported"
+        (reported (snd (Lsp_session.adopt state (Lsp_session.survey state))) = []);
       let revision = Theory_loader.revision authority in
       load "Library";
       check "a theory a load takes unchanged from the cache changes nothing" (Theory_loader.revision authority = revision);
-      check "and so is not reported" (reported (snd (Lsp_session.refresh state)) = []);
+      check "and so is not reported" (reported (snd (Lsp_session.adopt state (Lsp_session.survey state))) = []);
       load "Other";
-      let state, messages = Lsp_session.refresh state in
+      let early = Lsp_session.survey state in
+      let state, messages = Lsp_session.adopt state (Lsp_session.survey state) in
       check "an outcome another load publishes is reported" (reported messages = [theory "Other", "checked"]);
+      check "a survey no newer than the report changes nothing" (reported (snd (Lsp_session.adopt state early)) = []);
       let notes = "file:///theories/notes.txt" in
       let state, messages = Lsp_session.receive state (notification "textDocument/didOpen" (Object [
           "textDocument", Object ["uri", String notes; "version", integer 1; "languageId", String "graded"; "text", String "notes"]])) in
       check "a document held unchecked is failed" (reported messages = [notes, "failed"]);
+      load "Third";
+      check "a survey of the session before a document opened changes nothing"
+        (reported (snd (Lsp_session.adopt state (Lsp_session.survey unopened))) = []);
+      let state, messages = Lsp_session.adopt state (Lsp_session.survey state) in
+      check "unlike one of the session now" (reported messages = [theory "Third", "checked"]);
       let state, messages = Lsp_session.receive state (notification "textDocument/didClose" (Object [
           "textDocument", Object ["uri", String notes]])) in
       check "and unknown once closed" (reported messages = [notes, "unchecked"]);
@@ -1088,7 +1268,7 @@ qed
       let state, _ = Lsp_session.finish edited (Lsp_session.run job ~read) in
       check "and the next check takes its imports from the cache and checks the new text"
         (match Lsp_session.documents state with
-         | [{status = Checked {checked = Some checked; _}; _}] -> Source.version checked.document.source = 2
+         | [{status = Checked {held = Whole checked | Without_results checked; _}; _}] -> Source.version checked.document.source = 2
          | _ -> false));
 
   run "a buffer with its file's text checks the file's own source, and is still answered at its own version" (fun () ->
@@ -1107,7 +1287,7 @@ qed
         (versions "textDocument/publishDiagnostics" = [1] && versions "graded/status" = [1] && versions "graded/progress" = [1]);
       check "its checked entry is the file's"
         (match (List.hd (Lsp_session.documents state)).status with
-         | Checked {checked = Some checked; _} -> checked.document.source == !disk
+         | Checked {held = Whole checked | Without_results checked; _} -> checked.document.source == !disk
          | _ -> false);
       check_eq "and its proof state is the buffer's" ~show:encode (Object ["version", integer 1; "state", String "checked"])
         (let result = member "result" (response state "graded/goals" position) in
@@ -1362,7 +1542,7 @@ qed
       let link = Filename.concat directory "Link" in
       let workspace = Workspace.create directory in
       let root = Unix.realpath directory in
-      let refusal path = try ignore (Workspace.create_parents workspace path); "created" with Refusal.Refused message -> message in
+      let refusal path = try ignore (Workspace.create_parents workspace path); "created" with Refusal.Refused {reason = message; _} -> message in
       let escape = root ^ "/New/../../Escape/X.grd" in
       check_eq "a .. component is outside the root" ~show:Fun.id
         (escape ^ ": the destination is outside the theory root") (refusal escape);
@@ -1816,7 +1996,11 @@ qed
       check_eq "a derived fact is a declaration of its own" ~show:strings ["Library:5 keep"; "Library:4 keep.def"; "User:3 keep.def"]
         (references user_uri user_text 2 "keep.def");
       check_eq "a notation's literal" ~show:strings ["Library:8 kept"; "User:6 ◇"] (references user_uri user_text 5 "◇");
-      check_eq "a variable names no declaration" ~show:strings [] (references user_uri user_text 2 "p ="));
+      check_eq "a variable names no declaration" ~show:strings [] (references user_uri user_text 2 "p =");
+      let reply = Lsp_session.receive ~cancelled:(fun _ -> true) state (request 42 "textDocument/references"
+          (Object (("context", Object ["includeDeclaration", Bool true]) :: asked user_uri user_text 2 "keep p"))) |> snd in
+      check_eq "a cancelled request reading every open theory is answered as cancelled" ~show:encode
+        (Array [Lsp_json.error (integer 42) Lsp_json.Request_cancelled "The request was cancelled."]) (Array reply));
 
   run "a document's highlights tell the declaration from its uses" (fun () ->
       let highlights = response (settled both) "textDocument/documentHighlight" (Object (asked library_uri library_text 5 "keep"))
@@ -1956,6 +2140,13 @@ qed
                 notification "$/cancelRequest" (Object ["id", integer 5])];
           check_eq "a cancelled search is answered with RequestCancelled" ~show:encode (integer (-32800))
             (reply (integer 5) |> member "error" |> member "code");
+          (* A request cancelled while it waits for the replaying domain is
+             answered so, though nothing it would run polls. *)
+          send [request 6 "textDocument/documentHighlight" (Object ["textDocument", Object ["uri", String uri];
+                    "position", Lsp_json.position {line = 1; character = 42}]);
+                notification "$/cancelRequest" (Object ["id", integer 6])];
+          check_eq "a cancelled highlight is answered with RequestCancelled" ~show:encode (integer (-32800))
+            (reply (integer 6) |> member "error" |> member "code");
           send [request 2 "shutdown" Null; notification "exit" Null];
           ignore (reply (integer 2))));
 
@@ -2110,12 +2301,53 @@ lemma result: shows ⊤ by broken
       let summary () =
         let entry = load "Summary0" in
         Weak.set weak 0 (Some entry.theory);
-        fst (Lsp_session.refresh (initialize (Lsp_session.create ~authority ~read ~name_of_uri base))) in
+        let state = initialize (Lsp_session.create ~authority ~read ~name_of_uri base) in
+        fst (Lsp_session.adopt state (Lsp_session.survey state)) in
       let state = summary () in
       for index = 1 to 100 do ignore (load ("Summary" ^ string_of_int index)) done;
       Domain_cache.clear ();
       Gc.full_major ();
       check "retained UI summaries contain no logical graph ownership" (not (Weak.check weak 0));
       ignore (Sys.opaque_identity state));
+
+  run "every payload the schema describes was sent here, and had its shape" (fun () ->
+      List.iter (fun section ->
+          List.iter (fun (method_, _) -> check (method_ ^ " was sent and checked") (Hashtbl.mem described method_))
+            (as_object (member section schema))) ["notifications"; "results"]);
+
+  run "the request loop's watch reports a turn that kept input waiting, naming what held it" (fun () ->
+      (* A clock and a stopped-world total the test advances itself. *)
+      let clock = ref 100. and stopped = ref 0. and reports = ref [] in
+      let watch = Loop_watch.create ~now:(fun () -> !clock) ~stopped:(fun () -> !stopped) ~threshold:5.
+          ~report:(fun text -> reports := text :: !reports) () in
+      let pass seconds () = clock := !clock +. seconds in
+      (* A long turn that served no input holds no request up. *)
+      Loop_watch.stage watch "looking after memory" (pass 9.);
+      Loop_watch.wait watch (fun () -> pass 30. (); false);
+      check "a long turn without input is not reported" (Loop_watch.reported watch = 0 && Loop_watch.longest watch = 0.);
+      (* Input that arrives during a long turn waits for all of it. *)
+      Loop_watch.stage watch "following the shared cache" (pass 0.5);
+      Loop_watch.stage watch "looking after memory" (fun () -> pass 6. (); stopped := !stopped +. 5.5);
+      Loop_watch.wait watch (fun () -> true);
+      check "a long turn that input found waiting is reported once" (Loop_watch.reported watch = 1);
+      check "the report names the longest stage first and the time the world was stopped"
+        (match !reports with
+         | [text] ->
+             let contains part = let n = String.length part and m = String.length text in
+               let rec at i = i + n <= m && (String.sub text i n = part || at (i + 1)) in at 0 in
+             contains "6.5 s" && contains "looking after memory 6.0 s, following the shared cache 0.5 s"
+             && contains "stopped every domain for 5.5 s"
+         | _ -> false);
+      (* A message answered in a short turn, after a wait that found input
+         only later, holds nothing up. *)
+      Loop_watch.wait watch (fun () -> pass 2. (); false);
+      Loop_watch.stage watch ~input:true "answering graded/ping" (pass 0.1);
+      Loop_watch.wait watch (fun () -> pass 1. (); false);
+      check "a short turn is measured and not reported" (Loop_watch.reported watch = 1 && Loop_watch.longest watch = 6.5);
+      (* A message read at the start of a turn waits for the stages before it. *)
+      Loop_watch.stage watch "looking after memory" (pass 7.);
+      Loop_watch.stage watch ~input:true "answering graded/ping" (pass 0.1);
+      Loop_watch.wait watch (fun () -> pass 1. (); false);
+      check "a turn that answered a message after a long stage is reported" (Loop_watch.reported watch = 2));
 
   finish ()

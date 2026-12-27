@@ -16,10 +16,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 
 let theory, contexts, inputs =
   let loader, entry = Library_fixture.load_with (Foundation.create (Bootstrap.create ())) "TermCodec" {|theory TermCodec where
@@ -249,10 +247,6 @@ let expected = String.concat "\n" [
     "term codec: TermCodec.summarise takes 2 arguments";
     ""]
 
-let contains text part =
-  let rec find index = index + String.length part <= String.length text
-    && (String.sub text index (String.length part) = part || find (index + 1)) in
-  find 0
 
 let () =
   run "a root runs on terms through generated term codecs" (fun () ->

@@ -66,10 +66,6 @@ let expected_arithmetic_other = [
 let source (candidate : Native.candidate) =
   (List.find (fun (artifact : Native.artifact) -> artifact.role = Source) candidate.artifacts).contents
 
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in
-  find 0
 
 (* The linked simplex solver checks the conjunction of x <= y and y < x.
    The generated formula clients below also test a satisfiable variant. *)

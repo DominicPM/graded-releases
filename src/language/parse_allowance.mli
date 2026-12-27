@@ -17,6 +17,12 @@ val variable : string
 (** [GRADED_PARSE_ITEMS], the environment variable that raises, or lowers,
     the items every parse may build: 1100000 where it is not set. *)
 
+val setting : string
+(** What {!variable} sets in this process, as an identity of the front end
+    records it: the items, or why the setting is unusable. A whole record of
+    a theory written under one setting is not installed under another, since
+    the one may parse what the other refuses ({!Theory_image.create}). *)
+
 val for_tokens : int -> t
 (** The allowance of an input of this many tokens: what {!variable} says, or
     256 items for each token, up to {!Lexer.command_tokens} of them, where

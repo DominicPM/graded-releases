@@ -54,8 +54,13 @@ module type S = sig
   (** Consume mappings explicitly, validating their typed selection and native
       policies. Unsupported mappings must fail rather than being ignored. *)
 
-  val serialize : ?control:Graded.Search_control.t -> settings ->
+  val serialize : ?control:Graded.Search_control.t -> ?on_event:(Functional_native.event -> unit) -> settings ->
     linker:Doc_ir.linker -> program -> (Native.candidate, Problem.t list) result
+  (** A refused program's faults are its problems. A fault in the code of a
+      source declaration is also reported to [on_event] as that
+      declaration's failure, so that a partial export sets aside only the
+      roots that reach it. *)
+
   val mapping_support : control:Graded.Search_control.t -> settings ->
     Mapping_entry.t -> (unit, Problem.t list) result
   (** Check provider support under these settings. Both direct lowering and

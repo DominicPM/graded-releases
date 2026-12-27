@@ -39,6 +39,7 @@ let counterexample ~shown prepared model =
 exception Candidate of (term * bool) list
 
 let refute ?(conflicts = default_conflicts) ?(shown = fun _ -> true) ?(models = false) ~control clauses =
+  Mechanism_usage.(note_engine Sat_engine);
   require (conflicts >= 0) "conflicts must be nonnegative";
   Search_control.observe control @@ fun () ->
   let prepared = prepare ~control clauses in
@@ -93,6 +94,7 @@ let refute ?(conflicts = default_conflicts) ?(shown = fun _ -> true) ?(models = 
                  raise it with sat (conflicts n)" conflicts)
 
 let tactic ?conflicts ~control ~signature ?dictionaries ?inhabitant ?decision ?circuits facts goal =
+  Mechanism_usage.(note_engine Sat_engine);
   Search_control.observe control @@ fun () ->
   Option.iter (fun conflicts -> require (conflicts >= 0) "conflicts must be nonnegative") conflicts;
   ignore (Proof_state.start signature goal);
@@ -123,7 +125,7 @@ let tactic ?conflicts ~control ~signature ?dictionaries ?inhabitant ?decision ?c
   let result = match native goal with
     | result -> result
     | exception Constructive_fallback message ->
-        Tactics.orelse constructive (fun _ -> refuse message) goal in
+        Tactics.orelse constructive (fun _ -> Refusal.refuse_as Grade_exceeded ("sat: " ^ message)) goal in
   match result with
   | [], justify ->
       let theorem = Proof_state.certify signature goal ~operation:"sat" (justify []) in

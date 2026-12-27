@@ -98,6 +98,14 @@ val prove : ?observe:bool -> ?max_steps:int -> ?extensions:Proof_method.extensio
     {!Proof_method.execute} does; a script run more than once tells each
     run.
 
+    A local claim ([have], [show], [obtain], [assume], [presume] and the
+    like) that generalises a name for which {!Theory.hidden_constant_hint},
+    consulting the theory's ancestry and unopened imports but no other
+    theory of the workspace, finds a constant at a compatible type is
+    refused with [term.hidden_constant] at the name, before the claim's
+    proof runs. A variable meant to share the name is declared in the
+    claim's [for] clause.
+
     Occurrence reporter failures retain their exception identity through
     statement elaboration and structured diagnostic handlers. They are caller
     faults, never authored-proof diagnostics. The same boundary applies to

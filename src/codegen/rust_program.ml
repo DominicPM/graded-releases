@@ -13,6 +13,7 @@ type tables = {
   clone_requirements : Names.t Terms.t ref;
   static_requirements : Names.t Terms.t ref;
   callable_requirements : (int * callback) list Terms.t ref;
+  shared_parameters : int list Terms.t ref;
   lent_parameters : int list Terms.t ref;
   lent_callback_arguments : (int * int list) list Terms.t ref;
   updaters : (constructor_ref * int * int * int) Terms.t ref;
@@ -99,7 +100,8 @@ let create context =
       List.fold_left (fun found term -> Search_control.step control; Terms.add term () found)
         found (Mapping_entry.protection entry).terms) Terms.empty (Mapping.entries input.mappings) in
   let tables = {values = ref Terms.empty; constants = ref Terms.empty; clone_requirements = ref Terms.empty;
-                static_requirements = ref Terms.empty; callable_requirements = ref Terms.empty; lent_parameters = ref Terms.empty;
+                static_requirements = ref Terms.empty; callable_requirements = ref Terms.empty;
+                shared_parameters = ref Terms.empty; lent_parameters = ref Terms.empty;
                 lent_callback_arguments = ref Terms.empty; updaters = ref Terms.empty; record_updates = ref Terms.empty;
                 clones = ref []; callable_results = ref Terms.empty; parameter_types = ref Terms.empty;
                 opaque_results = ref Terms.empty; settled = ref Terms.empty; unsettled_uses = ref Terms.empty;

@@ -166,7 +166,9 @@ let () =
           rollback ~partial:true service before (marker service))
         [Exit, "internal.exception", "Stdlib.Exit";
          Internal_error.Violated "an injected fault", "internal.exception", "internal invariant violated: an injected fault";
-         Refusal.Refused "an ordinary refusal", "kernel.rejected", "an ordinary refusal";
+         Refusal.Refused {origin = Refusal.Not_applicable; reason = "an ordinary refusal"}, "request.refused", "an ordinary refusal";
+         Refusal.Refused {origin = Refusal.Kernel_condition; reason = "a kernel refusal"}, "kernel.rejected", "a kernel refusal";
+         Refusal.Refused {origin = Refusal.Fault; reason = "arith: forged"}, "internal.exception", "arith: forged";
          Failure "a stray failure", "internal.exception", "Failure(\"a stray failure\")";
          Invalid_argument "an invalid operation", "request.invalid", "an invalid operation"];
       List.iter (fun fault ->

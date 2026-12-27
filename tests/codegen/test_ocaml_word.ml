@@ -1,11 +1,10 @@
 (** Actual OCaml clients preserve fixed-width unsigned storage bits. *)
 open Graded_codegen
 open Check
+open Codegen_check
 module Word = Ocaml_word
 module Natural = Graded.Big_natural
 module Integer = Graded.Big_integer
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let storage logical physical narrowing = chosen (Word.storage
     ~logical_bits:logical ~storage_bits:physical ~narrowing)
 let execute program arguments =
@@ -29,10 +28,7 @@ let references logical modulus =
     Shift_left_zero_if_large, shift (fun a power -> reduce (Natural.mul a power));
     Shift_right_zero_if_large, shift (fun a power -> fst (Natural.divmod a power))]
 let native () =
-  let directory = Filename.temp_file "graded-ocaml-word-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name))
-      (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-ocaml-word-" (fun directory ->
     let body = Buffer.create 4096 in
     Buffer.add_string body "let () =\n";
     List.iter (fun (logical, physical) ->
@@ -118,5 +114,6 @@ let () =
       check "expanded nodes bounded" (Result.is_error (Word.binary Add_modulo (duplicate 9 small) small));
       check "predicate root contributes to expanded size"
         (Result.is_error (Word.compare Equal (duplicate 9 small) small)));
-  run "OCaml unsigned operations compile and execute in bytecode and native clients" native;
+  run "OCaml unsigned operations compile and execute in bytecode and native clients" (fun () ->
+      succeeds "the clients' assertions hold" native);
   finish ()

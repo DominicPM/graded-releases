@@ -120,7 +120,7 @@ let () =
       check "two preferred readings stay ambiguous"
         (match Parser.parse_term ~scope (Theory.syntax both) "λ(R : nat → nat → prop) A. R[A]" with
          | _ -> false
-         | exception Refusal.Refused message ->
+         | exception Refusal.Refused {reason = message; _} ->
              let code = "[elaboration.ambiguous]" in
              let rec contains index = index + String.length code <= String.length message
                && (String.sub message index (String.length code) = code || contains (index + 1)) in
@@ -153,7 +153,7 @@ let () =
           "notation size_at_most : \"|\" xs:0 \"|\" \"≤\" n:7 at 6 = (length xs ≤ n)" ] in
       let scope = opening ["Data.List.Basic"; "Prelude.Operations"; "Arithmetic.Integer.Basic"] in
       let parse text = Parser.parse_term ~scope (Theory.syntax bars) text in
-      let failure text = match parse text with _ -> None | exception Refusal.Refused message -> Some message in
+      let failure text = match parse text with _ -> None | exception Refusal.Refused {reason = message; _} -> Some message in
       List.iter (fun (source, expected) ->
           check ("bars read by type under a binary operator: " ^ source ^ Option.fold ~none:"" ~some:(( ^ ) ": ") (failure source))
             (match parse source with
@@ -657,7 +657,7 @@ let () =
           "  shows {1, 2} ∪ {x | x ∈ A ∧ x + 1 ∈ B} ⊆ {1, 2} ∪ {x ∈ A | x + 1 ∈ B} ⇒ ∅ ⊆ A ∩ B ∪ Aᶜ";
           "by auto";
           "" ] in
-      match (Library_fixture.load_text foundation "RoundTrip" text).Theory_loader.checked with
+      match (Theory_loader.checked (Library_fixture.load_text foundation "RoundTrip" text)) with
       | None -> check "the round-trip fixture checks" false
       | Some checked ->
           let report = Statement_round_trip.check checked in
@@ -734,7 +734,7 @@ let () =
           "notation second_symbol : \"FLAG\" at 1001 = second_flag";
           "lemma clash: shows Clash.second_flag ⇒ Clash.second_flag by auto";
           "" ] in
-      match (Library_fixture.load_text foundation "Clash" text).Theory_loader.checked with
+      match (Theory_loader.checked (Library_fixture.load_text foundation "Clash" text)) with
       | None -> check "the clashing fixture checks" false
       | Some checked ->
           let report = Statement_round_trip.check checked in

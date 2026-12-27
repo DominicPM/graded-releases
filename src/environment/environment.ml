@@ -353,8 +353,8 @@ let code_equations environment theorems =
               (Definition_spec.of_equations (Syntax.make_conjunctions (List.map replace equations))) in
           Match_validate.validate (syntax environment) presentation;
           presentation
-        with Refusal.Refused reason ->
-          Refusal.refuse (Printf.sprintf "code: the left side of each code equation for %s must apply it to variables \
+        with Refusal.Refused {origin; reason} ->
+          Refusal.refuse_as origin (Printf.sprintf "code: the left side of each code equation for %s must apply it to variables \
                                     and constructor patterns, as the equations of a fun do (%s)" name reason) in
       match instance with
       | Some call -> perform_code_instance environment (Code_registry.make_instance (signature environment) ~call ~equations:theorem)
@@ -625,6 +625,14 @@ let join_rule_sets snapshots =
    snapshot is joined whole instead, to refuse it exactly as that join does;
    a refusal of the first join that the second does not repeat was no
    conflict, but a defect. *)
+(* Signatures in decreasing order of their declarations: a join copies the
+   smaller side into the larger, so the largest import's tables are kept and
+   each other's are tested for inclusion in them first. The join is the same
+   in any order. *)
+let by_declarations signatures =
+  List.stable_sort (fun left right ->
+      Int.compare (Kernel.Signature.declarations right) (Kernel.Signature.declarations left)) signatures
+
 let merge ?whole = function
   | [] -> invalid_arg "Environment.merge: no snapshot to join"
   | first :: rest as snapshots ->
@@ -635,7 +643,7 @@ let merge ?whole = function
         let entire part = List.map part whole in
         {
           syntax = {
-            signature = (match entire (fun snapshot -> snapshot.syntax.signature) with
+            signature = (match by_declarations (entire (fun snapshot -> snapshot.syntax.signature)) with
                 | signature :: others -> List.fold_left Kernel.Signature.merge signature others
                 | [] -> invalid_arg "Environment.merge: no whole snapshot to join");
             notation = Notation.merge (every (fun snapshot -> snapshot.syntax.notation));
@@ -673,7 +681,7 @@ let merge ?whole = function
         | Some whole ->
             match join whole with
             | merged -> merged
-            | exception Refusal.Refused reason ->
+            | exception Refusal.Refused {reason; _} ->
                 ignore (join snapshots);
                 Internal_error.violated
                   ("Environment.merge: joining the whole snapshots refused what joining every snapshot accepts: " ^ reason) in
@@ -701,7 +709,62 @@ let forget_caches state =
    constants' type variables, which belong to the constants, and the type
    aliases, whose canonical names name types as the signature's do; which
    spellings of them a scope reaches is its namespace's concern. *)
+let whole_difference left right =
+  let idents entries = List.map (fun (name, _) -> Ident.to_string name) entries in
+  let keys entries = List.map fst entries in
+  let names = List.equal String.equal in
+  let operations dictionaries = List.map (fun (symbol : _ Kernel.symbol) -> symbol.name)
+      (Dictionary_matching.operations dictionaries) in
+  let checks = [
+    "declarations", (fun () -> Kernel.Signature.same_declarations left.syntax.signature right.syntax.signature);
+    "datatypes", (fun () -> names (idents (Datatype_registry.datatypes left.syntax.datatypes))
+                    (idents (Datatype_registry.datatypes right.syntax.datatypes)));
+    "codata", (fun () -> names (idents (Codata_registry.entries left.syntax.codata))
+                 (idents (Codata_registry.entries right.syntax.codata)));
+    "views", (fun () -> names (idents (Codata_view.entries left.syntax.views)) (idents (Codata_view.entries right.syntax.views)));
+    "classes", (fun () -> Class_registry.same_whole left.syntax.classes right.syntax.classes);
+    "type aliases", (fun () -> names (keys (Type_alias.bindings left.syntax.type_aliases))
+                       (keys (Type_alias.bindings right.syntax.type_aliases)));
+    "type defaults", (fun () -> names (Type_default.constants left.syntax.type_defaults)
+                        (Type_default.constants right.syntax.type_defaults));
+    "executable entries", (fun () -> List.compare_lengths (Code_registry.entries left.code) (Code_registry.entries right.code) = 0);
+    "simplifier dictionaries", (fun () -> Simp.same_whole left.simplifier right.simplifier);
+    "reasoner dictionaries", (fun () -> names (operations (Rules.dictionaries left.reasoner))
+                                (operations (Rules.dictionaries right.reasoner)));
+  ] in
+  Option.map fst (List.find_opt (fun (_, alike) -> not (alike ())) checks)
+
+let same_registrations left right =
+  let same_thms = List.equal (fun a b -> Syntax.compare_thm a b = 0) in
+  Notation.same_declarations left.syntax.notation right.syntax.notation
+  && Class_registry.same_instances left.syntax.classes right.syntax.classes
+  && List.equal (fun (name, a) (name', b) -> String.equal name name' && Kernel.alpha_equal a b)
+    (Term_alias.bindings left.syntax.aliases) (Term_alias.bindings right.syntax.aliases)
+  && List.equal (fun (name, a) (name', b) -> String.equal name name' && Pattern_alias.equal a b)
+    (Pattern_alias.bindings left.syntax.patterns) (Pattern_alias.bindings right.syntax.patterns)
+  && Derivation_registry.same_names left.syntax.derivations right.syntax.derivations
+  && Simp.same_registrations left.simplifier right.simplifier
+  && Rules.same_registrations left.reasoner right.reasoner
+  && Calculation_rules.same left.calculation right.calculation
+  && same_thms left.algebra right.algebra && same_thms left.recursion right.recursion
+  && List.equal (fun (name, members) (name', members') -> Ident.equal name name' && same_thms members members')
+    left.rule_sets right.rule_sets
+  && Wp_rules.same left.specs right.specs && Wp_rules.same left.wp right.wp
+  && List.equal (fun (a : Sep_rules.rule) (b : Sep_rules.rule) -> Syntax.compare_thm a.theorem b.theorem = 0)
+    (Sep_rules.rules left.separation) (Sep_rules.rules right.separation)
+  && Container_interface_registry.same_entries left.container_interfaces right.container_interfaces
+  && Target_mapping_registry.same_names left.target_mappings right.target_mappings
+  && Reflection_registry.same_names left.reflections right.reflections
+
 let difference left right =
+  let simplifier = Simp.difference left.simplifier right.simplifier in
+  (* The reasoner matches through the simplifier's dictionaries
+     ({!with_simplifier}); where both sides' do, so does the difference's,
+     one record that a join of differences then joins once. *)
+  let reasoner = Rules.difference left.reasoner right.reasoner in
+  let shared state = Rules.dictionaries state.reasoner == Simp.dictionaries state.simplifier in
+  let reasoner = if shared left && shared right then Rules.with_dictionaries reasoner (Simp.dictionaries simplifier)
+    else reasoner in
   { syntax = {
       signature = left.syntax.signature;
       datatypes = left.syntax.datatypes;
@@ -715,16 +778,18 @@ let difference left right =
       type_defaults = left.syntax.type_defaults;
       derivations = Derivation_registry.difference left.syntax.derivations right.syntax.derivations;
     };
-    simplifier = Simp.difference left.simplifier right.simplifier;
-    reasoner = Rules.difference left.reasoner right.reasoner;
+    simplifier;
+    reasoner;
     calculation = Calculation_rules.difference left.calculation right.calculation;
-    algebra = (let known = Laws.of_list right.algebra in
-               List.filter (fun law -> not (Laws.mem law known)) left.algebra);
-    recursion = (let known = Laws.of_list right.recursion in
-                 List.filter (fun law -> not (Laws.mem law known)) left.recursion);
+    algebra = if left.algebra == right.algebra then [] else
+        (let known = Laws.of_list right.algebra in
+         List.filter (fun law -> not (Laws.mem law known)) left.algebra);
+    recursion = if left.recursion == right.recursion then [] else
+        (let known = Laws.of_list right.recursion in
+         List.filter (fun law -> not (Laws.mem law known)) left.recursion);
     (* A set the right has keeps only the members it lacks; one it lacks is
        declared on the left, and kept even with no members. *)
-    rule_sets = List.filter_map (fun (name, members) ->
+    rule_sets = if left.rule_sets == right.rule_sets then [] else List.filter_map (fun (name, members) ->
         match List.assoc_opt name right.rule_sets with
         | None -> Some (name, members)
         | Some known ->

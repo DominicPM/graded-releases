@@ -64,7 +64,25 @@ let () =
         ["cofun nested_repeat : α → nested_layers α where nested_view (nested_repeat x) = Next x (Next x (nested_repeat x))";
          "cofun nested_map : (α → β) → nested_layers α → nested_layers β where nested_view (nested_map f t) = (case nested_view t of Done ⇒ Done | Next x Done ⇒ Next (f x) Done | Next x (Next y rest) ⇒ Next (f x) (Next (f y) (nested_map f rest)))"];
       check "nested map retains independent source and target element types"
-        (List.length (type_variables (constant_type (Environment.signature environment) "nested_map")) = 2));
+        (List.length (type_variables (constant_type (Environment.signature environment) "nested_map")) = 2);
+      (* Compiling a definition and checking its computation rules read the
+         right side by one guard grammar, so both refuse a case analysis
+         whose scrutinee holds a recursive call. *)
+      let inspected name = Printf.sprintf
+          "layer_case Done (λy rest. Next y rest) (nested_view (%s x))" name in
+      refused_with "a compiled definition refuses a scrutinee holding a recursive call"
+        "cofun: a case scrutinee inspects a recursive result"
+        (fun () -> Work_budget.with_limit ~steps:1000000 ~poll:(fun () -> ()) (fun () ->
+             Corec.define ~datatype:bootstrap.datatype ~unit:bootstrap.unit_representation ~tuple:bootstrap.tuple environment
+               (Parser.parse_cofun (Environment.syntax environment)
+                  ("cofun inspecting : α → nested_layers α where nested_view (inspecting x) = " ^ inspected "inspecting"))));
+      let presentation = Parser.parse_cofun (Environment.syntax environment)
+          "cofun nested_repeat : α → nested_layers α where nested_view (nested_repeat x) = Next x (Next x (nested_repeat x))" in
+      let rule = Parser.parse_term (Environment.syntax environment)
+          ("∀x. nested_view (nested_repeat x) = " ^ inspected "nested_repeat") in
+      refused_with "a computation rule with the same right side is refused by the same grammar"
+        "cofun: a computation rule nests or inspects a recursive continuation"
+        (fun () -> Corec.computation_rules (Environment.syntax environment) presentation [Conversion.assumption rule]));
   run "finite observations contain product and fixed-domain continuation layers" (fun () ->
       List.iter (fun source ->
         let codata = Work_budget.with_limit ~steps:80000000 ~poll:(fun () -> ()) (fun () ->

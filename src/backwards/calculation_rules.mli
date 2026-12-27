@@ -22,6 +22,10 @@ val merge : t list -> t
 val difference : t -> t -> t
 (** The rules of the first set absent from the second. *)
 
+val same : t -> t -> bool
+(** Whether two sets hold the same rules in the same order, compared
+    structurally. *)
+
 val compose : control:Search_control.t -> bound:World.t -> facts:Kernel.thm list ->
   ?dictionaries:Dictionary_matching.dictionaries -> ?explicit:Kernel.thm list -> t -> Kernel.thm -> Kernel.thm -> Kernel.thm
 (** Compose two actual proofs. Equality transitivity is available by default,

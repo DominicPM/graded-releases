@@ -164,8 +164,10 @@ let run ?jobs ?control ?backend ?on_progress ?on_activity ?(demand = Theory_sche
   let completion =
     try
       let load = match job.loader with
-        | Private cache -> Theory_loader.load ?jobs ?control ?backend ~on_failure ?on_progress ?on_activity cache
-        | Shared authority -> Theory_loader.shared_load ?jobs ?control ?backend ~on_failure ?on_progress ?on_activity ~requester:"the editor" authority in
+        | Private cache -> Theory_loader.load ?jobs ?control ?backend ~on_failure ?on_progress ?on_activity ~fork_proofs:true cache
+        | Shared authority ->
+            Theory_loader.shared_load ?jobs ?control ?backend ~on_failure ?on_progress ?on_activity ~fork_proofs:true
+              ~requester:"the editor" authority in
       match Theory_scheduler.within demand (fun () -> load ~read job.name) with
       | Ok (cache, entry) -> Complete (cache, entry)
       | Error diagnostic -> Rejected {diagnostic; prefix = !prefix}

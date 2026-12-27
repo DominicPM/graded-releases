@@ -86,6 +86,22 @@ test('a check whose status omits its imports keeps the tally it last gave, until
   assert.equal(model.waiting(uri, 1).imports, undefined);
 });
 
+test('a lemma running ahead is its own region, a verdict on nothing, until the ordered check decides it', () => {
+  const model = new CheckingModel();
+  const uri = 'file:///w/A.grd';
+  model.opened(uri, 1, 'd1');
+  model.status({ uri, version: 1, generation: 1, state: 'checking' });
+  model.progress({ uri, version: 1, generation: 1, commands: [command(0, 1, 'checked'), command(3, 5, 'checking'), command(7, 8, 'ahead'), command(10, 11, 'pending')] });
+  assert.deepEqual(model.regions(uri, 1, 12).map(({ state, start, end }) => [state, start, end]),
+    [['checked', 0, 2], ['checking', 3, 6], ['ahead', 7, 9], ['pending', 10, 11]]);
+  // Pausing stops the proofs ahead with the rest, and a server that goes away leaves them unchecked.
+  model.status({ uri, version: 1, generation: 1, state: 'paused' });
+  assert.deepEqual(model.regions(uri, 1, 12).map(({ state }) => state), ['checked', 'paused', 'paused', 'paused']);
+  model.progress({ uri, version: 1, generation: 1, commands: [command(0, 1, 'checked'), command(3, 5, 'checking'), command(7, 8, 'ahead'), command(10, 11, 'pending')] });
+  model.serverGone(() => true);
+  assert.deepEqual(model.regions(uri, 1, 12).map(({ state }) => state), ['checked', 'stopped', 'stopped', 'stopped']);
+});
+
 test('a model rejects older generations and makes cached commands pending in a new one', () => {
   const model = new CheckingModel();
   const uri = 'file:///w/A.grd';
@@ -291,7 +307,7 @@ test('every region state has a gutter mark for dark and light themes and a contr
   const progress = new Progress(vscode, path.join(__dirname, '..'));
   const colours = new Map(require('../package.json').contributes.colors.map(colour => [colour.id, colour.defaults]));
   const states = Object.keys(progress.decorations);
-  assert.deepEqual(states, ['checked', 'checking', 'pending', 'paused', 'stopped', 'failed', 'blocked']);
+  assert.deepEqual(states, ['checked', 'checking', 'ahead', 'pending', 'paused', 'stopped', 'failed', 'blocked']);
   const icons = new Set();
   for (const state of states) {
     const options = progress.decorations[state].options;

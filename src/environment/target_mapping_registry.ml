@@ -22,7 +22,8 @@ let merge ?control states =
   List.fold_left (fun merged state ->
       Search_control.step control;
       Names.fold (fun _ entry merged -> register ~control merged entry) state merged) empty states
-let difference left right = Names.filter (fun name _ -> not (Names.mem name right)) left
+let difference left right = if left == right then Names.empty else Names.filter (fun name _ -> not (Names.mem name right)) left
+let same_names left right = List.equal String.equal (List.map fst (Names.bindings left)) (List.map fst (Names.bindings right))
 let map_origins ?control relocate state =
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->

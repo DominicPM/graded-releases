@@ -77,7 +77,7 @@ let run_instance options instance =
     | None -> declared_status text in
   let fields =
     (match run.logic with Some logic -> ["logic", Json.String logic] | None -> []) @
-    ["answer", Json.String run.answer; "seconds", number run.seconds;
+    ["answer", Json.String (Smt_solve.answer_text run.answer); "seconds", number run.seconds;
      "ticks", Json.integer run.ticks] @ run.fields in
   let reference = match options.reference with
     | Some solver -> ["reference", Bench_reference.run ~solver ~language:Bench_reference.Smtlib

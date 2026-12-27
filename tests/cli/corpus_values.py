@@ -525,10 +525,13 @@ class Universe:
 
     def rust_call(self, path, arguments):
         """A Rust call of the function `path` on the argument expressions, borrowing each one
-        its parameter takes by reference, applying each closure it returns to as many of the
-        following arguments as it takes, and the last one to each argument beyond them."""
+        its parameter takes by reference, sharing each closure its parameter takes as an
+        `Rc<dyn Fn(…)>`, applying each closure it returns to as many of the following
+        arguments as it takes, and the last one to each argument beyond them."""
         first, *closures = self.parameters.get(path, [[""] * len(arguments)])
-        given = [f"&({argument})" if parameter.startswith("&") else argument
+        shared = re.compile(r"(?:(?:::)?(?:std::)?rc::)?Rc<dyn\s+Fn")
+        given = [f"&({argument})" if parameter.startswith("&")
+                 else f"std::rc::Rc::new({argument})" if shared.match(parameter) else argument
                  for argument, parameter in zip(arguments, first)]
         call, rest = f"{path}({', '.join(given)})", arguments[len(first):]
         for closure in closures:

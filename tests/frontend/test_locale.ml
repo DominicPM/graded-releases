@@ -21,6 +21,39 @@ let fact_theorem theory name = List.hd (Theory.fact theory (Ident.of_string name
 let same_declarations a b =
   List.equal (fun (n, t) (m, u) -> String.equal n m && Kernel.type_equal t u) (Kernel.constants a) (Kernel.constants b)
 
+(* The facts of the locale [Source] in {!locale_tower}. *)
+let tower_facts = 40
+
+(* A theory whose locale [Source] has {!tower_facts} facts, which reach the
+   locale [Outer] through two sublocale edges, so that each of them is
+   derived at three levels, followed by [context] inside [Outer]. *)
+let locale_tower ~context =
+  let source = String.concat "" (List.init tower_facts (fun index ->
+      Printf.sprintf "  lemma fact%d: shows p ∧ p by (split; exact premise)\n" index)) in
+  Printf.sprintf {|
+locale Source = fixes p : prop assumes premise: p where
+%send
+locale Middle = First: Source p + fixes p : prop
+locale Outer = Second: Middle p + fixes p : prop
+context Outer where
+%s
+end
+|} source context
+
+(* The deferred computations of checking the theory [body], which derive
+   the transported facts and their localisations. *)
+let derivations ?(observe = false) body =
+  let total = ref 0 in
+  let checked = Theory.profile_local_values ~now:(fun () -> 0.) ~phase:(fun _ _ -> ())
+      ~count:(fun name count -> if name = "local-deferred-computations" then total := !total + count)
+      (fun () ->
+        let initial = Theory.import ~name:(Theory_name.of_string "Example") (fresh ()) [] in
+        let source = Source.make ~uri:"file:///Example.grd" ~version:0 ("theory Example where " ^ body) in
+        Theory_document.check ~options:{Theory_document.default_check_options with observe}
+          initial (success (parse_theory source))) in
+  ignore (success checked);
+  !total
+
 let () =
   run "locale transport discharges precisely the proved assumptions" (fun () ->
       let locale = Locale.make signature ~parameters:[p; q] ~assumptions:["premise", p; "step", Syntax.make_implication (p, q)] in
@@ -110,33 +143,7 @@ locale Outer = Second: Middle p + fixes p : prop
         (List.mem "local-source-exported" annotated_phases
          && Fact_value.case_names annotated = Some ["available"]));
   run "a proof in a locale localises only the facts its text can cite" (fun () ->
-      let facts = 40 in
-      (* A locale whose facts reach the open locale through two sublocale
-         edges, so that each of them is derived at three levels. *)
-      let source = String.concat "" (List.init facts (fun index ->
-          Printf.sprintf "  lemma fact%d: shows p ∧ p by (split; exact premise)\n" index)) in
-      let context lemma = Printf.sprintf {|
-locale Source = fixes p : prop assumes premise: p where
-%send
-locale Middle = First: Source p + fixes p : prop
-locale Outer = Second: Middle p + fixes p : prop
-context Outer where
-%s
-end
-|} source lemma in
-      (* The deferred computations of checking a theory whose proofs are not
-         observed, which derive the facts. *)
-      let derived lemma =
-        let total = ref 0 in
-        let checked = Theory.profile_local_values ~now:(fun () -> 0.) ~phase:(fun _ _ -> ())
-            ~count:(fun name count -> if name = "local-deferred-computations" then total := !total + count)
-            (fun () ->
-              let initial = Theory.import ~name:(Theory_name.of_string "Example") (fresh ()) [] in
-              let source = Source.make ~uri:"file:///Example.grd" ~version:0 ("theory Example where " ^ context lemma) in
-              Theory_document.check ~options:{Theory_document.default_check_options with observe = false}
-                initial (success (parse_theory source))) in
-        ignore (success checked);
-        !total in
+      let derived lemma = derivations (locale_tower ~context:lemma) in
       let nothing = derived "" in
       let plain = derived "  lemma plain: shows ⊤ by truth" in
       let named = derived "  lemma named: shows p ∧ p by (exact Second.First.fact7)" in
@@ -144,10 +151,31 @@ end
       let stated = derived "  lemma stated: shows p ∧ p by (exact ‹p ∧ p›)" in
       measure "derivations: %d with no lemma, %d with a plain one, %d citing a fact, %d with a sublocale, %d citing a statement"
         nothing plain named sublocale stated;
-      check "a proof that cites no fact of the locale derives none of them" (plain - nothing < facts);
-      check "a proof that cites one fact by name derives it and what it rests on, not the others" (named - nothing < facts);
-      check "a sublocale whose proof cites no fact derives none of them" (sublocale - nothing < facts);
-      check "a proof that cites a statement may read any fact, and derives them" (stated - nothing >= facts));
+      check "a proof that cites no fact of the locale derives none of them" (plain - nothing < tower_facts);
+      check "a proof that cites one fact by name derives it and what it rests on, not the others" (named - nothing < tower_facts);
+      check "a sublocale whose proof cites no fact derives none of them" (sublocale - nothing < tower_facts);
+      check "a proof that cites a statement may read any fact, and derives them" (stated - nothing >= tower_facts));
+  run "a case split derives only the facts its decision reads" (fun () ->
+      (* No rule decides the proposition, so the split is by excluded
+         middle once the support of the loaded ancestry is consulted; the
+         facts the tower transported into the theory are never read. *)
+      let split = {|lemma (at grade C) split:
+    fixes q : prop
+    shows q ∨ ¬q
+proof (cases q)
+  case True
+  then show ?thesis by blast
+next
+  case False
+  then show ?thesis by blast
+qed
+|} in
+      let added observe = derivations ~observe (locale_tower ~context:"" ^ split)
+                          - derivations ~observe (locale_tower ~context:"") in
+      let observed = added true and unobserved = added false in
+      measure "derivations a split adds: %d observed, %d unobserved" observed unobserved;
+      check "an observed split derives no transported fact" (observed < tower_facts);
+      check "an unobserved split derives no transported fact" (unobserved < tower_facts));
   run "locale assumptions cannot introduce unfixed parameters" (fun () ->
       refused_with "unfixed assumption rejected" "a locale assumption uses an unfixed variable" (fun () -> Locale.make signature ~parameters:[p] ~assumptions:["h", q]));
   run "failed interpretations and cycles publish nothing" (fun () ->
@@ -400,6 +428,21 @@ end
          && List.equal same_theorem (theorem left "Origin.Offset.reopened") (theorem right "Origin.Offset.reopened")
          && same_theorems (Simp.simp_rules (Theory.environment left).simplifier)
               (Simp.simp_rules (Theory.environment right).simplifier)));
+  run "a locale fact keeps the syntax its theory had" (fun () ->
+      (* Each fact a locale states replaces the theory's locales with new
+         templates, which leave its syntax as it was: every elaboration
+         after it reuses that syntax rather than adding every definition
+         view to the abbreviations again. *)
+      let initial = Theory.import ~name:(Theory_name.of_string "Example") (fresh ()) [] in
+      let specification = Locale.make (Theory.signature initial) ~parameters:[p; q]
+          ~assumptions:["same", Syntax.make_equation (p, q)] in
+      let name = Ident.of_string "Paired" in
+      let opened = Theory.enter_locale (Theory.define_locale initial name specification) name in
+      let defined, _ = Theory.execute opened "def both : prop where both = (p ∧ q)" in
+      let assumed = Kernel.assume ~context:(Kernel.Context.of_terms [p; q]) (Syntax.make_equation (p, q)) in
+      let stated = Theory.publish defined (Ident.of_string "Example.Paired.noted") [Locale.export specification assumed] in
+      check "the fact is the locale's" (Option.is_some (Theory.find_fact stated (Ident.of_string "Example.Paired.noted")));
+      check "the syntax is the one computed before the fact" (Theory.syntax stated == Theory.syntax defined));
   run "reopening preserves locale rule precedence" (fun () ->
       let initial = Theory.import ~name:(Theory_name.of_string "Example") (fresh ()) [] in
       let r = Kernel.make_variable ("r", Kernel.prop_type) in
@@ -1264,9 +1307,8 @@ let () =
         "a parent's bundle", "  include Selection\n  lemma t: shows ◆ = s by refl";
         "the nearest parent's fact of a shared name", lemma selected_fact "using shared by assumption" ] in
       List.iter (fun (what, body) ->
-          match checked ~base:(Lazy.force shared) "Ancestry" (ancestry ^ "context Deep where\n" ^ body ^ "\nend") with
-          | Ok _ -> ()
-          | Error diagnostic -> check (what ^ " in a grandchild: " ^ diagnostic.message) false) spellings;
+          check_ok (what ^ " in a grandchild")
+            (checked ~base:(Lazy.force shared) "Ancestry" (ancestry ^ "context Deep where\n" ^ body ^ "\nend"))) spellings;
       let great = [
         "a great grandparent's fact", lemma unit_fact "by (rule left_unit)";
         "a great grandparent's fact through its grandchild's ancestors", lemma unit_fact "by (rule Deep.Local.Ring.left_unit)";
@@ -1277,9 +1319,8 @@ let () =
         "a great grandparent's bundle through its parent", "  include Deep.Notation\n  lemma t: shows z ⊕ s = plus z s by refl";
         "a grandparent's bundle", "  include Selection\n  lemma t: shows ◆ = s by refl" ] in
       List.iter (fun (what, body) ->
-          match checked ~base:(Lazy.force shared) "Ancestry" (ancestry ^ "context Deepest where\n" ^ body ^ "\nend") with
-          | Ok _ -> ()
-          | Error diagnostic -> check (what ^ " at depth three: " ^ diagnostic.message) false) great)
+          check_ok (what ^ " at depth three")
+            (checked ~base:(Lazy.force shared) "Ancestry" (ancestry ^ "context Deepest where\n" ^ body ^ "\nend"))) great)
 
 let () =
   run "an interpretation's prefix reaches the facts its locale inherits" (fun () ->
@@ -1318,9 +1359,7 @@ end
       let local = build ~base ~imports:[ring] "Locals" "locale Local = Rings.Ring plus z + fixes plus : α → α → α and z s : α" in
       let deep = build ~base ~imports:[local] "Deeps" "locale Deep = Locals.Local plus z s + fixes plus : α → α → α and z s : α" in
       List.iter (fun (what, proof) ->
-          match checked ~base ~imports:[deep] "Client" ("context Deeps.Deep where\n  lemma t: shows plus z x = x " ^ proof ^ "\nend") with
-          | Ok _ -> ()
-          | Error diagnostic -> check (what ^ ": " ^ diagnostic.message) false)
+          check_ok what (checked ~base ~imports:[deep] "Client" ("context Deeps.Deep where\n  lemma t: shows plus z x = x " ^ proof ^ "\nend")))
         ["a great grandparent's fact", "by (rule left_unit)";
          "a great grandparent's fact omitting one of the prefixes", "by (rule Local.left_unit)";
          "a great grandparent's fact omitting the other", "by (rule Ring.left_unit)";
@@ -1382,6 +1421,175 @@ end|} in
       check_eq "and by its fully qualified name" ~show:Fun.id "Rings.Ring.later" (canonical "Rings.Ring.later");
       check_eq "the instance by the chain of its locale" ~show:Fun.id
         "Deepests.Deepest.Deep.Local.Ring.later" (canonical "Deep.Local.Ring.later"))
+
+let () =
+  run "a fact cited by the spelling it is declared under is not read as its instance along a hidden sublocale" (fun () ->
+      (* [Struct] extends [Core], which extends [Base] and declares the
+         sublocale [Primact] of [Prim], another extension of [Base]. The
+         client imports [Struct], which hides the edge from [Core] to [Base],
+         and [Laws], where a fact of [Base] is declared. [Struct] has an
+         instance of that fact along the edge, which it reaches by dropping
+         only the visible prefix [Core] from its label: that spelling keeps
+         the hidden edge's prefix, [Base.later], the very name the fact is
+         declared under, and reads the declaration, as the library cites
+         it with the premises of [Base] to supply. The instance remains
+         cited by the chain of its locale's parents. *)
+      let base = fresh () in
+      let ring = build ~base "Rings" "locale Ring = fixes plus : α → α → α and z : α assumes unit: ∀x. plus z x = x" in
+      let exceptional = build ~base ~imports:[ring] "Exceptionals"
+        "locale Base = Rings.Ring plus z + fixes plus : α → α → α and z : α" in
+      let laws = build ~base ~imports:[exceptional] "Laws" {|
+context Exceptionals.Base where
+  lemma later: shows plus z (plus z x) = x using Ring.unit by auto
+end|} in
+      let primact = build ~base ~imports:[exceptional] "Primacts"
+        "locale Prim = Exceptionals.Base plus z + fixes plus : α → α → α and z : α" in
+      let core = build ~base ~imports:[exceptional; primact] "Cores" {|
+locale Core = Exceptionals.Base plus z + fixes plus : α → α → α and z : α
+context Core where
+  sublocale Primact: Primacts.Prim plus z using Base.Ring.unit by blast
+end|} in
+      let structure = build ~base ~imports:[core] "Structs"
+        "locale Struct = Cores.Core plus z + fixes plus : α → α → α and z : α assumes extra: plus z z = z" in
+      let client = build ~base ~imports:[structure; laws] "Client" "open Exceptionals" in
+      let entered = Theory.enter_locale client (Ident.of_string "Structs.Struct") in
+      let described spelling = match Theory.resolve_fact entered (Ident.of_string spelling) with
+        | Some fact -> Ident.to_string fact.name
+        | None -> "unknown" in
+      check_eq "the declaration by the spelling it is declared under" ~show:Fun.id
+        "Exceptionals.Base.later" (described "Base.later");
+      check_eq "the instance by the chain of its locale" ~show:Fun.id
+        "Structs.Struct.Core.Base.later" (described "Core.Base.later"))
+
+let () =
+  run "an instance spelt by its chain of hidden parents is read as the locale's own, though a declaration is read as declared" (fun () ->
+      (* The ring's own fact, declared before [Base] extends the ring, has an
+         instance in [Base] that is a fact of the theory too. [Struct] reaches
+         [Base] through [Core], which no import makes visible. Its spelling
+         [Base.Ring.left_unit] names the instance by the chain of [Base]'s
+         parents, and reads the instance of [Struct], as it always did, with
+         no premises of the chain; [Base.later], where a later theory declares
+         the fact in [Base] itself, reads the declaration. *)
+      let base = fresh () in
+      let ring = build ~base "Rings" {|
+locale Ring = fixes plus : α → α → α and z : α assumes unit: ∀x. plus z x = x where
+  lemma left_unit: shows plus z x = x using unit by auto
+end
+|} in
+      let exceptional = build ~base ~imports:[ring] "Exceptionals"
+        "locale Base = Rings.Ring plus z + fixes plus : α → α → α and z : α" in
+      let laws = build ~base ~imports:[exceptional] "Laws" {|
+context Exceptionals.Base where
+  lemma later: shows plus z (plus z x) = x using Ring.unit by auto
+end|} in
+      let core = build ~base ~imports:[exceptional] "Cores"
+        "locale Core = Exceptionals.Base plus z + fixes plus : α → α → α and z : α" in
+      let structure = build ~base ~imports:[core] "Structs"
+        "locale Struct = Cores.Core plus z + fixes plus : α → α → α and z : α assumes extra: plus z z = z" in
+      let client = build ~base ~imports:[structure; laws; exceptional] "Client" "open Exceptionals" in
+      let entered = Theory.enter_locale client (Ident.of_string "Structs.Struct") in
+      let canonical spelling = match Theory.resolve_fact entered (Ident.of_string spelling) with
+        | Some fact -> Ident.to_string fact.name
+        | None -> "unknown" in
+      check_eq "an instance spelt by the chain of hidden parents" ~show:Fun.id
+        "Structs.Struct.Core.Base.Ring.left_unit" (canonical "Base.Ring.left_unit");
+      check_eq "a fact declared in the locale named by the spelling" ~show:Fun.id
+        "Exceptionals.Base.later" (canonical "Base.later"))
+
+let () =
+  run "a fact cited by the chain of a labelled sublocale an import does not make visible is read as the open locale's instance" (fun () ->
+      (* [Spaces.Normed] reaches [Modules.Module] through [Vectors.Space]'s
+         labelled sublocale [Differences], which no import of the client makes
+         visible; [Normed] extends [Space], [Dual] extends [Normed] and
+         [Complete] extends [Dual]. The spelling [Normed.Space.Differences.left_unit]
+         names the instance of the fact in the locale [Complete], though the
+         theory [Spaces] has a fact of that name: it is the generalised
+         instance, whose locale assumptions a proof would have to discharge, and
+         the open locale's instance is the one it reads. *)
+      let base = fresh () in
+      let modules = build ~base "Modules" {|
+locale Module = fixes plus : α → α → α and z : α assumes unit: ∀x. plus z x = x where
+  lemma left_unit: shows plus z x = x using unit by auto
+end
+|} in
+      let vectors = build ~base ~imports:[modules] "Vectors" {|
+locale Space = fixes plus : α → α → α and z : α assumes unit: ∀x. plus z x = x where
+  sublocale Differences: Modules.Module plus z by (exact unit)
+end
+|} in
+      let spaces = build ~base ~imports:[vectors] "Spaces"
+        "locale Normed = Vectors.Space plus z + fixes plus : α → α → α and z : α" in
+      let duals = build ~base ~imports:[spaces] "Duals"
+        "locale Dual = Spaces.Normed plus z + fixes plus : α → α → α and z : α" in
+      let completes = build ~base ~imports:[duals] "Completes"
+        "locale Complete = Duals.Dual plus z + fixes plus : α → α → α and z : α" in
+      let client = build ~base ~imports:[completes; duals; spaces] "Client" "open Spaces" in
+      let entered = Theory.enter_locale client (Ident.of_string "Completes.Complete") in
+      let canonical spelling = match Theory.resolve_fact entered (Ident.of_string spelling) with
+        | Some fact -> Ident.to_string fact.name
+        | None -> "unknown" in
+      check_eq "the instance in the open locale" ~show:Fun.id
+        "Completes.Complete.Dual.Normed.Space.Differences.left_unit" (canonical "Normed.Space.Differences.left_unit"))
+
+let () =
+  run "a failing method that cites a generic locale fact names the open locale's copy" (fun () ->
+      (* [Struct] reaches [Base] through [Core], an edge no import of the
+         client makes visible, so the spellings [Base.doubled.def] and
+         [Base.later] read the facts [Laws] declares in [Base], which keep
+         [Base]'s assumptions as premises. The open locale's own copies,
+         whose assumptions its context discharges, are [doubled.def] and
+         [later]: a method that fails with the generic fact names them, with
+         an edit to the citation, and a rule premise the context discharges
+         is named as the open locale's assumption. *)
+      let base = fresh () in
+      let ring = build ~base "Rings" "locale Ring = fixes plus : α → α → α and z : α assumes unit: ∀x. plus z x = x" in
+      let exceptional = build ~base ~imports:[ring] "Exceptionals"
+        "locale Base = Rings.Ring plus z + fixes plus : α → α → α and z : α" in
+      let laws = build ~base ~imports:[exceptional] "Laws" {|
+context Exceptionals.Base where
+  def doubled : α → α where doubled x = plus x x
+  lemma later: assumes plus z z = z shows plus z (plus z x) = x using Ring.unit by auto
+end
+locale Pointed = fixes w : α assumes held: w = w where
+  lemma same: shows w = w by (exact held)
+end|} in
+      let core = build ~base ~imports:[exceptional] "Cores"
+        "locale Core = Exceptionals.Base plus z + fixes plus : α → α → α and z : α" in
+      let structure = build ~base ~imports:[core] "Structs"
+        "locale Struct = Cores.Core plus z + fixes plus : α → α → α and z : α assumes extra: plus z z = z" in
+      let client = Theory.import ~name:(Theory_name.of_string "Client") base [structure; laws] in
+      let attempt body = check_theory client "Client" ("open Exceptionals\ncontext Structs.Struct where\n  " ^ body ^ "\nend") in
+      let unfolded citation = Printf.sprintf
+          "lemma unfolded: assumes Base.doubled x = y shows plus x x = y using assms by (simp add: %s)" citation in
+      let used citation = Printf.sprintf "lemma used: shows plus z (plus z z) = z using extra by (rule %s)" citation in
+      let copy written generic spelling = Printf.sprintf
+          "%s names the generic fact %s of the locale Exceptionals.Base, whose assumptions stay premises for the citation \
+           to discharge; the open locale's own copy, whose assumptions its context discharges, is cited as %s"
+          written generic spelling in
+      let simplified = attempt (unfolded "Base.doubled.def") in
+      rejected "simp with the generic definition names the copy" ~code:"proof.failed"
+        ~message:("simp: nothing to simplify; " ^ copy "Base.doubled.def" "Exceptionals.Base.doubled.def" "doubled.def") simplified;
+      let mended = function
+        | Error (diagnostic : Diagnostic.t) -> List.concat_map (fun (suggestion : Diagnostic.suggestion) ->
+            List.map (fun (edit : Diagnostic.edit) -> Source.slice edit.range, edit.replacement) suggestion.edits)
+            diagnostic.suggestions
+        | Ok _ -> [] in
+      check_eq "and suggests citing it" ~show:(fun edits -> String.concat ", " (List.map (fun (a, b) -> a ^ " -> " ^ b) edits))
+        ["Base.doubled.def", "doubled.def"] (mended simplified);
+      check_ok "the copy's definition simplifies" (attempt (unfolded "doubled.def"));
+      rejected "rule with the generic fact names the assumption and the copy" ~code:"proof.failed"
+        ~message:("rule: the 1st chained fact plus z z = z does not match the rule's premise ∀x. plus z x = x, \
+                   which is the open locale's assumption Core.Base.Ring.unit, already discharged by its context: \
+                   the rule keeps it as a premise, as a fact of another locale does; "
+                  ^ copy "Base.later" "Exceptionals.Base.later" "later")
+        (attempt (used "Base.later"));
+      check_ok "the copy is the rule" (attempt (used "later"));
+      (* A locale the open one does not extend has no copy there to name. *)
+      match attempt "lemma plain: shows plus z z = z by (rule Laws.Pointed.same)" with
+      | Error (diagnostic : Diagnostic.t) ->
+          check ("a fact of a locale the open one does not extend names no copy: " ^ diagnostic.message)
+            (diagnostic.message = "rule: the theorem's conclusion does not match the goal")
+      | Ok _ -> check "a fact of a locale the open one does not extend is no rule here" false)
 
 let () =
   run "a locale's short names, all of them, follow what its scope and its own facts come to say" (fun () ->

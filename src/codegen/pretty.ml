@@ -138,7 +138,8 @@ let fits ?(strict = false) column (indent, margin, first) pending =
         match document with
         | Empty -> go column commands pending
         | Text (_, width) -> advance width
-        | Overhang (_, width) -> if strict then advance width else go (column + width) commands pending
+        | Overhang (_, width) ->
+            if strict then advance width else column <= margin && go (column + width) commands pending
         | Closer (_, width) -> if strict || !own then advance width else go (column + width) commands pending
         | Reserve width -> if mode = Flat then advance width else go column commands pending
         | Break (_, width) -> if mode = Flat then advance width else true
@@ -198,11 +199,13 @@ let render ~width document =
         | Alternative (broken, flat, _) -> loop ((indent, margin, mode, if mode = Broken then broken else flat) :: rest)
         | Room layout -> loop ((indent, margin, mode, layout (margin - indent)) :: rest)
         | Narrow (columns, document) -> loop ((indent, margin - columns, mode, document) :: rest)
-        (* Only the decision to print it on one line has the slack. *)
+        (* Only the decision to print it on one line has the slack, and the
+           choices within the line it is then printed on. *)
         | Slack (columns, document) ->
-            let mode = if mode = Flat || (not (hard document) && fits !column (indent, margin + columns, document) rest)
-              then Flat else mode in
-            loop ((indent, margin, mode, document) :: rest)
+            if mode = Flat then loop ((indent, margin, mode, document) :: rest)
+            else if not (hard document) && fits !column (indent, margin + columns, document) rest then
+              loop ((indent, margin + columns, Flat, document) :: rest)
+            else loop ((indent, margin, mode, document) :: rest)
         | Choose choice -> loop ((indent, margin, mode, place choice ~indent ~column:!column ~margin) :: rest) in
   loop [0, width, Broken, document];
   Buffer.contents buffer

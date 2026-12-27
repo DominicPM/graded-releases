@@ -4,12 +4,11 @@
     graded-sail switch) prove that its output is each fragment's golden
     [.expected] file. This test proves that each golden file is checked
     Graded: its theories, written under [Test.Sail], are checked with the
-    library's sources as their imports and validated as the library is, so
-    that an error, a warning or missing documentation fails it. *)
+    sources of the repository's libraries as their imports, each read from
+    the library that owns it, and validated as the library is, so that an
+    error, a warning or missing documentation fails it. *)
 open Graded
 open Check
-
-let library = "../src/mathematics"
 
 (** Goldens that do not check today, each with its reason. The list only
     shrinks: a golden on it that checks fails the test until it is removed. *)
@@ -30,13 +29,12 @@ let same first second = String.equal (Theory_name.to_string first) (Theory_name.
     theories checked for the next golden; the problems found, none when it
     checks. *)
 let check_golden loader name files =
-  let workspace = Graded_editor.Workspace.create library in
   let generated = List.map (fun (path, text) ->
       theory_of path, Source.make ~uri:(Printf.sprintf "memory:///%s/%s" name path) ~version:0 text) files in
   let read theory =
     match List.find_opt (fun (generated, _) -> same generated theory) generated with
     | Some (_, source) -> Ok source
-    | None -> Graded_editor.Workspace.read workspace theory in
+    | None -> Repository_libraries.read theory in
   match Theory_loader.check loader ~read umbrella with
   | Error diagnostic -> loader, [ Diagnostic.to_string diagnostic ]
   | Ok (checked_loader, statuses) ->
@@ -51,7 +49,7 @@ let check_golden loader name files =
       else
         let expected = List.map fst generated in
         let checked = List.filter_map (fun (theory, (entry : Theory_loader.entry)) ->
-            if List.exists (same theory) expected then Option.map (fun checked -> theory, checked) entry.checked
+            if List.exists (same theory) expected then Option.map (fun checked -> theory, checked) (Theory_loader.checked entry)
             else None) (Theory_loader.entries checked_loader) in
         let report = Library_validation.check ~expected checked in
         loader, report.failures @ List.map (fun warning -> "warning: " ^ warning) report.warnings
@@ -71,7 +69,8 @@ let () =
           let next, problems = check_golden !loader name files in
           loader := next;
           match List.mem_assoc name allowed, problems with
-          | false, [] | true, _ :: _ -> ()
+          | false, [] -> check (Printf.sprintf "%s checks" name) true
+          | true, _ :: _ -> check (Printf.sprintf "%s fails as its allowance records" name) true
           | false, problems ->
               List.iteri (fun index problem ->
                   if index < 10 then check (Printf.sprintf "%s: %s" name problem) false) problems

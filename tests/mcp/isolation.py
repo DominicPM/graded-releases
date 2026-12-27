@@ -24,10 +24,11 @@ class SocketClient(Client):
     """A connection to the probe's research socket, as an attached agent's."""
     def __init__(self, path):
         self.lsp = False
+        self.output_schemas = None
         self.serial = 0
         self.responses = queue.Queue()
         self.seen = []
-        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socket =socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socket.connect(path)
         self.input = self.socket.makefile("rb")
         self.output = self.socket.makefile("wb")
@@ -118,7 +119,10 @@ class ConnectionTests(unittest.TestCase):
         for _ in range(2):
             result = runaway.request("tools/call", {"name": "graded_experiment", "arguments": {
                 "branch": runaway_goal, "method": "stubborn", "seconds": 1}})
-            self.assertEqual(result["structuredContent"]["code"], "research.timeout")
+            # A method that never returns ends the call, not in a pending
+            # state but as a timeout, which is no verdict on the proof.
+            self.assertEqual((result["structuredContent"]["code"], result["structuredContent"]["outcome"]),
+                             ("research.timeout", "timeout"))
         status = runaway.call("graded_status")
         self.assertEqual((status["abandonedOperations"], status["available"]), (2, True))
         # Its runaways do not shut the connection out: it is still served,
@@ -348,7 +352,9 @@ class IsolationTests(unittest.TestCase):
         self.assert_reusable()
 
     def test_a_result_too_long_to_send_is_cut_short_and_says_so(self):
-        result = self.client.call("graded_experiment", branch=self.goal, method="huge")
+        # The probe's result has a member of its own, which no tool declares.
+        result = self.client.request("tools/call", {"name": "graded_experiment", "arguments": {
+            "branch": self.goal, "method": "huge"}})["structuredContent"]
         self.assertIn("truncated", result)
         self.assertLess(len(result["huge"]), 12 * 1024 * 1024)
         self.assert_reusable()
@@ -360,7 +366,7 @@ class IsolationTests(unittest.TestCase):
             "branch": self.goal, "method": "fault"}})
         self.assertTrue(result["isError"])
         self.assertEqual(without_measures(result["structuredContent"]),
-                         {"code": "internal.exception", "error": "internal invariant violated: an injected fault"})
+                         {"code": "internal.exception", "outcome": "defect", "error": "internal invariant violated: an injected fault"})
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
         self.assert_reusable()
 
@@ -375,7 +381,7 @@ class IsolationTests(unittest.TestCase):
         result = self.client.request("tools/call", {"name": "graded_apply", "arguments": {
             "token": token, "idempotencyKey": "faulty"}})
         self.assertTrue(result["isError"])
-        self.assertEqual(without_measures(result["structuredContent"]), {"code": "internal.exception", "error": "Not_found"})
+        self.assertEqual(without_measures(result["structuredContent"]), {"code": "internal.exception", "outcome": "defect", "error": "Not_found"})
         status = self.client.call("graded_commit", action="status", token=token)
         self.assertEqual([edit["status"] for edit in status["edits"]], ["applied", "prepared"])
         self.assertTrue((self.root / "Sound.grd").exists())
@@ -387,13 +393,13 @@ class IsolationTests(unittest.TestCase):
             "branch": self.goal, "method": "overflow"}})
         self.assertTrue(result["isError"])
         self.assertEqual(without_measures(result["structuredContent"]), {
-            "code": "resource.stack_exhausted", "error": "the stack was exhausted: the input is nested too deeply"})
+            "code": "resource.stack_exhausted", "outcome": "exhausted", "error": "the stack was exhausted: the input is nested too deeply"})
         self.assert_reusable()
 
     def test_running_out_of_memory_fails_only_its_call_and_job(self):
         # Out_of_memory in one operation must not end the server and every
         # session with it: the call fails alone, retryably, and so does a job.
-        exhausted = {"code": "resource.memory_exhausted", "retryable": True,
+        exhausted = {"code": "resource.memory_exhausted", "outcome": "exhausted", "retryable": True,
                      "error": "the process could not allocate the memory this work needed, "
                               "as when other work holds most of it"}
         result = self.client.request("tools/call", {"name": "graded_experiment", "arguments": {
@@ -413,7 +419,7 @@ class IsolationTests(unittest.TestCase):
                                arguments={"branch": self.goal, "method": "fault"})["job"]
         result = self.client.await_job(job)
         self.assertEqual((result["status"], without_measures(result["failure"])),
-                         ("failed", {"code": "internal.exception", "error": "internal invariant violated: an injected fault"}))
+                         ("failed", {"code": "internal.exception", "outcome": "defect", "error": "internal invariant violated: an injected fault"}))
         self.client.call("graded_manage", action="release", handles=[job])
         self.assert_reusable()
 
@@ -440,7 +446,7 @@ class PublicationCrashTests(unittest.TestCase):
         self.client.close()
         self.temp.cleanup()
 
-    def test_crash_at_publication_boundaries_leaves_an_indeterminate_intent(self):
+    def test_crash_at_publication_boundaries_is_settled_from_the_files(self):
         for phase in ("before", "installed", "removed"):
             name = "Crash" + phase.capitalize()
             path = self.root / (name + ".grd")
@@ -467,15 +473,19 @@ class PublicationCrashTests(unittest.TestCase):
             self.client.process.stderr.close()
             (self.root / ("pause-" + phase)).unlink()
             self.client = Client(self.root)
-            replay = self.client.failure("graded_apply", token=prepared["token"], idempotencyKey=name)
-            self.assertEqual(replay["code"], "commit.indeterminate")
-            self.assertTrue(replay["retryable"])
-            self.assertEqual(replay["errors"], [{"uri": path.as_uri(), "status": "in_progress"}])
             self.assertEqual(path.exists(), phase == "installed")
-            failure = self.client.failure("graded_apply", token=prepared["token"] + "other", idempotencyKey=name)
-            self.assertEqual(failure["code"], "commit.key_conflict")
+            if phase == "before":
+                # Nothing changed, so the key is free and the token unknown.
+                replay = self.client.failure("graded_apply", token=prepared["token"], idempotencyKey=name)
+                self.assertEqual(replay["code"], "handle.unknown")
+            else:
+                replay = self.client.call("graded_apply", token=prepared["token"], idempotencyKey=name)
+                self.assertEqual((replay["status"], replay["replayed"]), ("applied", True))
+                self.assertEqual(replay["edits"], [{"uri": path.as_uri(), "status": "applied"}])
+                failure = self.client.failure("graded_apply", token=prepared["token"] + "other", idempotencyKey=name)
+                self.assertEqual(failure["code"], "commit.key_conflict")
 
-    def test_crash_during_batch_keeps_the_entire_intent(self):
+    def test_crash_during_batch_is_settled_as_partial(self):
         paths = [self.root / "CrashBatchA.grd", self.root / "CrashBatchB.grd"]
         edits = [{"uri": path.as_uri(), "text": "theory " + path.stem + " where\n"} for path in paths]
         prepared = self.client.call("graded_commit", action="prepare", checkDependants=False, edits=edits)
@@ -493,10 +503,11 @@ class PublicationCrashTests(unittest.TestCase):
         self.client.process.stderr.close()
         (self.root / "pause-installed").unlink()
         self.client = Client(self.root)
-        replay = self.client.failure("graded_apply", token=prepared["token"], idempotencyKey="batch-crash")
-        self.assertEqual(replay["code"], "commit.indeterminate")
-        self.assertEqual(replay["errors"], [{"uri": path.as_uri(), "status": "in_progress"} for path in paths])
         self.assertEqual([path.exists() for path in paths], [True, False])
+        replay = self.client.call("graded_apply", token=prepared["token"], idempotencyKey="batch-crash")
+        self.assertEqual(replay["status"], "partial")
+        self.assertEqual(replay["edits"], [{"uri": paths[0].as_uri(), "status": "applied"},
+                                           {"uri": paths[1].as_uri(), "status": "not_applied"}])
 
 def without_measures(failure):
     """A failure without the usage and load every failure reports, which must be there."""

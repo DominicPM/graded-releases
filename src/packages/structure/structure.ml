@@ -126,14 +126,15 @@ module Make (T : Tuple.S) = struct
 
   let tuple = T.tuple
 
-  (** Assert that a derived equation reached the term it was meant to. *)
-  let reaching expected th =
-    if not (alpha_equal (right_side (conclusion th)) expected) then
-      Refusal.refuse "structure: a derived law did not reduce to its field";
-    th
-
   module Construction (C : Environment.S) = struct
     let environment = C.environment
+
+    (** Assert that a derived equation reached the term it was meant to. *)
+    let reaching expected th =
+      if not (alpha_equal (right_side (conclusion th)) expected) then
+        Package_diagnostic.mismatch ~syntax:(Environment.syntax environment)
+          "structure: a derived law did not reduce to its field" ~expected ~reached:(right_side (conclusion th));
+      th
 
     let signature () = Environment.signature environment
 

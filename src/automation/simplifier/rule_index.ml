@@ -47,7 +47,11 @@ let path ~star pattern =
 
 (** A node of the net: where a wildcard leads, where each key leads, and
     the patterns whose paths end here, each with its place in the order. *)
-type 'a t = { star : 'a t option; children : 'a t Keys.t; ends : (int * 'a) list }
+type 'a node = { star : 'a node option; children : 'a node Keys.t; ends : (int * 'a) list }
+
+(** A net: its root, and the place in the order before its first pattern,
+    which a pattern added first takes. *)
+type 'a t = { root : 'a node; before : int }
 
 let empty = { star = None; children = Keys.empty; ends = [] }
 
@@ -61,7 +65,23 @@ let rec insert node path entry =
 
 let build entries =
   let add (index, net) (path, value) = (index + 1, insert net path (index, value)) in
-  snd (List.fold_left add (0, empty) entries)
+  { root = snd (List.fold_left add (0, empty) entries); before = -1 }
+
+let prepend net path value = { root = insert net.root path (net.before, value); before = net.before - 1 }
+
+(* The net with the patterns that [gone] refuses removed from the end of
+   [path]; the nodes on the way are copied, the rest shared. *)
+let rec without node path gone =
+  match path with
+  | [] -> { node with ends = List.filter (fun (_, value) -> not (gone value)) node.ends }
+  | Star :: rest -> (match node.star with
+      | Some next -> { node with star = Some (without next rest gone) }
+      | None -> node)
+  | Key key :: rest -> (match Keys.find_opt key node.children with
+      | Some next -> { node with children = Keys.add key (without next rest gone) node.children }
+      | None -> node)
+
+let remove net path gone = { net with root = without net.root path gone }
 
 (** The nodes reached from [node] by passing over [count] whole subterms of
     the paths through it. *)
@@ -83,5 +103,5 @@ let candidates ~wild net tm =
         | Some (key, arguments) ->
             Option.iter (fun next -> visit next rest) node.star;
             Option.iter (fun next -> visit next (arguments @ rest)) (Keys.find_opt key node.children)) in
-  visit net [ tm ];
+  visit net.root [ tm ];
   List.map snd (List.sort_uniq (fun (i, _) (j, _) -> Int.compare i j) !found)

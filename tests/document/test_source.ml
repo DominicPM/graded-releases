@@ -252,6 +252,17 @@ let () =
           check "ANSI colour is confined to the optional terminal renderer"
             (contains (Format.asprintf "%a" (Diagnostic.pp_pretty ~uri:Fun.id ~color:true) cause) "\027[31merror\027[0m"
              && not (contains (Diagnostic.to_string cause) "\027["));
+          let marked = Source.make ~uri:"Marked.grd" ~version:1 "lemma x̄ ∘ bad" in
+          let carets first last =
+            let rendered = Format.asprintf "%a" (Diagnostic.pp_pretty ~uri:Fun.id ~color:false)
+                (Diagnostic.error ~code:(Diagnostic.code_of_name "marked") ~phase:Diagnostic.Elaboration
+                   (Source.range marked first last) "here") in
+            List.find (fun line -> String.contains line '^') (String.split_on_char '\n' rendered) in
+          let bad = String.length "lemma x̄ ∘ " in
+          check_eq "a caret after a combining mark stands under its character, the mark taking no column" ~show:Fun.id
+            "   |           ^^^" (carets bad (bad + 3));
+          check_eq "a marked letter is one caret wide" ~show:Fun.id
+            "   |       ^" (carets 6 (6 + String.length "x̄"));
           check "unexpected exceptions escape adapter"
             (try ignore (Diagnostic.protect ~code:(Diagnostic.code_of_name "x") ~phase:Diagnostic.Internal
                 (Source.whole source) (fun () -> raise Exit)); false with Exit -> true));

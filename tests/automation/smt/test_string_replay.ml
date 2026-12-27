@@ -238,7 +238,7 @@ let refused_with name assertions refutation expected =
   run name (fun () ->
       match replay_with assertions refutation with
       | () -> failwith "the clause replayed"
-      | exception Refusal.Refused message -> check ("refused: " ^ message) (contains message expected))
+      | exception Refusal.Refused {reason = message; _} -> check ("refused: " ^ message) (contains message expected))
 
 let refused name assertions refutation expected =
   refused_with name assertions (fun positions arguments ->

@@ -599,3 +599,7 @@ let related_map_right ?final container mapping =
     | Some final -> final
     | None -> Container.fresh_element ~avoid:[mapping.target_parameter] ~name:"γ" container in
   instantiate_fusion container mapping ~final (Deferred.force related_map_right_law)
+
+let instantiate substitution map =
+  {target_parameter=substitute_types substitution map.target_parameter;constant=Kernel.instantiate substitution map.constant;
+   computation=instantiate_type_variables substitution map.computation}

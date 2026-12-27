@@ -116,7 +116,9 @@ let frame ?book ~path ~title ?(description = "") ?outline ?(trail = []) ?theory 
        add "<footer class=\"site\">\n<p>Written by <code>graded_cli html</code> from the checked theories. ";
        add "<span class=\"js-only\">Press <kbd>/</kbd> to search, <kbd>Alt</kbd>+<kbd>↓</kbd> on a linked name to enter its popup and <kbd>Esc</kbd> to close it.</span></p>\n</footer>\n";
   ());
-  add "<div id=\"graded-popup\" role=\"dialog\" aria-label=\"Declaration\" hidden></div>\n";
+  (* The popup describes the reference that has the focus or the pointer and
+     never takes the focus itself: it is a labelled group, not a dialog. *)
+  add "<div id=\"graded-popup\" role=\"group\" aria-label=\"Declaration details\" hidden></div>\n";
   add "<div id=\"graded-status\" class=\"visually-hidden\" role=\"status\" aria-live=\"polite\"></div>\n";
   add "<script src=\"assets/site.js\"></script>\n<script src=\"assets/figures.js\"></script>\n</body>\n</html>\n";
   Html.contents opening, Html.contents closing

@@ -26,10 +26,15 @@ let rec keep deferred value =
   | Kept first -> first
   | Pending _ as current -> if Atomic.compare_and_set deferred current (Kept value) then value else keep deferred value
 
+(* The computation charges no work: a deferred value is shared by every
+   proof, theory and domain that reads it, so charging it to whichever
+   proof happens to force it first would make that proof's cost depend on
+   what was checked before it. The scopes that observe cancellation still
+   poll at their cadence within it ({!Work_budget.uncharged}). *)
 let compute_within owner compute =
   let held = Domain.DLS.get computing in
   Domain.DLS.set computing (owner :: held);
-  Fun.protect ~finally:(fun () -> Domain.DLS.set computing held) compute
+  Fun.protect ~finally:(fun () -> Domain.DLS.set computing held) (fun () -> Work_budget.uncharged compute)
 
 (* Wait while another domain computes the value: [Some value] once it is
    kept, [None] once its owner gives up. The wait charges no work, but the

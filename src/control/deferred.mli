@@ -26,9 +26,15 @@ val peek : 'a t -> 'a option
 (** The value, if a domain has computed it, without computing it. *)
 
 val force : 'a t -> 'a
-(** The value, computed now if no domain has computed it yet. A computation
-    that raises keeps nothing, so that one stopped by its budget is tried
-    again in full when next forced. A computation that forces its own
-    value raises [Lazy.Undefined], as a lazy value's does. A domain waiting
-    for another's computation charges no work but polls the scopes that
-    observe cancellation ({!Work_budget.uncharged}). *)
+(** The value, computed now if no domain has computed it yet. The
+    computation charges no work to the scopes open where it is forced
+    ({!Work_budget.uncharged}): the value is shared by every proof and
+    domain that reads it, so the work a proof is charged must not depend
+    on whether some earlier proof, perhaps of another theory, forced it
+    first. The scopes that observe cancellation, or a deadline through it,
+    still poll at their cadence within the computation, and a scope it
+    opens itself is bounded as ever. A computation that raises keeps
+    nothing, so that one stopped by cancellation is tried again in full
+    when next forced. A computation that forces its own value raises
+    [Lazy.Undefined], as a lazy value's does. A domain waiting for
+    another's computation charges no work either, and polls the same way. *)

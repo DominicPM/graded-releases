@@ -13,7 +13,7 @@ let goal text = Tactics.mk_goal ~bound:World.choice (Statement.conclusion (Theor
 
 (* A spent search budget, with what a source can do about it. *)
 let spent = "search step budget exhausted; in a source theory, a method's work option, (work n), (limit n), \
-             (steps n) or (nodes n), raises the theory's step allowance by n; before raising it, repeat \
+             (steps n) or (nodes n), raises its call's and the theory's step allowances by n; before raising it, repeat \
              the step in graded_experiment with trace: true to see where the steps go, and prefer \
              splitting the goal or citing fewer facts"
 
@@ -45,6 +45,28 @@ let () =
       rejected "unproved goal rejected" ~code:"proof.incomplete" ~message:"proof: unsolved goals" (Proof_method.prove theory (goal "⊥") (script "try assumption"));
       rejected "resource failure not swallowed by alternative" ~code:"proof.resource" ~message:"proof method step limit exceeded" (Proof_method.prove ~max_steps:1 theory
           (goal "p ⇒ p") (script "(intro; assumption) | iprover")));
+  run "one method call spends an allowance of its own, not the whole request's" (fun () ->
+      (* Each extension charges the request's steps directly, in batches, as
+         a search that cannot finish would. *)
+      let burning name steps control = Ident.of_string ("ScriptTest." ^ name), fun _ goal ->
+        let rec burn left = if left > 0 then (Search_control.charge control (min left 100_000); burn (left - 100_000)) in
+        burn steps; Tactics.all_tac goal in
+      let outcome text =
+        let control = Search_control.start {Search_control.default with max_steps = 10_000_000} in
+        let extensions = [burning "warm" 600_000 control; burning "blaze" 3_000_000 control] in
+        let state = Proof_state.start (Theory.signature theory) (goal "\u{22A4}") in
+        Proof_method.execute ~extensions ~control theory state (script text), Search_control.used control in
+      let allowed = Search_control.default.max_steps in
+      (match outcome "blaze" with
+       | Error diagnostic, used ->
+           check_eq "a call past its allowance is a resource failure" ~show:Fun.id "proof.resource" (Diagnostic.code_name diagnostic.code);
+           check ("it names the call's allowance: " ^ diagnostic.message)
+             (Text.contains diagnostic.message (Printf.sprintf "blaze spent the %d steps one call of it may take" allowed)
+              && diagnostic.exhausted);
+           check (Printf.sprintf "it stops at its allowance, not the request's: %d steps" used) (used <= allowed + 100_000)
+       | Ok _, _ -> check "a call past its allowance fails" false);
+      check "each call has its own allowance" (Result.is_ok (fst (outcome "warm; warm")));
+      check "a call's exhaustion selects no alternative" (Result.is_error (fst (outcome "blaze | truth"))));
   run "existential assumption matching charges failed candidates" (fun () ->
       let parse = Parser.parse_prop (Theory.syntax theory) in
       let conclusion = parse "∃x y z : prop. P x ∧ P y ∧ P z ∧ Q x y z" in

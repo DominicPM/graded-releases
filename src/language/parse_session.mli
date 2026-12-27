@@ -113,6 +113,14 @@ type state = {
       in codata, is refused while the type is read. *)
   mutable type_parameters : string list option;
   mutable defining : (string list * string * pretype * (string * pretype) list) list;
+  mutable recursive_calls : (string * pretype * pretype * Source.range) list option;
+  (** [None] while a definition is read as usual, its recursive calls at
+      the type of its header. [Some calls] while a clause that failed is
+      read again to find out whether it calls its function at another
+      instance of that type: each recursive reference is then given a
+      fresh instance of its function's type, and [calls] lists, newest
+      first, each reference's canonical name, declared type, instance and
+      range. *)
   mutable pattern_variables : bool;
   mutable patterned : string list;
   (** The variables a pattern introduced, as a definition's left-hand side

@@ -12,7 +12,7 @@ let resolve ?control ?(base = Mapping.empty) ?(world = World.intuitionistic) ?ba
       | Some name -> Some (Ident.to_string name)
       | None -> errors := Problem.make ~primary:source Problem.MappingSource
           ("unknown or inaccessible mapping source " ^ written ^ Theory.hidden_note theory (Ident.of_string written)) :: !errors; None
-    with Refusal.Refused message -> errors := Problem.make ~primary:source Problem.MappingSource message :: !errors; None in
+    with Refusal.Refused {reason = message; _} -> errors := Problem.make ~primary:source Problem.MappingSource message :: !errors; None in
   let outcome = function Ok item -> Some item | Error problems -> errors := problems @ !errors; None in
   let families = ref [] and natural_selected = ref false in
   let packages = List.filter_map (fun (selection : Profile.mapping_selection) ->
@@ -64,7 +64,7 @@ let resolve ?control ?(base = Mapping.empty) ?(world = World.intuitionistic) ?ba
                     end else refuse Problem.MappingBackend
                         ("view family has no storage request for backend " ^ backend)
                 | None, None -> refuse Problem.MappingProvider "this source package has no registered target-mapping adapter"
-              with Refusal.Refused message -> refuse Problem.MappingEvidence message)) target.mappings in
+              with Refusal.Refused {reason = message; _} -> refuse Problem.MappingEvidence message)) target.mappings in
   let operation_constant (operation : Profile.operation) =
     Option.map Constant_selector.constant (outcome (Constant_selector.resolve ~control
         ~source_code:Problem.MappingSource ~instance_code:Problem.MappingInstance

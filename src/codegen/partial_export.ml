@@ -11,23 +11,25 @@ type t = {plan : Plan.t; generation : Generation.t option; refused : refusal lis
 let symbols (plan : Plan.t) =
   List.fold_left (fun index (symbol : Plan.symbol) -> Terms.add symbol.constant symbol index) Terms.empty plan.symbols
 
-(* The symbols a root reaches through planned dependencies and generic
-   constants, itself first, in breadth-first order. *)
-let reach index root =
-  let pending = Queue.create () in
-  Queue.add root pending;
-  let rec close reached order =
-    match Queue.take_opt pending with
-    | None -> List.rev order
-    | Some constant when Terms.mem constant reached -> close reached order
-    | Some constant ->
-        (match Terms.find_opt constant index with
-         | Some (symbol : Plan.symbol) ->
-             List.iter (fun dependency -> Queue.add dependency pending) symbol.dependencies;
-             Option.iter (fun generic -> Queue.add generic pending) symbol.generic
-         | None -> ());
-        close (Terms.add constant () reached) (constant :: order) in
-  close Terms.empty []
+(* The symbols a symbol leads to: its planned dependencies and generic
+   constant. *)
+let successors index constant = match Terms.find_opt constant index with
+  | Some (symbol : Plan.symbol) -> symbol.dependencies @ Option.to_list symbol.generic
+  | None -> []
+
+(* The symbols that reach a failure, the failures among them, found once
+   backwards from the failures rather than forwards from every root. *)
+let reaching index failures =
+  let predecessors = Terms.fold (fun constant _ predecessors ->
+      List.fold_left (fun predecessors successor ->
+          Terms.add successor (constant :: Option.value ~default:[] (Terms.find_opt successor predecessors)) predecessors)
+        predecessors (successors index constant)) index Terms.empty in
+  let rec close reached = function
+    | [] -> reached
+    | constant :: pending when Terms.mem constant reached -> close reached pending
+    | constant :: pending ->
+        close (Terms.add constant () reached) (Option.value ~default:[] (Terms.find_opt constant predecessors) @ pending) in
+  close Terms.empty (List.map fst (Terms.bindings failures))
 
 (* A dependency's diagnostics also relate its declaration, so that a refused
    root's report names the symbol responsible. *)
@@ -41,16 +43,29 @@ let attributed index ~root cause problems =
       | None -> {problem with message = problem.message ^ " (" ^ note ^ ")"}) problems
 
 (* Roots that reach a failed symbol, each with the first such symbol it
-   reaches, preferring an original failure to a blocked caller. *)
+   reaches in breadth-first order through planned dependencies and generic
+   constants, itself first, preferring an original failure to a blocked
+   caller. The search keeps to symbols that reach a failure, which leaves
+   the order of those it meets unchanged, and stops at an original one. *)
 let refusals index roots failures =
-  List.filter_map (fun root ->
-      let reached = reach index root in
-      let causes = List.filter_map (fun constant -> Option.map (fun failure -> constant, failure) (Terms.find_opt constant failures)) reached in
-      let original = List.find_opt (fun (_, (original, _)) -> original) causes in
-      match (match original with Some cause -> Some cause | None -> List.nth_opt causes 0) with
-      | None -> None
-      | Some (cause, (_, problems)) ->
-          Some {root; cause = Some cause; problems = attributed index ~root cause problems}) roots
+  let reaching = reaching index failures in
+  let cause root =
+    let pending = Queue.create () in
+    Queue.add root pending;
+    let rec search visited first =
+      match Queue.take_opt pending with
+      | None -> first
+      | Some constant when Terms.mem constant visited || not (Terms.mem constant reaching) -> search visited first
+      | Some constant ->
+          match Terms.find_opt constant failures with
+          | Some ((true, _) as failure) -> Some (constant, failure)
+          | (Some (false, _) | None) as found ->
+              List.iter (fun successor -> Queue.add successor pending) (successors index constant);
+              let first = if Option.is_some first then first else Option.map (fun failure -> constant, failure) found in
+              search (Terms.add constant () visited) first in
+    search Terms.empty None in
+  List.filter_map (fun root -> Option.map (fun (cause, (_, problems)) ->
+      {root; cause = Some cause; problems = attributed index ~root cause problems}) (cause root)) roots
 
 let planned (plan : Plan.t) =
   let failures = List.fold_left (fun failures (symbol : Plan.symbol) ->
@@ -83,7 +98,8 @@ let generated (plan : Plan.t) (generation : Generation.t) =
   refusals (symbols plan) plan.roots !failures
 
 let without plan refused =
-  Plan.restrict plan (fun root -> not (List.exists (fun refusal -> term_equal refusal.root root) refused))
+  let refused = List.fold_left (fun refused refusal -> Terms.add refusal.root () refused) Terms.empty refused in
+  Plan.restrict plan (fun root -> not (Terms.mem root refused))
 
 let build ~generate (plan : Plan.t) =
   let every plan problems = List.map (fun root -> {root; cause = None; problems}) plan.Plan.roots in

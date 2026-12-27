@@ -16,7 +16,7 @@ let of_loader ?control loader =
           let source = checked.document.source in
           let text = Source.text source in
           {uri = Source.uri source; version = Source.version source; bytes = String.length text;
-           digest = Digest.BLAKE256.to_hex (Digest.BLAKE256.string text)}) entry.checked in
+           digest = Digest.BLAKE256.to_hex (Digest.BLAKE256.string text)}) (Theory_loader.checked entry) in
       Names.add (Theory_name.to_string name) {theory = entry.theory; snapshot;
         imports = List.map (fun (name, _) -> Theory_name.to_string name) entry.dependencies |> List.sort_uniq String.compare} entries)
     Names.empty (Theory_loader.entries loader)

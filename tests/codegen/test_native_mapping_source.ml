@@ -52,7 +52,7 @@ let load ?(facade = false) text =
       (Theory_name.of_string (if facade then "NativePackageRoot" else "NativePackageExample")) in
   (match result with Ok (current, _) -> loader := current | Error _ -> ());
   result
-let chosen = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
+let loaded_entry = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
 let entries theory = List.filter_map Native_unsigned_package.project (Target_mapping_registry.entries (Theory.environment theory).target_mappings)
 let refused expected text = match load text with
   | Ok _ -> false
@@ -63,7 +63,7 @@ let refused expected text = match load text with
       includes 0
 let () =
   run "checked source mapping declaration" (fun () ->
-      let checked = chosen (load (header ^ request ())) in
+      let checked = loaded_entry (load (header ^ request ())) in
       let package = List.hd (entries checked.theory) in
       check "canonical package name" (Ident.to_string package.name = "NativePackageExample.word32");
       check "source package retains declared width" (package.width = 32);
@@ -84,7 +84,7 @@ let () =
           let command = Parser.parse_command (Theory.syntax checked.theory) ~scope:(Theory.scope checked.theory) text in
           ignore (Theory.apply checked.theory command));
       check "a view without an evaluation law has none" (Option.is_none (Native_natural_model.evaluation package.model));
-      let evaluated = List.hd (entries (chosen (load (header ^ request ~evaluation:"add_evaluates_model" ()))).theory) in
+      let evaluated = List.hd (entries (loaded_entry (load (header ^ request ~evaluation:"add_evaluates_model" ()))).theory) in
       check "the model's evaluation law is retained" (match Native_natural_model.evaluation evaluated.model with
         | Some law -> Ident.to_string law.fact = "Language.Extraction.NaturalEvaluation.add_evaluates_model"
                       && Option.is_some law.origin
@@ -97,15 +97,15 @@ let () =
       check "storage cannot truncate source width" (refused "exceeds every container" (header ^ request ~containers:"8 16" ()));
       check "containers are listed in ascending order" (refused "strictly ascending" (header ^ request ~containers:"64 32" ()));
       check "a container is listed once" (refused "strictly ascending" (header ^ request ~containers:"32 32" ()));
-      let wider = List.hd (entries (chosen (load (header ^ request ~containers:"64" ()))).theory) in
+      let wider = List.hd (entries (loaded_entry (load (header ^ request ~containers:"64" ()))).theory) in
       check "a wider container derives its masking"
         ((R.target wider ~backend:"rust").narrowing = R.Mask && (R.target wider ~backend:"rust").storage_bits = 64);
-      let importer = chosen (load ~facade:true (header ^ request ())) in
+      let importer = loaded_entry (load ~facade:true (header ^ request ())) in
       check "private packages do not leak through facade" (entries importer.theory = []));
   run "view families instantiate at each checked width" (fun () ->
       let families theory = List.filter_map Native_unsigned_package.project_family
           (Target_mapping_registry.entries (Theory.environment theory).target_mappings) in
-      let checked = chosen (load (header ^ view_family ())) in
+      let checked = loaded_entry (load (header ^ view_family ())) in
       let family = match families checked.theory with [family] -> family | _ -> failwith "one family is declared" in
       check "a family registers no ground package" (entries checked.theory = []);
       check "a family keeps its class dictionary" (List.length (R.family_dictionaries family) = 1);

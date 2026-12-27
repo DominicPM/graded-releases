@@ -6181,8 +6181,8 @@ module Logic_part_26 = struct
             (** Compare two normal forms of equal strings from the left, given
                 tests of whether arithmetic entails equal or different lengths
                 of two atoms, and whether an atom is known to be nonempty. *)
-            let rec compare_forms equal_lengths unequal_lengths nonempty list
-                ys =
+            let rec compare_forms equal_lengths unequal_lengths nonempty list ys
+                =
               let () = Work_hook.step () in
               match list with
               | [] -> endpoint [] ys
@@ -7300,8 +7300,7 @@ module Logic_part_25 = struct
                       else k :: expanding
                     in
                     let operand =
-                      Data_part_18.List.Basic.append entered
-                        ((k, true) :: stack)
+                      Data_part_18.List.Basic.append entered ((k, true) :: stack)
                     in
                     visit_order replacing sources operand
                       ( Persistent_array.set seen_1 (Hybrid_natural.slot k) true,
@@ -9310,8 +9309,8 @@ module Data_part_12 = struct
           structure. *)
       let size_at uf r =
         match
-          (let array = sizes uf in
-           Persistent_array.get array (Hybrid_natural.slot r))
+          let array = sizes uf in
+          Persistent_array.get array (Hybrid_natural.slot r)
         with
         | None -> Hybrid_natural.of_small 0
         | Some s -> s
@@ -9577,11 +9576,11 @@ module Logic_part_23 = struct
               else
                 let v = Hybrid_natural.predecessor nat in
                 match
-                  (let case_argument =
-                     Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned
-                   in
-                   let slot = Hybrid_natural.slot v in
-                   Persistent_array.entry_or record_1 slot case_argument)
+                  let case_argument =
+                    Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned
+                  in
+                  let slot = Hybrid_natural.slot v in
+                  Persistent_array.entry_or record_1 slot case_argument
                 with
                 | Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned ->
                     restore v record_1 table_1
@@ -9603,14 +9602,14 @@ module Logic_part_23 = struct
               else
                 let v = Hybrid_natural.predecessor nat in
                 match
-                  (let case_argument =
-                     Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned
-                   in
-                   let slot =
-                     Hybrid_natural.slot
-                       (Logic_part_30.Propositional.SAT.CDCL.Literal.positive v)
-                   in
-                   Persistent_array.entry_or values_1 slot case_argument)
+                  let case_argument =
+                    Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned
+                  in
+                  let slot =
+                    Hybrid_natural.slot
+                      (Logic_part_30.Propositional.SAT.CDCL.Literal.positive v)
+                  in
+                  Persistent_array.entry_or values_1 slot case_argument
                 with
                 | Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned ->
                     copy_assigned v values_1 record_1
@@ -13132,8 +13131,8 @@ module Logic_part_22 = struct
                         in
                         let successor = Hybrid_natural.successor nat_1 in
                         restrict_steps f f_1 nat argument_1 successor steps_1
-                          (LRAT.Add (nat_1, argument, kept array hints_1)
-                          :: acc))
+                          (LRAT.Add (nat_1, argument, kept array hints_1) :: acc)
+                    )
                 | LRAT.Lemma (i, c, g) ->
                     if
                       Stdlib.List.for_all
@@ -13377,8 +13376,7 @@ module Logic_part_22 = struct
           (** The identifiers, each one higher and followed by a space, then [0]
               and a line end, in front of [rest]. *)
           let identifiers_onto is rest =
-            hints_onto is
-              (Data_part_12.Bytes.Write.zero_code :: newline :: rest)
+            hints_onto is (Data_part_12.Bytes.Write.zero_code :: newline :: rest)
 
           (** The steps of the lines from offset [i] after the steps read before
               them, given in reverse order, reading at most [remaining] lines. A
@@ -13435,10 +13433,10 @@ module Logic_part_22 = struct
                               (Hybrid_natural.successor d))
                     then
                       match
-                        (let successor = Hybrid_natural.successor d in
-                         read_numerals b successor
-                           (Hybrid_natural.successor size_1)
-                           [])
+                        let successor = Hybrid_natural.successor d in
+                        read_numerals b successor
+                          (Hybrid_natural.successor size_1)
+                          []
                       with
                       | Data_part_24.Sum.Basic.Inl e ->
                           Data_part_24.Sum.Basic.Inl e
@@ -15246,7 +15244,11 @@ module Logic_part_22 = struct
                          .Conjunction;
                        Logic_part_26.Congruence.Basic.arguments = inputs;
                      }
-                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_26.Congruence.Basic.node)
+                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .connective
+                        Logic_part_26.Congruence.Basic.node)
                 in
                 let owned_push_1 = Persistent_array.owned_push (outputs gs) l in
                 let owned_push =
@@ -15268,8 +15270,8 @@ module Logic_part_22 = struct
               (** The inputs of gate [k]. *)
               let inputs_of gs k =
                 match
-                  (let array = table gs in
-                   Persistent_array.get array (Hybrid_natural.slot k))
+                  let array = table gs in
+                  Persistent_array.get array (Hybrid_natural.slot k)
                 with
                 | None -> []
                 | Some n -> Logic_part_26.Congruence.Basic.arguments n
@@ -23508,8 +23510,8 @@ module Logic_part_17 = struct
         (** The value of the class with root [r], once it has one. *)
         let class_value vs r =
           match
-            (let array = class_values vs in
-             Persistent_array.get array (Hybrid_natural.slot r))
+            let array = class_values vs in
+            Persistent_array.get array (Hybrid_natural.slot r)
           with
           | None -> None
           | Some v -> v
@@ -24128,8 +24130,8 @@ module Logic_part_17 = struct
           ||
           let n = Hybrid_natural.predecessor nat in
           (match
-             (let array = field_sorts s in
-              Persistent_array.get array (Hybrid_natural.slot j))
+             let array = field_sorts s in
+             Persistent_array.get array (Hybrid_natural.slot j)
            with
           | None -> false
           | Some k -> sort_finite marks_1 k)
@@ -26865,8 +26867,7 @@ module Optimisation_part_1 = struct
                      first_constraint = operand_1;
                      node_size =
                        Hybrid_natural.successor
-                         (Data_part_18.List.Basic.length
-                            (argument :: argument_1));
+                         (Data_part_18.List.Basic.length (argument :: argument_1));
                    }
                     : log_node)
                 in
@@ -30058,7 +30059,9 @@ module Logic_part_12 = struct
             | Count of Graded_rational.integer
                 (** An integer: a position, a length, a count or a code. *)
             | Language of
-                Computability_part_1.FormalLanguage.Regular.Expression.Extended.Basic.regex
+                Computability_part_1.FormalLanguage.Regular.Expression.Extended
+                .Basic
+                .regex
                 (** A regular language, by an extended regular expression. *)
 
           (** The value of a position found, or {m -1} for none. *)
@@ -30468,7 +30471,9 @@ module Algebra = struct
              strict = operand_1;
              bound = Arithmetic.Rational.Basic.negate (bound c);
            }
-            : (Graded_rational.natural, Graded_rational.rational) constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              constraint_type)
 
         (** A weighted constraint added to another: the weighted form and bound
             added to the other's, strict when either summand is strict with a
@@ -30494,7 +30499,9 @@ module Algebra = struct
                 in
                 Arithmetic.Rational.Basic.add operand_1 (bound d));
            }
-            : (Graded_rational.natural, Graded_rational.rational) constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              constraint_type)
 
         (** The sum of weighted constraints: the weighted sums of the forms and
             of the bounds, strict when some strict constraint has a positive
@@ -30504,7 +30511,9 @@ module Algebra = struct
           match list with
           | [] ->
               ({ form = []; strict = false; bound = Graded_rational.zero }
-                : (Graded_rational.natural, Graded_rational.rational) constraint_type)
+                : ( Graded_rational.natural,
+                    Graded_rational.rational )
+                  constraint_type)
           | product :: l ->
               let w = Stdlib.fst product in
               let c = Stdlib.snd product in
@@ -30663,7 +30672,9 @@ module Algebra = struct
                        && Arithmetic_part_2.Rational.Order.compare_less_rat
                             Graded_rational.zero w;
                    }
-                    : (Graded_rational.natural, Graded_rational.rational) product_fact))
+                    : ( Graded_rational.natural,
+                        Graded_rational.rational )
+                      product_fact))
                 (Data_part_18.List.Basic.nth hypotheses_1 k)
             else None
 
@@ -30697,7 +30708,9 @@ module Algebra = struct
                              product_1));
                    fact_strict = false;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact))
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact))
               (definition_1 m)
 
           (** The fact {m (r + e)(p_i - b_i) = 0} of an affine multiplier
@@ -30746,7 +30759,9 @@ module Algebra = struct
                                    (Certificate_part_1.bound c)));
                            fact_strict = false;
                          }
-                          : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                          : ( Graded_rational.natural,
+                              Graded_rational.rational )
+                            product_fact)
                     else None))
 
           (** The fact {m -u (p_i - b_i)(p_j - b_j) \\le 0} of a weight
@@ -30786,7 +30801,9 @@ module Algebra = struct
                            && Arithmetic_part_2.Rational.Order.compare_less_rat
                                 Graded_rational.zero u;
                        }
-                        : (Graded_rational.natural, Graded_rational.rational) product_fact))
+                        : ( Graded_rational.natural,
+                            Graded_rational.rational )
+                          product_fact))
                     (Data_part_18.List.Basic.nth hypotheses_1 j))
             else None
 
@@ -30805,7 +30822,9 @@ module Algebra = struct
                         (Quadratic.product_quadratic_nat_rat r e r e));
                    fact_strict = false;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact)
             else None
 
           (** The sum of a list of facts, strict when one of them is. *)
@@ -30818,7 +30837,9 @@ module Algebra = struct
                      Quadratic_part_1.affine_quadratic [] Graded_rational.zero;
                    fact_strict = false;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact)
             | f :: rest ->
                 let total = sum_facts_nat_rat_rat rest in
                 let operand_1 =
@@ -30829,7 +30850,9 @@ module Algebra = struct
                    fact_form = operand_1;
                    fact_strict = fact_strict f || fact_strict total;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact)
 
           (** The facts that the weights of a certificate give from the
               constraints [hypotheses] and the definitions [definition], in the
@@ -30872,8 +30895,8 @@ module Algebra = struct
               sum of the facts collects to a constant {m \\kappa_0} with
               {m 0 < \\kappa_0}, or with {m 0 \\le \\kappa_0} when the sum is
               strict. *)
-          let check_products_nat_rat_rat definition_1 hypotheses_1
-              certificate_1 =
+          let check_products_nat_rat_rat definition_1 hypotheses_1 certificate_1
+              =
             let case_argument = false in
             let f_1 facts_1 =
               let total = sum_facts_nat_rat_rat facts_1 in
@@ -33636,7 +33659,8 @@ module Logic_part_11 = struct
                           n)
                        n));
              }
-              : Graded_rational.natural Logic_part_26.SMT.BitVector.Basic.conditional_negation_wiring)
+              : Graded_rational.natural
+                Logic_part_26.SMT.BitVector.Basic.conditional_negation_wiring)
 
           (** Consecutive partial, sum and carry blocks for a full-width
               multiplier. *)
@@ -33852,7 +33876,8 @@ module Logic_part_11 = struct
                             n)
                          n));
                }
-                : Graded_rational.natural Logic_part_26.SMT.BitVector.Basic.unsigned_division_wiring)
+                : Graded_rational.natural
+                  Logic_part_26.SMT.BitVector.Basic.unsigned_division_wiring)
             in
             let add_8 =
               Hybrid_natural.add start_1 (Hybrid_natural.of_small 1)
@@ -33884,7 +33909,8 @@ module Logic_part_11 = struct
                    (Logic_part_26.SMT.BitVector.Basic.unsigned_remainder core_1)
                    remainder_negation_start;
              }
-              : Graded_rational.natural Logic_part_26.SMT.BitVector.Basic.signed_division_wiring)
+              : Graded_rational.natural
+                Logic_part_26.SMT.BitVector.Basic.signed_division_wiring)
 
           (** A complete unsigned divider wiring beginning at [start]. *)
           let unsigned_division_wiring_from start_1 dividend divisor_1 =
@@ -33962,7 +33988,8 @@ module Logic_part_11 = struct
                           n)
                        n));
              }
-              : Graded_rational.natural Logic_part_26.SMT.BitVector.Basic.unsigned_division_wiring)
+              : Graded_rational.natural
+                Logic_part_26.SMT.BitVector.Basic.unsigned_division_wiring)
 
           (** Allocate a checked fresh output block, then prepend its
               constraint. The interval and constraint are built only after the
@@ -34707,7 +34734,9 @@ module Logic_part_11 = struct
             | Literal of Graded_rational.natural Data_part_18.List.Basic.list
                 (** The string literal whose characters have the given codes. *)
             | Regex of
-                Computability_part_1.FormalLanguage.Regular.Expression.Extended.Basic.regex
+                Computability_part_1.FormalLanguage.Regular.Expression.Extended
+                .Basic
+                .regex
                 (** A ground regular language, given by an extended regular
                     expression. *)
             | Concatenate
@@ -50118,7 +50147,10 @@ module Logic_part_10 = struct
                      Logic_part_17.Congruence.Closure.forest st;
                    Logic_part_17.Congruence.Closure.pending = rest;
                  }
-                  : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure)
+                  : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence
+                    .Closure
+                    .connective
+                    Logic_part_17.Congruence.Closure.closure)
 
               (** Make [w] true from the true literal [u] across an edge of the
                   proof forest labelled [why], adding the clause to the hints,
@@ -54033,7 +54065,8 @@ module Logic_part_9 = struct
                Logic_part_14.SMT.BitVector.Theory.Blast.Certificate.wire_bound =
                  wire_budget s;
              }
-              : Logic_part_14.SMT.BitVector.Theory.Blast.Certificate.blast_certificate)
+              : Logic_part_14.SMT.BitVector.Theory.Blast.Certificate
+                .blast_certificate)
 
           (** The queued clauses, oldest first, leaving none queued. *)
           let take_clauses s =
@@ -55429,7 +55462,8 @@ module Logic_part_8 = struct
                         operand;
                       Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
                         add_2;
-                      Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
+                      Logic_part_11.SMT.BitVector.Compilation.Basic
+                      .visited_nodes =
                         Logic_part_11.SMT.BitVector.Compilation.Basic
                         .visited_nodes state_1;
                     }
@@ -55629,19 +55663,25 @@ module Logic_part_8 = struct
                                       .next_wire below_1
                                     in
                                     ({
-                                       Logic_part_11.SMT.BitVector.Compilation.Basic.wires =
-                                         operand_9;
-                                       Logic_part_11.SMT.BitVector.Compilation.Basic.pending =
-                                         operand_8;
-                                       Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
-                                         operand_7;
-                                       Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
+                                       Logic_part_11.SMT.BitVector.Compilation
+                                       .Basic
+                                       .wires = operand_9;
+                                       Logic_part_11.SMT.BitVector.Compilation
+                                       .Basic
+                                       .pending = operand_8;
+                                       Logic_part_11.SMT.BitVector.Compilation
+                                       .Basic
+                                       .next_wire = operand_7;
+                                       Logic_part_11.SMT.BitVector.Compilation
+                                       .Basic
+                                       .visited_nodes =
                                          Logic_part_11.SMT.BitVector.Compilation
                                          .Basic
                                          .visited_nodes below_1;
                                      }
-                                      : Logic_part_11.SMT.BitVector.Compilation.Basic.translation)
-                                  )))))
+                                      : Logic_part_11.SMT.BitVector.Compilation
+                                        .Basic
+                                        .translation) )))))
                  in
                  fun zero ->
                    Data_part_21.Maybe.Basic.bind
@@ -57850,7 +57890,10 @@ module Logic_part_8 = struct
              Algebra.LinearInequalities.Sparse.Certificate_part_1.bound =
                Arithmetic.Rational.Basic.negate k;
            }
-            : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Certificate_part_1.constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Algebra.LinearInequalities.Sparse.Certificate_part_1
+              .constraint_type)
 
         (** The certificate. *)
         let lemma_certificate product_lemma =
@@ -57887,19 +57930,27 @@ module Logic_part_8 = struct
                      } :
                       Logic_part_26.SMT.Linear.Terms.affine) ->
                       ({
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_scale =
-                           c;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.left_form =
-                           p;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.left_constant =
-                           a;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.right_form =
-                           q;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.right_constant =
-                           b;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .product_scale = c;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .left_form = p;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .left_constant = a;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .right_form = q;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .right_constant = b;
                        }
-                        : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_definition)
-                  ))
+                        : ( Graded_rational.natural,
+                            Graded_rational.rational )
+                          Algebra.LinearInequalities.Sparse.Positivstellensatz
+                          .Basic
+                          .product_definition)))
       end
     end
 
@@ -57964,7 +58015,10 @@ module Logic_part_8 = struct
              Algebra.LinearInequalities.Sparse.Certificate_part_1.bound =
                Arithmetic.Rational.Basic.subtract d c;
            }
-            : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Certificate_part_1.constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Algebra.LinearInequalities.Sparse.Certificate_part_1
+              .constraint_type)
 
         (** The sum of two affine forms. *)
         let plus_affine affine affine_1 =
@@ -60643,7 +60697,10 @@ module Logic_part_8 = struct
              Algebra.LinearInequalities.Sparse.Certificate_part_1.bound =
                rational k;
            }
-            : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Certificate_part_1.constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Algebra.LinearInequalities.Sparse.Certificate_part_1
+              .constraint_type)
 
         (** The hypothesis of the upper branch of a split on [p] at [k]:
             {m -p \\le -(k + 1)}, that is, {m k + 1 \\le p}. *)
@@ -60664,7 +60721,10 @@ module Logic_part_8 = struct
                Arithmetic.Rational.Basic.negate
                  (Arithmetic.Rational.Basic.add (rational k) Graded_rational.one);
            }
-            : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Certificate_part_1.constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Algebra.LinearInequalities.Sparse.Certificate_part_1
+              .constraint_type)
 
         (** Check a branch tree against the hypotheses of its root, given which
             variables take integer values: every split is on a form of such
@@ -62025,11 +62085,11 @@ module Logic_part_8 = struct
         let term_greatest b r product =
           let j, a = product in
           match
-            (if
-               Arithmetic_part_2.Rational.Order.compare_less_rat
-                 Graded_rational.zero a
-             then upper_end b r j
-             else lower_end b r j)
+            if
+              Arithmetic_part_2.Rational.Order.compare_less_rat
+                Graded_rational.zero a
+            then upper_end b r j
+            else lower_end b r j
           with
           | None -> None
           | Some x -> Some (Arithmetic.Rational.Basic.multiply a x)
@@ -62039,11 +62099,11 @@ module Logic_part_8 = struct
         let term_least b r product =
           let j, a = product in
           match
-            (if
-               Arithmetic_part_2.Rational.Order.compare_less_rat
-                 Graded_rational.zero a
-             then lower_end b r j
-             else upper_end b r j)
+            if
+              Arithmetic_part_2.Rational.Order.compare_less_rat
+                Graded_rational.zero a
+            then lower_end b r j
+            else upper_end b r j
           with
           | None -> None
           | Some x -> Some (Arithmetic.Rational.Basic.multiply a x)
@@ -62074,7 +62134,8 @@ module Logic_part_8 = struct
                    Logic_part_26.SMT.Integer.Diophantine.bounded_combinations =
                      [];
                  }
-                  : Logic_part_26.SMT.Integer.Diophantine.diophantine_elimination)
+                  : Logic_part_26.SMT.Integer.Diophantine
+                    .diophantine_elimination)
             | e :: system -> (
                 match
                   reduce_equation
@@ -62083,12 +62144,13 @@ module Logic_part_8 = struct
                 with
                 | None ->
                     ({
-                       Logic_part_26.SMT.Integer.Diophantine.refuting_combination =
-                         None;
-                       Logic_part_26.SMT.Integer.Diophantine.bounded_combinations =
-                         [];
+                       Logic_part_26.SMT.Integer.Diophantine
+                       .refuting_combination = None;
+                       Logic_part_26.SMT.Integer.Diophantine
+                       .bounded_combinations = [];
                      }
-                      : Logic_part_26.SMT.Integer.Diophantine.diophantine_elimination)
+                      : Logic_part_26.SMT.Integer.Diophantine
+                        .diophantine_elimination)
                 | Some p -> (
                     let pivot_1, reduced_1 = p in
                     match
@@ -62130,22 +62192,25 @@ module Logic_part_8 = struct
                                     .refuting_combination rest
                                   in
                                   ({
-                                     Logic_part_26.SMT.Integer.Diophantine.refuting_combination =
-                                       operand_1;
-                                     Logic_part_26.SMT.Integer.Diophantine.bounded_combinations =
+                                     Logic_part_26.SMT.Integer.Diophantine
+                                     .refuting_combination = operand_1;
+                                     Logic_part_26.SMT.Integer.Diophantine
+                                     .bounded_combinations =
                                        combination
                                        :: Logic_part_26.SMT.Integer.Diophantine
                                           .bounded_combinations rest;
                                    }
-                                    : Logic_part_26.SMT.Integer.Diophantine.diophantine_elimination)
+                                    : Logic_part_26.SMT.Integer.Diophantine
+                                      .diophantine_elimination)
                             else
                               ({
-                                 Logic_part_26.SMT.Integer.Diophantine.refuting_combination =
-                                   Some combination;
-                                 Logic_part_26.SMT.Integer.Diophantine.bounded_combinations =
-                                   [];
+                                 Logic_part_26.SMT.Integer.Diophantine
+                                 .refuting_combination = Some combination;
+                                 Logic_part_26.SMT.Integer.Diophantine
+                                 .bounded_combinations = [];
                                }
-                                : Logic_part_26.SMT.Integer.Diophantine.diophantine_elimination)
+                                : Logic_part_26.SMT.Integer.Diophantine
+                                  .diophantine_elimination)
                         | _ :: _ -> eliminate_columns b nat_1 reduced_1)))
 
         (** The ends that the row equation {m \\sum_k a_k x_k = 0} of [p] fills.
@@ -62361,7 +62426,8 @@ module Computability = struct
                           Basic.Concatenate (regex_2, regex_3) )
                   | Basic.Union (regex_2, regex_3) ->
                       Basic.Concatenate
-                        (Basic.Union (r, regex_1), Basic.Union (regex_2, regex_3))
+                        ( Basic.Union (r, regex_1),
+                          Basic.Union (regex_2, regex_3) )
                   | Basic.Intersect (regex_2, regex_3) ->
                       Basic.Concatenate
                         ( Basic.Union (r, regex_1),
@@ -62414,7 +62480,8 @@ module Computability = struct
                         (Basic.Complement r, Basic.Characters list)
                   | Basic.Concatenate (regex_1, regex_2) ->
                       Basic.Concatenate
-                        (Basic.Complement r, Basic.Concatenate (regex_1, regex_2))
+                        ( Basic.Complement r,
+                          Basic.Concatenate (regex_1, regex_2) )
                   | Basic.Union (regex_1, regex_2) ->
                       Basic.Concatenate
                         (Basic.Complement r, Basic.Union (regex_1, regex_2))
@@ -65120,13 +65187,13 @@ module Logic_part_7 = struct
                              s n)
                         ||
                         match
-                          (let operand =
-                             Logic_part_9.SMT.BitVector.Theory.State.values s
-                           in
-                           Logic_part_10.SMT.BitVector.Theory.Model.block_value
-                             operand
-                             (Logic_part_9.SMT.BitVector.Theory.State.block_of s
-                                n))
+                          let operand =
+                            Logic_part_9.SMT.BitVector.Theory.State.values s
+                          in
+                          Logic_part_10.SMT.BitVector.Theory.Model.block_value
+                            operand
+                            (Logic_part_9.SMT.BitVector.Theory.State.block_of s
+                               n)
                         with
                         | None -> false
                         | Some _ -> true)
@@ -65343,8 +65410,8 @@ module Logic_part_7 = struct
                       Logic_part_11.SMT.BitVector.Compilation.Basic.pending = [];
                       Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
                         Hybrid_natural.add s w;
-                      Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
-                        Hybrid_natural.of_small 0;
+                      Logic_part_11.SMT.BitVector.Compilation.Basic
+                      .visited_nodes = Hybrid_natural.of_small 0;
                     }
                      : Logic_part_11.SMT.BitVector.Compilation.Basic.translation))
               else None
@@ -65678,16 +65745,17 @@ module Logic_part_7 = struct
                               (Data_part_18.List.Basic.map
                                  (entry_literal earlier_1) a)
                               ({
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.wires =
-                                   [];
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.pending =
-                                   [];
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
-                                   s;
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
-                                   Hybrid_natural.of_small 0;
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .wires = [];
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .pending = [];
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .next_wire = s;
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .visited_nodes = Hybrid_natural.of_small 0;
                                }
-                                : Logic_part_11.SMT.BitVector.Compilation.Basic.translation))
+                                : Logic_part_11.SMT.BitVector.Compilation.Basic
+                                  .translation))
                     | Some p ->
                         let dividend = Stdlib.fst p in
                         let argument = Stdlib.snd p in
@@ -65703,14 +65771,15 @@ module Logic_part_7 = struct
                           ({
                              Logic_part_11.SMT.BitVector.Compilation.Basic.wires =
                                [];
-                             Logic_part_11.SMT.BitVector.Compilation.Basic.pending =
-                               [];
-                             Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
-                               s;
-                             Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
-                               Hybrid_natural.of_small 0;
+                             Logic_part_11.SMT.BitVector.Compilation.Basic
+                             .pending = [];
+                             Logic_part_11.SMT.BitVector.Compilation.Basic
+                             .next_wire = s;
+                             Logic_part_11.SMT.BitVector.Compilation.Basic
+                             .visited_nodes = Hybrid_natural.of_small 0;
                            }
-                            : Logic_part_11.SMT.BitVector.Compilation.Basic.translation)
+                            : Logic_part_11.SMT.BitVector.Compilation.Basic
+                              .translation)
                   else None
               | Logic_part_14.SMT.BitVector.Theory.Blast.Certificate.Equal
                   (_, i, j, s) ->
@@ -65723,16 +65792,17 @@ module Logic_part_7 = struct
                             Logic_part_8.SMT.BitVector.Theory.Blast.Comparison
                             .equal_wire bounds_1 left right
                               ({
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.wires =
-                                   [];
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.pending =
-                                   [];
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
-                                   s;
-                                 Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
-                                   Hybrid_natural.of_small 0;
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .wires = [];
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .pending = [];
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .next_wire = s;
+                                 Logic_part_11.SMT.BitVector.Compilation.Basic
+                                 .visited_nodes = Hybrid_natural.of_small 0;
                                }
-                                : Logic_part_11.SMT.BitVector.Compilation.Basic.translation)))
+                                : Logic_part_11.SMT.BitVector.Compilation.Basic
+                                  .translation)))
                   else None
               | Logic_part_14.SMT.BitVector.Theory.Blast.Certificate.Abstract
                   (_, f, a, s) ->
@@ -65840,19 +65910,32 @@ module Logic_part_7 = struct
                                                    .pending refined
                                               in
                                               ({
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.wires =
-                                                   operand_4;
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.pending =
-                                                   operand_3;
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .wires = operand_4;
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .pending = operand_3;
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .next_wire =
                                                    Logic_part_11.SMT.BitVector
                                                    .Compilation
                                                    .Basic
                                                    .next_wire refined;
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .visited_nodes =
                                                    Hybrid_natural.of_small 0;
                                                }
-                                                : Logic_part_11.SMT.BitVector.Compilation.Basic.translation))
+                                                : Logic_part_11.SMT.BitVector
+                                                  .Compilation
+                                                  .Basic
+                                                  .translation))
                                          else None
                                        in
                                        fun operands_1 ->
@@ -65863,16 +65946,28 @@ module Logic_part_7 = struct
                                             .blast_operation bounds_1 f
                                               operands_1
                                               ({
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.wires =
-                                                   [];
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.pending =
-                                                   [];
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.next_wire =
-                                                   s;
-                                                 Logic_part_11.SMT.BitVector.Compilation.Basic.visited_nodes =
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .wires = [];
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .pending = [];
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .next_wire = s;
+                                                 Logic_part_11.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .visited_nodes =
                                                    Hybrid_natural.of_small 0;
                                                }
-                                                : Logic_part_11.SMT.BitVector.Compilation.Basic.translation))
+                                                : Logic_part_11.SMT.BitVector
+                                                  .Compilation
+                                                  .Basic
+                                                  .translation))
                                            closure))
                             | Logic_part_14.SMT.BitVector.Theory.Blast
                               .Certificate
@@ -66263,23 +66358,23 @@ module Logic_part_7 = struct
                   start_1 )
             | Some e -> (
                 match
-                  (let operand_2 =
-                     ({
-                        wire_limit =
-                          Logic_part_9.SMT.BitVector.Theory.State.wire_budget s;
-                        node_limit = Hybrid_natural.of_small 0;
-                      }
-                       : basic_limits_1)
-                   in
-                   let operand_1 =
-                     Logic_part_9.SMT.BitVector.Theory.State.earlier s
-                   in
-                   let operand =
-                     Logic_part_9.SMT.BitVector.Theory.State.known s
-                   in
-                   Blast.Telescope.blast_entry operand_2 operand_1 operand
-                     (Logic_part_9.SMT.BitVector.Theory.State.frontier_wire s)
-                     e)
+                  let operand_2 =
+                    ({
+                       wire_limit =
+                         Logic_part_9.SMT.BitVector.Theory.State.wire_budget s;
+                       node_limit = Hybrid_natural.of_small 0;
+                     }
+                      : basic_limits_1)
+                  in
+                  let operand_1 =
+                    Logic_part_9.SMT.BitVector.Theory.State.earlier s
+                  in
+                  let operand =
+                    Logic_part_9.SMT.BitVector.Theory.State.known s
+                  in
+                  Blast.Telescope.blast_entry operand_2 operand_1 operand
+                    (Logic_part_9.SMT.BitVector.Theory.State.frontier_wire s)
+                    e
                 with
                 | None ->
                     ( Logic_part_9.SMT.BitVector.Theory.State.with_exhausted
@@ -67504,22 +67599,27 @@ module Logic_part_7 = struct
                conclusion :: [];
              Logic_part_8.SMT.Nonlinear.Lemmas.lemma_certificate =
                ({
-                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.linear_weights =
+                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                  .linear_weights =
                     (Graded_rational.one, Hybrid_natural.of_small 0) :: [];
-                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_weights =
-                    [];
-                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.equation_multiples =
-                    [];
-                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.square_weights =
-                    [];
-                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.definition_weights =
+                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                  .product_weights = [];
+                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                  .equation_multiples = [];
+                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                  .square_weights = [];
+                  Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                  .definition_weights =
                     ( (if up then
                          Arithmetic.Rational.Basic.negate Graded_rational.one
                        else Graded_rational.one),
                       t )
                     :: [];
                 }
-                 : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_certificate);
+                 : ( Graded_rational.natural,
+                     Graded_rational.rational )
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .product_certificate);
            }
             : Logic_part_8.SMT.Nonlinear.Lemmas.product_lemma)
 
@@ -67611,15 +67711,21 @@ module Logic_part_7 = struct
                           :: []
                         in
                         ({
-                           Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.linear_weights =
-                             operand_3;
-                           Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_weights =
-                             [];
-                           Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.equation_multiples =
-                             [];
-                           Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.square_weights =
-                             [];
-                           Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.definition_weights =
+                           Algebra.LinearInequalities.Sparse.Positivstellensatz
+                           .Basic
+                           .linear_weights = operand_3;
+                           Algebra.LinearInequalities.Sparse.Positivstellensatz
+                           .Basic
+                           .product_weights = [];
+                           Algebra.LinearInequalities.Sparse.Positivstellensatz
+                           .Basic
+                           .equation_multiples = [];
+                           Algebra.LinearInequalities.Sparse.Positivstellensatz
+                           .Basic
+                           .square_weights = [];
+                           Algebra.LinearInequalities.Sparse.Positivstellensatz
+                           .Basic
+                           .definition_weights =
                              (let operand_2 =
                                 ( Arithmetic.Rational.Basic.multiply side
                                     (Arithmetic.Rational.Basic.invert c1),
@@ -67633,7 +67739,11 @@ module Logic_part_7 = struct
                                   t2 );
                               ]);
                          }
-                          : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_certificate));
+                          : ( Graded_rational.natural,
+                              Graded_rational.rational )
+                            Algebra.LinearInequalities.Sparse.Positivstellensatz
+                            .Basic
+                            .product_certificate));
                    }
                     : Logic_part_8.SMT.Nonlinear.Lemmas.product_lemma))
 
@@ -67704,8 +67814,8 @@ module Logic_part_7 = struct
             weight {m |c|} on the product of the premises, which is
             {m \\pm A B}, and the weight {m \\mp 1} on the definition
             {m m = c A B} sum to {m 0 < 0}, strictly by the product. *)
-        let sign_lemma product_monomial left_positive right_positive
-            positive_1 =
+        let sign_lemma product_monomial left_positive right_positive positive_1
+            =
           let t =
             (product_monomial
               : Logic_part_21.SMT.Nonlinear.Monomials.product_monomial)
@@ -67752,22 +67862,27 @@ module Logic_part_7 = struct
                   :: []
                 in
                 ({
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.linear_weights =
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .linear_weights =
                      (Graded_rational.one, Hybrid_natural.of_small 0) :: [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_weights =
-                     operand_3;
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.equation_multiples =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.square_weights =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.definition_weights =
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .product_weights = operand_3;
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .equation_multiples = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .square_weights = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .definition_weights =
                      ( (if positive_1 then
                           Arithmetic.Rational.Basic.negate Graded_rational.one
                         else Graded_rational.one),
                        t )
                      :: [];
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_certificate));
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                    .product_certificate));
            }
             : Logic_part_8.SMT.Nonlinear.Lemmas.product_lemma)
 
@@ -67852,15 +67967,21 @@ module Logic_part_7 = struct
                       :: []
                     in
                     ({
-                       Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.linear_weights =
-                         operand_4;
-                       Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_weights =
-                         [];
-                       Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.equation_multiples =
-                         operand_3;
-                       Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.square_weights =
-                         [];
-                       Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.definition_weights =
+                       Algebra.LinearInequalities.Sparse.Positivstellensatz
+                       .Basic
+                       .linear_weights = operand_4;
+                       Algebra.LinearInequalities.Sparse.Positivstellensatz
+                       .Basic
+                       .product_weights = [];
+                       Algebra.LinearInequalities.Sparse.Positivstellensatz
+                       .Basic
+                       .equation_multiples = operand_3;
+                       Algebra.LinearInequalities.Sparse.Positivstellensatz
+                       .Basic
+                       .square_weights = [];
+                       Algebra.LinearInequalities.Sparse.Positivstellensatz
+                       .Basic
+                       .definition_weights =
                          ( (if up then
                               Arithmetic.Rational.Basic.negate
                                 Graded_rational.one
@@ -67868,7 +67989,11 @@ module Logic_part_7 = struct
                            t )
                          :: [];
                      }
-                      : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_certificate));
+                      : ( Graded_rational.natural,
+                          Graded_rational.rational )
+                        Algebra.LinearInequalities.Sparse.Positivstellensatz
+                        .Basic
+                        .product_certificate));
                }
                 : Logic_part_8.SMT.Nonlinear.Lemmas.product_lemma)
 
@@ -67981,17 +68106,19 @@ module Logic_part_7 = struct
                   :: []
                 in
                 ({
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.linear_weights =
-                     operand_6;
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_weights =
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .linear_weights = operand_6;
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .product_weights =
                      ( Graded_rational.one,
                        (Hybrid_natural.of_small 1, Hybrid_natural.of_small 2) )
                      :: [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.equation_multiples =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.square_weights =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.definition_weights =
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .equation_multiples = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .square_weights = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .definition_weights =
                      (let operand_5 =
                         ( Arithmetic.Rational.Basic.multiply side
                             (Arithmetic.Rational.Basic.invert c1),
@@ -68005,7 +68132,10 @@ module Logic_part_7 = struct
                           t2 );
                       ]);
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_certificate));
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                    .product_certificate));
            }
             : Logic_part_8.SMT.Nonlinear.Lemmas.product_lemma)
 
@@ -68070,22 +68200,26 @@ module Logic_part_7 = struct
                   :: []
                 in
                 ({
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.linear_weights =
-                     operand_2;
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_weights =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.equation_multiples =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.square_weights =
-                     operand_1;
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.definition_weights =
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .linear_weights = operand_2;
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .product_weights = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .equation_multiples = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .square_weights = operand_1;
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .definition_weights =
                      ( (if up then
                           Arithmetic.Rational.Basic.negate Graded_rational.one
                         else Graded_rational.one),
                        t )
                      :: [];
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_certificate));
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                    .product_certificate));
            }
             : Logic_part_8.SMT.Nonlinear.Lemmas.product_lemma)
 
@@ -68172,22 +68306,26 @@ module Logic_part_7 = struct
                   :: []
                 in
                 ({
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.linear_weights =
-                     operand_5;
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_weights =
-                     operand_4;
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.equation_multiples =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.square_weights =
-                     [];
-                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.definition_weights =
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .linear_weights = operand_5;
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .product_weights = operand_4;
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .equation_multiples = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .square_weights = [];
+                   Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                   .definition_weights =
                      ( (if up then
                           Arithmetic.Rational.Basic.negate Graded_rational.one
                         else Graded_rational.one),
                        t )
                      :: [];
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_certificate));
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic
+                    .product_certificate));
            }
             : Logic_part_8.SMT.Nonlinear.Lemmas.product_lemma)
 
@@ -71186,8 +71324,8 @@ module Logic_part_7 = struct
         *)
         let reflexive_side terms_1 t =
           match
-            (let operand = Terms.Table.operator_of terms_1 t in
-             equation_sides operand (Terms.Table.arguments_of terms_1 t))
+            let operand = Terms.Table.operator_of terms_1 t in
+            equation_sides operand (Terms.Table.arguments_of terms_1 t)
           with
           | None -> None
           | Some p ->
@@ -71262,9 +71400,9 @@ module Logic_part_7 = struct
             (fun a k ->
               let entry_1 =
                 (match
-                   (let case_argument_2 = None in
-                    let slot_1 = Hybrid_natural.slot k in
-                    Persistent_array.entry_or sides_1 slot_1 case_argument_2)
+                   let case_argument_2 = None in
+                   let slot_1 = Hybrid_natural.slot k in
+                   Persistent_array.entry_or sides_1 slot_1 case_argument_2
                  with
                 | None -> false
                 | Some _ -> true)
@@ -71842,9 +71980,9 @@ module Logic_part_7 = struct
           match k with
           | Logic_part_20.SMT.Terms.Sort.Boolean -> (
               match
-                (let operand = Terms.Table.operator_of current_1 r in
-                 Dispatch.equation_sides operand
-                   (Terms.Table.arguments_of current_1 r))
+                let operand = Terms.Table.operator_of current_1 r in
+                Dispatch.equation_sides operand
+                  (Terms.Table.arguments_of current_1 r)
               with
               | None ->
                   Some
@@ -76212,9 +76350,9 @@ module Logic_part_7 = struct
           then
             let xs = Terms.Table.arguments_of terms_1 t in
             match
-              (let operand = pair_equation terms_1 in
-               Data_part_14.Maybe.Lists.traverse operand
-                 (Data_part_18.List.OrderedPairs.ordered_pairs xs))
+              let operand = pair_equation terms_1 in
+              Data_part_14.Maybe.Lists.traverse operand
+                (Data_part_18.List.OrderedPairs.ordered_pairs xs)
             with
             | None -> []
             | Some es ->
@@ -79355,8 +79493,7 @@ module Logic_part_7 = struct
                     | Some w ->
                         if
                           Nodes.is_concatenation t x
-                          && Stdlib.List.for_all (is_string_node t)
-                               (p_1 :: rest)
+                          && Stdlib.List.for_all (is_string_node t) (p_1 :: rest)
                         then
                           Some
                             (let argument =
@@ -80281,8 +80418,8 @@ module Logic_part_7 = struct
             and its arguments replaced by their images. *)
         let exchange_image t b a c v n =
           match
-            (let operand = Data_part_12.Vector.Basic.get v in
-             Data_part_14.Maybe.Lists.traverse operand (Terms.Table.arguments n))
+            let operand = Data_part_12.Vector.Basic.get v in
+            Data_part_14.Maybe.Lists.traverse operand (Terms.Table.arguments n)
           with
           | None -> None
           | Some ys ->
@@ -88590,11 +88727,11 @@ module Logic_part_7 = struct
                       true
                   else
                     match
-                      (let case_argument_2 =
-                         Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned
-                       in
-                       let slot_1 = Hybrid_natural.slot l in
-                       Persistent_array.entry_or values_1 slot_1 case_argument_2)
+                      let case_argument_2 =
+                        Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned
+                      in
+                      let slot_1 = Hybrid_natural.slot l in
+                      Persistent_array.entry_or values_1 slot_1 case_argument_2
                     with
                     | Logic_part_30.Propositional.SAT.CDCL.Literal.Unassigned ->
                         normalise ls values_1 units_1
@@ -88862,31 +88999,46 @@ module Logic_part_7 = struct
                   let fuel = Hybrid_natural.predecessor nat in
                   let classes_1 =
                     (state_1
-                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .connective
                         Logic_part_17.Congruence.Closure.closure)
                       .Logic_part_17.Congruence.Closure.classes
                   in
                   let signatures_1 =
                     (state_1
-                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .connective
                         Logic_part_17.Congruence.Closure.closure)
                       .Logic_part_17.Congruence.Closure.signatures
                   in
                   let uses_1 =
                     (state_1
-                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .connective
                         Logic_part_17.Congruence.Closure.closure)
                       .Logic_part_17.Congruence.Closure.uses
                   in
                   let forest_1 =
                     (state_1
-                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .connective
                         Logic_part_17.Congruence.Closure.closure)
                       .Logic_part_17.Congruence.Closure.forest
                   in
                   let pending_1 =
                     (state_1
-                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .connective
                         Logic_part_17.Congruence.Closure.closure)
                       .Logic_part_17.Congruence.Closure.pending
                   in
@@ -88922,7 +89074,11 @@ module Logic_part_7 = struct
                                  Logic_part_17.Congruence.Closure.pending =
                                    pending_1;
                                }
-                                : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure)
+                                : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                                  .Congruence
+                                  .Closure
+                                  .connective
+                                  Logic_part_17.Congruence.Closure.closure)
                         | Some j ->
                             let successor = Hybrid_natural.successor k in
                             enter_nodes_connective laws table_1 outputs_1
@@ -88947,8 +89103,11 @@ module Logic_part_7 = struct
                                         .Congruence ) ))
                                    :: pending_1;
                                }
-                                : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure)
-                        )
+                                : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                                  .Congruence
+                                  .Closure
+                                  .connective
+                                  Logic_part_17.Congruence.Closure.closure))
                     | Logic_part_17.Congruence.Closure.Element e ->
                         let successor = Hybrid_natural.successor k in
                         enter_nodes_connective laws table_1 outputs_1 successor
@@ -88967,7 +89126,11 @@ module Logic_part_7 = struct
                                )
                                :: pending_1;
                            }
-                            : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure)
+                            : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                              .Congruence
+                              .Closure
+                              .connective
+                              Logic_part_17.Congruence.Closure.closure)
                   else state_1
 
               (** Re-enter the applications using a class that has just been
@@ -89014,8 +89177,8 @@ module Logic_part_7 = struct
                                      ({
                                         Logic_part_17.Congruence.Closure.classes =
                                           classes_1;
-                                        Logic_part_17.Congruence.Closure.signatures =
-                                          operand;
+                                        Logic_part_17.Congruence.Closure
+                                        .signatures = operand;
                                         Logic_part_17.Congruence.Closure.uses =
                                           Logic_part_17.Congruence.Closure
                                           .add_use uses_1 root_1 u;
@@ -89024,15 +89187,21 @@ module Logic_part_7 = struct
                                         Logic_part_17.Congruence.Closure.pending =
                                           pending_1;
                                       }
-                                       : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure))
+                                       : Logic_part_47.Propositional.SAT.CDCL
+                                         .Inprocess
+                                         .Congruence
+                                         .Closure
+                                         .connective
+                                         Logic_part_17.Congruence.Closure
+                                         .closure))
                               | Some j ->
                                   relocate_connective laws table_1 outputs_1
                                     root_1 us
                                     ({
                                        Logic_part_17.Congruence.Closure.classes =
                                          classes_1;
-                                       Logic_part_17.Congruence.Closure.signatures =
-                                         signatures_1;
+                                       Logic_part_17.Congruence.Closure
+                                       .signatures = signatures_1;
                                        Logic_part_17.Congruence.Closure.uses =
                                          uses_1;
                                        Logic_part_17.Congruence.Closure.forest =
@@ -89049,7 +89218,12 @@ module Logic_part_7 = struct
                                               .Congruence ) ))
                                          :: pending_1;
                                      }
-                                      : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure)
+                                      : Logic_part_47.Propositional.SAT.CDCL
+                                        .Inprocess
+                                        .Congruence
+                                        .Closure
+                                        .connective
+                                        Logic_part_17.Congruence.Closure.closure)
                               )
                           | Logic_part_17.Congruence.Closure.Element e ->
                               relocate_connective laws table_1 outputs_1 root_1
@@ -89071,7 +89245,12 @@ module Logic_part_7 = struct
                                          .Congruence ) )
                                      :: pending_1;
                                  }
-                                  : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure)
+                                  : Logic_part_47.Propositional.SAT.CDCL
+                                    .Inprocess
+                                    .Congruence
+                                    .Closure
+                                    .connective
+                                    Logic_part_17.Congruence.Closure.closure)
                         else
                           relocate_connective laws table_1 outputs_1 root_1 us
                             state_1)
@@ -89136,7 +89315,10 @@ module Logic_part_7 = struct
                           (Hybrid_natural.of_small 0)
                           e;
                     }
-                     : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure))
+                     : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence
+                       .Closure
+                       .connective
+                       Logic_part_17.Congruence.Closure.closure))
 
               (** Merge the classes of [a] and [b], which [why] shows equal. The
                   representative of the smaller class is attached beneath that
@@ -89147,31 +89329,41 @@ module Logic_part_7 = struct
               let merge_connective laws table_1 outputs_1 closure_1 a b why =
                 let classes_1 =
                   (closure_1
-                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence
+                      .Closure
+                      .connective
                       Logic_part_17.Congruence.Closure.closure)
                     .Logic_part_17.Congruence.Closure.classes
                 in
                 let signatures_1 =
                   (closure_1
-                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence
+                      .Closure
+                      .connective
                       Logic_part_17.Congruence.Closure.closure)
                     .Logic_part_17.Congruence.Closure.signatures
                 in
                 let uses_1 =
                   (closure_1
-                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence
+                      .Closure
+                      .connective
                       Logic_part_17.Congruence.Closure.closure)
                     .Logic_part_17.Congruence.Closure.uses
                 in
                 let forest_1 =
                   (closure_1
-                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence
+                      .Closure
+                      .connective
                       Logic_part_17.Congruence.Closure.closure)
                     .Logic_part_17.Congruence.Closure.forest
                 in
                 let pending_1 =
                   (closure_1
-                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective
+                    : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence
+                      .Closure
+                      .connective
                       Logic_part_17.Congruence.Closure.closure)
                     .Logic_part_17.Congruence.Closure.pending
                 in
@@ -89217,7 +89409,11 @@ module Logic_part_7 = struct
                             (Some (b, why));
                         Logic_part_17.Congruence.Closure.pending = pending_1;
                       }
-                       : Logic_part_47.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.connective Logic_part_17.Congruence.Closure.closure))
+                       : Logic_part_47.Propositional.SAT.CDCL.Inprocess
+                         .Congruence
+                         .Closure
+                         .connective
+                         Logic_part_17.Congruence.Closure.closure))
 
               (** The hints deriving [¬s ∨ t] for the literals [s] of the end
                   [source] and [t] of the end [target], whose gates have inputs
@@ -89410,18 +89606,26 @@ module Logic_part_7 = struct
                     .equivalences m
                   in
                   Persistent_array.owned_push operand_6
-                    (a, (b, (identifier_1, Hybrid_natural.successor identifier_1)))
+                    ( a,
+                      (b, (identifier_1, Hybrid_natural.successor identifier_1))
+                    )
                 in
                 ({
-                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.state =
-                     merged;
-                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.equivalences =
-                     operand_9;
-                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.marks =
-                     marks2;
-                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.witnesses =
-                     witnesses2;
-                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.derived =
+                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence
+                   .Closure
+                   .state = merged;
+                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence
+                   .Closure
+                   .equivalences = operand_9;
+                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence
+                   .Closure
+                   .marks = marks2;
+                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence
+                   .Closure
+                   .witnesses = witnesses2;
+                   Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence
+                   .Closure
+                   .derived =
                      (let operand_8 =
                         ( ( a,
                             Logic_part_30.Propositional.SAT.CDCL.Literal
@@ -89442,7 +89646,9 @@ module Logic_part_7 = struct
                           .Closure
                           .derived m));
                  }
-                  : Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.merging)
+                  : Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence
+                    .Closure
+                    .merging)
 
               (** Merge the pending equations of the closure of the gates of a
                   pass over [n] variables, at most [fuel] of them, deriving each
@@ -89553,21 +89759,35 @@ module Logic_part_7 = struct
                          (Hybrid_natural.add n n)
                      in
                      ({
-                        Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.state =
-                          st;
-                        Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.equivalences =
-                          operand_2;
-                        Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.marks =
-                          operand_1;
-                        Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.witnesses =
+                        Logic_part_10.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .state = st;
+                        Logic_part_10.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .equivalences = operand_2;
+                        Logic_part_10.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .marks = operand_1;
+                        Logic_part_10.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .witnesses =
                           Persistent_array.owned_make
                             (Option.get
                                (Hybrid_natural.index (Hybrid_natural.add n n)))
                             (Hybrid_natural.of_small 0);
-                        Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.derived =
-                          [];
+                        Logic_part_10.Propositional.SAT.CDCL.Inprocess
+                        .Congruence
+                        .Closure
+                        .derived = [];
                       }
-                       : Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence.Closure.merging))
+                       : Logic_part_10.Propositional.SAT.CDCL.Inprocess
+                         .Congruence
+                         .Closure
+                         .merging))
                 in
                 Data_part_18.List.Basic.reverse
                   (Logic_part_10.Propositional.SAT.CDCL.Inprocess.Congruence
@@ -90534,22 +90754,22 @@ module Logic_part_6 = struct
                   start_1 )
             in
             match
-              (let operand_2 =
-                 ({
-                    wire_limit =
-                      Logic_part_9.SMT.BitVector.Theory.State.wire_budget s;
-                    node_limit = Hybrid_natural.of_small 0;
-                  }
-                   : basic_limits_1)
-               in
-               let operand_1 =
-                 Logic_part_9.SMT.BitVector.Theory.State.earlier s
-               in
-               let operand = Logic_part_9.SMT.BitVector.Theory.State.known s in
-               Logic_part_7.SMT.BitVector.Theory.Blast.Telescope.blast_entry
-                 operand_2 operand_1 operand
-                 (Logic_part_9.SMT.BitVector.Theory.State.frontier_wire s)
-                 e)
+              let operand_2 =
+                ({
+                   wire_limit =
+                     Logic_part_9.SMT.BitVector.Theory.State.wire_budget s;
+                   node_limit = Hybrid_natural.of_small 0;
+                 }
+                  : basic_limits_1)
+              in
+              let operand_1 =
+                Logic_part_9.SMT.BitVector.Theory.State.earlier s
+              in
+              let operand = Logic_part_9.SMT.BitVector.Theory.State.known s in
+              Logic_part_7.SMT.BitVector.Theory.Blast.Telescope.blast_entry
+                operand_2 operand_1 operand
+                (Logic_part_9.SMT.BitVector.Theory.State.frontier_wire s)
+                e
             with
             | None ->
                 ( Logic_part_9.SMT.BitVector.Theory.State.with_exhausted true s,
@@ -91102,16 +91322,17 @@ module Logic_part_6 = struct
                           Data_part_21.Maybe.Basic.map
                             (fun field ->
                               ({
-                                 Logic_part_21.SMT.Nonlinear.Monomials.product_node =
-                                   t;
-                                 Logic_part_21.SMT.Nonlinear.Monomials.factor_scale =
-                                   c;
-                                 Logic_part_21.SMT.Nonlinear.Monomials.left_factor =
-                                   u;
-                                 Logic_part_21.SMT.Nonlinear.Monomials.right_factor =
-                                   field;
+                                 Logic_part_21.SMT.Nonlinear.Monomials
+                                 .product_node = t;
+                                 Logic_part_21.SMT.Nonlinear.Monomials
+                                 .factor_scale = c;
+                                 Logic_part_21.SMT.Nonlinear.Monomials
+                                 .left_factor = u;
+                                 Logic_part_21.SMT.Nonlinear.Monomials
+                                 .right_factor = field;
                                }
-                                : Logic_part_21.SMT.Nonlinear.Monomials.product_monomial))
+                                : Logic_part_21.SMT.Nonlinear.Monomials
+                                  .product_monomial))
                             (forms y))
                   | z :: more ->
                       Data_part_21.Maybe.Basic.bind
@@ -91130,16 +91351,17 @@ module Logic_part_6 = struct
                               Data_part_21.Maybe.Basic.map
                                 (fun field ->
                                   ({
-                                     Logic_part_21.SMT.Nonlinear.Monomials.product_node =
-                                       t;
-                                     Logic_part_21.SMT.Nonlinear.Monomials.factor_scale =
-                                       c;
-                                     Logic_part_21.SMT.Nonlinear.Monomials.left_factor =
-                                       u;
-                                     Logic_part_21.SMT.Nonlinear.Monomials.right_factor =
-                                       field;
+                                     Logic_part_21.SMT.Nonlinear.Monomials
+                                     .product_node = t;
+                                     Logic_part_21.SMT.Nonlinear.Monomials
+                                     .factor_scale = c;
+                                     Logic_part_21.SMT.Nonlinear.Monomials
+                                     .left_factor = u;
+                                     Logic_part_21.SMT.Nonlinear.Monomials
+                                     .right_factor = field;
                                    }
-                                    : Logic_part_21.SMT.Nonlinear.Monomials.product_monomial))
+                                    : Logic_part_21.SMT.Nonlinear.Monomials
+                                      .product_monomial))
                                 (forms p)))))
 
         (** The product of the constant factors and the non-constant arguments
@@ -91829,7 +92051,8 @@ module Logic_part_6 = struct
                             else
                               ({
                                  Logic_part_44.SMT.Symmetry.Certificate.term = x;
-                                 Logic_part_44.SMT.Symmetry.Certificate.restriction =
+                                 Logic_part_44.SMT.Symmetry.Certificate
+                                 .restriction =
                                    Logic_part_26.SMT.Symmetry.Breaking.conjunct
                                      s_1;
                                  Logic_part_44.SMT.Symmetry.Certificate.clause =
@@ -91837,7 +92060,8 @@ module Logic_part_6 = struct
                                  Logic_part_44.SMT.Symmetry.Certificate.fresh =
                                    c_3;
                                }
-                                : Logic_part_44.SMT.Symmetry.Certificate.breaking)
+                                : Logic_part_44.SMT.Symmetry.Certificate
+                                  .breaking)
                               :: ss
                           in
                           break_class nat_2 array nat_1 list list_1 argument_4
@@ -93827,14 +94051,19 @@ module Logic_part_6 = struct
                          .mark free_1 y once;
                        made =
                          ({
-                            Logic_part_26.SMT.Preprocess.Unconstrained.Elimination.fresh =
-                              y;
-                            Logic_part_26.SMT.Preprocess.Unconstrained.Elimination.inversion =
-                              c;
-                            Logic_part_26.SMT.Preprocess.Unconstrained.Elimination.arguments =
-                              ys;
+                            Logic_part_26.SMT.Preprocess.Unconstrained
+                            .Elimination
+                            .fresh = y;
+                            Logic_part_26.SMT.Preprocess.Unconstrained
+                            .Elimination
+                            .inversion = c;
+                            Logic_part_26.SMT.Preprocess.Unconstrained
+                            .Elimination
+                            .arguments = ys;
                           }
-                           : Logic_part_26.SMT.Preprocess.Unconstrained.Elimination.elimination)
+                           : Logic_part_26.SMT.Preprocess.Unconstrained
+                             .Elimination
+                             .elimination)
                          :: made;
                      }
                       : pass))
@@ -97295,7 +97524,10 @@ module Logic_part_6 = struct
                   Logic_part_26.Congruence.Basic.arguments =
                     Logic_part_7.SMT.Terms.Table.arguments_of t k;
                 }
-                 : (Logic_part_8.SMT.Terms.Operator.operator, Logic_part_20.SMT.Terms.Sort.sort) Prelude.Product.product Logic_part_26.Congruence.Basic.node))
+                 : ( Logic_part_8.SMT.Terms.Operator.operator,
+                     Logic_part_20.SMT.Terms.Sort.sort )
+                   Prelude.Product.product
+                   Logic_part_26.Congruence.Basic.node))
           else None
 
         (** Whether every literal of a clause is over a node of the table. An
@@ -101058,15 +101290,15 @@ module Logic_part_6 = struct
             ([Smt_engine.Logic.SMT.EGraph.Insert.denial_between]). *)
         let separated g terms_1 r s =
           match
-            (let operand_2 =
-               Logic_part_10.SMT.EGraph.Basic.root
-                 (Logic_part_7.SMT.EGraph.Basic.classes g)
-             in
-             let operand_1 = Logic_part_7.SMT.EGraph.Basic.classes g in
-             let operand = Logic_part_7.SMT.EGraph.Basic.uses g in
-             Insert.denial_between operand_2 operand_1 operand
-               (Logic_part_7.SMT.EGraph.Basic.assignment g)
-               terms_1 r s)
+            let operand_2 =
+              Logic_part_10.SMT.EGraph.Basic.root
+                (Logic_part_7.SMT.EGraph.Basic.classes g)
+            in
+            let operand_1 = Logic_part_7.SMT.EGraph.Basic.classes g in
+            let operand = Logic_part_7.SMT.EGraph.Basic.uses g in
+            Insert.denial_between operand_2 operand_1 operand
+              (Logic_part_7.SMT.EGraph.Basic.assignment g)
+              terms_1 r s
           with
           | None -> false
           | Some _ -> true
@@ -101934,12 +102166,12 @@ module Logic_part_6 = struct
           match verdict_1 with
           | Logic_part_42.SMT.Integer.Solver.Consistent -> (
               match
-                (let operand_1 = Logic_part_8.SMT.Integer.Solver.engine a1 in
-                 let operand =
-                   Logic_part_8.SMT.Integer.Solver.integer_flags a1
-                 in
-                 Logic_part_7.SMT.Integer.Basic.branch operand_1 operand
-                   (Logic_part_8.SMT.Integer.Solver.branch_start a1))
+                let operand_1 = Logic_part_8.SMT.Integer.Solver.engine a1 in
+                let operand =
+                  Logic_part_8.SMT.Integer.Solver.integer_flags a1
+                in
+                Logic_part_7.SMT.Integer.Basic.branch operand_1 operand
+                  (Logic_part_8.SMT.Integer.Solver.branch_start a1)
               with
               | None -> (a1, Logic_part_42.SMT.Integer.Solver.Consistent)
               | Some p ->
@@ -104366,7 +104598,8 @@ module Logic_part_6 = struct
                 let () = Work_hook.step () in
                 match list with
                 | [] ->
-                    (marks_1, (touched_1, Data_part_18.List.Basic.reverse kept_1))
+                    ( marks_1,
+                      (touched_1, Data_part_18.List.Basic.reverse kept_1) )
                 | l :: ls ->
                     let value_1 =
                       redundant fuel d stamp_1 limit_1 a levels_1 reasons_1
@@ -104677,8 +104910,8 @@ module Logic_part_6 = struct
                         resolved flagged marks_1 touched_1
                   else if Hybrid_natural.less_equal i low then
                     ( marks_1,
-                      (touched_1, (resolved, (flagged, Hybrid_natural.of_small 0)))
-                    )
+                      ( touched_1,
+                        (resolved, (flagged, Hybrid_natural.of_small 0)) ) )
                   else
                     let l =
                       let case_argument_4 = Hybrid_natural.of_small 0 in
@@ -107314,12 +107547,11 @@ module Logic_part_6 = struct
               | None -> None
               | Some p1 -> (
                   match
-                    (let operand =
-                       Logic_part_30.Propositional.SAT.CDCL.Literal.complement u
-                     in
-                     find_ternary positives a l operand
-                       (Logic_part_30.Propositional.SAT.CDCL.Literal.complement
-                          e))
+                    let operand =
+                      Logic_part_30.Propositional.SAT.CDCL.Literal.complement u
+                    in
+                    find_ternary positives a l operand
+                      (Logic_part_30.Propositional.SAT.CDCL.Literal.complement e)
                   with
                   | None -> None
                   | Some p2 -> Some (p1, p2))
@@ -108919,8 +109151,9 @@ module Logic_part_6 = struct
                       ( reasons_1,
                         ( positions_1,
                           ( trail_1,
-                            (assigned_1, (x, (ticks_1, Hybrid_natural.of_small 0)))
-                          ) ) ) ) )
+                            ( assigned_1,
+                              (x, (ticks_1, Hybrid_natural.of_small 0)) ) ) ) )
+                    ) )
                 else
                   let k = Hybrid_natural.predecessor nat in
                   let q =
@@ -109682,12 +109915,12 @@ module Logic_part_6 = struct
                 (Logic_part_7.Propositional.SAT.CDCL.State.Basic.parameters s)
             then
               match
-                (let operand =
-                   Logic_part_7.Propositional.SAT.CDCL.State.Basic.log s
-                 in
-                 Logic_part_22.Propositional.SAT.CDCL.Proof.Trim.trim
-                   linear_call operand m
-                   (Logic_part_7.Propositional.SAT.CDCL.State.Basic.next_id s))
+                let operand =
+                  Logic_part_7.Propositional.SAT.CDCL.State.Basic.log s
+                in
+                Logic_part_22.Propositional.SAT.CDCL.Proof.Trim.trim linear_call
+                  operand m
+                  (Logic_part_7.Propositional.SAT.CDCL.State.Basic.next_id s)
               with
               | None ->
                   Logic_part_22.Propositional.SAT.CDCL.Proof.Basic.steps
@@ -114838,8 +115071,8 @@ module Logic_part_4 = struct
                   their deletion. The result is the arena, the log, the
                   references of the deleted clauses, before [deleted], and the
                   effort left. *)
-              let subsumed_from nat a lists_1 marks_1 lg effort c n l j
-                  deleted =
+              let subsumed_from nat a lists_1 marks_1 lg effort c n l j deleted
+                  =
                 let rec subsumed_from nat a lg effort j deleted =
                   let () = Work_hook.step () in
                   if Hybrid_natural.equal nat (Hybrid_natural.of_small 0) then
@@ -115289,8 +115522,9 @@ module Logic_part_4 = struct
                   if Data_part_24.Boolean.Basic.negate valid then
                     ( s,
                       ( lists_1,
-                        (checked, (counts_1, (heap, (Hybrid_natural.add p q, []))))
-                      ) )
+                        ( checked,
+                          (counts_1, (heap, (Hybrid_natural.add p q, []))) ) )
+                    )
                   else
                     let room =
                       Hybrid_natural.add (Hybrid_natural.add p q) bound_1
@@ -115329,7 +115563,8 @@ module Logic_part_4 = struct
                               (Logic_part_7.Propositional.SAT.CDCL.State.Basic
                                .values s)
                               found_1)
-                    then (s, (lists_1, (marks3, (counts_1, (heap, (work_1, []))))))
+                    then
+                      (s, (lists_1, (marks3, (counts_1, (heap, (work_1, []))))))
                     else
                       let argument_9 =
                         add_resolvents
@@ -115421,7 +115656,8 @@ module Logic_part_4 = struct
                     (s, ([], false))
                   else
                     let k = Hybrid_natural.predecessor nat in
-                    if Hybrid_natural.less_equal nat_5 nat_4 then (s, ([], false))
+                    if Hybrid_natural.less_equal nat_5 nat_4 then
+                      (s, ([], false))
                     else
                       let before_1 = fewer in
                       match Data_part_9.Heap.Keyed.Basic.top keyed_heap with
@@ -115829,7 +116065,9 @@ module Logic_part_4 = struct
                   are, reading nothing. *)
               let visit_ite_within limit_1 work_1 s lists_1 t l =
                 if Hybrid_natural.less_equal limit_1 work_1 then
-                  (s, (t, (Hybrid_natural.of_small 0, Hybrid_natural.of_small 0)))
+                  ( s,
+                    (t, (Hybrid_natural.of_small 0, Hybrid_natural.of_small 0))
+                  )
                 else visit_ite s lists_1 t l
 
               (** Visit the and gates of both literals and the if-then-else gate
@@ -117070,8 +117308,8 @@ module Logic_part_4 = struct
                   unassigned and whose new variables keep the environment within
                   [most_variables], while it has fewer than [most_clauses]
                   clauses. *)
-              let take_listed nat s lists_1 l j most_clauses most_variables w
-                  e =
+              let take_listed nat s lists_1 l j most_clauses most_variables w e
+                  =
                 let rec take_listed nat j w e =
                   let () = Work_hook.step () in
                   if Hybrid_natural.equal nat (Hybrid_natural.of_small 0) then
@@ -117396,14 +117634,14 @@ module Logic_part_4 = struct
                   clauses; no answer when the log refuses it. *)
               let derived_from linear_call t m e =
                 match
-                  (let operand =
-                     Logic_part_7.Propositional.SAT.CDCL.State.Basic.log t
-                   in
-                   Logic_part_22.Propositional.SAT.CDCL.Proof.Trim.trim_to
-                     linear_call operand m
-                     (Logic_part_7.Propositional.SAT.CDCL.State.Basic.next_id t)
-                     e
-                     (Hybrid_natural.of_small 0))
+                  let operand =
+                    Logic_part_7.Propositional.SAT.CDCL.State.Basic.log t
+                  in
+                  Logic_part_22.Propositional.SAT.CDCL.Proof.Trim.trim_to
+                    linear_call operand m
+                    (Logic_part_7.Propositional.SAT.CDCL.State.Basic.next_id t)
+                    e
+                    (Hybrid_natural.of_small 0)
                 with
                 | None -> SweepUndecided
                 | Some p ->
@@ -117548,16 +117786,16 @@ module Logic_part_4 = struct
                         Logic_part_7.Propositional.SAT.CDCL.State.Basic.log t1
                       in
                       match
-                        (let operand =
-                           Logic_part_22.Propositional.SAT.CDCL.Proof.Basic
-                           .count lg
-                         in
-                         Logic_part_22.Propositional.SAT.CDCL.Proof.Basic
-                         .record_of operand lg
-                           (Logic_part_7.Propositional.SAT.CDCL.State.Trail
-                            .unit_of t1
-                              (Logic_part_30.Propositional.SAT.CDCL.Literal
-                               .variable a)))
+                        let operand =
+                          Logic_part_22.Propositional.SAT.CDCL.Proof.Basic.count
+                            lg
+                        in
+                        Logic_part_22.Propositional.SAT.CDCL.Proof.Basic
+                        .record_of operand lg
+                          (Logic_part_7.Propositional.SAT.CDCL.State.Trail
+                           .unit_of t1
+                             (Logic_part_30.Propositional.SAT.CDCL.Literal
+                              .variable a))
                       with
                       | None -> SweepUndecided
                       | Some e -> derived_from linear_call t1 m e)
@@ -119189,8 +119427,8 @@ module Logic_part_4 = struct
                       ([], Concluded) ) )
               | Logic_part_6.Propositional.SAT.CDCL.Search.Basic.Exhausted s1 ->
                   ( Incremental_part_1.Assumptions.release_assumptions false s1,
-                    (Logic_part_17.Propositional.SAT.Certify.Unknown, ([], Spent))
-                  )
+                    ( Logic_part_17.Propositional.SAT.Certify.Unknown,
+                      ([], Spent) ) )
               | Logic_part_6.Propositional.SAT.CDCL.Search.Basic.Failed s1 ->
                   ( Incremental_part_1.Assumptions.release_assumptions false s1,
                     ( Logic_part_17.Propositional.SAT.Certify.Unknown,
@@ -119267,15 +119505,19 @@ module Logic_part_4 = struct
                 open. *)
             let begin_session o t p =
               ({
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.solver_in =
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .solver_in =
                    Logic_part_6.Propositional.SAT.CDCL.Solver.load false o t p
                      [];
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.clauses_in =
-                   p;
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.selectors =
-                   [];
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .clauses_in = p;
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .selectors = [];
                }
-                : ('a, 'b) Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.session)
+                : ( 'a,
+                    'b )
+                  Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                  .session)
 
             (** The clauses [p] followed by the clause with the literal codes
                 [literals], over enough variables for it. *)
@@ -119332,16 +119574,20 @@ module Logic_part_4 = struct
                   : Logic_part_17.Propositional.SAT.Problem.problem_problem)
               in
               ({
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.solver_in =
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .solver_in =
                    Incremental_part_1.Clauses.admit_literals false s
                      (Logic_part_30.Propositional.SAT.CDCL.Literal.positive a
                      :: []);
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.clauses_in =
-                   grown;
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.selectors =
-                   a :: selected_1;
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .clauses_in = grown;
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .selectors = a :: selected_1;
                }
-                : ('a, 'b) Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.session)
+                : ( 'a,
+                    'b )
+                  Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                  .session)
 
             (** A call of a session with the theory [t] under the assumptions
                 [literals], after at most [fuel] steps of the theory's search
@@ -119374,14 +119620,17 @@ module Logic_part_4 = struct
               let proposed_1, argument = component in
               let relative, ended = argument in
               ( ({
-                   Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.solver_in =
-                     s1;
-                   Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.clauses_in =
-                     p;
-                   Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.selectors =
-                     selected_1;
+                   Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                   .solver_in = s1;
+                   Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                   .clauses_in = p;
+                   Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                   .selectors = selected_1;
                  }
-                  : ('a, 'b) Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.session),
+                  : ( 'a,
+                      'b )
+                    Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                    .session),
                 (proposed_1, (relative, ended)) )
 
             (** Add the clause with the literal codes [literals] between calls,
@@ -119413,14 +119662,17 @@ module Logic_part_4 = struct
                 Incremental_part_1.Clauses.admit_clause s clause_1
               in
               ({
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.solver_in =
-                   operand;
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.clauses_in =
-                   extend_problem p clause_1;
-                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.selectors =
-                   selected_1;
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .solver_in = operand;
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .clauses_in = extend_problem p clause_1;
+                 Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                 .selectors = selected_1;
                }
-                : ('a, 'b) Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.session)
+                : ( 'a,
+                    'b )
+                  Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                  .session)
 
             (** Close the innermost scope, if any: the unit clause of the
                 complement of its selector is added, which satisfies every
@@ -119440,14 +119692,17 @@ module Logic_part_4 = struct
               with
               | [] ->
                   ({
-                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.solver_in =
-                       s;
-                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.clauses_in =
-                       p;
-                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.selectors =
-                       [];
+                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                     .solver_in = s;
+                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                     .clauses_in = p;
+                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                     .selectors = [];
                    }
-                    : ('a, 'b) Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.session)
+                    : ( 'a,
+                        'b )
+                      Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                      .session)
               | a :: rest ->
                   let closing =
                     Logic_part_30.Propositional.SAT.CDCL.Literal.negative a
@@ -119457,14 +119712,17 @@ module Logic_part_4 = struct
                     Incremental_part_1.Clauses.admit_clause s closing
                   in
                   ({
-                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.solver_in =
-                       operand;
-                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.clauses_in =
-                       extend_problem p closing;
-                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.selectors =
-                       rest;
+                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                     .solver_in = operand;
+                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                     .clauses_in = extend_problem p closing;
+                     Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                     .selectors = rest;
                    }
-                    : ('a, 'b) Logic_part_6.Propositional.SAT.CDCL.Incremental.Session.session)
+                    : ( 'a,
+                        'b )
+                      Logic_part_6.Propositional.SAT.CDCL.Incremental.Session
+                      .session)
           end
         end
       end
@@ -120133,7 +120391,8 @@ module Logic_part_4 = struct
                            Logic_part_17.SMT.Datatypes.Signature.field_selector =
                              Hybrid_natural.successor g_1;
                          }
-                          : Logic_part_17.SMT.Datatypes.Signature.field_description))
+                          : Logic_part_17.SMT.Datatypes.Signature
+                            .field_description))
                   in
                   Data_part_18.List.Basic.map operand_1
                     (Data_part_18.List.Basic.zip fs ss)
@@ -121004,13 +121263,25 @@ module Logic_part_4 = struct
                                                          (fun fs ss ->
                                                            ( t,
                                                              ( ({
-                                                                  Logic_part_17.SMT.Datatypes.Signature.field_sort =
+                                                                  Logic_part_17
+                                                                  .SMT
+                                                                  .Datatypes
+                                                                  .Signature
+                                                                  .field_sort =
                                                                     a;
-                                                                  Logic_part_17.SMT.Datatypes.Signature.field_selector =
+                                                                  Logic_part_17
+                                                                  .SMT
+                                                                  .Datatypes
+                                                                  .Signature
+                                                                  .field_selector =
                                                                     Hybrid_natural.successor
                                                                       f;
                                                                 }
-                                                                 : Logic_part_17.SMT.Datatypes.Signature.field_description)
+                                                                 : Logic_part_17
+                                                                   .SMT
+                                                                   .Datatypes
+                                                                   .Signature
+                                                                   .field_description)
                                                                :: fs,
                                                                a :: ss ) )))
                                                  in
@@ -121115,12 +121386,19 @@ module Logic_part_4 = struct
                                          Prelude.Product.uncurry (fun t cs ->
                                              ( t,
                                                ({
-                                                  Logic_part_18.SMT.SMTLIB.Elaboration.Scope.constructor_name =
-                                                    x;
-                                                  Logic_part_18.SMT.SMTLIB.Elaboration.Scope.constructor_fields =
-                                                    fs;
+                                                  Logic_part_18.SMT.SMTLIB
+                                                  .Elaboration
+                                                  .Scope
+                                                  .constructor_name = x;
+                                                  Logic_part_18.SMT.SMTLIB
+                                                  .Elaboration
+                                                  .Scope
+                                                  .constructor_fields = fs;
                                                 }
-                                                 : Logic_part_18.SMT.SMTLIB.Elaboration.Scope.constructor_template)
+                                                 : Logic_part_18.SMT.SMTLIB
+                                                   .Elaboration
+                                                   .Scope
+                                                   .constructor_template)
                                                :: cs ))
                                        in
                                        Data_part_24.Sum.Basic.map
@@ -121710,12 +121988,13 @@ module Logic_part_4 = struct
                         Logic_part_7.SMT.SMTLIB.Elaboration.Scope
                         .record_template argument_2 x
                           ({
-                             Logic_part_18.SMT.SMTLIB.Elaboration.Scope.template_group =
-                               group;
-                             Logic_part_18.SMT.SMTLIB.Elaboration.Scope.template_constructors =
-                               cs;
+                             Logic_part_18.SMT.SMTLIB.Elaboration.Scope
+                             .template_group = group;
+                             Logic_part_18.SMT.SMTLIB.Elaboration.Scope
+                             .template_constructors = cs;
                            }
-                            : Logic_part_18.SMT.SMTLIB.Elaboration.Scope.datatype_template))
+                            : Logic_part_18.SMT.SMTLIB.Elaboration.Scope
+                              .datatype_template))
                   in
                   fun argument css ->
                     let d =
@@ -121728,10 +122007,11 @@ module Logic_part_4 = struct
                              Logic_part_17.SMT.Datatypes.Signature.field_sort =
                                Logic_part_13.SMT.SMTLIB.Elaboration.Datatypes
                                .check_sort group d t;
-                             Logic_part_17.SMT.Datatypes.Signature.field_selector =
-                               Hybrid_natural.of_small 0;
+                             Logic_part_17.SMT.Datatypes.Signature
+                             .field_selector = Hybrid_natural.of_small 0;
                            }
-                            : Logic_part_17.SMT.Datatypes.Signature.field_description))
+                            : Logic_part_17.SMT.Datatypes.Signature
+                              .field_description))
                     in
                     let descriptions =
                       Data_part_18.List.Basic.map
@@ -122251,17 +122531,17 @@ module Logic_part_4 = struct
                      Prelude.Product.uncurry (fun argument_1 r ->
                          ( argument_1,
                            ({
-                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion.defined_name =
-                                l;
-                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion.defined_parameters =
-                                ps;
-                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion.defined_result =
-                                r;
-                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion.defined_body =
-                                body;
+                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion
+                              .defined_name = l;
+                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion
+                              .defined_parameters = ps;
+                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion
+                              .defined_result = r;
+                              Logic_part_10.SMT.SMTLIB.Elaboration.Recursion
+                              .defined_body = body;
                             }
-                             : Logic_part_10.SMT.SMTLIB.Elaboration.Recursion.recursive_definition)
-                         ))
+                             : Logic_part_10.SMT.SMTLIB.Elaboration.Recursion
+                               .recursive_definition) ))
                    in
                    Data_part_24.Sum.Basic.map Function.Basic.identity operand
                      (Sorts.instantiate_sort b argument result)))
@@ -124505,9 +124785,9 @@ module Logic_part_4 = struct
                 if bool then
                   let v =
                     match
-                      (let case_argument_4 = None in
-                       let slot_2 = Hybrid_natural.slot k in
-                       Persistent_array.entry_or sides_1 slot_2 case_argument_4)
+                      let case_argument_4 = None in
+                      let slot_2 = Hybrid_natural.slot k in
+                      Persistent_array.entry_or sides_1 slot_2 case_argument_4
                     with
                     | None -> revalued t assigned_1 applications_1 vs k
                     | Some r -> Logic_part_17.SMT.Core.Model.found vs r
@@ -124525,9 +124805,9 @@ module Logic_part_4 = struct
                 else
                   let sources =
                     match
-                      (let case_argument = None in
-                       let slot = Hybrid_natural.slot k in
-                       Persistent_array.entry_or sides_1 slot case_argument)
+                      let case_argument = None in
+                      let slot = Hybrid_natural.slot k in
+                      Persistent_array.entry_or sides_1 slot case_argument
                     with
                     | None -> Logic_part_7.SMT.Terms.Table.arguments_of t k
                     | Some r -> r :: []
@@ -125506,14 +125786,14 @@ module Logic_part_4 = struct
           Logic_part_6.SMT.Terms.Congruence.anchored t
           &&
           match
-            (let operand =
-               Logic_part_6.SMT.Terms.Congruence.congruence_nodes t
-             in
-             conclusion_product_operator_sort operand
-               (Data_part_18.List.Basic.map
-                  (Logic_part_6.SMT.Terms.Congruence.hypothesis_equation t)
-                  hypotheses_1)
-               steps_1)
+            let operand =
+              Logic_part_6.SMT.Terms.Congruence.congruence_nodes t
+            in
+            conclusion_product_operator_sort operand
+              (Data_part_18.List.Basic.map
+                 (Logic_part_6.SMT.Terms.Congruence.hypothesis_equation t)
+                 hypotheses_1)
+              steps_1
           with
           | None -> false
           | Some e ->
@@ -125970,10 +126250,10 @@ module Logic_part_4 = struct
                 names. *)
             let blast_valid k c l =
               match
-                (let operand_1 = link_vector k in
-                 let operand = blasted_telescope k in
-                 Logic_part_7.SMT.BitVector.Theory.Blast.Telescope.leaf_clause
-                   operand_1 operand (gate_vector k) l)
+                let operand_1 = link_vector k in
+                let operand = blasted_telescope k in
+                Logic_part_7.SMT.BitVector.Theory.Blast.Telescope.leaf_clause
+                  operand_1 operand (gate_vector k) l
               with
               | None -> false
               | Some d -> (
@@ -131593,12 +131873,11 @@ module Logic_part_4 = struct
               (Data_part_18.List.OrderedPairs.ordered_pairs xs)
           else
             match
-              (let operand =
-                 Logic_part_7.SMT.Terms.Table.operator_of terms_1 t
-               in
-               Logic_part_7.SMT.Preprocess.Equations.conditional_branches
-                 operand
-                 (Logic_part_7.SMT.Terms.Table.arguments_of terms_1 t))
+              let operand =
+                Logic_part_7.SMT.Terms.Table.operator_of terms_1 t
+              in
+              Logic_part_7.SMT.Preprocess.Equations.conditional_branches operand
+                (Logic_part_7.SMT.Terms.Table.arguments_of terms_1 t)
             with
             | None ->
                 Data_part_18.List.Basic.foldl
@@ -133842,7 +134121,6 @@ end
 
 module Optimisation = struct
   include Optimisation_part_1
-
   module Root_basic_1 = Basic
 
   module MaxSAT = struct
@@ -145557,8 +145835,8 @@ module Logic_part_1 = struct
               | m :: list_1 -> (
                   match list_1 with
                   | [] -> with_case_test None m :: []
-                  | match_case :: list_2 ->
-                      m :: end_chain (match_case :: list_2))
+                  | match_case :: list_2 -> m :: end_chain (match_case :: list_2)
+                  )
 
             (** The cases [(p e)…] of a match on the node [v] of the datatype
                 [d] in the frame [k], up to its first variable case, with the
@@ -145848,10 +146126,10 @@ module Logic_part_1 = struct
                       match argument_1 with
                       | [] -> (
                           match
-                            (let operand = script g in
-                             Logic_part_10.SMT.SMTLIB.Elaboration.Basic
-                             .symbol_name_of operand
-                               (Logic_part_18.SMT.SMTLIB.Token.token argument_2))
+                            let operand = script g in
+                            Logic_part_10.SMT.SMTLIB.Elaboration.Basic
+                            .symbol_name_of operand
+                              (Logic_part_18.SMT.SMTLIB.Token.token argument_2)
                           with
                           | None ->
                               Data_part_24.Sum.Basic.Inl
@@ -146324,16 +146602,16 @@ module Logic_part_1 = struct
                                 match r with
                                 | LetWord ->
                                     qualified_sorts g fuel found_1
-                                      (Data_part_18.List.Basic.append
-                                         (u :: rest) es)
+                                      (Data_part_18.List.Basic.append (u :: rest)
+                                         es)
                                 | AnnotationWord ->
                                     qualified_sorts g fuel found_1
-                                      (Data_part_18.List.Basic.append
-                                         (u :: rest) es)
+                                      (Data_part_18.List.Basic.append (u :: rest)
+                                         es)
                                 | IndexWord ->
                                     qualified_sorts g fuel found_1
-                                      (Data_part_18.List.Basic.append
-                                         (u :: rest) es)
+                                      (Data_part_18.List.Basic.append (u :: rest)
+                                         es)
                                 | AsWord -> (
                                     match l_1 with
                                     | [] ->
@@ -146357,8 +146635,8 @@ module Logic_part_1 = struct
                                                    .append (u :: rest) es))))
                                 | MatchWord ->
                                     qualified_sorts g fuel found_1
-                                      (Data_part_18.List.Basic.append
-                                         (u :: rest) es)
+                                      (Data_part_18.List.Basic.append (u :: rest)
+                                         es)
                                 | BinderWord -> (
                                     match l_1 with
                                     | [] ->
@@ -146522,7 +146800,8 @@ module Logic_part_1 = struct
               'a Data_part_18.List.Basic.list
               * Graded_rational.natural Data_part_21.Maybe.Basic.maybe
                 Data_part_18.List.Basic.list
-              * Logic_part_14.SMT.BitVector.Theory.Blast.Certificate.blast_certificate
+              * Logic_part_14.SMT.BitVector.Theory.Blast.Certificate
+                .blast_certificate
               * leaf Logic_part_22.Propositional.CNF.Proof.LRAT.step
                 Data_part_18.List.Basic.list
               (** [Refutation nodes atoms blast proof] adds [nodes] to the table
@@ -148675,8 +148954,8 @@ module Logic_part_1 = struct
           else
             let remaining_1 = Hybrid_natural.predecessor nat in
             match
-              (let operand = implied (queues e) in
-               Data_part_12.Vector.Basic.get operand (proposed (queues e)))
+              let operand = implied (queues e) in
+              Data_part_12.Vector.Basic.get operand (proposed (queues e))
             with
             | None -> (e, None)
             | Some l ->
@@ -149147,12 +149426,12 @@ module Logic_part_1 = struct
           else
             let t = Hybrid_natural.predecessor n in
             match
-              (let operand =
-                 Logic_part_7.SMT.Terms.Table.operator_of (Workspace.terms ws) t
-               in
-               Logic_part_7.SMT.Core.Dispatch.equation_sides operand
-                 (Logic_part_7.SMT.Terms.Table.arguments_of (Workspace.terms ws)
-                    t))
+              let operand =
+                Logic_part_7.SMT.Terms.Table.operator_of (Workspace.terms ws) t
+              in
+              Logic_part_7.SMT.Core.Dispatch.equation_sides operand
+                (Logic_part_7.SMT.Terms.Table.arguments_of (Workspace.terms ws)
+                   t)
             with
             | None ->
                 ( t,
@@ -149685,10 +149964,10 @@ module Logic_part_1 = struct
               : 'a State.engine)
           in
           match
-            (if positive_1 then
-               Logic_part_7.SMT.Core.Dispatch.reflexive_side
-                 (Workspace.terms work_1) t
-             else None)
+            if positive_1 then
+              Logic_part_7.SMT.Core.Dispatch.reflexive_side
+                (Workspace.terms work_1) t
+            else None
           with
           | None -> State.imply e l (Hybrid_natural.of_small 1)
           | Some a ->
@@ -149781,13 +150060,13 @@ module Logic_part_1 = struct
           let ws = State.work e in
           let current_1 = Workspace.terms ws in
           match
-            (let operand_1 = State.graph e in
-             let operand = hypothesis ws in
-             Logic_part_6.SMT.EGraph.Explain.explain operand_1 current_1 operand
-               Logic_part_40.SMT.Terms.Table.truth
-               Logic_part_40.SMT.Terms.Table.falsity
-               (Hybrid_natural.of_small 0)
-               (Logic_part_7.SMT.Core.Dispatch.explanation_bound current_1))
+            let operand_1 = State.graph e in
+            let operand = hypothesis ws in
+            Logic_part_6.SMT.EGraph.Explain.explain operand_1 current_1 operand
+              Logic_part_40.SMT.Terms.Table.truth
+              Logic_part_40.SMT.Terms.Table.falsity
+              (Hybrid_natural.of_small 0)
+              (Logic_part_7.SMT.Core.Dispatch.explanation_bound current_1)
           with
           | None -> None
           | Some p ->
@@ -149823,11 +150102,11 @@ module Logic_part_1 = struct
           else
             let t = Hybrid_natural.predecessor n in
             match
-              (let operand =
-                 Logic_part_7.SMT.Terms.Table.operator_of current_1 t
-               in
-               Logic_part_7.SMT.Core.Dispatch.equation_sides operand
-                 (Logic_part_7.SMT.Terms.Table.arguments_of current_1 t))
+              let operand =
+                Logic_part_7.SMT.Terms.Table.operator_of current_1 t
+              in
+              Logic_part_7.SMT.Core.Dispatch.equation_sides operand
+                (Logic_part_7.SMT.Terms.Table.arguments_of current_1 t)
             with
             | None -> (
                 let c =
@@ -149835,11 +150114,11 @@ module Logic_part_1 = struct
                   else Logic_part_40.SMT.Terms.Table.falsity
                 in
                 match
-                  (let operand_1 = State.graph e in
-                   Logic_part_6.SMT.EGraph.Explain.explain operand_1 current_1
-                     (hypothesis ws) t c
-                     (Hybrid_natural.of_small 1)
-                     fuel)
+                  let operand_1 = State.graph e in
+                  Logic_part_6.SMT.EGraph.Explain.explain operand_1 current_1
+                    (hypothesis ws) t c
+                    (Hybrid_natural.of_small 1)
+                    fuel
                 with
                 | None -> None
                 | Some p ->
@@ -149854,11 +150133,11 @@ module Logic_part_1 = struct
                 let b = Stdlib.snd p in
                 if positive_1 then
                   match
-                    (let operand_1 = State.graph e in
-                     Logic_part_6.SMT.EGraph.Explain.explain operand_1 current_1
-                       (hypothesis ws) a b
-                       (Hybrid_natural.of_small 1)
-                       fuel)
+                    let operand_1 = State.graph e in
+                    Logic_part_6.SMT.EGraph.Explain.explain operand_1 current_1
+                      (hypothesis ws) a b
+                      (Hybrid_natural.of_small 1)
+                      fuel
                   with
                   | None -> None
                   | Some argument ->
@@ -149888,21 +150167,21 @@ module Logic_part_1 = struct
           else
             let p = Hybrid_natural.predecessor n in
             match
-              (let operand =
-                 Logic_part_7.SMT.Terms.Table.operator_of current_1 p
-               in
-               Logic_part_7.SMT.Core.Dispatch.equation_sides operand
-                 (Logic_part_7.SMT.Terms.Table.arguments_of current_1 p))
+              let operand =
+                Logic_part_7.SMT.Terms.Table.operator_of current_1 p
+              in
+              Logic_part_7.SMT.Core.Dispatch.equation_sides operand
+                (Logic_part_7.SMT.Terms.Table.arguments_of current_1 p)
             with
             | None -> None
             | Some argument -> (
                 let x, y = argument in
                 match
-                  (let operand_1 =
-                     Logic_part_7.SMT.Terms.Table.operator_of current_1 f
-                   in
-                   Logic_part_7.SMT.Core.Dispatch.equation_sides operand_1
-                     (Logic_part_7.SMT.Terms.Table.arguments_of current_1 f))
+                  let operand_1 =
+                    Logic_part_7.SMT.Terms.Table.operator_of current_1 f
+                  in
+                  Logic_part_7.SMT.Core.Dispatch.equation_sides operand_1
+                    (Logic_part_7.SMT.Terms.Table.arguments_of current_1 f)
                 with
                 | None -> None
                 | Some argument_1 -> (
@@ -149917,13 +150196,13 @@ module Logic_part_1 = struct
                     else
                       let v = Hybrid_natural.predecessor n in
                       match
-                        (let operand_2 = State.graph e in
-                         Logic_part_6.SMT.EGraph.Explain.explain_across
-                           operand_2 current_1 (hypothesis ws) a c d b
-                           (Hybrid_natural.of_small 0)
-                           crossed
-                           (Hybrid_natural.of_small 2)
-                           fuel)
+                        let operand_2 = State.graph e in
+                        Logic_part_6.SMT.EGraph.Explain.explain_across operand_2
+                          current_1 (hypothesis ws) a c d b
+                          (Hybrid_natural.of_small 0)
+                          crossed
+                          (Hybrid_natural.of_small 2)
+                          fuel
                       with
                       | None -> None
                       | Some argument_2 ->
@@ -150333,9 +150612,9 @@ module Logic_part_1 = struct
           else
             let remaining_1 = Hybrid_natural.predecessor nat in
             match
-              (let operand = State.implied (State.queues e) in
-               Data_part_12.Vector.Basic.get operand
-                 (State.proposed (State.queues e)))
+              let operand = State.implied (State.queues e) in
+              Data_part_12.Vector.Basic.get operand
+                (State.proposed (State.queues e))
             with
             | None -> e
             | Some l -> (
@@ -150803,7 +151082,9 @@ module Logic_part_1 = struct
              Logic_part_26.Propositional.SAT.CDCL.Propagator.Basic.check =
                final_check s;
            }
-            : ('a State.engine, Certificate_part_1.Basic.leaf) Logic_part_26.Propositional.SAT.CDCL.Propagator.Basic.propagator)
+            : ( 'a State.engine,
+                Certificate_part_1.Basic.leaf )
+              Logic_part_26.Propositional.SAT.CDCL.Propagator.Basic.propagator)
       end
 
       module Model = struct
@@ -150855,11 +151136,11 @@ module Logic_part_1 = struct
           let g = State.graph e in
           let current_1 = Workspace.terms (State.work e) in
           match
-            (let operand =
-               Logic_part_7.SMT.Terms.Table.operator_of current_1 t
-             in
-             Logic_part_7.SMT.Core.Dispatch.equation_sides operand
-               (Logic_part_7.SMT.Terms.Table.arguments_of current_1 t))
+            let operand =
+              Logic_part_7.SMT.Terms.Table.operator_of current_1 t
+            in
+            Logic_part_7.SMT.Core.Dispatch.equation_sides operand
+              (Logic_part_7.SMT.Terms.Table.arguments_of current_1 t)
           with
           | None -> (
               if
@@ -150873,13 +151154,12 @@ module Logic_part_1 = struct
                 Logic_part_7.SMT.Core.Internalise.propositional current_1 t
               then
                 match
-                  (let operand_1 =
-                     Function.Basic.compose
-                       Logic_part_17.SMT.Core.Model.truth_of
-                       (Logic_part_17.SMT.Core.Model.found vs)
-                   in
-                   Data_part_14.Maybe.Lists.traverse operand_1
-                     (Logic_part_7.SMT.Terms.Table.arguments_of current_1 t))
+                  let operand_1 =
+                    Function.Basic.compose Logic_part_17.SMT.Core.Model.truth_of
+                      (Logic_part_17.SMT.Core.Model.found vs)
+                  in
+                  Data_part_14.Maybe.Lists.traverse operand_1
+                    (Logic_part_7.SMT.Terms.Table.arguments_of current_1 t)
                 with
                 | None -> None
                 | Some bs -> (
@@ -151015,11 +151295,11 @@ module Logic_part_1 = struct
                   (Logic_part_6.SMT.EGraph.Query.find g d)
               in
               match
-                (let operand = State.theories e in
-                 Theory.evaluate_2 s operand g current_1 valued
-                   (Logic_part_17.SMT.Core.Model.supply u
-                      (Logic_part_17.SMT.Core.Model.candidate_number vs))
-                   f t)
+                let operand = State.theories e in
+                Theory.evaluate_2 s operand g current_1 valued
+                  (Logic_part_17.SMT.Core.Model.supply u
+                     (Logic_part_17.SMT.Core.Model.candidate_number vs))
+                  f t
               with
               | None -> None
               | Some v ->
@@ -152538,7 +152818,8 @@ module Logic_part_1 = struct
                        let _, case_field_1 = case_argument in
                        case_field_1);
                   }
-                   : Logic_part_7.SMT.Integer.Theory.arithmetic_theory Core_part_1.Theory.explained));
+                   : Logic_part_7.SMT.Integer.Theory.arithmetic_theory
+                     Core_part_1.Theory.explained));
              Core_part_1.Theory.check = (fun s_7 _ ws_7 -> final_check s_7 ws_7);
              Core_part_1.Theory.coincident =
                (fun s_8 _ terms_1 _ ts ->
@@ -152570,7 +152851,8 @@ module Logic_part_1 = struct
                  Logic_part_14.SMT.BitVector.Theory.Blast.Certificate
                  .empty_certificate);
            }
-            : Logic_part_7.SMT.Integer.Theory.arithmetic_theory Core_part_1.Theory.solver)
+            : Logic_part_7.SMT.Integer.Theory.arithmetic_theory
+              Core_part_1.Theory.solver)
       end
     end
 
@@ -153029,7 +153311,8 @@ module Logic_part_1 = struct
           | Logic_part_8.SMT.Terms.Operator.Subtract -> (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.Multiply -> (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.Divide -> (state_1, (ws, true))
-          | Logic_part_8.SMT.Terms.Operator.IntegerDivide -> (state_1, (ws, true))
+          | Logic_part_8.SMT.Terms.Operator.IntegerDivide ->
+              (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.Modulo -> (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.Absolute -> (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.LessEqual -> (state_1, (ws, true))
@@ -153044,7 +153327,8 @@ module Logic_part_1 = struct
           | Logic_part_8.SMT.Terms.Operator.Store -> (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.ConstantArray _ ->
               (state_1, (ws, true))
-          | Logic_part_8.SMT.Terms.Operator.Constructor _ -> (state_1, (ws, true))
+          | Logic_part_8.SMT.Terms.Operator.Constructor _ ->
+              (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.Selector _ -> (state_1, (ws, true))
           | Logic_part_8.SMT.Terms.Operator.Tester c -> (
               let n =
@@ -153835,7 +154119,8 @@ module Logic_part_1 = struct
                     Core_part_1.Theory.explained_workspace = ws_6;
                     Core_part_1.Theory.explained_reason = None;
                   }
-                   : Logic_part_17.SMT.Datatypes.State.datatype_state Core_part_1.Theory.explained));
+                   : Logic_part_17.SMT.Datatypes.State.datatype_state
+                     Core_part_1.Theory.explained));
              Core_part_1.Theory.check =
                (fun state_8 g_7 ws_7 ->
                  Final.check_datatypes state_8 s g_7 ws_7);
@@ -153849,7 +154134,8 @@ module Logic_part_1 = struct
                  Logic_part_14.SMT.BitVector.Theory.Blast.Certificate
                  .empty_certificate);
            }
-            : Logic_part_17.SMT.Datatypes.State.datatype_state Core_part_1.Theory.solver)
+            : Logic_part_17.SMT.Datatypes.State.datatype_state
+              Core_part_1.Theory.solver)
       end
     end
 
@@ -154625,7 +154911,8 @@ module Logic_part_1 = struct
                       Core_part_1.Theory.explained_workspace = ws_6;
                       Core_part_1.Theory.explained_reason = None;
                     }
-                     : Logic_part_7.SMT.Arrays.Theory.Solver.solver_state Core_part_1.Theory.explained));
+                     : Logic_part_7.SMT.Arrays.Theory.Solver.solver_state
+                       Core_part_1.Theory.explained));
                Core_part_1.Theory.check = check_solver;
                Core_part_1.Theory.coincident =
                  (fun s_7 g_4 terms_1 _ ts ->
@@ -154642,7 +154929,8 @@ module Logic_part_1 = struct
                    Logic_part_14.SMT.BitVector.Theory.Blast.Certificate
                    .empty_certificate);
              }
-              : Logic_part_7.SMT.Arrays.Theory.Solver.solver_state Core_part_1.Theory.solver)
+              : Logic_part_7.SMT.Arrays.Theory.Solver.solver_state
+                Core_part_1.Theory.solver)
         end
       end
     end
@@ -154859,9 +155147,9 @@ module Logic_part_1 = struct
                   in
                   let ws1, cs = value_1 in
                   match
-                    (let operand = Core_part_1.Workspace.terms ws1 in
-                     Logic_part_6.SMT.Quantifiers.Fact.instantiate operand q
-                       (Data_part_18.List.Basic.append ts cs))
+                    let operand = Core_part_1.Workspace.terms ws1 in
+                    Logic_part_6.SMT.Quantifiers.Fact.instantiate operand q
+                      (Data_part_18.List.Basic.append ts cs)
                   with
                   | None -> ws
                   | Some p ->
@@ -155179,7 +155467,8 @@ module Logic_part_1 = struct
                     Core_part_1.Theory.explained_workspace = ws_6;
                     Core_part_1.Theory.explained_reason = None;
                   }
-                   : Logic_part_6.SMT.Quantifiers.Engine.quantifier_state Core_part_1.Theory.explained));
+                   : Logic_part_6.SMT.Quantifiers.Engine.quantifier_state
+                     Core_part_1.Theory.explained));
              Core_part_1.Theory.check = check_round facts_1;
              Core_part_1.Theory.coincident = (fun _ _ _ _ _ -> []);
              Core_part_1.Theory.evaluate = (fun _ _ _ _ _ _ _ -> None);
@@ -155188,7 +155477,8 @@ module Logic_part_1 = struct
                  Logic_part_14.SMT.BitVector.Theory.Blast.Certificate
                  .empty_certificate);
            }
-            : Logic_part_6.SMT.Quantifiers.Engine.quantifier_state Core_part_1.Theory.solver)
+            : Logic_part_6.SMT.Quantifiers.Engine.quantifier_state
+              Core_part_1.Theory.solver)
       end
     end
 
@@ -155506,7 +155796,8 @@ module Logic_part_1 = struct
                       Core_part_1.Theory.explained_workspace = ws_6;
                       Core_part_1.Theory.explained_reason = None;
                     }
-                     : Logic_part_7.SMT.BitVector.Theory.Solver.solver_state Core_part_1.Theory.explained));
+                     : Logic_part_7.SMT.BitVector.Theory.Solver.solver_state
+                       Core_part_1.Theory.explained));
                Core_part_1.Theory.check =
                  (fun s_7 _ ws_7 -> check_bits s_7 ws_7);
                Core_part_1.Theory.coincident =
@@ -155530,7 +155821,8 @@ module Logic_part_1 = struct
                    Logic_part_9.SMT.BitVector.Theory.State.certificate
                      (Logic_part_7.SMT.BitVector.Theory.Solver.bits s_10));
              }
-              : Logic_part_7.SMT.BitVector.Theory.Solver.solver_state Core_part_1.Theory.solver)
+              : Logic_part_7.SMT.BitVector.Theory.Solver.solver_state
+                Core_part_1.Theory.solver)
         end
       end
     end
@@ -156586,8 +156878,8 @@ module Logic_part_1 = struct
                       | None -> None
                       | Some v ->
                           Some
-                            (Logic_part_8.SMT.Terms.Operator.Text o, (nodes_1, v))
-                      ))
+                            ( Logic_part_8.SMT.Terms.Operator.Text o,
+                              (nodes_1, v) )))
 
             (** Whether the node [t] is evaluable. *)
             let evaluable g terms_1 t =
@@ -156942,15 +157234,15 @@ module Logic_part_1 = struct
                        s)
               in
               match
-                (let successor =
-                   Hybrid_natural.successor
-                     (Logic_part_7.SMT.Terms.Table.size_body
-                        (Core_part_1.Workspace.terms ws))
-                 in
-                 let operand = Core_part_1.Workspace.terms ws in
-                 Logic_part_7.SMT.Strings.Theory.Nodes.expand successor operand
-                   (if is_word_1 then s :: [] else ys)
-                   [])
+                let successor =
+                  Hybrid_natural.successor
+                    (Logic_part_7.SMT.Terms.Table.size_body
+                       (Core_part_1.Workspace.terms ws))
+                in
+                let operand = Core_part_1.Workspace.terms ws in
+                Logic_part_7.SMT.Strings.Theory.Nodes.expand successor operand
+                  (if is_word_1 then s :: [] else ys)
+                  []
               with
               | None -> (state_1, ws)
               | Some form_1 ->
@@ -158104,9 +158396,9 @@ module Logic_part_1 = struct
               match Propagate.class_first state_1 g Literals t with
               | None -> (
                   match
-                    (let operand = Compare.normal state_1 g terms_1 in
-                     Data_part_18.List.Basic.filter operand
-                       (Propagate.class_listed state_1 g Concatenations t))
+                    let operand = Compare.normal state_1 g terms_1 in
+                    Data_part_18.List.Basic.filter operand
+                      (Propagate.class_listed state_1 g Concatenations t)
                   with
                   | [] ->
                       Logic_part_41.SMT.Strings.Theory.Nodes.Atom
@@ -158681,9 +158973,9 @@ module Logic_part_1 = struct
                 match Propagate.class_first state_1 g Literals t with
                 | None -> (
                     match
-                      (let operand = Compare.normal state_1 g terms_1 in
-                       Data_part_18.List.Basic.filter operand
-                         (Propagate.class_listed state_1 g Concatenations t))
+                      let operand = Compare.normal state_1 g terms_1 in
+                      Data_part_18.List.Basic.filter operand
+                        (Propagate.class_listed state_1 g Concatenations t)
                     with
                     | [] -> (
                         match class_length g valued terms_1 t with
@@ -158887,9 +159179,9 @@ module Logic_part_1 = struct
                 Some (Hybrid_natural.of_small 1)
               else
                 match
-                  (let operand = Compare.normal state_1 g terms_1 in
-                   Data_part_18.List.Basic.filter operand
-                     (Propagate.class_listed state_1 g Concatenations x))
+                  let operand = Compare.normal state_1 g terms_1 in
+                  Data_part_18.List.Basic.filter operand
+                    (Propagate.class_listed state_1 g Concatenations x)
                 with
                 | [] -> None
                 | p :: _ ->
@@ -159487,10 +159779,10 @@ module Logic_part_1 = struct
               in
               let informative =
                 match
-                  (let operand = Core_part_1.Workspace.terms ws in
-                   Logic_part_7.SMT.Terms.Shape.held_shape operand
-                     (Logic_part_7.SMT.Strings.Theory.Schema.membership_shape
-                        (Logic_part_7.SMT.Terms.Shape.Named z) r))
+                  let operand = Core_part_1.Workspace.terms ws in
+                  Logic_part_7.SMT.Terms.Shape.held_shape operand
+                    (Logic_part_7.SMT.Strings.Theory.Schema.membership_shape
+                       (Logic_part_7.SMT.Terms.Shape.Named z) r)
                 with
                 | None ->
                     admits_membership
@@ -161031,9 +161323,9 @@ module Logic_part_1 = struct
               match Propagate.class_first state_1 g Literals x with
               | None -> (
                   match
-                    (let operand = Compare.normal state_1 g terms_1 in
-                     Data_part_18.List.Basic.filter operand
-                       (Propagate.class_listed state_1 g Concatenations x))
+                    let operand = Compare.normal state_1 g terms_1 in
+                    Data_part_18.List.Basic.filter operand
+                      (Propagate.class_listed state_1 g Concatenations x)
                   with
                   | [] -> x
                   | p :: _ -> p)
@@ -161134,7 +161426,8 @@ module Logic_part_1 = struct
                                           then
                                             Some
                                               ({
-                                                 Logic_part_7.SMT.Terms.Table.operator =
+                                                 Logic_part_7.SMT.Terms.Table
+                                                 .operator =
                                                    Logic_part_8.SMT.Terms
                                                    .Operator
                                                    .Text
@@ -161142,13 +161435,15 @@ module Logic_part_1 = struct
                                                      .Theory
                                                      .Operator
                                                      .IndexOf;
-                                                 Logic_part_7.SMT.Terms.Table.arguments =
-                                                   [ p; l_1; n ];
-                                                 Logic_part_7.SMT.Terms.Table.sort =
+                                                 Logic_part_7.SMT.Terms.Table
+                                                 .arguments = [ p; l_1; n ];
+                                                 Logic_part_7.SMT.Terms.Table
+                                                 .sort =
                                                    Logic_part_20.SMT.Terms.Sort
                                                    .Integer;
                                                }
-                                                : Logic_part_7.SMT.Terms.Table.node)
+                                                : Logic_part_7.SMT.Terms.Table
+                                                  .node)
                                           else None)
                                   | _ :: _ -> None))))
                   | Logic_part_11.SMT.Strings.Theory.Operator.Replace -> None
@@ -161719,7 +162014,9 @@ module Logic_part_1 = struct
                         Core_part_1.Theory.explained_workspace = ws_6;
                         Core_part_1.Theory.explained_reason = None;
                       }
-                       : Logic_part_2.SMT.Strings.Theory.Solver.State.string_state Core_part_1.Theory.explained));
+                       : Logic_part_2.SMT.Strings.Theory.Solver.State
+                         .string_state
+                         Core_part_1.Theory.explained));
                  Core_part_1.Theory.check = check_strings;
                  Core_part_1.Theory.coincident = (fun _ _ _ _ _ -> []);
                  Core_part_1.Theory.evaluate =
@@ -161730,7 +162027,8 @@ module Logic_part_1 = struct
                      Logic_part_14.SMT.BitVector.Theory.Blast.Certificate
                      .empty_certificate);
                }
-                : Logic_part_2.SMT.Strings.Theory.Solver.State.string_state Core_part_1.Theory.solver)
+                : Logic_part_2.SMT.Strings.Theory.Solver.State.string_state
+                  Core_part_1.Theory.solver)
           end
         end
       end
@@ -163879,14 +164177,14 @@ module Logic_part_1 = struct
                     in
                     let sc = Engine.begin_script_body argument_1 l in
                     match
-                      (let case_argument =
-                         Engine.solve_next_body sc argument_1 k
-                           (Logic_part_4.SMT.SMTLIB.Solve.observed_nodes p
-                              (Hybrid_natural.of_small 0))
-                           l
-                       in
-                       let _, case_field_1 = case_argument in
-                       case_field_1)
+                      let case_argument =
+                        Engine.solve_next_body sc argument_1 k
+                          (Logic_part_4.SMT.SMTLIB.Solve.observed_nodes p
+                             (Hybrid_natural.of_small 0))
+                          l
+                      in
+                      let _, case_field_1 = case_argument in
+                      case_field_1
                     with
                     | Certificate_part_1.Basic.Refuted c ->
                         Some
@@ -167406,7 +167704,6 @@ module Logic = struct
 
   module SMT = struct
     include Logic_part_1.SMT
-
     module Root_terms_1 = Terms
 
     module SMTLIB = struct
@@ -167943,9 +168240,9 @@ module Logic = struct
                                     in
                                     let within =
                                       match
-                                        (let operand_9 = Basic.script setting in
-                                         Root_basic_2.symbol_name_of operand_9
-                                           (Token.token argument_1))
+                                        let operand_9 = Basic.script setting in
+                                        Root_basic_2.symbol_name_of operand_9
+                                          (Token.token argument_1)
                                       with
                                       | None -> []
                                       | Some x ->
@@ -168164,12 +168461,11 @@ module Logic = struct
                                         in
                                         let within =
                                           match
-                                            (let operand_9 =
-                                               Basic.script setting
-                                             in
-                                             Root_basic_2.symbol_name_of
-                                               operand_9
-                                               (Token.token argument_1))
+                                            let operand_9 =
+                                              Basic.script setting
+                                            in
+                                            Root_basic_2.symbol_name_of
+                                              operand_9 (Token.token argument_1)
                                           with
                                           | None -> []
                                           | Some x ->
@@ -168397,12 +168693,11 @@ module Logic = struct
                                         in
                                         let within =
                                           match
-                                            (let operand_9 =
-                                               Basic.script setting
-                                             in
-                                             Root_basic_2.symbol_name_of
-                                               operand_9
-                                               (Token.token argument_1))
+                                            let operand_9 =
+                                              Basic.script setting
+                                            in
+                                            Root_basic_2.symbol_name_of
+                                              operand_9 (Token.token argument_1)
                                           with
                                           | None -> []
                                           | Some x ->
@@ -168623,12 +168918,11 @@ module Logic = struct
                                         in
                                         let within =
                                           match
-                                            (let operand_9 =
-                                               Basic.script setting
-                                             in
-                                             Root_basic_2.symbol_name_of
-                                               operand_9
-                                               (Token.token argument_1))
+                                            let operand_9 =
+                                              Basic.script setting
+                                            in
+                                            Root_basic_2.symbol_name_of
+                                              operand_9 (Token.token argument_1)
                                           with
                                           | None -> []
                                           | Some x ->
@@ -168849,12 +169143,11 @@ module Logic = struct
                                         in
                                         let within =
                                           match
-                                            (let operand_9 =
-                                               Basic.script setting
-                                             in
-                                             Root_basic_2.symbol_name_of
-                                               operand_9
-                                               (Token.token argument_1))
+                                            let operand_9 =
+                                              Basic.script setting
+                                            in
+                                            Root_basic_2.symbol_name_of
+                                              operand_9 (Token.token argument_1)
                                           with
                                           | None -> []
                                           | Some x ->
@@ -170066,8 +170359,8 @@ module Logic = struct
                   match Basic.constant_node g t (Token.token l) with
                   | None -> (
                       match
-                        (let operand = Basic.script g in
-                         Root_basic_2.symbol_name_of operand (Token.token l))
+                        let operand = Basic.script g in
+                        Root_basic_2.symbol_name_of operand (Token.token l)
                       with
                       | None ->
                           Data_part_24.Sum.Basic.Inl (Root_basic_2.Malformed o)
@@ -170260,7 +170553,8 @@ module Logic = struct
                         && Data_part_24.Boolean.Basic.negate
                              (meets_binder g s k n false body)
                       then
-                        Some (j, (fs, ([], ([], (ws, (false, CloseFact o :: []))))))
+                        Some
+                          (j, (fs, ([], ([], (ws, (false, CloseFact o :: []))))))
                       else None
                     else
                       match p with
@@ -170270,16 +170564,18 @@ module Logic = struct
                             Some
                               ( j,
                                 ( fs,
-                                  ([], ([], (o :: ws, (false, CloseFact o :: []))))
-                                ) )
+                                  ( [],
+                                    ([], (o :: ws, (false, CloseFact o :: [])))
+                                  ) ) )
                           else None
                       | Mixed ->
                           if universal then
                             Some
                               ( j,
                                 ( fs,
-                                  ([], ([], (o :: ws, (false, CloseFact o :: []))))
-                                ) )
+                                  ( [],
+                                    ([], (o :: ws, (false, CloseFact o :: [])))
+                                  ) ) )
                           else None)
                 | Within (j, fs, ss, rs, ws) -> (
                     if argument then
@@ -171559,9 +171855,9 @@ module Logic = struct
             let t = Stdlib.fst value_1 in
             let s = Stdlib.snd value_1 in
             match
-              (let operand_1 = script_setting st in
-               Terms.Machine.elaborate_term operand_1 (term_task_limit ()) t s
-                 body)
+              let operand_1 = script_setting st in
+              Terms.Machine.elaborate_term operand_1 (term_task_limit ()) t s
+                body
             with
             | Data_part_24.Sum.Basic.Inl err -> Some err
             | Data_part_24.Sum.Basic.Inr p ->
@@ -172236,8 +172532,8 @@ module Logic = struct
           let defined_application st t d vs =
             let l = defined_name d in
             match
-              (let operand = Terms.Basic.script (Commands.script_setting st) in
-               Basic.symbol_name_of operand (Token.token l))
+              let operand = Terms.Basic.script (Commands.script_setting st) in
+              Basic.symbol_name_of operand (Token.token l)
             with
             | None ->
                 Data_part_24.Sum.Basic.Inl (Basic.Malformed (Token.offset l))
@@ -172465,131 +172761,130 @@ module Logic = struct
               sets it to [true]. *)
           let prints_success st =
             match
-              (let operand_12 =
-                 Prelude.Product.uncurry (fun y _ ->
-                     Data_part_13.List.Equality.equal_nat y
-                       (Scope.word
-                          (let operand_11 =
+              let operand_12 =
+                Prelude.Product.uncurry (fun y _ ->
+                    Data_part_13.List.Equality.equal_nat y
+                      (Scope.word
+                         (let operand_11 =
+                            if
+                              Data_part_20.Char.Basic.scalar_value_test
+                                (Hybrid_natural.of_small 112)
+                            then Hybrid_natural.of_small 112
+                            else Hybrid_natural.of_small 65533
+                          in
+                          operand_11
+                          ::
+                          (let operand_10 =
                              if
                                Data_part_20.Char.Basic.scalar_value_test
-                                 (Hybrid_natural.of_small 112)
-                             then Hybrid_natural.of_small 112
+                                 (Hybrid_natural.of_small 114)
+                             then Hybrid_natural.of_small 114
                              else Hybrid_natural.of_small 65533
                            in
-                           operand_11
+                           operand_10
                            ::
-                           (let operand_10 =
+                           (let operand_9 =
                               if
                                 Data_part_20.Char.Basic.scalar_value_test
-                                  (Hybrid_natural.of_small 114)
-                              then Hybrid_natural.of_small 114
+                                  (Hybrid_natural.of_small 105)
+                              then Hybrid_natural.of_small 105
                               else Hybrid_natural.of_small 65533
                             in
-                            operand_10
+                            operand_9
                             ::
-                            (let operand_9 =
+                            (let operand_8 =
                                if
                                  Data_part_20.Char.Basic.scalar_value_test
-                                   (Hybrid_natural.of_small 105)
-                               then Hybrid_natural.of_small 105
+                                   (Hybrid_natural.of_small 110)
+                               then Hybrid_natural.of_small 110
                                else Hybrid_natural.of_small 65533
                              in
-                             operand_9
+                             operand_8
                              ::
-                             (let operand_8 =
+                             (let operand_7 =
                                 if
                                   Data_part_20.Char.Basic.scalar_value_test
-                                    (Hybrid_natural.of_small 110)
-                                then Hybrid_natural.of_small 110
+                                    (Hybrid_natural.of_small 116)
+                                then Hybrid_natural.of_small 116
                                 else Hybrid_natural.of_small 65533
                               in
-                              operand_8
+                              operand_7
                               ::
-                              (let operand_7 =
+                              (let operand_6 =
                                  if
                                    Data_part_20.Char.Basic.scalar_value_test
-                                     (Hybrid_natural.of_small 116)
-                                 then Hybrid_natural.of_small 116
+                                     (Hybrid_natural.of_small 45)
+                                 then Hybrid_natural.of_small 45
                                  else Hybrid_natural.of_small 65533
                                in
-                               operand_7
+                               operand_6
                                ::
-                               (let operand_6 =
+                               (let operand_5 =
                                   if
                                     Data_part_20.Char.Basic.scalar_value_test
-                                      (Hybrid_natural.of_small 45)
-                                  then Hybrid_natural.of_small 45
+                                      (Hybrid_natural.of_small 115)
+                                  then Hybrid_natural.of_small 115
                                   else Hybrid_natural.of_small 65533
                                 in
-                                operand_6
+                                operand_5
                                 ::
-                                (let operand_5 =
+                                (let operand_4 =
                                    if
                                      Data_part_20.Char.Basic.scalar_value_test
-                                       (Hybrid_natural.of_small 115)
-                                   then Hybrid_natural.of_small 115
+                                       (Hybrid_natural.of_small 117)
+                                   then Hybrid_natural.of_small 117
                                    else Hybrid_natural.of_small 65533
                                  in
-                                 operand_5
+                                 operand_4
                                  ::
-                                 (let operand_4 =
+                                 (let operand_3 =
                                     if
                                       Data_part_20.Char.Basic.scalar_value_test
-                                        (Hybrid_natural.of_small 117)
-                                    then Hybrid_natural.of_small 117
+                                        (Hybrid_natural.of_small 99)
+                                    then Hybrid_natural.of_small 99
                                     else Hybrid_natural.of_small 65533
                                   in
-                                  operand_4
+                                  operand_3
                                   ::
-                                  (let operand_3 =
+                                  (let operand_2 =
                                      if
                                        Data_part_20.Char.Basic.scalar_value_test
                                          (Hybrid_natural.of_small 99)
                                      then Hybrid_natural.of_small 99
                                      else Hybrid_natural.of_small 65533
                                    in
-                                   operand_3
+                                   operand_2
                                    ::
-                                   (let operand_2 =
+                                   (let operand_1 =
                                       if
                                         Data_part_20.Char.Basic
                                         .scalar_value_test
-                                          (Hybrid_natural.of_small 99)
-                                      then Hybrid_natural.of_small 99
+                                          (Hybrid_natural.of_small 101)
+                                      then Hybrid_natural.of_small 101
                                       else Hybrid_natural.of_small 65533
                                     in
-                                    operand_2
+                                    operand_1
                                     ::
-                                    (let operand_1 =
+                                    (let operand =
                                        if
                                          Data_part_20.Char.Basic
                                          .scalar_value_test
-                                           (Hybrid_natural.of_small 101)
-                                       then Hybrid_natural.of_small 101
+                                           (Hybrid_natural.of_small 115)
+                                       then Hybrid_natural.of_small 115
                                        else Hybrid_natural.of_small 65533
                                      in
-                                     operand_1
-                                     ::
-                                     (let operand =
-                                        if
+                                     [
+                                       operand;
+                                       (if
                                           Data_part_20.Char.Basic
                                           .scalar_value_test
                                             (Hybrid_natural.of_small 115)
                                         then Hybrid_natural.of_small 115
-                                        else Hybrid_natural.of_small 65533
-                                      in
-                                      [
-                                        operand;
-                                        (if
-                                           Data_part_20.Char.Basic
-                                           .scalar_value_test
-                                             (Hybrid_natural.of_small 115)
-                                         then Hybrid_natural.of_small 115
-                                         else Hybrid_natural.of_small 65533);
-                                      ]))))))))))))))
-               in
-               Data_part_18.List.Basic.find operand_12
-                 (Commands.script_options st))
+                                        else Hybrid_natural.of_small 65533);
+                                     ]))))))))))))))
+              in
+              Data_part_18.List.Basic.find operand_12
+                (Commands.script_options st)
             with
             | None -> false
             | Some p -> (
@@ -173079,8 +173374,8 @@ module Logic = struct
                     match argument with
                     | [] -> (
                         match
-                          (let operand = Terms.Basic.script g in
-                           Basic.symbol_name_of operand (Token.token argument_1))
+                          let operand = Terms.Basic.script g in
+                          Basic.symbol_name_of operand (Token.token argument_1)
                         with
                         | None -> Data_part_24.Sum.Basic.Inl (Basic.Malformed o)
                         | Some x ->

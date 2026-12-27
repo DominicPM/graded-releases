@@ -125,7 +125,9 @@ arguments. You can still cite the locale fact by its statement, `‹…›`.
 
 `by method` is appropriate when one method expresses the whole argument.
 Parenthesise a method with arguments or combinations: `by (simp add: f.def)`
-and `by (intro; assumption)`, but `by simp`.
+and `by (intro; assumption)`, but `by simp`. Rewrite with a definition inside
+the method, `by (simp only: f.def; rule …)`: there is no `unfolding` step, and
+the proof rejects a line that begins with it between a claim and its method.
 
 A structured `proof … qed` names steps and controls their scope.
 
@@ -325,6 +327,16 @@ large: the simplifier's work limit, `simp (work n)`, bounds it. Citing
 as in `f (2 + 3)`. A finite problem stated with bounded quantifiers over
 Boolean values is thus a propositional problem for `sat`.
 
+The simplifier writes a numeral at a carrier other than the naturals, such as
+the `2` of `x / 2` at an ordered field, as `1 + 1`, unless `numeral.simps` is
+deleted. A fact cited with `simp add:` is read as the goal is: its numerals are
+rewritten the same way before it is matched, so `simp add: h` with
+`h : c ⋅ l ⋅ l / 2 = k` rewrites `c ⋅ l ⋅ l / 2` in a goal. Other parts of a
+cited fact's left side are not normalised: a fact stated with `length (x # xs)`
+does not rewrite a goal the simplifier has written `Suc (length xs)`. State
+such a fact in simplified form, or chain it with `using`, which simplifies it as
+a premise.
+
 You can select or transform facts before passing them to a method. Examples
 include `f(2)`, `f[of (t)]`, `f[where x = (t)]`, `f[OF premise]`,
 `f[symmetric]` and `f[simplified rewrites]`. `OF` can fill a bundled conjunctive premise with one
@@ -501,6 +513,9 @@ where `g` is `f`, `-f` or a monomial containing `f` as a factor. For a closed
 denominator it can use a registered law, for example that positive numerals
 are non-zero in an ordered domain. In an arbitrary field, `2 ≠ 0` remains
 a proof obligation. Each unresolved denominator gives a subgoal `f ≠ 0`.
+As with `ring`, an equation among the goal's facts, such as `c = 0` chained
+with `using`, is used as a rewrite when the cleared sides are not already one
+polynomial.
 This [field example](../../tests/automation/ring/test_field.ml) passes
 the remaining subgoal to `arith`.
 
@@ -626,7 +641,7 @@ the premises left by the introduction rules.
 For proofs that carry a resource under a wand, recover an existential
 frame, or combine resources under a later, see the
 [separation examples](../../src/mathematics/Logic/Separation/Examples.grd).
-The [OCaml verification examples](../../src/mathematics/Language/OCaml/ProgramLogic/Examples/Automation.grd)
+The [OCaml verification examples](../../src/libraries/ocaml/Language/OCaml/ProgramLogic/Examples/Automation.grd)
 use `sep` to verify a sequence of local reads, pass a value to a primitive,
 and apply a guarded call contract while retaining a caller's frame.
 
@@ -778,6 +793,13 @@ and method definitions. These are `smt (work n)`, `sat (work n)`,
 Each adds its stated amount, up to 100 million steps for the whole theory.
 Invalid options, repeated executions and imported method bodies add nothing.
 An exhausted allowance produces a resource diagnostic naming the options.
+
+One method call may spend at most one million steps, plus what its own
+options request. A call that cannot finish, such as a search for a statement
+more general than meant, therefore ends with a resource diagnostic after its
+own allowance and leaves the rest of the theory's allowance to the other
+declarations. The steps of a method macro's call are those of the calls in
+its script, each with its own allowance.
 
 Cancellation, memory limits and enclosing work limits still apply. Private
 MCP experiments use the caller’s `maxSteps`.

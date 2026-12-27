@@ -214,4 +214,5 @@ let () =
                                  \      Cell y ⇒ y ∧ (case c of Red z ⇒ z | Green ⇒ ⊥)) |\n  g Green c = ⊤\n") = []);
       check "around a case alone"
         (hinted (declarations ^ "fun f : colour → colour → prop where\n\
-                                 \  f (Red x) c = (case c of Red y ⇒ y | Green ⇒ ⊥) |\n  f Green c = ⊤\n") = []))
+                                 \  f (Red x) c = (case c of Red y ⇒ y | Green ⇒ ⊥) |\n  f Green c = ⊤\n") = []));
+  finish ()

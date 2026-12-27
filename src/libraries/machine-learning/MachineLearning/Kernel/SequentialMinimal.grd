@@ -1,0 +1,423 @@
+/// Sequential minimal optimisation steps of the kernel dual.
+///
+/// The dual of a soft-margin kernel machine maximises
+/// $$W(c)=\sum_i c_i y_i-\tfrac12\sum_{i,j}c_ic_j\,k(p_j,p_i)$$
+/// over signed coefficients $c_i=\alpha_iy_i$ ([`dual_objective`]): the linear part
+/// weights each coefficient by its label, and the quadratic part is the form of the kernel
+/// ([`kernel_form`]). One step of sequential minimal optimisation moves two coefficients
+/// in opposite directions, $c_p\mapsto c_p+t$ and $c_q\mapsto c_q-t$, so that the
+/// equality constraint $\sum_i\alpha_iy_i=0$ is kept. Because repeated points in a support
+/// contribute separately, the move is exactly the support with the two entries $(t,p)$ and
+/// $(-t,q)$ put in front ([`dual_objective_pair`]).
+///
+/// For a symmetric kernel the objective along the move is the concave quadratic
+/// $$W(S')-W(S)=t\,g-\tfrac12\,\eta\,t^2,\quad
+/// g=(y_p-y_q)-(s_S(p)-s_S(q)),\quad \eta=k(p,p)-2k(p,q)+k(q,q),$$
+/// where $s_S$ is the kernel score of the support ([`dual_objective_pair`]); the curvature
+/// $\eta$ is the form of the support $\{(1,p),(-1,q)\}$, so it is nonnegative for a positive
+/// kernel ([`pair_curvature_nonnegative`]). The analytic step is the maximiser $g/\eta$
+/// clipped to the interval $[l,h]$ allowed by the box constraints, which contains $0$, and
+/// to an end of the interval when $\eta=0$ ([`smo_step`]). Whenever $l\le0\le h$ this step
+/// lies in $[l,h]$ ([`smo_step_bounds`]) and does not decrease the quadratic
+/// ([`smo_step_gain`]). Together, one step of the algorithm never decreases the dual
+/// objective ([`smo_step_improves`]), so the sequence of objectives is monotone.
+///
+/// The theory proves the monotone objective for each step. It makes no claim about which
+/// pair is chosen, nor convergence of the iteration. Everything holds at grade `I`.
+theory MachineLearning.Kernel.SequentialMinimal where
+
+open import Algebra.BigOperators.List as ListOperators
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.Product.Basic
+open import MachineLearning.Kernel.Basic
+open import MachineLearning.Linear.Perceptron.Kernel
+open import Order.Linear
+
+/// The dual objective.
+section Objective
+
+/// The coefficient-weighted labels of a support.
+def label_total : semiring α ⇒ (σ → α) → list (α × σ) → α where
+  label_total label support = Σentry ← support. fst entry ⋅ label (snd entry)
+
+/// The dual objective: the labelled total minus half the kernel form.
+def dual_objective : field α ⇒ (σ → σ → α) → (σ → α) → list (α × σ) → α where
+  dual_objective kernel label support = label_total label support - kernel_form kernel support / 2
+
+/// Symmetry moves a point from the second to the first argument of the kernel scores.
+lemma sum_symmetric_score:
+    fixes α : {comm_semiring}
+      and kernel : σ → σ → α
+      and support : list (α × σ)
+      and p : σ
+  assumes symmetric: ∀a b. kernel a b = kernel b a
+    shows (Σentry ← support. fst entry ⋅ kernel p (snd entry)) = kernel_score kernel support p
+proof (induct support)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons entry rest)
+  obtain c q where split: entry = (c, q)
+    by (cases entry) auto
+  show ?case
+    by (simp add: split kernel_score_cons Cons.IH symmetric)
+qed
+
+/// Putting an entry in front adds its square term and twice its cross term to the form.
+lemma kernel_form_cons:
+    fixes α : {comm_semiring}
+      and kernel : σ → σ → α
+      and support : list (α × σ)
+      and c : α
+      and p : σ
+  assumes symmetric: ∀a b. kernel a b = kernel b a
+    shows kernel_form kernel ((c, p) # support) =
+      c ⋅ c ⋅ kernel p p + 2 ⋅ c ⋅ kernel_score kernel support p + kernel_form kernel support
+proof -
+  have unfolded: kernel_form kernel ((c, p) # support) =
+      c ⋅ (c ⋅ kernel p p + kernel_score kernel support p) +
+        (Σentry ← support. fst entry ⋅ (c ⋅ kernel p (snd entry) + kernel_score kernel support (snd entry)))
+    by (simp add: kernel_form.def kernel_score_cons)
+  have expand: (Σentry ← support.
+        fst entry ⋅ (c ⋅ kernel p (snd entry) + kernel_score kernel support (snd entry))) =
+      c ⋅ kernel_score kernel support p + kernel_form kernel support
+    by (simp add: kernel_form.def semiring.left_distrib sum_add sum_scale sum_symmetric_score[OF symmetric])
+  show ?thesis
+    using unfolded expand by (simp only: unfolded expand; ring)
+qed
+
+/// Two is nonzero in an ordered field.
+lemma two_nonzero:
+  fixes α : {linear_ordered_field}
+  shows (2 : α) ≠ 0
+by auto
+
+/// **The effect of a pair move on the dual objective.** Putting the entries $(t,p)$ and
+/// $(-t,q)$ in front of a support changes the objective by $tg-\tfrac12\eta t^2$, with slope
+/// $g$ and curvature $\eta$ as in the theory description.
+theorem dual_objective_pair:
+    fixes α : {linear_ordered_field}
+      and kernel : σ → σ → α
+      and label : σ → α
+      and support : list (α × σ)
+      and t : α
+      and p q : σ
+  assumes symmetric: ∀a b. kernel a b = kernel b a
+    shows dual_objective kernel label ((t, p) # (-t, q) # support) =
+      dual_objective kernel label support +
+        (t ⋅ (label p - label q - (kernel_score kernel support p - kernel_score kernel support q)) -
+          (kernel p p - 2 ⋅ kernel p q + kernel q q) ⋅ t ⋅ t / 2)
+proof -
+  have swap: kernel q p = kernel p q
+    using symmetric by simp
+  show ?thesis
+    using two_nonzero
+    by (simp add: dual_objective.def label_total.def kernel_form_cons[OF symmetric] kernel_score_cons swap;
+      field)
+qed
+
+/// The curvature along a pair move is the form of the support $\{(1,p),(-1,q)\}$.
+theorem pair_curvature_nonnegative:
+    fixes α : {linear_ordered_field}
+      and kernel : σ → σ → α
+      and p q : σ
+  assumes symmetric: ∀a b. kernel a b = kernel b a
+      and positive: positive_kernel kernel
+    shows 0 ≤ kernel p p - 2 ⋅ kernel p q + kernel q q
+proof -
+  have swap: kernel q p = kernel p q
+    using symmetric by simp
+  have all: ∀support. 0 ≤ kernel_form kernel support
+    using positive by (simp only: positive_kernel.def)
+  have form: kernel_form kernel [(1, p); (-1, q)] = kernel p p - 2 ⋅ kernel p q + kernel q q
+    by (simp add: kernel_form_cons[OF symmetric] kernel_score_cons swap kernel_form.def; ring)
+  show ?thesis
+    using all[of ([(1, p); (-1, q)])] form by simp
+qed
+
+/// The clipped step.
+section Step
+
+/// The analytic step of one pair, for given slope and curvature: the maximiser
+/// $g/\eta$ clipped to $[l,h]$ when the curvature is positive, and the end of the interval in
+/// the direction of the slope when it is zero.
+def smo_step : (linear_ordered_field α, decidable_order α) ⇒ α → α → α → α → α where
+  smo_step lower upper curvature slope =
+    if curvature ≤? 0 then (if 0 ≤? slope then upper else lower)
+    else if slope / curvature ≤? lower then lower
+    else if upper ≤? slope / curvature then upper else slope / curvature
+
+/// The step respects the bounds.
+lemma smo_step_bounds:
+    fixes α : {linear_ordered_field, decidable_order}
+      and lower upper curvature slope : α
+  assumes below: lower ≤ 0
+      and above: 0 ≤ upper
+    shows lower ≤ smo_step lower upper curvature slope ∧
+      smo_step lower upper curvature slope ≤ upper
+proof (cases (curvature ≤? 0))
+  case True
+  have flat: (curvature ≤? 0) = True
+    using True by simp
+  show ?thesis
+  proof (cases (0 ≤? slope))
+    case True
+    have rising: (0 ≤? slope) = True
+      using True by simp
+    show ?thesis
+      using below above by (simp add: smo_step.def flat rising; arith)
+  next
+    case False
+    have falling: (0 ≤? slope) = False
+      using False by simp
+    show ?thesis
+      using below above by (simp add: smo_step.def flat falling; arith)
+  qed
+next
+  case False
+  have curved: (curvature ≤? 0) = False
+    using False by simp
+  show ?thesis
+  proof (cases (slope / curvature ≤? lower))
+    case True
+    have clipped: (slope / curvature ≤? lower) = True
+      using True by simp
+    show ?thesis
+      using below above by (simp add: smo_step.def curved clipped; arith)
+  next
+    case False
+    have inside: (slope / curvature ≤? lower) = False
+      using False by simp
+    show ?thesis
+    proof (cases (upper ≤? slope / curvature))
+      case True
+      have capped: (upper ≤? slope / curvature) = True
+        using True by simp
+      show ?thesis
+        using below above by (simp add: smo_step.def curved inside capped; arith)
+    next
+      case False
+      have free: (upper ≤? slope / curvature) = False
+        using False by simp
+      have lower_less: lower < slope / curvature
+        using inside by (simp add: compare_false)
+      have less_upper: slope / curvature < upper
+        using free by (simp add: compare_false)
+      show ?thesis
+        using lower_less less_upper by (simp add: smo_step.def curved inside free; arith)
+    qed
+  qed
+qed
+
+/// Clipping at the lower end keeps the gain nonnegative when the maximiser lies below it.
+lemma gain_at_lower:
+    fixes α : {linear_ordered_field}
+      and lower curvature slope : α
+  assumes below: lower ≤ 0
+      and positive: 0 < curvature
+      and reaches: slope / curvature ≤ lower
+    shows 0 ≤ lower ⋅ slope - curvature ⋅ lower ⋅ lower / 2
+proof -
+  have nonzero: curvature ≠ 0
+    using positive by auto
+  have identity: lower ⋅ slope - curvature ⋅ lower ⋅ lower / 2 =
+      curvature ⋅ (-lower ⋅ (lower / 2 - slope / curvature))
+    using nonzero two_nonzero by field
+  have nonnegative: 0 ≤ curvature
+    using positive by arith
+  have outer: 0 ≤ -lower
+    using below by arith
+  have inner: 0 ≤ lower / 2 - slope / curvature
+    using below reaches by arith
+  have factor: 0 ≤ -lower ⋅ (lower / 2 - slope / curvature)
+    by (rule mul_nonneg[OF outer inner])
+  show ?thesis
+    using mul_nonneg[OF nonnegative factor] by (simp only: identity)
+qed
+
+/// Clipping at the upper end keeps the gain nonnegative when the maximiser lies above it.
+lemma gain_at_upper:
+    fixes α : {linear_ordered_field}
+      and upper curvature slope : α
+  assumes above: 0 ≤ upper
+      and positive: 0 < curvature
+      and reaches: upper ≤ slope / curvature
+    shows 0 ≤ upper ⋅ slope - curvature ⋅ upper ⋅ upper / 2
+proof -
+  have nonzero: curvature ≠ 0
+    using positive by auto
+  have identity: upper ⋅ slope - curvature ⋅ upper ⋅ upper / 2 =
+      curvature ⋅ (upper ⋅ (slope / curvature - upper / 2))
+    using nonzero two_nonzero by field
+  have nonnegative: 0 ≤ curvature
+    using positive by arith
+  have inner: 0 ≤ slope / curvature - upper / 2
+    using above reaches by arith
+  have factor: 0 ≤ upper ⋅ (slope / curvature - upper / 2)
+    by (rule mul_nonneg[OF above inner])
+  show ?thesis
+    using mul_nonneg[OF nonnegative factor] by (simp only: identity)
+qed
+
+/// The unclipped maximiser has nonnegative gain, equal to half the curvature times its square.
+lemma gain_at_maximiser:
+    fixes α : {linear_ordered_field}
+      and curvature slope : α
+  assumes positive: 0 < curvature
+    shows 0 ≤ slope / curvature ⋅ slope -
+      curvature ⋅ (slope / curvature) ⋅ (slope / curvature) / 2
+proof -
+  have nonzero: curvature ≠ 0
+    using positive by auto
+  have identity: slope / curvature ⋅ slope -
+        curvature ⋅ (slope / curvature) ⋅ (slope / curvature) / 2 =
+      curvature ⋅ (slope / curvature ⋅ (slope / curvature)) / 2
+    using nonzero two_nonzero by field
+  have nonnegative: 0 ≤ curvature
+    using positive by arith
+  have square: 0 ≤ slope / curvature ⋅ (slope / curvature)
+    by (rule square_nonneg)
+  have scaled: 0 ≤ curvature ⋅ (slope / curvature ⋅ (slope / curvature)) / 2
+    by (rule divide_nonneg[OF mul_nonneg[OF nonnegative square]]; arith)
+  show ?thesis
+    using scaled by (simp only: identity)
+qed
+
+/// **The clipped step does not decrease the quadratic gain** $tg-\tfrac12\eta t^2$,
+/// provided the interval contains $0$ and the curvature is nonnegative.
+theorem smo_step_gain:
+    fixes α : {linear_ordered_field, decidable_order}
+      and lower upper curvature slope : α
+  assumes below: lower ≤ 0
+      and above: 0 ≤ upper
+      and nonnegative: 0 ≤ curvature
+    shows 0 ≤ smo_step lower upper curvature slope ⋅ slope -
+      curvature ⋅ smo_step lower upper curvature slope ⋅ smo_step lower upper curvature slope / 2
+proof (cases (curvature ≤? 0))
+  case True
+  have flat: (curvature ≤? 0) = True
+    using True by simp
+  have zero: curvature = 0
+    using True nonnegative by (simp add: compare_true; arith)
+  show ?thesis
+  proof (cases (0 ≤? slope))
+    case True
+    have rising: (0 ≤? slope) = True
+      using True by simp
+    have slope_nonneg: 0 ≤ slope
+      using True by (simp add: compare_true)
+    have value: smo_step lower upper curvature slope = upper
+      by (simp add: smo_step.def flat rising)
+    have gain: upper ⋅ slope - curvature ⋅ upper ⋅ upper / 2 = upper ⋅ slope
+      using two_nonzero by (simp only: zero; field)
+    show ?thesis
+      using mul_nonneg[OF above slope_nonneg] by (simp only: value gain)
+  next
+    case False
+    have falling: (0 ≤? slope) = False
+      using False by simp
+    have slope_neg: slope < 0
+      using False by (simp add: compare_false)
+    have lower_neg: 0 ≤ -lower
+      using below by arith
+    have slope_pos: 0 ≤ -slope
+      using slope_neg by arith
+    have product: 0 ≤ -lower ⋅ -slope
+      by (rule mul_nonneg[OF lower_neg slope_pos])
+    have value: smo_step lower upper curvature slope = lower
+      by (simp add: smo_step.def flat falling)
+    have gain: lower ⋅ slope - curvature ⋅ lower ⋅ lower / 2 = -lower ⋅ -slope
+      using two_nonzero by (simp only: zero; field)
+    show ?thesis
+      using product by (simp only: value gain)
+  qed
+next
+  case False
+  have curved: (curvature ≤? 0) = False
+    using False by simp
+  have positive: 0 < curvature
+    using False by (simp add: compare_false)
+  show ?thesis
+  proof (cases (slope / curvature ≤? lower))
+    case True
+    have clipped: (slope / curvature ≤? lower) = True
+      using True by simp
+    have value: smo_step lower upper curvature slope = lower
+      by (simp add: smo_step.def curved clipped)
+    have reaches: slope / curvature ≤ lower
+      using True by (simp add: compare_true)
+    show ?thesis
+      using gain_at_lower[OF below positive reaches] by (simp only: value)
+  next
+    case False
+    have inside: (slope / curvature ≤? lower) = False
+      using False by simp
+    show ?thesis
+    proof (cases (upper ≤? slope / curvature))
+      case True
+      have capped: (upper ≤? slope / curvature) = True
+        using True by simp
+      have value: smo_step lower upper curvature slope = upper
+        by (simp add: smo_step.def curved inside capped)
+      have reaches: upper ≤ slope / curvature
+        using True by (simp add: compare_true)
+      show ?thesis
+        using gain_at_upper[OF above positive reaches] by (simp only: value)
+    next
+      case False
+      have free: (upper ≤? slope / curvature) = False
+        using False by simp
+      have value: smo_step lower upper curvature slope = slope / curvature
+        by (simp add: smo_step.def curved inside free)
+      show ?thesis
+        using gain_at_maximiser[OF positive] by (simp only: value)
+    qed
+  qed
+qed
+
+/// The dual objective.
+section Improvement
+
+/// **One step of sequential minimal optimisation does not decrease the dual objective.** For
+/// a symmetric positive kernel, put the two entries $(t,p)$ and $(-t,q)$ in front of a support,
+/// where $t$ is the clipped analytic step for the slope and curvature of the pair, and the
+/// bounds $l\le0\le h$ are those the box constraints allow.
+theorem smo_step_improves:
+    fixes α : {linear_ordered_field, decidable_order}
+      and kernel : σ → σ → α
+      and label : σ → α
+      and support : list (α × σ)
+      and lower upper : α
+      and p q : σ
+  assumes symmetric: ∀a b. kernel a b = kernel b a
+      and positive: positive_kernel kernel
+      and below: lower ≤ 0
+      and above: 0 ≤ upper
+    shows dual_objective kernel label (
+      (smo_step lower upper (kernel p p - 2 ⋅ kernel p q + kernel q q)
+        (label p - label q - (kernel_score kernel support p - kernel_score kernel support q)), p) #
+      (-smo_step lower upper (kernel p p - 2 ⋅ kernel p q + kernel q q)
+        (label p - label q - (kernel_score kernel support p - kernel_score kernel support q)), q) #
+      support) ≥ dual_objective kernel label support
+proof -
+  have curvature: 0 ≤ kernel p p - 2 ⋅ kernel p q + kernel q q
+    by (rule pair_curvature_nonnegative[OF symmetric positive])
+  show ?thesis
+    using dual_objective_pair[OF symmetric, of label support
+        (smo_step lower upper (kernel p p - 2 ⋅ kernel p q + kernel q q)
+          (label p - label q - (kernel_score kernel support p - kernel_score kernel support q))) p q]
+      smo_step_gain[OF below above curvature,
+        of (label p - label q - (kernel_score kernel support p - kernel_score kernel support q))]
+    by arith
+qed

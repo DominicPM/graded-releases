@@ -5,6 +5,61 @@ open Check
 let restore () = Runtime_memory.configure ~mebibytes:8192
 
 let () =
+  run "a footprint retaining a passed peak returns near the live data, without host pressure" (fun () ->
+      let mib = 1024 * 1024 in
+      let physical = Graded_host.Process_memory.physical_bytes () in
+      Fun.protect
+        ~finally:(fun () ->
+            Runtime_memory.install_host ~physical_bytes:0 ~footprint:(fun () -> 0) ~available:(fun () -> 0); restore ();
+            Runtime_memory.For_test.forget_compactions ())
+        (fun () ->
+          Runtime_memory.For_test.forget_compactions ();
+          Runtime_memory.configure ~mebibytes:0;
+          Runtime_memory.install_host ~physical_bytes:physical ~footprint:Graded_host.Process_memory.footprint_bytes
+            ~available:(fun () -> physical);
+          (* A peak of about 768 MiB of small blocks on four domains, as the
+             domains of a check allocate, of which a hundredth survives. *)
+          let peak () =
+            let blocks = Array.init (192 * mib / 64) (fun index -> Array.make 7 index) in
+            Array.init (Array.length blocks / 100) (fun index -> blocks.(index * 100)) in
+          let survivors = List.map Domain.join (List.init 4 (fun _ -> Domain.spawn peak)) in
+          Gc.full_major ();
+          let live = (Gc.stat ()).live_words * (Sys.word_size / 8) in
+          let footprint () = Graded_host.Process_memory.footprint_bytes () in
+          let before = footprint () in
+          check "the sparse and released pools stay in the footprint, beyond the live data" (Runtime_memory.retaining ());
+          check "the host's share is no pressure" (not (Runtime_memory.footprint_pressured ()));
+          let compactions = (Gc.quick_stat ()).compactions in
+          Runtime_memory.reclaim ();
+          let after = footprint () in
+          check "relief compacts the heap" ((Gc.quick_stat ()).compactions > compactions);
+          check "the footprint returns within three times the live data and 512 MiB"
+            (after <= 3 * live + 512 * mib && before - after >= 384 * mib && not (Runtime_memory.retaining ()));
+          ignore (Sys.opaque_identity survivors)));
+
+  run "collections the guard starts are recorded with their cause and the work they held up" (fun () ->
+      let idle = Runtime_memory.working_domains () in
+      let nested = Runtime_memory.working (fun () -> Runtime_memory.working Runtime_memory.working_domains) in
+      check "a working domain is counted once, however deeply it nests" (nested = idle + 1);
+      check "leaving the outermost scope stops counting it" (Runtime_memory.working_domains () = idle);
+      check "an exception leaves the scope too"
+        ((try Runtime_memory.working (fun () -> if Sys.opaque_identity true then raise Exit) with Exit -> ());
+         Runtime_memory.working_domains () = idle);
+      let before = Runtime_memory.pauses () in
+      let compacted = Runtime_memory.working (fun () -> Runtime_memory.compact ~reason:"a test") in
+      let after = Runtime_memory.pauses () in
+      check "the compaction ran" compacted;
+      check "it is recorded once, with its cause and the domain it held up"
+        (after.count = before.count + 1
+         && match after.latest with
+         | Some {compaction = true; cause = Runtime_memory.Requested "a test"; working; seconds; _} ->
+             working = idle + 1 && seconds >= 0.
+         | Some _ | None -> false);
+      check "the longest pause is at least the latest"
+        (match after.longest, after.latest with
+         | Some longest, Some latest -> longest.seconds >= latest.seconds
+         | _ -> false));
+
   run "fragmented free capacity does not latch pressure or the hard guard" (fun () ->
       let settings = Gc.get () in
       Gc.set {settings with max_overhead = 1000000};
@@ -197,7 +252,7 @@ let () =
           (match Runtime_memory.exhaustion () with
            | Some (Live_data {live_bytes; budget_bytes}) ->
                check "the live-data report states the budget and the data above it" (live_bytes >= budget_bytes)
-           | None -> check "the guard names live data as what it reached" false);
+           | Some (Footprint _) | None -> check "the guard names live data as what it reached" false);
           (* A cycle the guard did not force supersedes the confirmation's
              epoch while the throttle withholds another forced collection. *)
           Gc.major ();
@@ -377,6 +432,52 @@ let () =
                     | Runtime_memory.Host_available _)
              | None -> false)));
 
+  run "a protected host has no budget unless one is asked for, and then stops at a footprint a compaction leaves" (fun () ->
+      Fun.protect ~finally:without_host (fun () ->
+          host 10;
+          Runtime_memory.configure ~mebibytes:0;
+          Runtime_memory.protect_host ();
+          host 99;
+          check "asked for none, there is neither a budget nor a stop, whatever the footprint"
+            (let use = Runtime_memory.usage () in
+             use.limit_bytes = None && use.budget_source = Runtime_memory.Disabled
+             && use.footprint_stop_bytes = None && Runtime_memory.exhaustion () = None);
+          host 10;
+          Runtime_memory.configure ~mebibytes:(physical / 100 * 30 / (1024 * 1024));
+          Runtime_memory.protect_host ();
+          let stop = 2 * (physical / 100 * 30 / (1024 * 1024) * 1024 * 1024) in
+          check "a budget asked for stands, with a footprint stop of twice it"
+            (let use = Runtime_memory.usage () in
+             use.budget_source = Runtime_memory.Explicit && use.footprint_stop_bytes = Some stop);
+          host 59;
+          check "a footprint below the stop stops nothing" (Runtime_memory.exhaustion () = None);
+          host 61;
+          let compactions = (Gc.quick_stat ()).compactions in
+          (match Runtime_memory.exhaustion () with
+           | Some (Footprint {footprint_bytes; stop_bytes}) ->
+               check "a footprint a compaction leaves at its stop stops work, saying both"
+                 (footprint_bytes = physical / 100 * 61 && stop_bytes = stop
+                  && (Gc.quick_stat ()).compactions > compactions)
+           | Some (Live_data _) | None -> check "the footprint stops work" false);
+          let compactions = (Gc.quick_stat ()).compactions in
+          let control = Search_control.start Search_control.default in
+          check "it keeps stopping work, as a memory limit, without compacting again"
+            ((try Search_control.poll control; false with
+               | Search_control.Resource_limit {cause = Control_exception.Memory; _} -> true)
+             && (Gc.quick_stat ()).compactions = compactions);
+          let before = (Gc.quick_stat ()).compactions in
+          Runtime_memory.install_host ~physical_bytes:physical ~available:(fun () -> 0)
+            ~footprint:(fun () -> physical / 100 * (if (Gc.quick_stat ()).compactions > before then 40 else 61));
+          check "a footprint a compaction brings back below its stop stops nothing"
+            (Runtime_memory.exhaustion () = None && (Gc.quick_stat ()).compactions > before);
+          Runtime_memory.configure ~mebibytes:600_000;
+          Runtime_memory.protect_host ();
+          check "a large budget asked for has a stop of at most 80% of physical memory"
+            (let use = Runtime_memory.usage () in
+             use.limit_bytes = Some (600_000 * 1024 * 1024) && use.footprint_stop_bytes = Some (physical / 100 * 80));
+          Runtime_memory.configure ~mebibytes:8192;
+          check "configuring a budget again removes the stop" ((Runtime_memory.usage ()).footprint_stop_bytes = None)));
+
   run "hot polls sample the footprint at most every 250 ms" (fun () ->
       Fun.protect ~finally:without_host (fun () ->
           host 10;
@@ -405,15 +506,16 @@ let () =
           check "relief lowers overhead and limits admission without compacting"
             ((Gc.quick_stat ()).compactions = before && (Gc.get ()).space_overhead = 40
              && Runtime_memory.pressured ());
-          check "explicit compaction is still available" (Runtime_memory.compact ())));
+          check "explicit compaction is still available" (Runtime_memory.compact ~reason:"a test")));
 
   run "a pressured footprint compacts once a minute and lowers the space overhead until it recedes" (fun () ->
       let settings = Gc.get () in
       Gc.set {settings with space_overhead = 120};
       Fun.protect ~finally:(fun () -> Gc.set settings; without_host ()) (fun () ->
+          Runtime_memory.For_test.forget_compactions ();
           host 50;
           Runtime_memory.configure ~mebibytes:0;
-          check "a compaction is asked for first" (Runtime_memory.compact ());
+          check "a compaction is asked for first" (Runtime_memory.compact ~reason:"a test");
           let compactions = (Gc.quick_stat ()).compactions in
           Runtime_memory.reclaim ();
           check "pressure compacts the heap and lowers the space overhead, however lately it was compacted on request"
@@ -433,9 +535,136 @@ let () =
           let nested = ref None in
           Runtime_memory.configure ~mebibytes:0;
           Runtime_memory.install_host ~physical_bytes:physical ~footprint:(fun () ->
-              nested := Some (Runtime_memory.compact ()); physical / 10) ~available:(fun () -> 0);
+              nested := Some (Runtime_memory.compact ~reason:"a test"); physical / 10) ~available:(fun () -> 0);
           Runtime_memory.reclaim ();
           check "the nested collector returns busy instead of compacting or waiting" (!nested = Some false)));
+
+  (* A domain counted as working until the returned function releases it,
+     as a theory check beside the caller would be. *)
+  let other_working () =
+    let mutex = Mutex.create () and inside = Atomic.make false in
+    Mutex.lock mutex;
+    let other = Domain.spawn (fun () -> Runtime_memory.working (fun () ->
+        Atomic.set inside true; Mutex.lock mutex; Mutex.unlock mutex)) in
+    while not (Atomic.get inside) do Domain.cpu_relax () done;
+    fun () -> Mutex.unlock mutex; Domain.join other in
+
+  run "a responsive process stops the world for relief only while no domain works" (fun () ->
+      Fun.protect ~finally:(fun () -> Runtime_memory.For_test.serve_in_batch (); without_host ();
+                             Runtime_memory.For_test.forget_compactions ()) (fun () ->
+          Runtime_memory.serve_responsively ();
+          Runtime_memory.configure ~mebibytes:0;
+          Runtime_memory.For_test.forget_compactions ();
+          Gc.full_major ();
+          (* A footprint that retains a passed peak, on a host far larger. *)
+          let live = (Runtime_memory.usage ()).live_bytes in
+          Runtime_memory.install_host ~physical_bytes:physical ~footprint:(fun () -> 3 * live + 1024 * 1024 * 1024)
+            ~available:(fun () -> 0);
+          check "the fixture's footprint retains a passed peak" (Runtime_memory.retaining ());
+          let compactions () = (Gc.quick_stat ()).compactions in
+          let before = compactions () in
+          Runtime_memory.working Runtime_memory.reclaim;
+          check "relief from within work does not compact" (compactions () = before);
+          check "nor does settling from within work" (not (Runtime_memory.working (fun () -> Runtime_memory.settle ~reason:"a test")));
+          let release = other_working () in
+          Runtime_memory.reclaim ();
+          let settled = Runtime_memory.settle ~reason:"a test" in
+          release ();
+          check "relief and settling beside another domain's work do not compact" (compactions () = before && not settled);
+          check "the process is not quiet while a domain works, and is once none does"
+            (Runtime_memory.working Runtime_memory.quiet_seconds = 0. && Runtime_memory.quiet_seconds () >= 0.);
+          Runtime_memory.reclaim ();
+          check "relief compacts once no domain works and the pause would be short" (compactions () > before)));
+
+  let other_parked () =
+    let mutex = Mutex.create () and inside = Atomic.make false in
+    Mutex.lock mutex;
+    let other = Domain.spawn (fun () -> Runtime_memory.working (fun () -> Runtime_memory.parked (fun () ->
+        Atomic.set inside true; Mutex.lock mutex; Mutex.unlock mutex))) in
+    while not (Atomic.get inside) do Domain.cpu_relax () done;
+    fun () -> Mutex.unlock mutex; Domain.join other in
+
+  run "a parked wait computes nothing, and a drain compacts beside one but beside no domain computing" (fun () ->
+      Fun.protect ~finally:(fun () -> Runtime_memory.For_test.serve_in_batch (); without_host ();
+                             Runtime_memory.For_test.forget_compactions ()) (fun () ->
+          Runtime_memory.serve_responsively ();
+          Runtime_memory.configure ~mebibytes:0;
+          Runtime_memory.For_test.forget_compactions ();
+          let idle = Runtime_memory.computing_domains () in
+          check "a working domain computes, and one parked does not, however they nest"
+            (Runtime_memory.working (fun () ->
+                 let inside = Runtime_memory.computing_domains () in
+                 let parked = Runtime_memory.parked (fun () -> Runtime_memory.working Runtime_memory.computing_domains) in
+                 inside = idle + 1 && parked = idle && Runtime_memory.computing_domains () = idle + 1)
+             && Runtime_memory.computing_domains () = idle);
+          check "a parked wait outside work changes nothing" (Runtime_memory.parked Runtime_memory.computing_domains = idle);
+          check "an exception leaves the parked wait and the work"
+            ((try Runtime_memory.working (fun () -> Runtime_memory.parked (fun () -> if Sys.opaque_identity true then raise Exit))
+              with Exit -> ());
+             Runtime_memory.computing_domains () = idle);
+          Gc.full_major ();
+          let live = (Runtime_memory.usage ()).live_bytes in
+          Runtime_memory.install_host ~physical_bytes:physical ~footprint:(fun () -> 3 * live + 1024 * 1024 * 1024)
+            ~available:(fun () -> 0);
+          let before = Runtime_memory.compactions () in
+          let release = other_working () in
+          check "a drained pool does not compact beside a domain computing" (not (Runtime_memory.compact_drained ()));
+          Runtime_memory.request_drain ();
+          Runtime_memory.reclaim ();
+          check "nor does a drain asked for, which waits for it"
+            (Runtime_memory.drain_requested () && Runtime_memory.compactions () = before);
+          release ();
+          let release = other_parked () in
+          check "a domain parked does not compute" (Runtime_memory.computing_domains () = idle && idle = 0);
+          Runtime_memory.reclaim ();
+          check "a drain asked for compacts at the first relief that finds nothing computing"
+            (Runtime_memory.compactions () = before + 1 && not (Runtime_memory.drain_requested ())
+             && match (Runtime_memory.pauses ()).latest with
+             | Some {compaction = true; cause = Runtime_memory.Drained; _} -> true
+             | Some _ | None -> false);
+          check "and begins the rest between drains" (not (Runtime_memory.drain_rested ()));
+          check "a drained pool compacts beside a parked domain, whatever the rest" (Runtime_memory.compact_drained ());
+          release ();
+          Runtime_memory.For_test.forget_compactions ();
+          check "with the rest forgotten, a drain may begin" (Runtime_memory.drain_rested ());
+          Runtime_memory.request_drain ();
+          Runtime_memory.abandon_drain ();
+          check "a drain given up drops its request and begins the same rest"
+            (not (Runtime_memory.drain_rested ()) && not (Runtime_memory.drain_requested ()))));
+
+  run "a responsive process confirms live data by a full collection only while no other domain works" (fun () ->
+      let settings = Gc.get () in
+      Gc.set {settings with space_overhead = 1000000; max_overhead = 1000000};
+      Fun.protect ~finally:(fun () -> Gc.set settings; Runtime_memory.For_test.serve_in_batch (); restore ()) (fun () ->
+          Runtime_memory.serve_responsively ();
+          Gc.full_major ();
+          let mib = 1024 * 1024 in
+          let live = (Gc.quick_stat ()).live_words * (Sys.word_size / 8) in
+          let budget = live / mib + 4 in
+          Runtime_memory.configure ~mebibytes:budget;
+          ignore (Runtime_memory.usage ());
+          let discard () = for index = 0 to 95 do ignore (Sys.opaque_identity (Array.make 16384 index)) done in
+          let forced () = (Gc.quick_stat ()).forced_major_collections in
+          let release = other_working () in
+          discard ();
+          let before = forced () in
+          let crossed = (Runtime_memory.usage ()).estimated_live_bytes >= budget * mib in
+          let refused = Runtime_memory.exhausted () in
+          let compacted = Runtime_memory.compact ~reason:"a test" in
+          let after = forced () in
+          (* A domain's exit may itself complete a cycle, so the garbage is
+             made again once it has gone. *)
+          release ();
+          check "the estimate crosses the budget" crossed;
+          check "beside another domain's work, garbage is neither confirmed nor refused"
+            (not refused && after = before);
+          check "nor is an explicit compaction run" (not compacted);
+          discard ();
+          let before = forced () in
+          check "alone, the estimate crosses the budget again"
+            ((Runtime_memory.usage ()).estimated_live_bytes >= budget * mib);
+          check "and is confirmed by a full collection, which finds it garbage"
+            (not (Runtime_memory.exhausted ()) && forced () > before)));
 
   run "the host reports this process's footprint within physical memory" (fun () ->
       let physical = Graded_host.Process_memory.physical_bytes () in
@@ -457,4 +686,21 @@ let () =
       check "the host's available memory is positive and within physical memory"
         (let available = Graded_host.Process_memory.available_bytes () in available > 0 && available <= physical);
       ignore (Sys.opaque_identity touched));
+
+  run "a timer leaves out the time every domain stood still for a compaction" (fun () ->
+      let now = ref 0. in
+      let timer = Runtime_memory.start_timer ~clock:(fun () -> !now) () in
+      let before = Runtime_memory.stopped_seconds () in
+      check "the compaction runs" (Runtime_memory.compact ~reason:"a test");
+      let stopped = Runtime_memory.stopped_seconds () -. before in
+      check "the compaction counts as time stood still" (stopped > 0.);
+      now := 2. +. stopped;
+      check "the timer counts the clock's advance less the compaction"
+        (Float.abs (Runtime_memory.working_seconds timer -. 2.) < 1e-6);
+      now := stopped /. 2.;
+      check "and never less than nothing" (Runtime_memory.working_seconds timer = 0.);
+      let later = Runtime_memory.start_timer ~clock:(fun () -> !now) () in
+      now := !now +. 1.;
+      check "a timer started after the compaction leaves out none of it"
+        (Float.abs (Runtime_memory.working_seconds later -. 1.) < 1e-6));
   finish ()

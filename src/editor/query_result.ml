@@ -134,16 +134,15 @@ let observation_json (observation : observation) = Object [
     "id", integer observation.id; "range", Lsp_json.range observation.range; "phase", String observation.phase;
     "focused", Bool observation.focused; "goalCount", integer observation.goal_count]
 
-let proof_state_json = function
-  | Unobserved -> Object ["goals", Array []; "observations", Array []; "message", String "No proof at this position."]
+let proof_state_fields = function
+  | Unobserved -> ["observations", Array []; "goals", Array []]
   | Observed {range; proof_range; index; phase; focused; observations; trace_truncated; goals; context; theorem_grade} ->
-      Object (optional "theoremGrade" grade_json theorem_grade
-              @ optional "context" context_json context
-              @ ["range", Lsp_json.range range; "proofRange", Lsp_json.range proof_range;
-                 "observation", integer index; "phase", String phase; "focused", Bool focused;
-                 "observations", Array (List.map observation_json observations);
-                 "traceTruncated", Bool trace_truncated;
-                 "goals", goals_json goals])
+      ["range", Lsp_json.range range; "proofRange", Lsp_json.range proof_range;
+       "observation", integer index; "phase", String phase; "focused", Bool focused;
+       "traceTruncated", Bool trace_truncated]
+      @ optional "theoremGrade" grade_json theorem_grade
+      @ optional "context" context_json context
+      @ ["observations", Array (List.map observation_json observations); "goals", goals_json goals]
 
 let locations_json ranges = Array (List.map Lsp_json.location ranges)
 

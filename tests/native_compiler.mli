@@ -30,3 +30,7 @@ val zarith : unit -> string
 val ocamlformat : unit -> string
 (** The [ocamlformat] whose default profile lays generated OCaml out, after
     checking it runs. *)
+
+val rustfmt : unit -> string
+(** The [rustfmt] whose default configuration lays generated Rust out, after
+    checking it runs. *)

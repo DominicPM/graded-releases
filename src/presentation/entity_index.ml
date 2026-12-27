@@ -24,7 +24,7 @@ type state = {
   duplicates : (Theory_name.t * int) Documentation.Entities.t;
 }
 
-type t = { state : state Atomic.t; lock : Mutex.t }
+type t = { state : state Atomic.t; lock : Mutex.t; published : Theory_name.t -> string option }
 
 (* A notation, attribute or include declaration is not shown, unlike other declarations. *)
 let[@warning "-4"] shown (node : Theory_syntax.node) = match node with
@@ -64,10 +64,13 @@ let[@warning "-4"] transporting commands (entity : Documentation.entity) = match
         | None -> find (length - 1) in
       find (List.length components - 1)
 
-let create () =
+(* A published site's address, ending in a slash, beneath which its pages lie. *)
+let base address = if String.ends_with ~suffix:"/" address then address else address ^ "/"
+
+let create ?(published = fun _ -> None) () =
   {state = Atomic.make {commands = Documentation.Entities.empty; places = Places.empty; by_name = Names.empty;
                         duplicates = Documentation.Entities.empty};
-   lock = Mutex.create ()}
+   lock = Mutex.create (); published = (fun theory -> Option.map base (published theory))}
 
 let commands name (checked : Theory_document.Presentation.t) =
   let commands = List.length checked.document.commands and results = List.length checked.results in
@@ -136,8 +139,8 @@ let declare index ~summarise name (checked : Theory_document.Presentation.t) =
         Atomic.set index.state {state with by_name = Names.add (Theory_name.to_string name) {row with summary} state.by_name}
       end)
 
-let build ~summarise presentations =
-  let index = create () in
+let build ?published ~summarise presentations =
+  let index = create ?published () in
   List.iter (fun (name, checked) -> declare index ~summarise name checked) presentations;
   index
 
@@ -182,13 +185,22 @@ let declarations index theory =
   |> List.of_seq
   |> List.sort Documentation.compare_entity
 
+let published index theory = index.published theory
+
+(* A theory's page, here or on the site that publishes it. *)
+let located index theory = Option.value ~default:"" (index.published theory) ^ page theory
+
 (* A theory has its own page; every other kind is an anchor in one. *)
 let[@warning "-4"] href index (entity : Documentation.entity) = match entity.kind with
-  | Theory -> Option.bind (Documentation.named_theory entity) (fun theory -> if indexed index theory then Some (page theory) else None)
+  | Theory -> Option.bind (Documentation.named_theory entity) (fun theory -> if indexed index theory then Some (located index theory) else None)
   | _ -> match Documentation.Entities.find_opt entity (current index).commands with
-    | Some (theory, _) -> Some (page theory ^ "#" ^ Html.fragment (key entity))
-    | None -> Option.map (fun (interpretation, (theory, _)) -> page theory ^ "#" ^ Html.fragment (key interpretation))
+    | Some (theory, _) -> Some (located index theory ^ "#" ^ Html.fragment (key entity))
+    | None -> Option.map (fun (interpretation, (theory, _)) -> located index theory ^ "#" ^ Html.fragment (key interpretation))
                 (transporting (current index).commands entity)
+
+let elsewhere href =
+  let page = match String.index_opt href '#' with Some hash -> String.sub href 0 hash | None -> href in
+  String.contains page '/'
 
 let entity kind name : Documentation.entity option =
   if List.for_all Ident.valid (String.split_on_char '.' name) then Some {kind; name = Ident.of_string name} else None
@@ -198,7 +210,8 @@ let type_entity index name =
       if Documentation.Entities.mem {entity with kind = Class} (current index).commands then {entity with kind = Class} else entity)
     (entity Type name)
 
-let theories index = List.map snd (Names.bindings (current index).by_name)
+let theories index =
+  List.filter (fun (theory : theory) -> Option.is_none (index.published theory.name)) (List.map snd (Names.bindings (current index).by_name))
 
 let theory index name = Names.find_opt (Theory_name.to_string name) (current index).by_name
 

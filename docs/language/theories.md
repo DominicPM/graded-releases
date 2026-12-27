@@ -17,7 +17,10 @@ from the rest of the theory with a blank line. A later `import` is rejected.
 
 The tools begin with the built-in `Foundation`. If the root supplies
 `Prelude.Prelude`, theories outside `Prelude` also import it implicitly. A
-source root without that theory has no library prelude. This distinction matters
+source root without that theory has no library prelude. A root that is a
+[library](../libraries.md) takes the prelude from the library owning
+`Prelude`, usually the mathematics library it requires, and may import only
+from itself and the libraries it requires. This distinction matters
 when moving an example from a library file into an isolated scratch context.
 
 ## Choose what an import does
@@ -91,7 +94,16 @@ owner directly.
 An unbound term name may instead be inferred as a variable. The
 `term.hidden_constant` warning points out a plausible intended constant. Fix a
 variable explicitly when shadowing is intentional; import and qualify the
-constant otherwise. Graded reads a locale name used as a term in a statement
+constant otherwise. In a proof's local claim (`have`, `show`, `obtain`,
+`assume` and the like) the same misreading is an error, raised before the
+claim's proof runs: a claim more general than meant would otherwise let its
+proof search until the theory's allowance is spent. The error considers only
+constants of the theory's loaded ancestry and unopened imports, so whether a
+claim is accepted depends on the theory's imports alone. Declare a variable
+meant to share the name in the claim's `for` clause. A name already in scope, such as the selector of a
+structure field, is that constant and never a variable unless a binder such as
+`fixes` declares one; an elaboration failure that mentions such a selector
+says so. Graded reads a locale name used as a term in a statement
 as a variable and reports `term.locale_name`. Put the lemma in the locale's
 context, or compose a locale whose named parents are the instances it needs.
 Workspace suggestions come from theories Graded has already checked and
@@ -564,13 +576,19 @@ changes when a search fails.
 | Situation | Outcome |
 | --- | --- |
 | All providers are outdated and none produces an accepted certificate | The claim fails. The diagnostic names the export, changed constants and declaring theories. Regenerate the export and rebuild the prover. |
-| A current provider cannot run, for example because it cannot read the problem | Kernel search starts with a `proof.fallback` warning naming the search and the reason. |
-| No provider exists for `search` | Graded warns and uses kernel search. Export the search and rebuild, or declare `kernel_search` if kernel computation is intended. |
+| A current provider cannot run, for example because it cannot read the problem | The claim fails, naming the search and the reason. |
+| No provider exists for `search` | The claim fails. Export the search and rebuild, or declare `kernel_search` if kernel computation is intended. |
 | The registration specifies `kernel_search` | Kernel search runs without a fallback warning. |
 | Native search exhausts its allowance | The claim fails without another search. |
 | The checker rejects the current provider’s certificate | The claim fails with details of the result, such as the leaf where the search failed. |
 
-Warnings appear when fallback starts, including in imported theories.
+Kernel search never stands in for a native search unless you ask for it.
+Set `GRADED_NATIVE=fallback` before starting Graded to let the kernel
+compute a search whose provider is missing or cannot run. A
+`proof.fallback` warning then appears when the fallback starts, including
+in imported theories. Where no editor or document collects warnings, as
+in a research experiment, the warning is printed on standard error.
+Leave the variable unset, or set it to `strict`, for the default.
 If kernel search exceeds its rewrite limit, the diagnostic explains why
 the kernel ran the search.
 

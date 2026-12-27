@@ -1,14 +1,21 @@
 (** Audit source-library bindings without replaying the mathematical library. *)
 open Check
 
-let root = "../src/mathematics"
+(** The roots of the repository's libraries. *)
+let library_roots =
+  let collection = Repository_libraries.collection ".." in
+  List.filter_map (fun (manifest : Graded_editor.Library.manifest) ->
+      Graded_editor.Library.Collection.library_root collection manifest.name)
+    (Graded_editor.Library.Collection.libraries collection)
 
-(** The qualified name of every [.grd] file below [root], from its path. *)
+(** The qualified name of every [.grd] file below a library's root, from its
+    path. *)
 let theory_names () =
-  List.map (fun path ->
-      let relative = String.sub path (String.length root + 1) (String.length path - String.length root - 1) in
-      Filename.chop_suffix relative ".grd" |> String.split_on_char '/' |> String.concat ".")
-    (Library_fixture.source_files root)
+  List.concat_map (fun root ->
+      List.map (fun path ->
+          let relative = String.sub path (String.length root + 1) (String.length path - String.length root - 1) in
+          Filename.chop_suffix relative ".grd" |> String.split_on_char '/' |> String.concat ".")
+        (Library_fixture.source_files root)) library_roots
 
 module Names = Set.Make (String)
 
@@ -35,10 +42,10 @@ let reach theories (profile : Graded_codegen.Profile.t) =
       profile.targets in
   let seeds = profile.theories @ List.filter_map (fun text -> owner theories (name text)) named in
   let imports theory =
-    let path = Filename.concat root (String.concat "/" (String.split_on_char '.' theory) ^ ".grd") in
-    let text = In_channel.with_open_bin path In_channel.input_all in
-    List.map (fun (name, _) -> Graded.Theory_name.to_string name)
-      (Graded_editor.Import_failure.imports (Graded.Source.make ~uri:path ~version:0 text)) in
+    match Repository_libraries.read (Graded.Theory_name.of_string theory) with
+    | Error message -> failwith message
+    | Ok source ->
+        List.map (fun (name, _) -> Graded.Theory_name.to_string name) (Graded_editor.Import_failure.imports source) in
   let rec visit reached theory =
     if Names.mem theory reached || not (Names.mem theory theories) then reached
     else List.fold_left visit (Names.add theory reached) (imports theory) in
@@ -72,7 +79,61 @@ let generated theories path text =
           if List.exists names profile.targets && String.starts_with ~prefix:opens text && contains text closes
           then Some (reach theories profile) else None) candidates
 
+(** The source tree a build context copies: the one dune names in
+    [DUNE_SOURCEROOT], else, for a context inside a [_build] directory, the
+    directory holding it, else the context itself. *)
+let source_root context =
+  match Sys.getenv_opt "DUNE_SOURCEROOT" with
+  | Some root when root <> "" -> root
+  | _ ->
+      let rec above = function
+        | [] -> context
+        | "_build" :: rest -> String.concat "/" (List.rev rest)
+        | _ :: rest -> above rest in
+      above (List.rev (String.split_on_char '/' (Unix.realpath context)))
+
+(** The OCaml sources below [directory], a directory of the build context
+    [context] whose source tree is [source_root], in path order, as paths in
+    the context, whose copies dune keeps current. A file or directory the
+    context holds that the source tree does not is a target dune generated,
+    such as a module embedding data files, and is no source; nor is a
+    [_build] directory, which [.gitignore] leaves out and which holds copies
+    of the sources of tools built apart, such as the Sail translator, nor a
+    directory [skip] excludes. *)
+let rec sources ~context ~source_root ~skip directory =
+  let in_source path =
+    let relative = String.sub path (String.length context) (String.length path - String.length context) in
+    Sys.file_exists (source_root ^ relative) in
+  Sys.readdir directory |> Array.to_list |> List.sort String.compare |> List.concat_map (fun entry ->
+      let path = Filename.concat directory entry in
+      if not (in_source path) then []
+      else if Sys.is_directory path then
+        (if entry = "_build" || skip path then [] else sources ~context ~source_root ~skip path)
+      else if Filename.check_suffix entry ".ml" || Filename.check_suffix entry ".mli" then [path]
+      else [])
+
 let () =
+  run "a generated module beside the sources is not audited" (fun () ->
+      let scratch = Filename.temp_dir "bindings" "" in
+      let write path text =
+        Out_channel.with_open_bin (Filename.concat scratch path) (fun channel -> output_string channel text) in
+      List.iter (fun directory -> Sys.mkdir (Filename.concat scratch directory) 0o755)
+        ["source"; "source/src"; "context"; "context/src"; "context/src/generated"];
+      write "source/src/solver.ml" "let x = 1\n";
+      write "context/src/solver.ml" "let x = 1\n";
+      write "context/src/tables.ml" "let names = [\"Data.List.Basic.map\"]\n";
+      write "context/src/generated/parser.ml" "let x = 1\n";
+      let context = Filename.concat scratch "context" in
+      let audited = sources ~context ~source_root:(Filename.concat scratch "source") ~skip:(fun _ -> false)
+          (Filename.concat context "src") in
+      let rec remove path =
+        if Sys.is_directory path then begin
+          Array.iter (fun entry -> remove (Filename.concat path entry)) (Sys.readdir path);
+          Sys.rmdir path
+        end else Sys.remove path in
+      remove scratch;
+      check_eq "only the source tree's modules are audited" ~show:(String.concat ", ")
+        [Filename.concat context "src/solver.ml"] audited);
   run "the prover names no library theory outside its explicit model bindings" (fun () ->
       (* The library outside the prelude can be reorganised without editing
          the prover only while its checker does not name it. The separately
@@ -81,7 +142,8 @@ let () =
          the exporter. A source the exporter generated from a profile names
          the checked definitions it implements, which regenerating it after
          a reorganisation renames; it may name only what its profile
-         reaches. Generated vendor bundles are assets, not OCaml source. *)
+         reaches. Modules dune generates, such as embedded vendor bundles, are
+         build output, not OCaml source. *)
       let roots = List.sort_uniq String.compare (List.filter_map (fun name ->
           match String.split_on_char '.' name with
           | "Prelude" :: _ | [] -> None
@@ -178,16 +240,10 @@ let () =
             | _ -> advance ()
         done;
         List.rev !found in
-      (* Build directories, which .gitignore leaves out, hold copies of the
-         sources of tools built apart, such as the Sail translator. *)
-      let rec sources directory =
-        Sys.readdir directory |> Array.to_list |> List.sort String.compare |> List.concat_map (fun entry ->
-            let path = Filename.concat directory entry in
-            if Sys.is_directory path then (if path = root || entry = "_build" then [] else sources path)
-            else if path = "../src/presentation/site_assets.ml" then []
-            else if Filename.check_suffix entry ".ml" || Filename.check_suffix entry ".mli" then [path]
-            else []) in
-      let files = sources "../src" @ sources "../bin" in
+      let physical_roots = List.map Unix.realpath library_roots in
+      let skip path = List.mem (Unix.realpath path) physical_roots in
+      let source_root = source_root ".." in
+      let files = sources ~context:".." ~source_root ~skip "../src" @ sources ~context:".." ~source_root ~skip "../bin" in
       check "the prover's sources are found" (List.length files > 100);
       check "build directories are not sources"
         (not (List.exists (fun path -> List.mem "_build" (String.split_on_char '/' path)) files));

@@ -288,7 +288,7 @@ by (cases x; cases y; simp add: test.def hidden.spec)
              and its refusal names the limit"
         (match Propositional_sat.refute ~conflicts:0 ~control:(control ()) clauses with
          | _ -> false
-         | exception Refusal.Refused message ->
+         | exception Refusal.Refused {reason = message; _} ->
              message = "sat: native search found no answer within its limit of 0 conflicts; \
                         raise it with sat (conflicts n)");
       let theorem = Propositional_sat.refute ~control:(control ()) clauses in

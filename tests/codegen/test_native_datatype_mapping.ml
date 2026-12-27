@@ -28,7 +28,7 @@ let load text =
   let result = Theory_loader.load !loader ~read (Theory_name.of_string "DatatypeMappingExample") in
   (match result with Ok (current, _) -> loader := current | Error _ -> ());
   result
-let chosen = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
+let loaded_entry = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
 let entries theory = List.filter_map P.project (Target_mapping_registry.entries (Theory.environment theory).target_mappings)
 let refused expected text = match load text with
   | Ok _ -> false
@@ -46,7 +46,7 @@ let with_imports imports =
   let index = at 0 in
   String.sub header 0 index ^ String.concat "" (List.map (fun theory -> "open import " ^ theory ^ "\n") imports)
   ^ String.sub header index (String.length header - index)
-let library imports = chosen (load (String.concat "" ("theory DatatypeMappingExample where\n"
+let library imports = loaded_entry (load (String.concat "" ("theory DatatypeMappingExample where\n"
     :: List.map (fun theory -> "import Language.Extraction.Mappings." ^ theory ^ "\n") imports)))
 let kind_of kind theory = List.find (fun (entry : P.entry) -> P.kind entry.presentation = kind) (entries theory)
 let () =
@@ -150,7 +150,7 @@ by (simp add: falsifies.def conjunction.def)
         (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false);
       check "a connective may be left unbound"
         (Option.is_none (P.find (List.find (fun (entry : P.entry) -> P.kind entry.presentation = "boolean")
-            (entries (chosen (load (mapping "  conjunction boolean_conjunction\n"))).theory)) (Connective Disjunction)));
+            (entries (loaded_entry (load (mapping "  conjunction boolean_conjunction\n"))).theory)) (Connective Disjunction)));
       check "a law for the other connective is refused"
         (refused "short-circuit definition" (mapping "  conjunction boolean_disjunction\n"));
       check "a weaker law is refused" (refused "short-circuit definition" (mapping "  conjunction conjunction_falsifies\n"));
@@ -181,7 +181,7 @@ by (simp add: empty_false.def)
          | None -> false);
       check "a scan may be left unbound"
         (Option.is_none (P.find (List.find (fun (entry : P.entry) -> P.kind entry.presentation = "list")
-            (entries (chosen (load (mapping "  exists list_exists\n"))).theory)) (Scan For_all)));
+            (entries (loaded_entry (load (mapping "  exists list_exists\n"))).theory)) (Scan For_all)));
       check "a law for the other scan is refused" (refused "short-circuit definition" (mapping "  exists list_for_all\n"));
       check "a weaker law is refused" (refused "short-circuit definition" (mapping "  exists anyb_empty_false\n"));
       check "the scans need the Boolean they answer in to be presented"

@@ -329,7 +329,7 @@ let structure (env : environment) (goal : Tactics.goal) ty =
     else if List.for_all (available s) additive then additive_reading s
     else
       let reason = List.find_map (fun key -> match law s key with
-          | _ -> None | exception Refusal.Refused reason -> Some reason) additive in
+          | _ -> None | exception Refusal.Refused {reason; _} -> Some reason) additive in
       fail "%s has no additive commutative monoid structure here%s" (env.show_type ty)
         (match reason with Some reason -> ": " ^ reason | None -> "") in
   if Option.is_some s.neg_f && Option.is_some s.sub_f && available s Sub && available s Add_neg then s
@@ -348,7 +348,7 @@ let lacking_negation (env : environment) (goal : Tactics.goal) ty =
       Option.map (fun key ->
           let reason = match law s key with
             | _ -> ""
-            | exception Refusal.Refused reason -> ": " ^ reason in
+            | exception Refusal.Refused {reason; _} -> ": " ^ reason in
           Printf.sprintf "%s reads no subtraction here%s%s" (env.show_type ty) reason (missing_law s key))
         (List.find_opt (fun key -> not (available s key)) [ Sub; Add_neg ])
 
@@ -471,6 +471,12 @@ type normaliser = {
   exponents : structure option Lazy.t;
       (** The structure of ℕ, whose numerals are the exponents of powers
           taken by repeated squaring. *)
+  multiples : structure option Lazy.t;
+      (** At a reading without multiplication, the structure of ℕ when a
+          multiple [c ≥ 2] of an atom is written [c • x], [c] a numeral of
+          ℕ: where ℕ's numerals and the laws of natural scaling are had
+          here.  [None] at any other reading, and where they are not had,
+          a multiple then being written as that many copies of its atom. *)
   bodies : term list option;
       (** When the bodies of binder-bearing atoms are normalised (see
           {!section-bodies}), the variables a bound variable opened in one
@@ -518,16 +524,21 @@ let rec rmono n m =
 
 let mono_or_one n m = if List.is_empty m then one n.s else rmono n m
 
-(** Without multiplication a positive multiple of an atom is that many
-    copies of it, [a + (a + … )]. *)
+(** Without multiplication a multiple [c ≥ 2] of an atom is [c • x], [c] a
+    numeral of ℕ, where the normaliser has [multiples], and otherwise that
+    many copies of it, [a + (a + … )]. *)
 let rec rpoly n p =
   Algebra_terms.memo Polynomials.find_opt Polynomials.add n.polynomials p (fun () ->
       match p with
       | [] -> n.s.zero
+      | [ t ] when Z.is_zero t.c -> invalid_arg "ring: a polynomial has a term with coefficient zero"
       | [ t ] when Z.is_negative t.c -> neg n.s (rpoly n [ { t with c = Z.neg t.c } ])
       | [ { c; m } ] when n.s.mode = Additive ->
           if List.is_empty m then invalid_arg "ring: a constant term without multiplication"
-          else if Z.is_one c then rmono n m else add n.s (rmono n m) (rpoly n [ { c = Z.sub c Z.one; m } ])
+          else if Z.is_one c then rmono n m
+          else (match Lazy.force n.multiples with
+              | Some nat -> scale n.s (coef nat c) (rmono n m)
+              | None -> add n.s (rmono n m) (rpoly n [ { c = Z.sub c Z.one; m } ]))
       | [ { c; m } ] ->
           if List.is_empty m then coef n.s c else if Z.is_one c then rmono n m else mul n.s (coef n.s c) (rmono n m)
       | t :: rest -> add n.s (rpoly n [ t ]) (rpoly n rest))
@@ -661,16 +672,46 @@ let rec central s c x =
       | Variable _ | Constant _ | Application _ | Abstraction _ -> central s (if alpha_equal t (one s) then Z.one else Z.half c) x in
     mul_c s e (reflexive x) >> across (right_side (conclusion e)) >> mul_c s (reflexive x) (sym e)
 
-(** [⊢ P(a, m) + P(b, m) = P(a + b, m)] for positive coefficients: a sum of
-    copies of an atom when there is no multiplication. *)
+(** [⊢ Suc 0 = 1] at ℕ. *)
+let successor_of_zero nat =
+  inst nat Suc_one [ zero_term ] >> add_c nat (law nat Zero_nat) (reflexive (one nat)) >> inst nat Zero_add [ one nat ]
+
+(** [⊢ k • x = k' • x] from [⊢ k = k'] at ℕ. *)
+let scale_c s th x = apply_to_theorem (apply_to_term (get "natural scaling" s.scale_f) th) x
+
+(** [⊢ P(c, m) = C(c) • M] at a reading without multiplication whose
+    multiples are written by natural scaling, [C(c)] the numeral of ℕ: [M]
+    itself is [1 • M]. *)
+let as_multiple n nat c m =
+  let s = n.s in
+  let x = rmono n m in
+  if not (Z.is_one c) then reflexive (rpos n c m)
+  else
+    sym (scale_c s (sym (successor_of_zero nat)) x
+         >> inst s Scale_suc [ zero_term; x ]
+         >> add_c s (reflexive x) (inst s Scale_zero [ x ])
+         >> inst s Add_zero [ x ])
+
+(** [⊢ P(a, m) + P(b, m) = P(a + b, m)] for positive coefficients: without
+    multiplication, by natural scaling and the numerals of ℕ, or as a sum
+    of copies of an atom where they are not had. *)
 let rec add_pos_like n a b m =
   let s = n.s in
   if s.mode = Additive then
-    let atom = rmono n m in
-    if Z.is_one a then reflexive (add s atom (rpos n b m))
-    else
-      let a' = Z.sub a Z.one in
-      inst s Add_assoc [ atom; rpos n a' m; rpos n b m ] >> add_c s (reflexive atom) (add_pos_like n a' b m)
+    match Lazy.force n.multiples with
+    | Some nat ->
+        let x = rmono n m in
+        add_c s (as_multiple n nat a m) (as_multiple n nat b m)
+        >> inst_rev s Scale_add [ coef nat a; coef nat b; x ]
+        >> scale_c s (add_num nat a b) x
+    | None ->
+        (* Each copy moved is a step, as each digit of a numeral is. *)
+        Search_control.step s.env.control;
+        let atom = rmono n m in
+        if Z.is_one a then reflexive (add s atom (rpos n b m))
+        else
+          let a' = Z.sub a Z.one in
+          inst s Add_assoc [ atom; rpos n a' m; rpos n b m ] >> add_c s (reflexive atom) (add_pos_like n a' b m)
   else if List.is_empty m then add_num s a b
   else
     let mono = rmono n m in
@@ -705,63 +746,79 @@ let rec add_like n t u =
 
 let opt = function None -> [] | Some t -> [ t ]
 
+(** The polynomial a theorem [⊢ A = R(p)] proves its left side equal to:
+    its rendering, read off the theorem rather than rendered again. *)
+let rendered th = right_side (conclusion th)
+
+(** The rendering of the first term of a polynomial of at least two terms,
+    and that of the rest: the two sides of the sum that renders it.  The
+    arithmetic below walks a polynomial along its rendering, so that each
+    step reads its parts in constant time, where rendering each suffix
+    afresh hashed it whole, for a cost quadratic in the length. *)
+let split_sum rp = match[@warning "-4"] rp with
+  | Application (Application (_, first, _), rest, _) -> (first, rest)
+  | _ -> invalid_arg "ring: the rendering of a polynomial of several terms is not a sum"
+
 (** From [⊢ A = R(s)] and [⊢ B = R(rest)], [⊢ A + B = R(s :: rest)], dropping
     a zero on either side. *)
 let join n th_s s th_rest rest =
   let th = add_c n.s th_s th_rest in
   match s, rest with
-  | None, _ -> th >> inst n.s Zero_add [ rpoly n rest ]
-  | Some t, [] -> th >> inst n.s Add_zero [ rterm n t ]
+  | None, _ -> th >> inst n.s Zero_add [ rendered th_rest ]
+  | Some _, [] -> th >> inst n.s Add_zero [ rendered th_s ]
   | Some _, _ -> th
 
-(** [⊢ T + X = R(t :: rest)] from [⊢ X = R(rest)]. *)
-let cons n t th rest =
-  let th = add_c n.s (reflexive (rterm n t)) th in
-  if List.is_empty rest then th >> inst n.s Add_zero [ rterm n t ] else th
+(** [⊢ T + X = R(t :: rest)] from [⊢ X = R(rest)], [rt] the rendering of [T]. *)
+let cons n rt th rest =
+  let th = add_c n.s (reflexive rt) th in
+  if List.is_empty rest then th >> inst n.s Add_zero [ rt ] else th
 
-(** [⊢ R(p) + R(q) = R(p + q)]. *)
-let rec poly_add n p q =
+(** [⊢ R(p) + R(q) = R(p + q)], given [rp] and [rq], the renderings of [p]
+    and [q]. *)
+let rec add_rendered n p rp q rq =
   let s = n.s in
   match p, q with
-  | [], _ -> (inst s Zero_add [ rpoly n q ], q)
-  | _, [] -> (inst s Add_zero [ rpoly n p ], p)
+  | [], _ -> (inst s Zero_add [ rq ], q)
+  | _, [] -> (inst s Add_zero [ rp ], p)
   | t :: p', u :: q' ->
+      let rt, rp' = if List.is_empty p' then (rp, s.zero) else split_sum rp in
+      let ru, rq' = if List.is_empty q' then (rq, s.zero) else split_sum rq in
       let order = compare_monomial t.m u.m in
       if order < 0 then
-        if List.is_empty p' then (reflexive (add s (rterm n t) (rpoly n q)), t :: q)
+        if List.is_empty p' then (reflexive (add s rt rq), t :: q)
         else
-          let th, r = poly_add n p' q in
-          (inst s Add_assoc [ rterm n t; rpoly n p'; rpoly n q ] >> cons n t th r, t :: r)
+          let th, r = add_rendered n p' rp' q rq in
+          (inst s Add_assoc [ rt; rp'; rq ] >> cons n rt th r, t :: r)
       else if order > 0 then
-        if List.is_empty q' then (inst s Add_comm [ rpoly n p; rterm n u ], u :: p)
+        if List.is_empty q' then (inst s Add_comm [ rp; ru ], u :: p)
         else
-          let th, r = poly_add n p q' in
-          (inst s Add_left_comm [ rpoly n p; rterm n u; rpoly n q' ] >> cons n u th r, u :: r)
+          let th, r = add_rendered n p rp q' rq' in
+          (inst s Add_left_comm [ rp; ru; rq' ] >> cons n ru th r, u :: r)
       else
         let th_s, sum = add_like n t u in
         match p', q' with
         | [], [] -> (th_s, opt sum)
         | [], _ ->
-            (inst_rev s Add_assoc [ rterm n t; rterm n u; rpoly n q' ] >> join n th_s sum (reflexive (rpoly n q')) q',
-             opt sum @ q')
+            (inst_rev s Add_assoc [ rt; ru; rq' ] >> join n th_s sum (reflexive rq') q', opt sum @ q')
         | _, [] ->
-            (inst s Add_right_comm [ rterm n t; rpoly n p'; rterm n u ] >> join n th_s sum (reflexive (rpoly n p')) p',
-             opt sum @ p')
+            (inst s Add_right_comm [ rt; rp'; ru ] >> join n th_s sum (reflexive rp') p', opt sum @ p')
         | _ ->
-            let th_r, r = poly_add n p' q' in
-            (inst s Add_swap [ rterm n t; rpoly n p'; rterm n u; rpoly n q' ] >> join n th_s sum th_r r, opt sum @ r)
+            let th_r, r = add_rendered n p' rp' q' rq' in
+            (inst s Add_swap [ rt; rp'; ru; rq' ] >> join n th_s sum th_r r, opt sum @ r)
 
 let neg_term n t =
   if Z.sign t.c > 0 then reflexive (neg n.s (rterm n t)) else inst n.s Neg_neg [ rpos n (Z.neg t.c) t.m ]
 
 let negate p = List.map (fun t -> { t with c = Z.neg t.c }) p
 
-(** [⊢ -R(p) = R(-p)]. *)
-let rec neg_poly n p =
+(** [⊢ -R(p) = R(-p)], given [rp], the rendering of [p]. *)
+let rec neg_rendered n p rp =
   match p with
   | [] -> law n.s Neg_zero
   | [ t ] -> neg_term n t
-  | t :: rest -> inst n.s Neg_add [ rterm n t; rpoly n rest ] >> add_c n.s (neg_term n t) (neg_poly n rest)
+  | t :: rest ->
+      let rt, rrest = split_sum rp in
+      inst n.s Neg_add [ rt; rrest ] >> add_c n.s (neg_term n t) (neg_rendered n rest rrest)
 
 (** [⊢ M1 ⋅ M2 = M] for nonempty monomials, merging their atoms, or
     reassociating the words where the multiplication need not commute. *)
@@ -820,28 +877,33 @@ let mul_term n t u =
         inst s Neg_mul [ p1; neg s p2 ] >> neg_c s (inst s Mul_neg [ p1; p2 ]) >> inst s Neg_neg [ mul s p1 p2 ] >> positive in
   (th, product)
 
-let rec mul_term_poly n t q =
+(** [⊢ T ⋅ R(q) = R(t q)], given [rt] and [rq], the renderings of [T] and
+    of [q]. *)
+let rec mul_term_rendered n t rt q rq =
   let s = n.s in
   match q with
-  | [] -> (inst s Mul_zero [ rterm n t ], [])
+  | [] -> (inst s Mul_zero [ rt ], [])
   | [ u ] -> let th, r = mul_term n t u in (th, [ r ])
   | u :: q' ->
+      let ru, rq' = split_sum rq in
       let th1, tu = mul_term n t u in
-      let th2, r2 = mul_term_poly n t q' in
-      let th3, r = poly_add n [ tu ] r2 in
-      (inst s Left_distrib [ rterm n t; rterm n u; rpoly n q' ] >> add_c s th1 th2 >> th3, r)
+      let th2, r2 = mul_term_rendered n t rt q' rq' in
+      let th3, r = add_rendered n [ tu ] (rendered th1) r2 (rendered th2) in
+      (inst s Left_distrib [ rt; ru; rq' ] >> add_c s th1 th2 >> th3, r)
 
-(** [⊢ R(p) ⋅ R(q) = R(p q)]. *)
-let rec mul_poly n p q =
+(** [⊢ R(p) ⋅ R(q) = R(p q)], given [rp] and [rq], the renderings of [p]
+    and [q]. *)
+let rec mul_rendered n p rp q rq =
   let s = n.s in
   match p with
-  | [] -> (inst s Zero_mul [ rpoly n q ], [])
-  | [ t ] -> mul_term_poly n t q
+  | [] -> (inst s Zero_mul [ rq ], [])
+  | [ t ] -> mul_term_rendered n t rp q rq
   | t :: p' ->
-      let th1, r1 = mul_term_poly n t q in
-      let th2, r2 = mul_poly n p' q in
-      let th3, r = poly_add n r1 r2 in
-      (inst s Right_distrib [ rterm n t; rpoly n p'; rpoly n q ] >> add_c s th1 th2 >> th3, r)
+      let rt, rp' = split_sum rp in
+      let th1, r1 = mul_term_rendered n t rt q rq in
+      let th2, r2 = mul_rendered n p' rp' q rq in
+      let th3, r = add_rendered n r1 (rendered th1) r2 (rendered th2) in
+      (inst s Right_distrib [ rt; rp'; rq ] >> add_c s th1 th2 >> th3, r)
 
 (** {1:residues Residues}
 
@@ -1045,10 +1107,6 @@ let num_value s k = Option.map (fun bits -> Z.of_natural (Big_natural.of_bits bi
 let is_suc = Algebra_terms.is_suc
 let is_zero_nat t = alpha_equal t zero_term
 
-(** [⊢ Suc 0 = 1] at ℕ. *)
-let successor_of_zero nat =
-  inst nat Suc_one [ zero_term ] >> add_c nat (law nat Zero_nat) (reflexive (one nat)) >> inst nat Zero_add [ one nat ]
-
 let shape s t =
   if alpha_equal t s.zero then Zero_value
   else if (match s.one with Some one -> alpha_equal t one | None -> false) then One_value
@@ -1095,15 +1153,15 @@ and norm_shape n t =
   match shape s t with
   | Sum (a, b) ->
       let ta, pa = norm n a and tb, pb = norm n b in
-      let th, r = poly_add n pa pb in
+      let th, r = add_rendered n pa (rendered ta) pb (rendered tb) in
       (add_c s ta tb >> th, r)
   | Product (a, b) ->
       let ta, pa = norm n a and tb, pb = norm n b in
-      let th, r = mul_poly n pa pb in
+      let th, r = mul_rendered n pa (rendered ta) pb (rendered tb) in
       (mul_c s ta tb >> th, r)
   | Negation a ->
       let ta, pa = norm n a in
-      (neg_c s ta >> neg_poly n pa, negate pa)
+      (neg_c s ta >> neg_rendered n pa (rendered ta), negate pa)
   | Difference (a, b) -> via n (inst s Sub [ a; b ])
   | Zero_value -> (reflexive t, [])
   | One_value -> (reflexive t, [ { c = Z.one; m = [] } ])
@@ -1202,7 +1260,7 @@ and norm_power n t x e =
       if k = 0 then (th_tail, p_tail)
       else
         let th_in, p_in = build (k - 1) in
-        let th_mul, p = mul_poly n px p_in in
+        let th_mul, p = mul_rendered n px (rendered tx) p_in (rendered th_in) in
         within n (mul_c s tx th_in >> th_mul, p) in
     let th_body, p = build copies in
     (th >> th_body, p)
@@ -1367,13 +1425,27 @@ let rec reduce n rewrites th p fuel =
     carrier, registered or assumed by the goal; see {!section-residues} for
     how it is used. *)
 
+(** The structure of ℕ by which a reading without multiplication writes its
+    multiples, when ℕ's numerals, their arithmetic and the laws of natural
+    scaling are all had here (see [multiples]). *)
+let multiples_of s exponents =
+  if s.mode <> Additive || Option.is_none s.scale_f then None
+  else
+    match Lazy.force exponents with
+    | Some nat when Option.is_some nat.numeral_f && Option.is_some nat.numerals ->
+        let had = List.for_all (available s) [ Scale_add; Scale_suc; Scale_zero; Add_zero ]
+                  && List.for_all (available nat)
+                    [ Num_one; Num_bit0; Num_bit1; Suc_one; Zero_nat; Zero_add; Add_assoc; Add_comm; Add_right_comm; Add_swap ] in
+        if had then Some nat else None
+    | Some _ | None -> None
+
 (** A normaliser at the structure, reducing modulo [modulus] when given,
     with [exponents] the structure of ℕ when it can be had, and reading the
     bodies of big operators, avoiding the variables [bodies], when given. *)
 let make_normaliser ?modulus ?bodies ~exponents s =
   { s; atoms = Algebra_terms.atoms (); spellings = Hashtbl.create 16; monomials = Algebra_terms.Monomials.create 64;
     polynomials = Polynomials.create 256; normalised = Algebra_terms.Terms.create 64;
-    modulus; exponents; bodies }
+    modulus; exponents; multiples = lazy (multiples_of s exponents); bodies }
 
 (** The structure of ℕ for the exponents of the goal's powers, when its
     operations resolve.  An exponent is only added and read in binary, by
@@ -1526,11 +1598,23 @@ let goal_variables (goal : Tactics.goal) =
   let facts = List.map snd (goal.asl @ goal.ambient) in
   goal.ctx @ free_variables_each (goal.w :: List.concat_map hypotheses facts)
 
+(** The equations among [facts] at the normaliser's carrier, read as
+    rewrites. A fact whose sides cannot be normalised, as one with a
+    coefficient past the limit, is no rewrite, and the others still are. *)
+let assumed_rewrites n canonical facts =
+  List.filter_map (fun th ->
+      match as_equation (conclusion th) with
+      | Some (a, _) when type_equal (type_of a) n.s.ty ->
+          (try rewrite_of n (conversion_rule canonical th) with Refusal.Refused _ -> None)
+      | Some _ -> None
+      | None -> None) facts
+
 let prove (env : environment) (goal : Tactics.goal) =
+  Mechanism_usage.(note_engine Ring_normaliser);
   let ty = match as_equation goal.w with
     | Some (l, _) when not (type_equal (type_of l) prop_type) -> type_of l
     | _ -> fail "the goal is not an equation between ring elements" in
-  let s = try structure env goal ty with Refusal.Refused message -> Refusal.refuse (message ^ lacking env goal ty) in
+  let s = try structure env goal ty with Refusal.Refused {origin; reason = message} -> Refusal.refuse_as origin (message ^ lacking env goal ty) in
   (* Unfolding a class-generic operation at a concrete type leaves the
      instance's superclass projections. Reduce those by their certified
      instance equations too, so they match the elaborated operations the
@@ -1551,13 +1635,7 @@ let prove (env : environment) (goal : Tactics.goal) =
       if pl = pr then Ok (tl >> sym tr)
       else
         let usable = List.filter (fun th -> not (List.memq th chr.consumed)) (List.map snd goal.asl) in
-        (* A premise whose sides cannot be normalised, as one with a
-           coefficient past the limit, is no rewrite, and the others still are. *)
-        let rewrites = List.filter_map (fun th ->
-            match as_equation (conclusion th) with
-            | Some (a, _) when type_equal (type_of a) s.ty -> (try rewrite_of n (conversion_rule canonical th) with Refusal.Refused _ -> None)
-            | Some _ -> None
-            | None -> None) (usable @ chr.symbolic) in
+        let rewrites = assumed_rewrites n canonical (usable @ chr.symbolic) in
         let tl, pl = modulo (reduce n rewrites tl pl 64) and tr, pr = modulo (reduce n rewrites tr pr 64) in
         if pl = pr then Ok (tl >> sym tr) else Error (padd pl (negate pr)) in
   let refuse n d =
@@ -1595,6 +1673,17 @@ let of_summands (p : summand list) : polynomial = p
 
 let to_summands (p : polynomial) : summand list = p
 
+let polynomial terms =
+  let sorted = List.stable_sort (fun t u -> compare_monomial t.m u.m)
+      (List.map (fun t -> { t with m = List.sort Int.compare t.m }) terms) in
+  let rec gather = function
+    | t :: u :: rest when compare_monomial t.m u.m = 0 -> gather ({ t with c = Z.add t.c u.c } :: rest)
+    | t :: rest -> if Z.is_zero t.c then gather rest else t :: gather rest
+    | [] -> [] in
+  of_summands (gather sorted)
+
+let zero : polynomial = []
+
 let normaliser (env : environment) (goal : Tactics.goal) ty =
   let s = structure env goal ty in
   if s.mode <> Commutative then fail "%s has no commutative semiring structure here" (env.show_type ty);
@@ -1607,8 +1696,19 @@ let additive_normaliser (env : environment) (goal : Tactics.goal) ty =
 let additive n = n.s.mode = Additive
 
 let normalise n t =
+  Mechanism_usage.(note_engine Ring_normaliser);
   let th, p = norm n t in
   (th, of_summands p)
+
+let identity_by_assumptions (env : environment) (goal : Tactics.goal) n a b =
+  Mechanism_usage.(note_engine Ring_normaliser);
+  let ta, pa = norm n a and tb, pb = norm n b in
+  if pa = pb then Some (ta >> sym tb)
+  else
+    let canonical = Rewrite.ground_dictionaries_conversion env.dictionaries in
+    let rewrites = assumed_rewrites n canonical (List.map snd goal.asl) in
+    let ta, pa = reduce n rewrites ta pa 64 and tb, pb = reduce n rewrites tb pb 64 in
+    if pa = pb then Some (ta >> sym tb) else None
 
 let render n p = rpoly n (to_summands p)
 

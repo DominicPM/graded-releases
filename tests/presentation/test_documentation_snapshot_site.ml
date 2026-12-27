@@ -90,7 +90,7 @@ let root prefix =
   root
 
 let captured root = {snapshot with
-  source_fingerprint = Graded.Library_validation.fingerprint (Graded.Library_validation.snapshot_sources root);
+  source_fingerprint = Graded.Library_validation.fingerprint (Graded.Library_validation.snapshot_sources [root]);
   documentation_fingerprint = Library_documentation.fingerprint (Library_documentation.capture root)}
 
 (* The snapshot of [root] with [rows] search rows of [tag_bytes] each, written

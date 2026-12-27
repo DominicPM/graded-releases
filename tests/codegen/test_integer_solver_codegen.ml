@@ -2,10 +2,6 @@
 open Graded_codegen
 open Check
 
-let contains text part =
-  let rec search index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || search (index + 1)) in
-  search 0
 
 let () =
   (* The library this loads may prove with the export being compared. *)

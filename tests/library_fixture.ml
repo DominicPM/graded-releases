@@ -32,15 +32,14 @@ let images = lazy (
       | Invalid_argument reason | Failure reason | Sys_error reason -> unavailable reason
       | Unix.Unix_error (error, _, _) -> unavailable (Unix.error_message error))
 
-(* Check one theory, given by its text, with the source library as its
-   imports. Successive root loads intentionally evict unrelated theories;
+(* Check one theory, given by its text, with the repository's libraries as
+   its imports. Successive root loads intentionally evict unrelated theories;
    collecting their old snapshots could then mix two independently declared
    instances of a shared ancestor. *)
 let check ?verifier ?on_steps foundation name text =
-  let workspace = Graded_editor.Workspace.create library in
   let root = Theory_name.of_string name in
   let source = Source.make ~uri:("memory:///" ^ name ^ ".grd") ~version:0 text in
-  let read name = if name = root then Ok source else Graded_editor.Workspace.read workspace name in
+  let read name = if name = root then Ok source else Repository_libraries.read name in
   match Theory_loader.load ?on_steps (Theory_loader.create ?verifier foundation) ~read root with
   | Ok (loader, entry) -> loader, entry
   | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)

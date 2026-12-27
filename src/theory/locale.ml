@@ -34,7 +34,13 @@ let make signature ~parameters ~assumptions =
   List.iter (fun (_, p) ->
       if not (Kernel.type_equal (Kernel.type_of p) Kernel.prop_type) then Refusal.refuse "a locale assumption must be a proposition";
       if not (Kernel.free_variables_within parameters p) then Refusal.refuse "a locale assumption uses an unfixed variable") assumptions;
-  {parameters; assumptions}
+  (* Kept made of interned nodes ({!Kernel.share_term}), as a theory image
+     reads it back and as a theory keeps its facts, so that the assumptions
+     a context opens are physically those its imported facts carry as
+     hypotheses whether the locale was checked from source or read from an
+     image: comparing them costs the same either way. *)
+  {parameters = List.map Kernel.share_term parameters;
+   assumptions = List.map (fun (label, assumption) -> label, Kernel.share_term assumption) assumptions}
 
 let opened locale theorem =
   try Logic.specialise_list locale.parameters theorem with Refusal.Refused _ ->

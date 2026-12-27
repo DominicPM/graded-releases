@@ -20,6 +20,29 @@ let memory_summary phase =
   Printf.eprintf "graded_cli html: memory after %s: %s, %d major collections\n%!"
     phase (Heartbeat.memory ()) (Gc.quick_stat ()).major_collections
 
+(* How far the checking phase got, for a stop at the memory budget to say:
+   the theories of the closure, those checked, and whether their images are
+   written for the next run. *)
+let closure_size = Atomic.make 0
+let checked_theories = Atomic.make 0
+let images_written = Atomic.make false
+
+(* What a stop at the memory budget adds to its reason: how far checking
+   got, how the next run resumes and how to give it more memory. *)
+let memory_stop_advice () =
+  let checked = Atomic.get checked_theories and closure = Atomic.get closure_size in
+  let progress =
+    if closure = 0 then "before discovery had found the theories to check"
+    else Printf.sprintf "with %d of the %d theories of the closure checked" checked closure in
+  let resume =
+    if checked > 0 && Atomic.get images_written then
+      ", whose images are written, so that the next run with the same proof cache takes them from their images \
+       and checks only the rest"
+    else "" in
+  Printf.sprintf "; the run stopped %s%s. --memory-limit MIB, or HTML_MEMORY_LIMIT_MB=MIB for make html, sets another \
+                  budget, of live data, and 0 sets none; without one the budget is 30%% of physical memory"
+    progress resume
+
 (* A check that refuses to write a site, with the exit status, once it has
    said why. *)
 exception Refused of int
@@ -35,19 +58,60 @@ let valid_library (report : Library_validation.report) =
     report.theories report.theorems (List.length report.warnings) (List.length report.failures);
   report.failures = [] && report.warnings = []
 
-let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published ~require_documentation
+(* The libraries a site spans, if its root holds one, and the roots whose
+   sources it publishes. *)
+let spanned (options : Runtime_options.t) = match Runtime_options.site_libraries options with
+  | Some {collection; roots; _} -> Some collection, roots
+  | None -> None, [options.root]
+
+(* The address of the site publishing a theory's pages instead of this
+   one: that of its library, when the library is a requirement of the
+   root's that [documentation] or its own manifest gives one. The root's
+   own library is always published here. *)
+let linked (options : Runtime_options.t) ~documentation =
+  let module Library = Graded_editor.Library in
+  match Runtime_options.site_libraries options with
+  | None ->
+      if documentation <> [] then
+        raise (Runtime_options.Usage "--documentation-url names a library's site, so it needs a root holding library.json");
+      None
+  | Some {collection; _} ->
+      let libraries = Library.Collection.libraries collection in
+      List.iter (fun (name, _) ->
+          if not (List.exists (fun (manifest : Library.manifest) -> String.equal manifest.name name) libraries) then
+            raise (Runtime_options.Usage (Printf.sprintf "--documentation-url names the library %s, which the site does not read" name)))
+        documentation;
+      let own = match Library.read_manifest options.root with Ok manifest -> manifest.name | Error reason -> raise (Runtime_options.Usage reason) in
+      let addresses = List.filter_map (fun (manifest : Library.manifest) ->
+          let address = match List.assoc_opt manifest.name documentation with
+            | Some address -> Some address
+            | None -> manifest.documentation in
+          match address, Library.Collection.library_root collection manifest.name with
+          | Some address, Some root when not (String.equal manifest.name own) -> Some (root, address)
+          | (Some _ | None), (Some _ | None) -> None) libraries in
+      if addresses = [] then None
+      else Some (fun theory -> Option.bind (Library.Collection.root collection theory) (fun root -> List.assoc_opt root addresses))
+
+let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published ~documentation ~require_documentation
     ~validate_library names =
   let heartbeat = Heartbeat.start () in
   let setup = Runtime_options.setup options in
-  let {Runtime_options.base; read; display; backend; _} = setup in
+  let {Runtime_options.base; display; backend; _} = setup in
+  (* Each theory is read from the library owning it and admitted as that
+     library's own check admits it. *)
+  let collection, source_roots = spanned options in
+  let read, admit = match collection with
+    | Some collection ->
+        Graded_editor.Library.Collection.read collection, Some (Graded_editor.Library.Collection.admits collection)
+    | None -> setup.read, setup.admit in
   let proof_cache = match setup.theory_images with
     | Some _ -> Printf.sprintf "%S" options.artefact_cache
     | None -> "inactive" in
   Printf.eprintf "graded_cli html: build %s, frontend %s, proof cache %s\n%!"
     Graded_build.Build_identity.digest Frontend_identity.digest proof_cache;
-  match Library_validation.snapshot_sources options.root, Graded_presentation.Library_documentation.capture options.root with
+  match Library_validation.snapshot_sources source_roots, Graded_presentation.Library_documentation.capture options.root with
   | exception (Graded_presentation.Publication_error.Failed message
-              | Graded.Refusal.Refused message) ->
+              | Graded.Refusal.Refused {reason = message; _}) ->
       Printf.eprintf "graded_cli html: %s; no site was written\n%!" message;
       1
   | exception Sys_error message ->
@@ -84,15 +148,19 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
          Atomic.set pictured (Some source)
      | Ok _ | Error _ -> ());
     source in
+  Atomic.set images_written (Option.is_some setup.theory_images);
   let on_activity : Theory_loader.activity -> unit = fun activity ->
     Heartbeat.reported heartbeat;
     match activity with
-    | Closure _ ->
+    | Closure size ->
+        Atomic.set closure_size size;
         Option.iter (fun source -> match Graded_presentation.Tikz.ready () with
             | Ok _ -> ()
             | Error reason -> raise (Undrawable (Source.uri source, reason))) (Atomic.get pictured)
     | Checking theory -> Stderr_line.print ("checking " ^ Graded_editor.Workspace.file theory)
-    | Checked theory -> Stderr_line.print ("checked " ^ Graded_editor.Workspace.file theory)
+    | Checked theory ->
+        Atomic.incr checked_theories;
+        Stderr_line.print ("checked " ^ Graded_editor.Workspace.file theory)
     | Commands (theory, count, _) when count > 0 && count mod 25 = 0 ->
         Stderr_line.print (Printf.sprintf "  %d declarations checked in %s" count (Graded_editor.Workspace.file theory))
     | Discovering _ | Commands _ | Queued _ | Finished _ | Check_failed _ | Surveying _ | Waiting _ | Acquired _ | Awaiting _
@@ -129,12 +197,15 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
               (if fallback = "" then "" else "; fallbacks: " ^ fallback) latest))
         setup.theory_images
     end in
-  let control = Search_control.start Search_control.default in
+  (* A checking phase whose publication has gone, as when it was killed
+     outright, is cancelled at the heartbeat's next tick, which looks. *)
+  let orphaned = Atomic.make false in
+  let control = Search_control.start {Search_control.default with cancelled = (fun () -> Atomic.get orphaned)} in
   (* The loader runs the direct target's proofs for source-level queries.
      Publication needs the checked presentation, so import every requested
      theory through one synthetic root and let them all use their images. *)
   let wrap_single = names <> [Theory.name base] in
-  let root, read = Runtime_options.roots ~wrap_single read names in
+  let root, read, admit = Runtime_options.roots ~wrap_single ?admit read names in
   let read = read_pictures read in
   let shown theory = theory <> root in
   let report_source kind ~label ~location ~seconds =
@@ -149,23 +220,28 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
     begin_phase name;
     Proof_trace.watch_source ~report:report_source (name = "checking");
     Fun.protect ~finally:(fun () -> Proof_trace.watch_source false) @@ fun () ->
-    Heartbeat.watch heartbeat ~quiet
+    Heartbeat.watch heartbeat ~label:"graded_cli html" ~quiet
       ~on_tick:(fun now ->
+          if Site_process.abandoned () then Atomic.set orphaned true;
           tick ();
           if name = "checking" || name = "writing theory images" then report_cache now)
       ~request:(fun now ->
-          say name (Printf.sprintf "graded_cli html: %s activity at %.1f s: %s" name now (Atomic.get phase_detail)))
+          say name (Printf.sprintf "graded_cli html: %s activity at %.1f s: %s; memory: %s%s" name now
+                      (Atomic.get phase_detail) (Heartbeat.memory ())
+                      (match Runtime_memory.restraint () with
+                       | Some restraint -> "; new work is held back: " ^ Runtime_memory.describe_restraint restraint
+                       | None -> "")))
       (fun () -> let result = action () in finish_phase (); result) in
   let catalogue_source = Graded_presentation.Library_documentation.path documentation_inputs in
   let areas = Graded_presentation.Library_documentation.catalogue documentation_inputs in
-  (* Subjects remain relative to the theory root, wherever the project keeps
+  (* Subjects remain relative to the theory roots, wherever the project keeps
      its catalogue Markdown. A subject that is no directory is found before
      any theory is checked. *)
-  match Graded_presentation.Catalogue.unknown_subjects ~root:options.root areas with
+  match Graded_presentation.Catalogue.unknown_subjects ~roots:source_roots areas with
   | _ :: _ as unknown ->
       List.iter (fun (area : Graded_presentation.Catalogue.area) ->
           Printf.eprintf "%s: the area %s names the subject %s, which is no directory under the theory root %s\n"
-            catalogue_source area.title (Option.value ~default:"" area.subject) options.root) unknown;
+            catalogue_source area.title (Option.value ~default:"" area.subject) (String.concat " or " source_roots)) unknown;
       Printf.eprintf "graded_cli html: %s was left as it was\n%!" published;
       1
   | [] ->
@@ -184,6 +260,10 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
       Printf.eprintf "graded_cli html: %s; %s was left as it was\n%!" reason published;
       1
   | Ok cache ->
+  (* A theory's figures lie beneath the root of the library owning it. *)
+  let asset_root = match collection with
+    | Some collection -> Graded_editor.Library.Collection.root collection
+    | None -> fun _ -> Some options.root in
   let module Extraction = Graded_presentation.Documentation_snapshot_extraction in
   (* Each theory's pages are frozen as soon as it checks, beside the
      checking, which is held back while every freezing domain is busy:
@@ -191,9 +271,9 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
      the checking jobs keep pace. A validated library has each theory
      validated as it checks, beside its freezing; then its checked
      document is released. *)
-  let extraction = Extraction.start ~jobs:(max 1 (options.jobs / 2)) ~catalogue:areas
+  let extraction = Extraction.start ~jobs:(max 1 (options.jobs / 2)) ~catalogue:areas ?published:(linked options ~documentation)
       ~tags:(Graded_presentation.Library_documentation.tags documentation_inputs)
-      ~bodies:(bodies_file snapshot_directory) ~asset_root:options.root ?cache ~base ~roots:names
+      ~bodies:(bodies_file snapshot_directory) ~asset_root ?cache ~base ~roots:names
       ~diagnostic_source:catalogue_source ~source_fingerprint:(Library_validation.fingerprint source_snapshot)
       ~documentation_fingerprint:(Graded_presentation.Library_documentation.fingerprint documentation_inputs) () in
   freezing := (fun () -> Extraction.active extraction);
@@ -226,7 +306,7 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
     let run ?tick ?on_imports ~verifier ~on_steps ~on_activity ~on_checked () =
       with_progress ?tick "checking" (fun () ->
           Theory_loader.check_publication ~jobs:options.jobs ~control ~backend:(backend ())
-            ~on_steps ~on_activity ?on_imports ~on_checked ?verifier base ~read root) in
+            ~on_steps ~on_activity ?on_imports ~on_checked ?verifier ?recorded:(Runtime_options.recorded setup) ?admit base ~read root) in
     let proof_cache, image_mode = match setup.theory_images with
       | None -> None, "off"
       | Some images -> Some options.artefact_cache, if Theory_image.reads images then "cache" else "verify" in
@@ -252,6 +332,10 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
       Extraction.abandon extraction;
       Printf.eprintf "graded_cli html: %s draws TikZ pictures, but %s; no theory was checked and %s was left as it was\n%!"
         (display uri) reason published;
+      1
+  | exception Search_control.Cancelled when Atomic.get orphaned ->
+      Extraction.abandon extraction;
+      stop_if_abandoned ();
       1
   | exception error -> Extraction.abandon extraction; raise error
   | checked ->
@@ -317,17 +401,32 @@ let check_snapshot (options : Runtime_options.t) ~snapshot_directory ~published 
   with
   | exception Refused status -> abandon status
   | shown_names, checked_count ->
+  (* A subset site cannot link the catalogue's results from theories it
+     does not show; each fact belongs to a theory of the library owning it. *)
+  let catalogue = Graded_presentation.Catalogue.within ~roots:source_roots ~theories:shown_names areas in
+  (* A root's checked theory reaches every theory it imports, so its pages
+     are written at once and it goes before the heap is compacted. *)
+  match with_progress "writing the roots' pages" (fun () -> Extraction.write_roots ~catalogue extraction) with
+  | exception Graded_presentation.Figure_assets.Rejected diagnostic ->
+      Extraction.abandon extraction;
+      Format.eprintf "%a@." (Diagnostic.pp_pretty ~uri:display ~color) diagnostic;
+      left_as_it_was ();
+      1
+  | exception error -> Extraction.abandon extraction; raise error
+  | () ->
   (* The runtime keeps a heap at its high-water mark until told otherwise,
      and proof state is the most this run ever holds. *)
-  if not (with_progress "compacting after checking" Runtime_memory.compact) then
+  if not (with_progress "compacting after checking" (fun () -> Runtime_memory.compact ~reason:"the end of checking")) then
     Printf.eprintf "graded_cli html: the heap was not compacted after checking, since a collection was already under way\n%!";
   Printf.eprintf "checked %d theories in %.1f s with %d theory search steps; freezing documentation\n%!"
     checked_count (Heartbeat.elapsed heartbeat) !theory_steps;
   Graded_presentation.Library_documentation.verify documentation_inputs;
-  (* A subset site cannot link the catalogue's results from theories it
-     does not show. *)
-  let catalogue = Graded_presentation.Catalogue.within ~root:options.root ~theories:shown_names areas in
-  match with_progress "freezing documentation snapshot" (fun () -> Extraction.finish ~catalogue extraction) with
+  (* Once the snapshot is frozen nothing reports what is being frozen, and
+     the report must not keep the extraction, with the index and every
+     scope its cards were written in, while the snapshot is written. *)
+  let finish () =
+    Fun.protect ~finally:(fun () -> freezing := (fun () -> [])) (fun () -> Extraction.finish ~catalogue extraction) in
+  match with_progress "freezing documentation snapshot" finish with
   | exception Graded_presentation.Figure_assets.Rejected diagnostic ->
       Format.eprintf "%a@." (Diagnostic.pp_pretty ~uri:display ~color) diagnostic;
       left_as_it_was ();
@@ -383,7 +482,7 @@ let render_snapshot (options : Runtime_options.t) ~snapshot_directory ~output ~p
     if now -. before >= 5. && Atomic.compare_and_set last_report before now then
       Printf.eprintf "graded_cli html: rendered %d of %d pages\n%!" count total in
   let report = Graded_presentation.Documentation_snapshot_site.write ~jobs:render_jobs ~draw ~on_page ~accept
-      ~root:options.root ~output snapshot in
+      ~sources:(snd (spanned options)) ~root:options.root ~output snapshot in
   memory_summary "rendering documentation";
   Option.iter (fun cache -> Graded_presentation.Tikz.forget_unused ~cache) (Graded_presentation.Tikz.default_cache ());
   Printf.eprintf "rendered %d pages documenting %d declarations, with %d TikZ pictures, in %.1f s\n%!"
@@ -431,18 +530,35 @@ let render_snapshot (options : Runtime_options.t) ~snapshot_directory ~output ~p
   | exception Snapshot.Codec.Error {offset; message} ->
       Graded_presentation.Publication_error.fail (Printf.sprintf "documentation snapshot at byte %d: %s" offset message)
 
-let run options ~output ?publication_output ~require_documentation ~validate_library ~render_jobs ~tikz_jobs names =
+let run options ~output ?publication_output ?(documentation = []) ~require_documentation ~validate_library ~render_jobs ~tikz_jobs names =
   if render_jobs < 1 then raise (Runtime_options.Usage "render jobs must be positive");
   if tikz_jobs < 1 then raise (Runtime_options.Usage "TikZ jobs must be positive");
   (* A bad destination is found now, not after hours of checking. *)
   let published = Option.value ~default:output publication_output in
   List.iter Graded_presentation.Site_directory.validate_output [output; published];
+  (* Without a theory named, the site documents the root's library and each
+     library the library path offers, whole. A subset site names its
+     theories and still reads every library, so that the catalogue's facts
+     are found where they belong. *)
+  let names = match names with
+    | _ :: _ -> names
+    | [] -> match Runtime_options.site_libraries options with
+      | Some {owners = _ :: _ as owners; _} ->
+        (* A library published elsewhere is not documented here. *)
+        let owners = match linked options ~documentation with
+          | Some published -> List.filter (fun owner -> Option.is_none (published owner)) owners
+          | None -> owners in
+        (* Each phase is this invocation again; the public one reports. *)
+        if Option.is_none (Site_process.current ()) then
+          Printf.eprintf "graded_cli html: documenting the libraries from %s\n%!"
+            (String.concat ", " (List.map Graded.Theory_name.to_string owners));
+        owners
+      | Some _ | None -> raise (Runtime_options.Usage "html requires a theory name, unless its root holds a library") in
   Site_process.dispatch ~beside:output
     ~check:(fun snapshot_directory ->
-      try check_snapshot options ~snapshot_directory ~published ~require_documentation ~validate_library names
-      with Control_exception.Resource_limit limit ->
-        raise (Control_exception.Resource_limit
-                 (Control_exception.extend limit "; --memory-limit MIB sets another budget, and 0 sets none")))
+      try check_snapshot options ~snapshot_directory ~published ~documentation ~require_documentation ~validate_library names
+      with Control_exception.Resource_limit ({cause = Memory; _} as limit) ->
+        raise (Control_exception.Resource_limit (Control_exception.extend limit (memory_stop_advice ()))))
     ~render:(fun snapshot_directory ->
       render_snapshot options ~snapshot_directory ~output ~published ~render_jobs ~tikz_jobs)
 

@@ -15,6 +15,10 @@ module Normed = Fixture.Make (struct let theories =
      "Arithmetic.Real.Addition"; "Arithmetic.Real.Basic"; "Arithmetic.Real.Classical";
      "Order.Apartness"; "Order.Linear"; "Sets.Set.Basic"; "Topology.Metric.ClosedBall"] end)
 
+module Zero = Fixture.Make (struct let theories =
+    ["Algebra.Characteristic.Zero"; "Algebra.Field.Basic"; "Algebra.Field.CharacteristicZero"; "Algebra.Group.Basic";
+     "Algebra.Monoid"; "Algebra.Ring.Basic"; "Algebra.Semiring"; "Arithmetic.Natural.Basic"; "Arithmetic.Natural.Cast"] end)
+
 module Fixture = Fixture.Make (struct let theories =
     ["Algebra.Group.Basic"; "Algebra.Monoid"; "Algebra.Ring.Basic"; "Algebra.Semiring"; "Sets.Finite.Index";
      "Sets.Set.Basic"] end)
@@ -197,6 +201,60 @@ where
       by (rule Target.zero_ball_private[OF member])
     show ?thesis
       by assumption
+  qed
+end
+|}));
+  run "assumption closes a side goal of a field law in a characteristic-zero field" (fun () ->
+      (* The cast and its nonvanishing are stated over the semiring and the
+         characteristic-zero class, the side goal of the field law over the
+         field class: the one fact has several superclass spellings. *)
+      check_ok "premises, chained facts and the field method" (check_document Zero.theory {|
+theory CharacteristicZeroRoutes where
+open Algebra.Characteristic.Zero
+open Algebra.Field.Basic
+open Algebra.Field.CharacteristicZero
+open Algebra.Group.Basic
+open Algebra.Monoid
+open Algebra.Ring.Basic
+open Algebra.Semiring
+open Arithmetic.Natural.Basic
+open Arithmetic.Natural.Cast
+
+lemma cancel:
+    fixes γ : {field}
+      and s o w : γ
+  assumes w ≠ 0
+    shows w ⋅ (s / (w ⋅ o)) = s / o
+by (field; assumption)
+
+context includes Arithmetic.Natural.Cast.Notation where
+  lemma from_premise:
+      fixes γ : {characteristic_zero_field}
+        and a : ℕ
+        and s o : γ
+    assumes (↑a : γ) ≠ 0
+      shows ↑a ⋅ (s / (↑a ⋅ o)) = s / o
+  by (rule cancel; assumption)
+
+  lemma from_premise_by_field:
+      fixes γ : {characteristic_zero_field}
+        and a : ℕ
+        and s o : γ
+    assumes (↑a : γ) ≠ 0
+      shows ↑a ⋅ (s / (↑a ⋅ o)) = s / o
+  by (field; assumption)
+
+  lemma from_semiring_fact:
+      fixes γ : {characteristic_zero_field}
+        and a : ℕ
+        and s o : γ
+    assumes a ≠ 0
+      shows ↑a ⋅ (s / (↑a ⋅ o)) = s / o
+  proof -
+    have nonzero: (↑a : γ) ≠ 0
+      using assms by simp
+    show ?thesis
+      using nonzero by (rule cancel; assumption)
   qed
 end
 |}));

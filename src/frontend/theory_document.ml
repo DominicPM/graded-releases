@@ -76,8 +76,8 @@ let same_kind (left : Parser.occurrence_kind) (right : Parser.occurrence_kind) =
   | Type_alias (name, arguments), Type_alias (name', arguments') ->
       String.equal name name' && Option.equal (List.equal Kernel.type_equal) arguments arguments'
   | Type_variable left, Type_variable right -> Option.equal String.equal left right
-  | Application (name, written), Application (name', written') | Qualified (name, written), Qualified (name', written') ->
-      String.equal name name' && written == written'
+  | Application (name, written), Application (name', written') -> String.equal name name' && written == written'
+  | Qualified (name, qualified), Qualified (name', qualified') -> String.equal name name' && qualified == qualified'
   | Lambda written, Lambda written' -> written == written'
   | Notated (notation, written), Notated (notation', written') -> Mixfix.equal notation notation' && written == written'
   | Parentheses check, Parentheses check' -> check == check'
@@ -198,7 +198,9 @@ let package_proof (command : Theory_syntax.command) = match command.node with
   | Declaration _ | Scope _ | Import _ | Lemma _ | Notepad _ | Lemmas _ | Locale _ | Context _ | Bundle _
   | ML _ | Method _ | Macro _ | Heading _ -> None
 
-type timing = { seconds : float; calls : Proof_method.timed_calls }
+type timing = { seconds : float; calls : Proof_method.timed_calls; methods : string list }
+
+type provenance = Ran | Kept | Theorem_kept | Installed
 
 type result = {
   theory : Theory.t;
@@ -212,6 +214,7 @@ type result = {
   locales : Documentation.entity list;
   warnings : Diagnostic.t list;
   timing : timing option;
+  provenance : provenance;
 }
 
 type proved_obligation = {
@@ -222,12 +225,16 @@ type proved_obligation = {
   source_proof : Proof_text.t;
   certificate : Kernel.thm;
   proof_occurrences : Parser.occurrence list;
+  proof_methods : string list;
+  proof_seconds : float;
   source_checked : bool;
 }
 
 type stored_proof = {
   stored_theorem : Kernel.thm;
   stored_occurrences : Parser.occurrence list;
+  stored_methods : string list;
+  stored_seconds : float;
 }
 
 type image = {
@@ -307,10 +314,28 @@ let attach ?(members = []) before (command : Theory_syntax.command) (result : re
    well as back. The theory's own documentation is read in the scope its
    commands leave and, failing that, as the command that declared what it
    names wrote that name. *)
-(* Documentation warnings, including those a reused result carries, are
-   recomputed; every other warning about a command, such as the host's or
-   one about its statement, survives resolution. *)
-let survives_resolution warning = not (Documentation.analysed warning)
+(* Documentation warnings and unused import alias hints, including those a
+   reused result carries, are recomputed, since what the whole theory
+   writes decides them; every other warning about a command, such as the
+   host's or one about its statement, survives resolution. *)
+let survives_resolution (warning : Diagnostic.t) =
+  not (Documentation.analysed warning) && warning.code <> Diagnostic.Import_unused_alias
+
+(* Each import's unused alias hint, with the command that binds the alias,
+   read from the theory's [name.shorter] hints and its text. *)
+let with_alias_hints (document : Theory_syntax.t) results =
+  let shortened = List.concat_map (fun (result : result) ->
+      List.filter (fun (hint : Diagnostic.t) -> hint.code = Diagnostic.Name_shorter) result.warnings) results in
+  match Import_aliases.hints document ~shortened with
+  | [] -> results
+  | hints ->
+      List.mapi (fun index (result : result) ->
+          match List.nth_opt document.commands index with
+          | Some (command : Theory_syntax.command) ->
+              let own = List.filter (fun (hint : Diagnostic.t) ->
+                  command.range.start <= hint.primary.start && hint.primary.stop <= command.range.stop) hints in
+              if own = [] then result else {result with warnings = result.warnings @ own}
+          | None -> result) results
 
 let host (result : result) = List.filter survives_resolution result.warnings
 
@@ -328,6 +353,7 @@ let resolve ?(theory_exists = fun _ -> false) (document : Theory_syntax.t) theor
           (List.fold_left (fun theory entity -> Theory.document theory entity documentation) theory entities, warnings @ more),
           (entities, documentation)) (theory, host result) result.documented in
       theory, {result with documented; warnings}) theory results in
+  let results = with_alias_hints document results in
   match document.documentation with
   | None -> theory, results, []
   | Some block ->
@@ -579,7 +605,9 @@ let constant_hint hints theory written (inferred : Parser.inferred_type option) 
    particular, which says nothing about the constant
    ({!Theory.hidden_constant_hint}). A variable meant to shadow a
    compatible constant is written among the fixed ones. A variable may
-   still share its name with a constant, so this never rejects. One whose
+   still share its name with a constant, so this never rejects; the proof
+   checker refuses a local claim that generalises such a name, by the
+   theory's ancestry alone, before its proof runs. One whose
    name is a locale's in scope is reported as reading that locale, which is
    no term, as a variable ({!Theory.locale_name_hint}). *)
 let hidden_warnings ?(defining = fun _ -> false) ~hints theory occurrences =
@@ -679,6 +707,10 @@ type run = {
   on_failed_observations : (observations -> unit) option;
   on_proved : (proved_obligation -> unit) option;
   image : image option;
+  reuse : image option;
+      (* The theorems a previous check of the same command proved, offered
+         as [image] offers stored ones; accepted, one stands for the
+         authored proof that proved it, so the proof counts as checked. *)
   on_proof_failure : (Proof_check.snapshot list -> unit) option;
   on_occurrences : Parser.occurrence list -> unit;
   cancelled : unit -> bool;
@@ -698,7 +730,7 @@ type run = {
 let finished ?theorem ?(proof = no_observations) ?(warnings = []) (run : run) theory =
   let theory = Theory.unrestrict_local_facts theory in
   {theory; source_checked = !(run.checked_natively); theorem; proof; occurrences = []; declared = [];
-   documented = []; allowed = []; locales = []; warnings; timing = None}
+   documented = []; allowed = []; locales = []; warnings; timing = None; provenance = Ran}
 
 (* The run of a command that localises only the facts of the open locale its
    text can cite ({!Theory.restrict_local_facts}): a locale's ancestry gives
@@ -752,40 +784,50 @@ let distinct_occurrences occurrences =
       not (List.exists (same_kind o.kind) kinds) && (Hashtbl.replace seen place (o.kind :: kinds); true)) occurrences
 
 (* A stored theorem stands for a proof only once it certifies the goal
-   this source has just elaborated; otherwise the proof runs. *)
-let proof_image (run : run) =
+   this source has just elaborated; otherwise the proof runs. Each offer
+   says whether its theorem stands for the authored proof, and how a
+   certificate it fails is described; a previous check's comes first. *)
+let proof_offers (run : run) =
   if Option.is_none run.prover && run.extensions = [] && Option.is_none run.host
-  then run.image
-  else None
+  then List.filter_map Fun.id [Option.map (fun reuse -> reuse, true, "previous check") run.reuse;
+                               Option.map (fun image -> image, false, "theory image") run.image]
+  else []
 
-let imaged (run : run) local goal current = match proof_image run with
-  | Some image ->
+let imaged (run : run) local goal current =
+  List.find_map (fun ((image : image), source_checked, operation) ->
       Option.bind (image.image_theorem run.command current (Theory.signature local)) (fun stored ->
-          let accepted = match Proof_state.try_certify (Theory.signature local) goal ~operation:"theory image" stored.stored_theorem with
-            | Ok theorem -> Some ({Proof_check.theorem; snapshots = []; source_checked = false}, stored.stored_occurrences)
+          let accepted = match Proof_state.try_certify (Theory.signature local) goal ~operation stored.stored_theorem with
+            | Ok theorem -> Some ({Proof_check.theorem; snapshots = []; source_checked}, stored.stored_occurrences,
+                                  stored.stored_methods, stored.stored_seconds)
             | Error _ -> None in
           image.image_outcome run.command current (Option.is_some accepted);
-          accepted)
-  | None -> None
+          accepted)) (proof_offers run)
 
-(* The proof obligation's result, with the occurrences it reported.  A
-   proof that is not run reports those its image recorded when it did, in
-   the places it would have: the document reads the same names either way.
-   The proof's own reports reach [run] through [report]. *)
+(* The proof obligation's result, with the occurrences it reported and
+   the methods it called.  A proof that is not run reports those its image
+   recorded when it did, in the places it would have: the document reads
+   the same names either way, and the command's timing counts the same
+   methods. The proof's own reports reach [run] through [report]. *)
 let proved (run : run) local goal proof action =
   let current = !(run.next_ordinal) in
   incr run.next_ordinal;
   let reported = ref [] in
   let report batch = reported := List.rev_append batch !reported; run.on_occurrences batch in
-  let result = match imaged run local goal current with
-    | Some (proof, occurrences) -> if occurrences <> [] then report occurrences; Ok proof
-    | None -> action report in
+  let result, methods, seconds = match imaged run local goal current with
+    | Some (proof, occurrences, methods, seconds) ->
+        if occurrences <> [] then report occurrences;
+        Mechanism_usage.note_all methods;
+        Ok proof, methods, seconds
+    | None ->
+        let timer = Runtime_memory.start_timer () in
+        let result, methods = Mechanism_usage.recording (fun () -> action report) in
+        result, methods, Runtime_memory.working_seconds timer in
   Result.iter (fun (result : Proof_check.result) ->
       run.checked_natively := !(run.checked_natively) && result.source_checked;
       Option.iter (fun observe ->
           observe {command = run.command; ordinal = current; language = local; goal; source_proof = proof;
                    certificate = result.theorem; proof_occurrences = distinct_occurrences (List.rev !reported);
-                   source_checked = result.source_checked}) run.on_proved) result;
+                   proof_methods = methods; proof_seconds = seconds; source_checked = result.source_checked}) run.on_proved) result;
   result
 
 let prove_goal ?prelude ?(own = []) (run : run) goal proof =
@@ -965,7 +1007,7 @@ let lemma_command ({theory; command; replay; fixed; assumptions; on_occurrences;
            are both needed only if certificate admission falls back. The
            ordinary source route keeps the same preparation profile. *)
         let prelude =
-          if Option.is_some (proof_image run) then make_prelude
+          if proof_offers run <> [] then make_prelude
           else let prepared = make_prelude () in fun () -> prepared in
         Ok (presentation, own, statement, bound, written, used, prelude) in
   match profile_phase run "preparation" prepare with
@@ -1509,7 +1551,7 @@ let explained theory (command : Theory_syntax.command) (diagnostic : Diagnostic.
 let advisory hints =
   try hints () with exn when not (Control_exception.is_control exn) -> []
 
-let execute_with ?prover ?prepared_instance ?replay ?phase_profile ?(defer_proofs = false) ?on_failed_observations ?on_proved ?image ?(extensions = []) ?host ?control ?on_proof_failure ?on_occurrences ?on_warning
+let execute_with ?prover ?prepared_instance ?replay ?phase_profile ?(defer_proofs = false) ?on_failed_observations ?on_proved ?image ?reuse ?(extensions = []) ?host ?control ?on_proof_failure ?on_occurrences ?on_warning
     ?(observed = ignore) theory (command : Theory_syntax.command) =
   let report_occurrences = on_occurrences in
   let members = ref [] in
@@ -1528,7 +1570,7 @@ let execute_with ?prover ?prepared_instance ?replay ?phase_profile ?(defer_proof
   let inherited = Theory.target theory in
   let run = {
     theory; command; control; phase_profile; extensions; host; prover; prepared_instance; replay; on_failed_observations;
-    on_proved; image; on_proof_failure; on_occurrences; members; inherited; alternatives = ref [];
+    on_proved; image; reuse; on_proof_failure; on_occurrences; members; inherited; alternatives = ref [];
     defer_proofs = defer_proofs && extensions = [] && Option.is_none host && Option.is_none prover;
     cancelled = (fun () -> Search_control.poll control; false);
     next_ordinal = ref 0;
@@ -1541,7 +1583,7 @@ let execute_with ?prover ?prepared_instance ?replay ?phase_profile ?(defer_proof
      escapes the checker. A budget a declaration exhausted is reported the
      same way; cancellation still propagates. *)
   let result = try dispatch run with
-    | Refusal.Refused message ->
+    | Refusal.Refused {reason = message; _} ->
         Error (Diagnostic.error ~code:Diagnostic.Declaration_failed ~phase:Diagnostic.Declaration command.range message)
     | Search_control.Resource_limit {message; _} ->
         Error (Diagnostic.exhaustion ~code:Diagnostic.Declaration_resource ~phase:Diagnostic.Declaration command.range message) in
@@ -1625,7 +1667,7 @@ let rec replay_observations theory command control =
 and execute ?(observe = true) ?extensions ?host ?control ?on_proved ?image ?on_proof_failure ?on_occurrences ?on_warning theory (command : Theory_syntax.command) =
   execute_command ~observe ?extensions ?host ?control ?on_proved ?image ?on_proof_failure ?on_occurrences ?on_warning theory command
 
-and execute_command ?(observe = true) ?extensions ?host ?control ?on_proved ?image ?phase_profile ?on_proof_failure ?on_failed_observations ?on_occurrences ?on_warning theory (command : Theory_syntax.command) =
+and execute_command ?(observe = true) ?extensions ?host ?control ?on_proved ?image ?reuse ?phase_profile ?on_proof_failure ?on_failed_observations ?on_occurrences ?on_warning theory (command : Theory_syntax.command) =
   (* Without [observe], and with nothing but the command to run, a lemma's
      observations are replayed when asked for, by executing it again. *)
   let replay = if observe || not (plain_lemma ?host ?extensions command) then None
@@ -1648,7 +1690,7 @@ and execute_command ?(observe = true) ?extensions ?host ?control ?on_proved ?ima
               let message = Proof_trace.summary diagnostic.Diagnostic.message in
               if diagnostic.exhausted then Proof_trace.Exhausted message else Proof_trace.Failed message)
         (fun () ->
-          execute_with ~defer_proofs:(not observe && Option.is_some (package_proof command)) ?on_failed_observations ?replay ?phase_profile ?on_proved ?image ?extensions ?host ~control ?on_proof_failure ?on_occurrences ?on_warning theory command) in
+          execute_with ~defer_proofs:(not observe && Option.is_some (package_proof command)) ?on_failed_observations ?replay ?phase_profile ?on_proved ?image ?reuse ?extensions ?host ~control ?on_proof_failure ?on_occurrences ?on_warning theory command) in
       proof_warnings := warnings;
       result
     with
@@ -1702,6 +1744,8 @@ type checked = {
   results : result list;
   warnings : Diagnostic.t list;
   reused : int;
+  reused_suffix : int;
+  forked : int;
   reusable : bool;
   source_checked : bool;
 }
@@ -1777,37 +1821,46 @@ type prefix = {
 (** Successfully checked commands before a failure. This is a query snapshot,
     not a checked document or an importable loader entry. *)
 
+let same_text (a : Theory_syntax.command) (b : Theory_syntax.command) =
+  String.equal (Source.slice (Theory_syntax.extent a)) (Source.slice (Theory_syntax.extent b))
+
+(* The move of a command whose text is unchanged. *)
+let moved (old : Theory_syntax.command) (current : Theory_syntax.command) =
+  Command_relocation.moved ~was:(Theory_syntax.extent old) ~now:(Theory_syntax.extent current)
+
+(* The commands both checks begin with alike, each with its previous result;
+   then the rest of the previous commands, with their results, as far as it
+   has them; then the rest of the current commands. *)
 let common_prefix control (previous : checked) commands =
   let rec collect prefix old results current =
     Search_control.poll control;
     match old, results, current with
-    | (a : Theory_syntax.command) :: old, result :: results, (b : Theory_syntax.command) :: current
-        when Source.slice (Theory_syntax.extent a) = Source.slice (Theory_syntax.extent b) -> collect ((a, b, result) :: prefix) old results current
-    | _, _, remaining -> List.rev prefix, remaining in
+    | a :: old, result :: results, b :: current when same_text a b -> collect ((a, b, result) :: prefix) old results current
+    | old, results, remaining ->
+        let rec zip acc old results = match old, results with
+          | a :: old, result :: results -> zip ((a, result) :: acc) old results
+          | _ -> List.rev acc in
+        List.rev prefix, zip [] old results, remaining in
   collect [] previous.document.commands previous.results commands
 
-let relocate_prefix control (previous : checked) document prefix =
-  let locations = Array.of_list (List.map (fun (old, current, _) -> Theory_syntax.extent old, Theory_syntax.extent current) prefix) in
-  let old_source = previous.document.source and new_source = document.Theory_syntax.source in
-  let relocate (range : Source.range) =
-    if range.source != old_source then range
-    else
-      let rec find lo hi =
-        if lo >= hi then lo - 1
-        else let mid = lo + (hi - lo) / 2 in
-          if (fst locations.(mid)).start <= range.start then find (mid + 1) hi else find lo mid in
-      let index = find 0 (Array.length locations) in
-      if index < 0 then invalid_arg "cached command provenance precedes the reused prefix";
-      let old, current = locations.(index) in
-      if range.stop > old.stop then invalid_arg "cached command provenance escapes the reused command";
-      let shift = current.start - old.start in
-      Source.range new_source (range.start + shift) (range.stop + shift) in
-  (* One mapper preserves shared theory snapshots and metadata subtrees. *)
-  let map_origins = Theory.map_origins relocate in
+let relocate_timing relocate = Option.map (fun (timing : timing) ->
+    {timing with calls = {timing.calls with
+                          slowest = List.map (fun (call : Proof_method.timed_call) -> {call with range = relocate call.range})
+                              timing.calls.slowest}})
+
+(* The previous results of reused commands, in the current source: their
+   theories and everything they report relocated, one after another from
+   [input], the theory the first of them starts from. [map_origins] is
+   shared by every relocation of one check, so that the snapshots the
+   theories share stay shared. The warnings that resolution recomputes from
+   the whole theory ({!survives_resolution}) are dropped, not relocated: one
+   about a command may reach into others, as an unused alias hint on an
+   import has a fix writing the alias's uses throughout the theory. *)
+let relocate_results control relocate map_origins ~input reused =
   let relocate_theory theory =
     Search_control.poll control;
     map_origins theory in
-  let before = ref previous.initial in
+  let before = ref input in
   List.map (fun (_, command, (result : result)) ->
       Search_control.poll control;
       let input = !before in
@@ -1831,14 +1884,346 @@ let relocate_prefix control (previous : checked) document prefix =
                        result.documented;
                    allowed = List.map (fun (entity, (pragma : Pragma.t)) -> entity, {pragma with range = relocate pragma.range})
                        result.allowed;
-                   warnings = List.map (Diagnostic.map_ranges relocate) result.warnings;
-                   timing = Option.map (fun (timing : timing) ->
-                       {timing with calls = {timing.calls with
-                                             slowest = List.map (fun (call : Proof_method.timed_call) -> {call with range = relocate call.range})
-                                                 timing.calls.slowest}}) result.timing;
-                   theory; proof}) prefix
+                   warnings = List.map (Diagnostic.map_ranges relocate) (host result);
+                   timing = relocate_timing relocate result.timing;
+                   theory; proof; provenance = Kept}) reused
 
-type progress = { document : Theory_syntax.t; checked : int; next : Source.range option }
+(* A lemma of the previous check edited only within its proof, as the
+   current command, with the unchanged commands after it: each previous,
+   current, and with its previous result. *)
+type edited_proof = {
+  old_result : result;
+  current : Theory_syntax.command;
+  after : (Theory_syntax.command * Theory_syntax.command * result) list;
+}
+
+(* The move of a lemma whose text is unchanged but for its proof, with the
+   space before it. *)
+let[@warning "-4"] proof_edit (old : Theory_syntax.command) (current : Theory_syntax.command) =
+  match old.node, current.node with
+  | Lemma {statement = old_statement; proof = old_proof; _}, Lemma {statement; proof; _} ->
+      let old_extent = Theory_syntax.extent old and extent = Theory_syntax.extent current in
+      let edited (statement : Source.range) (proof : Source.range) (extent : Source.range) =
+        if extent.start <= statement.stop && statement.stop <= proof.start && proof.stop <= extent.stop
+        then Some (statement.stop, proof.stop) else None in
+      let text (extent : Source.range) start stop = Source.slice (Source.range extent.source start stop) in
+      (match edited old_statement old_proof.range old_extent, edited statement proof.range extent with
+       | Some (old_start, old_stop), Some (start, stop)
+         when String.equal (text old_extent old_extent.start old_start) (text extent extent.start start)
+              && String.equal (text old_extent old_stop old_extent.stop) (text extent stop extent.stop) ->
+           Some (Command_relocation.around ~was:old_extent ~now:extent ~edited:(Source.range old_extent.source old_start old_stop))
+       | _ -> None)
+  | _ -> None
+
+(* The edit, if the commands after the common prefix differ from the
+   previous check's only in one lemma's proof. *)
+let edited_proof old_rest remaining =
+  match old_rest, remaining with
+  | (old, old_result) :: old_after, current :: after when List.compare_lengths old_after after = 0
+      && List.for_all2 (fun (a, _) b -> same_text a b) old_after after ->
+      Option.map (fun move ->
+          {old_result; current; after = List.map2 (fun (a, result) b -> a, b, result) old_after after},
+          move :: List.map2 (fun (a, _) b -> moved a b) old_after after)
+        (proof_edit old current)
+  | _ -> None
+
+(* Whether two theorems are indistinguishable to every later command: the
+   same statement, grade and declarations used. *)
+let alike (a : Kernel.thm option) (b : Kernel.thm option) = match a, b with
+  | Some a, Some b -> Kernel.Image.recorded_alike a b
+  | _ -> false
+
+(* A command's tokens, without documentation; as many as lex where the rest
+   does not. *)
+let words range =
+  let partial = ref [||] in
+  let tokens = try Lexer.scan_theory ~on_failure:(fun tokens -> partial := tokens) range with Lexer.Error _ -> !partial in
+  List.filter (fun (token : Lexer.token) -> not (Lexer.is_documentation token.kind)) (Array.to_list tokens)
+
+(* The components of the name a lemma declares in [theory], below the
+   theory's own namespace or the open locale's: a citation of it writes
+   some of them, at least the last. Nothing for any other command. [None]
+   for a name under a constant's or a type's, where a package or method
+   looks a fact up by a name it builds, as [compute] finds [c.spec] and
+   [induct] finds [t.induct], so that no citation need write it. *)
+let[@warning "-4"] lemma_name theory (command : Theory_syntax.command) = match command.node with
+  | Lemma {name; _} ->
+      let components = match Ident.components name with
+        | first :: rest -> Ident.components (Namespace.qualify (Theory.scope theory) (Ident.make [first])) @ rest
+        | [] -> [] in
+      let qualifier = String.concat "." (List.filteri (fun index _ -> index < List.length components - 1) components) in
+      let signature = Theory.signature theory in
+      if Option.is_some (Kernel.constant_symbol_opt signature qualifier) || Option.is_some (Kernel.type_symbol_opt signature qualifier)
+      then None
+      else
+        let rec below prefix components = match prefix, components with
+          | [], rest -> Some rest
+          | first :: prefix, component :: rest when String.equal first component -> below prefix rest
+          | _ :: _, _ -> None in
+        let locale = Option.fold ~none:[] ~some:(fun (locale, _) -> Ident.components locale) (Theory.target theory) in
+        let root = Theory_name.components (Theory.name theory) in
+        Some (List.find_map (fun prefix -> if prefix = [] then None else below prefix components) [locale; root]
+              |> Option.value ~default:components)
+  | _ -> Some []
+
+let[@warning "-4"] lemma_attributes (command : Theory_syntax.command) = match command.node with
+  | Lemma {attributes; _} -> Some attributes
+  | _ -> None
+
+let contains text word =
+  let length = String.length word in
+  let rec from start = start + length <= String.length text
+                       && (String.equal (String.sub text start length) word || from (start + 1)) in
+  from 0
+
+(* Whether a command may read what one of the names stands for: it writes
+   one of them as a name or a name's component, or it cites a fact by its
+   statement between quotation marks, which may find any fact in its
+   context ({!Theory.restrict_local_facts}), or it traces a method, whose
+   report names facts from the whole theory. *)
+let may_read names (command : Theory_syntax.command) =
+  names <> []
+  && (contains (Source.slice command.range) "\u{2039}"
+      || List.exists (fun (token : Lexer.token) -> match Lexer.name_text token.kind with
+          | Some "trace" -> true
+          | Some spelling -> List.exists (fun component -> List.mem component names) (String.split_on_char '.' spelling)
+          | None -> false) (words command.range))
+
+(* Whether a lemma's proof may consult facts of the theory it does not
+   name: [cases] on a proposition looks for a decision of it among them all
+   ({!Theory.support}), and a proof method that is a script may run [cases]
+   where the lemma does not write it. *)
+let may_read_any theory (command : Theory_syntax.command) =
+  let macros = List.map Ident.basename (Theory.macro_names theory) in
+  List.exists (fun (token : Lexer.token) -> match Lexer.name_text token.kind with
+      | Some spelling ->
+          let last = List.fold_left (fun _ component -> component) spelling (String.split_on_char '.' spelling) in
+          String.equal last "cases" || List.mem last macros
+      | None -> false) (words command.range)
+
+(* The commands after a change of lemmas alone, as the current check
+   executes them again: [changes] are those lemmas, before and now,
+   [local] whether one of them lay in an open locale, and [after] each
+   later command, current, with its previous command and result, in
+   order. *)
+type restated = {
+  changes : Theory_syntax.command list;
+  local : bool;
+  after : (Theory_syntax.command * (Theory_syntax.command * result)) list;
+}
+
+(* The change, if the commands after the common prefix differ from the
+   previous check's in lemmas without attributes alone: those of the
+   previous commands and of the current ones that differ, the longest
+   common suffix of both set apart. *)
+let restated old_rest remaining =
+  let rec common suffix old current = match old, current with
+    | (a, result) :: old, b :: current when same_text a b -> common ((b, (a, result)) :: suffix) old current
+    | old, current -> suffix, old, current in
+  let after, removed, added = common [] (List.rev old_rest) (List.rev remaining) in
+  let changes = List.map fst removed @ added in
+  (* A lemma leaves the scope it was read in as it found it, so the
+     theory it produced says whether it lay in a locale. *)
+  let local = List.exists (fun (_, (result : result)) -> Option.is_some (Theory.target result.theory)) removed in
+  if changes <> [] && List.for_all (fun command -> lemma_attributes command = Some []) changes
+  then Some {changes; local; after}
+  else None
+
+(* The offer of a theorem a lemma's proof proved elsewhere, as the stored
+   proof of its one obligation, reporting the occurrences and methods its
+   proof reported and the seconds it took; and whether it was accepted. *)
+let theorem_offer ~occurrences ~(timing : timing option) theorem =
+  let accepted = ref false in
+  let offer = {
+    image_theorem = (fun _ ordinal _ ->
+        if ordinal = 0 then
+          Some {stored_theorem = theorem; stored_occurrences = occurrences;
+                stored_methods = Option.fold ~none:[] ~some:(fun (timing : timing) -> timing.methods) timing;
+                stored_seconds = Option.fold ~none:0. ~some:(fun (timing : timing) -> timing.calls.seconds) timing}
+        else None);
+    image_outcome = (fun _ ordinal outcome -> if ordinal = 0 then accepted := outcome);
+  } in
+  offer, accepted
+
+(* The offer of the theorem a lemma of the previous check proved to the
+   same lemma checked again, with what its proof reported there, in the
+   current source: the occurrences its proof read, the command's warnings
+   that survive resolution, and its timing; and whether the offer was
+   accepted. Nothing where a range it reported has no place in the current
+   source. *)
+let[@warning "-4"] previous_proof (previous : checked) (old : Theory_syntax.command) (result : result) current theorem =
+  match old.node with
+  | Lemma {statement; _} ->
+      let relocate = Command_relocation.relocation previous.document.source [moved old current] in
+      let in_proof (occurrence : Parser.occurrence) =
+        occurrence.range.source != statement.source || occurrence.range.start >= statement.stop in
+      (match List.map (fun (occurrence : Parser.occurrence) -> {occurrence with range = relocate occurrence.range})
+               (List.filter in_proof result.occurrences),
+             List.map (Diagnostic.map_ranges relocate) (host result),
+             relocate_timing relocate result.timing with
+       | exception Invalid_argument _ -> None
+       | occurrences, warnings, timing ->
+           let offer, accepted = theorem_offer ~occurrences ~timing:result.timing theorem in
+           Some (offer, accepted, warnings, timing))
+  | _ -> None
+
+(* Forked proofs. A theory's commands are checked in order on one domain,
+   the main one, which alone builds the theory: it elaborates each
+   statement, publishes each theorem and registers each declaration, so
+   that the checked theory, its facts and their order, its warnings and its
+   interface digest are those of a check without forking. Helpers on other
+   domains run ahead of it only the proofs of
+   later lemmas that cannot see the lemmas before them: from the theory as
+   it stands before a lemma, each later lemma is checked whole, but its
+   result is discarded save its theorem, what its proof reported and what
+   it cost, while the commands between are lemmas without attributes, which
+   add facts and nothing else, and the later lemma writes none of their
+   names, cites no fact by its statement, traces no method, and neither
+   splits cases nor calls a method script, which may consult every fact.
+   This is the condition under which a check reusing a previous one keeps
+   a later lemma's theorem ({!restated}), so it reads the facts it would read
+   in order. Outside a locale only: a lemma in an open locale holds the
+   locale's earlier lemmas among the facts of its context.
+
+   When the main domain reaches such a lemma, it waits for a helper that
+   has started its proof, or claims one not yet started and proves it
+   itself, as it does when no helper ran it or its proof failed, ran out of
+   a budget or was stopped: every failure is the main domain's own, found in
+   order, as a check without forking finds it. A theorem proved ahead is a
+   kernel theorem, offered as a stored proof is ({!theorem_offer}): it
+   stands for the proof only once {!Proof_state.try_certify} accepts it for
+   the goal the main domain has just elaborated, in the current signature,
+   with its context, hypotheses and grade. Nothing is published before its
+   proof has succeeded, so no command ever sees an unproved statement, and
+   the check returns only once every proof it adopted has. The steps a
+   proof ahead charged its own count are charged to the theory's allowance
+   when it is adopted, and one that would not fit in what remains is proved
+   again in order, so that the allowance is exhausted where it would be.
+   When the check ends, helpers still running are stopped and their work
+   discarded.
+
+   Helpers hold places of the load checking the theory, which they borrow
+   only while idle ({!Theory_scheduler.lend}): the theory's check and its
+   helpers never run on more domains than the load's jobs, a theory of the
+   load ready to run takes back the places lent as their helpers finish
+   their current proofs, and a helper with nothing queued ends rather than
+   waiting. The main domain waits for a helper's proof holding its own
+   place. *)
+type speculated = { spec_result : result; spec_steps : int; spec_timing : timing }
+
+type speculation_state =
+  | Queued
+  | Running
+  | Claimed  (* The main domain proves the lemma itself. *)
+  | Finished of speculated option  (* [None]: the proof failed or was stopped. *)
+
+type speculation = { snapshot : Theory.t; speculative : Theory_syntax.command; state : speculation_state Atomic.t }
+
+type forking = {
+  places : Theory_scheduler.places;  (* The load's, from which helpers borrow. *)
+  window : int;  (* How many lemmas past the current one may be queued. *)
+  mutable recruit : unit -> unit;  (* Starts a helper for each place idle. *)
+  lock : Mutex.t;
+  queue : speculation Queue.t;
+  slots : (int, speculation) Hashtbl.t;  (* By the command's first offset, owned by the main domain. *)
+}
+
+(* How far past the lemma the main domain is checking it looks for proofs
+   to run ahead, at most: four for each of the load's places, enough to
+   keep every helper busy through a long run of independent lemmas, while
+   bounding what finished proofs retain until they are adopted. *)
+let speculation_window = 64
+
+let speculative_lemma (command : Theory_syntax.command) = plain_lemma command
+
+(* Queue for helpers the later lemmas whose proofs can run ahead from
+   [theory], the theory before [command], which the main domain is about to
+   check, as the comment above describes. *)
+let launch forking theory (command : Theory_syntax.command) rest =
+  match lemma_attributes command, lemma_name theory command with
+  | Some [], Some names when Option.is_none (Theory.target theory) ->
+      let rec scan names count = function
+        | [] -> ()
+        | (later : Theory_syntax.command) :: rest when count < forking.window && speculative_lemma later ->
+            if not (Hashtbl.mem forking.slots later.range.start) && not (may_read names later) && not (may_read_any theory later)
+            then (
+              let speculation = {snapshot = theory; speculative = later; state = Atomic.make Queued} in
+              Hashtbl.replace forking.slots later.range.start speculation;
+              Mutex.protect forking.lock (fun () -> Queue.push speculation forking.queue));
+            (match lemma_attributes later, lemma_name theory later with
+             | Some [], Some declared -> scan (declared @ names) (count + 1) rest
+             | _ -> ())
+        | _ :: _ -> () in
+      scan names 0 rest
+  | _ -> ()
+
+(* Run one lemma ahead on a helper, under a count of steps of its own and
+   the helper's cancellation. *)
+let speculate local (speculation : speculation) =
+  let run () =
+    let own = Search_control.start {Search_control.default with
+        max_steps = Search_control.maximum_steps local;
+        cancelled = (fun () -> match Search_control.poll local with () -> false | exception Search_control.Cancelled -> true)} in
+    Search_control.quiet own;
+    let timer = Runtime_memory.start_timer () in
+    match Proof_method.recording_calls (fun () -> Mechanism_usage.recording (fun () ->
+        execute_command ~observe:false ~control:own speculation.snapshot speculation.speculative)) with
+    | (Ok result, methods), calls ->
+        Some {spec_result = result; spec_steps = Search_control.used own;
+              spec_timing = {seconds = Runtime_memory.working_seconds timer; calls; methods}}
+    | (Error _, _), _ -> None in
+  (* A proof stopped is no proof: the main domain then proves the lemma. *)
+  match run () with
+  | outcome -> Atomic.set speculation.state (Finished outcome)
+  | exception error ->
+      let backtrace = Printexc.get_raw_backtrace () in
+      Atomic.set speculation.state (Finished None);
+      Printexc.raise_with_backtrace error backtrace
+
+(* A helper takes the lemmas queued in order until none is left, its place
+   is wanted for a theory, or the check ends, which cancels [local]. *)
+let rec help forking ~wanted local =
+  Search_control.poll local;
+  let next = if not (wanted ()) then None else Mutex.protect forking.lock (fun () ->
+      let rec take () = match Queue.take_opt forking.queue with
+        | Some speculation when Atomic.compare_and_set speculation.state Queued Running -> Some speculation
+        | Some _ -> take ()
+        | None -> None in
+      take ()) in
+  match next with
+  | Some speculation -> speculate local speculation; help forking ~wanted local
+  | None -> ()
+
+(* What a helper proved of [command] ahead, once it has, if anything: a lemma
+   not yet started is claimed by the main domain, which proves it itself. *)
+let speculated forking control (command : Theory_syntax.command) =
+  match Hashtbl.find_opt forking.slots command.range.start with
+  | None -> None
+  | Some speculation ->
+      Hashtbl.remove forking.slots command.range.start;
+      if Atomic.compare_and_set speculation.state Queued Claimed then None
+      else
+        (* The main domain keeps its place while it waits, so that the
+           theory and its helpers hold no more places than they borrowed. *)
+        let rec await () = match Atomic.get speculation.state with
+          | Finished outcome -> outcome
+          | Queued | Claimed | Running -> Search_control.poll control; Unix.sleepf 0.0005; await () in
+        await ()
+
+(* The offer to the main domain of the theorem a proof ahead proved, with
+   what that proof reported, if it fits in the steps the theory has left. *)
+let[@warning "-4"] speculation_offer control (command : Theory_syntax.command) (speculated : speculated) =
+  let remaining = Search_control.maximum_steps control - Search_control.used control in
+  match command.node, speculated.spec_result.theorem with
+  | Lemma {statement; _}, Some theorem when speculated.spec_steps <= remaining ->
+      let in_proof (occurrence : Parser.occurrence) =
+        occurrence.range.source != statement.source || occurrence.range.start >= statement.stop in
+      let offer, accepted = theorem_offer ~occurrences:(List.filter in_proof speculated.spec_result.occurrences)
+          ~timing:(Some speculated.spec_timing) theorem in
+      Some (offer, accepted, speculated.spec_result.warnings, Some speculated.spec_timing, speculated.spec_steps)
+  | _ -> None
+
+type progress = { document : Theory_syntax.t; checked : int; next : Source.range option; ahead : Source.range list }
 
 type command_outcome =
   | Command_checked of {source_checked : bool}
@@ -1847,7 +2232,7 @@ type command_outcome =
 
 type command_profile = {
   now : unit -> float;
-  on_command : Source.range -> float -> command_outcome -> (string * float) list -> (string * int) list -> unit;
+  on_command : Source.range -> float -> command_outcome -> string list -> (string * float) list -> (string * int) list -> unit;
 }
 
 type check_options = {
@@ -1863,32 +2248,86 @@ type check_options = {
   on_progress : (progress -> unit) option;
   on_warning : (Diagnostic.t -> unit) option;
   parse_error : Diagnostic.t option;
+  places : Theory_scheduler.places option;
 }
 
 let default_check_options = {
   command_profile = None;
   observe = true; extensions = []; host = None; control = None; on_proved = None; image = None; previous = None;
-  on_failure = None; on_progress = None; on_warning = None; parse_error = None;
+  on_failure = None; on_progress = None; on_warning = None; parse_error = None; places = None;
 }
 
 let check ?(options = default_check_options) theory (document : Theory_syntax.t) =
-  let {observe; extensions; host; control; on_proved; image; previous; on_failure; on_progress; on_warning; parse_error; command_profile} = options in
+  let {observe; extensions; host; control; on_proved; image; previous; on_failure; on_progress; on_warning; parse_error; command_profile;
+       places} = options in
   let control = Search_control.resolve control in
   if Theory_name.components (Theory.name theory) <> Theory_name.components document.name then
     invalid_arg "document name does not match its initial theory";
-  let prefix, remaining = match previous with
+  let prefix, remaining, edited, restated = match previous with
     | Some previous when previous.initial == theory
         && Source.uri previous.document.source = Source.uri document.source
         && previous.reusable && previous.source_checked && extensions = [] && Option.is_none host ->
-        let prefix, remaining = common_prefix control previous document.commands in
-        relocate_prefix control previous document prefix, remaining
-    | _ -> [], document.commands in
+        let prefix, old_rest, remaining = common_prefix control previous document.commands in
+        (* A traced check reports what its proofs do, which a kept result
+           or theorem would not. *)
+        let suffix_reusable = List.compare_lengths previous.document.commands previous.results = 0
+                       && not (Search_control.has_trace control || Proof_trace.requested ()) in
+        let edited = if suffix_reusable then edited_proof old_rest remaining else None in
+        let restated = if suffix_reusable then Option.map (fun restated -> restated, previous) (restated old_rest remaining) else None in
+        let moves = List.map (fun (old, current, _) -> moved old current) prefix
+                    @ Option.fold ~none:[] ~some:snd edited in
+        let relocate = Command_relocation.relocation previous.document.source moves in
+        (* One mapper preserves shared theory snapshots and metadata subtrees. *)
+        let relocate_reused = relocate_results control relocate (Theory.map_origins relocate) in
+        (match relocate_reused ~input:previous.initial prefix with
+         | reused -> reused, remaining, Option.map (fun (edited, _) -> edited, relocate_reused) edited, restated
+         | exception Invalid_argument _ ->
+             (* A result reporting a range with no place in the current
+                source is not reusable: the commands are checked afresh. *)
+             [], document.commands, None, None)
+    | _ -> [], document.commands, None, None in
+  (* Proofs run ahead only in a check of the whole text that reuses
+     nothing, takes no stored theorem, has neither extension nor host, and
+     traces nothing, whose proofs must report what they do in order. *)
+  let forking = match places with
+    | Some places when Theory_scheduler.capacity places > 1 && Option.is_none previous && Option.is_none image && extensions = [] && Option.is_none host
+                   && Option.is_none parse_error && not (Search_control.has_trace control || Proof_trace.requested ())
+      -> Some {places; lock = Mutex.create (); queue = Queue.create (); slots = Hashtbl.create 64; recruit = ignore;
+               window = min speculation_window (4 * Theory_scheduler.capacity places)}
+    | Some _ | None -> None in
+  let reused_suffix = ref 0 and forked = ref 0 in
+  (* The names whose meaning may have changed since the previous check, or
+     nothing once any change may matter to every later command; and the
+     later commands still to come, each with its previous command and
+     result. *)
+  let changed = ref (Option.bind restated (fun (restated, _) ->
+      (* Only lemmas changed, so each was read in the scope the reused
+         commands leave. *)
+      let scope = match List.rev prefix with (result : result) :: _ -> result.theory | [] -> theory in
+      List.fold_left (fun names command -> Option.bind names (fun names ->
+          Option.map (fun declared -> declared @ names) (lemma_name scope command))) (Some []) restated.changes)) in
+  (* Whether a lemma whose meaning may have changed lay in an open locale.
+     Every later proof in a locale then holds it among the facts of its
+     context, which its methods set aside unless cited; that is each
+     method's discipline, not the theory's structure, so those proofs are
+     checked again. *)
+  let local_change = ref (Option.fold ~none:false ~some:(fun (restated, _) -> restated.local) restated) in
+  let pending = ref (Option.fold ~none:[] ~some:(fun (restated, _) -> restated.after) restated) in
   let initial = theory in
   let report checked remaining = Option.iter (fun report ->
       let next = match remaining with
         | (command : Theory_syntax.command) :: _ -> Some command.range
         | [] -> None in
-      report {document; checked; next}) on_progress in
+      (* The lemmas whose proofs run ahead now, or ran ahead and await
+         adoption; one whose proof ahead failed awaits the ordered check. *)
+      let ahead = match forking with
+        | None -> []
+        | Some forking ->
+            Hashtbl.fold (fun _ (speculation : speculation) ahead -> match Atomic.get speculation.state with
+                | Running | Finished (Some _) -> speculation.speculative.range :: ahead
+                | Queued | Claimed | Finished None -> ahead) forking.slots []
+            |> List.sort (fun (left : Source.range) (right : Source.range) -> Int.compare left.start right.start) in
+      report {document; checked; next; ahead}) on_progress in
   let reused = List.length prefix in
   report reused remaining;
   let reversed = List.rev prefix in
@@ -1909,7 +2348,7 @@ let check ?(options = default_check_options) theory (document : Theory_syntax.t)
          | None ->
              let theory, results, warnings = resolve document theory (List.rev results) in
              Ok {document; initial; theory; results; warnings;
-                 reused; reusable = extensions = [] && Option.is_none host;
+                 reused; reused_suffix = !reused_suffix; forked = !forked; reusable = extensions = [] && Option.is_none host;
                  source_checked = List.for_all (fun (result : result) -> result.source_checked) results}
          | Some (diagnostic, span) ->
              let start = match List.rev document.commands with
@@ -1924,14 +2363,57 @@ let check ?(options = default_check_options) theory (document : Theory_syntax.t)
              Error diagnostic)
     | command :: rest ->
         let failed_proof = ref [] and failed_occurrences = ref [] and failed_observations = ref None in
+        let previous_command = match !pending with
+          | (current, previous_command) :: later when current == command -> pending := later; Some previous_command
+          | _ -> None in
+        (* A lemma that reads none of the changed names is offered the
+           theorem it proved before, which certifies only the goal its
+           statement elaborates to now, in the current signature. *)
+        let offered = match !changed, previous_command, restated with
+          | Some names, Some (old, (old_result : result)), Some (_, previous)
+            when old_result.source_checked && plain_lemma ?host ~extensions command && not (may_read names command)
+                 && not (may_read_any theory command)
+                 && not (!local_change && Option.is_some (Theory.target theory)) ->
+              Option.bind old_result.theorem (previous_proof previous old old_result command)
+          | _ -> None in
+        (* A lemma whose proof ran ahead is offered the theorem it proved. *)
+        let ahead = match forking with
+          | Some forking when Option.is_none offered ->
+              launch forking theory command rest;
+              forking.recruit ();
+              Option.bind (speculated forking control command) (speculation_offer control command)
+          | Some _ | None -> None in
+        let accepted () = match offered, ahead with
+          | Some (_, accepted, _, _), _ | None, Some (_, accepted, _, _, _) -> !accepted
+          | None, None -> false in
         let execute ?phase_profile () =
-          execute_command ~observe ?phase_profile ~on_failed_observations:(fun observations -> failed_observations := Some observations)
-            ~extensions ?host ~control ?on_proved ?image ~on_proof_failure:(fun trace -> failed_proof := trace)
-            ~on_occurrences:(fun occurrences -> failed_occurrences := occurrences) ?on_warning theory command in
+          let reuse = match offered, ahead with
+            | Some (offer, _, _, _), _ | None, Some (offer, _, _, _, _) -> Some offer
+            | None, None -> None in
+          let run ?reuse () =
+            execute_command ~observe ?phase_profile ~on_failed_observations:(fun observations -> failed_observations := Some observations)
+              ~extensions ?host ~control ?on_proved ?image ?reuse
+              ~on_proof_failure:(fun trace -> failed_proof := trace)
+              ~on_occurrences:(fun occurrences -> failed_occurrences := occurrences) ?on_warning theory command in
+          let result = run ?reuse () in
+          match ahead with
+          | Some (_, accepted, _, timing, steps) when !accepted ->
+              (* The theory's allowance pays for the proof adopted, as it
+                 would have had the proof run here, and this command's
+                 record names what it used; one that no longer fits runs
+                 here, to exhaust the allowance where it would. *)
+              if steps <= Search_control.maximum_steps control - Search_control.used control
+              then (Search_control.charge control steps;
+                    Option.iter (fun (timing : timing) -> Mechanism_usage.note_all timing.methods) timing;
+                    result)
+              else (accepted := false; run ())
+          | Some _ | None -> result in
         (* Every command is timed, with the calls its proofs make, so that
-           a surface can say which declarations were slow and where. *)
-        let started_at = Unix.gettimeofday () in
-        let timed () = Proof_method.recording_calls (fun () -> match command_profile with
+           a surface can say which declarations were slow and where. A
+           compaction that stopped every domain meanwhile, as another load
+           in the same process may start, is no part of the command's time. *)
+        let timer = Runtime_memory.start_timer () in
+        let timed () = Proof_method.recording_calls @@ fun () -> Mechanism_usage.recording (fun () -> match command_profile with
           | None -> execute ()
           | Some {now; on_command} ->
               let phases = ref [] and counts = ref [] in
@@ -1940,23 +2422,23 @@ let check ?(options = default_check_options) theory (document : Theory_syntax.t)
                 on_phase = (fun phase elapsed -> phases := (phase, elapsed) :: !phases);
                 on_count = (fun count total -> counts := (count, total) :: !counts);
               } in
-              let started = now () in
-              (match execute ~phase_profile () with
-               | result ->
-                   let seconds = now () -. started in
+              let profiled = Runtime_memory.start_timer ~clock:now () in
+              (match Mechanism_usage.recording (fun () -> execute ~phase_profile ()) with
+               | result, methods ->
+                   let seconds = Runtime_memory.working_seconds profiled in
                    let outcome = match result with
                      | Ok (result : result) -> Command_checked {source_checked = result.source_checked}
                      | Error _ -> Command_rejected in
-                   on_command command.range seconds outcome (List.rev !phases) (List.rev !counts);
+                   on_command command.range seconds outcome methods (List.rev !phases) (List.rev !counts);
                    result
                | exception error ->
                    let backtrace = Printexc.get_raw_backtrace () in
-                   let seconds = now () -. started in
-                   on_command command.range seconds Command_interrupted (List.rev !phases) (List.rev !counts);
+                   let seconds = Runtime_memory.working_seconds profiled in
+                   on_command command.range seconds Command_interrupted [] (List.rev !phases) (List.rev !counts);
                    Printexc.raise_with_backtrace error backtrace)) in
-        let result, calls = timed () in
+        let (result, methods), calls = timed () in
         let result = Result.map (fun (result : result) ->
-            {result with timing = Some {seconds = Float.max 0. (Unix.gettimeofday () -. started_at); calls}}) result in
+            {result with timing = Some {seconds = Runtime_memory.working_seconds timer; calls; methods}}) result in
         match result with
         | Error diagnostic ->
             let input = theory in
@@ -1972,22 +2454,63 @@ let check ?(options = default_check_options) theory (document : Theory_syntax.t)
                         failed_occurrences = !failed_occurrences}) on_failure;
             Error diagnostic
         | Ok result ->
+            let result = match offered, ahead with
+              | Some (_, _, warnings, timing), _ when accepted () ->
+                  (* What the proof reported is what it reported when it
+                     ran; its observations are replayed on request. *)
+                  incr reused_suffix;
+                  {result with warnings; timing; proof = defer (replay_observations theory command); provenance = Theorem_kept}
+              | None, Some (_, _, warnings, timing, _) when accepted () ->
+                  (* Its proof ran in this check, on another domain. *)
+                  incr forked;
+                  {result with warnings; timing; proof = defer (replay_observations theory command)}
+              | (Some _ | None), _ -> result in
+            let in_locale = Option.is_some (Theory.target theory) in
+            changed := (match !changed, previous_command with
+              | None, _ -> None
+              | Some names, None ->
+                  (* One of the lemmas edited. *)
+                  if in_locale then local_change := true;
+                  Some names
+              | Some names, Some (_, (old_result : result)) ->
+                  if accepted () then Some names
+                  else match lemma_attributes command with
+                    | Some _ when alike old_result.theorem result.theorem -> Some names
+                    | Some [] ->
+                        if in_locale then local_change := true;
+                        Option.map (fun declared -> declared @ names) (lemma_name theory command)
+                    | Some _ -> None
+                    | None -> if may_read names command then None else Some names);
             let checked = checked + 1 in
-            report checked rest;
-            commands result.theory (result :: results) checked rest in
-  commands theory reversed reused remaining
+            let continue () =
+              report checked rest;
+              commands result.theory (result :: results) checked rest in
+            match edited with
+            | Some ({current; old_result; after}, relocate_reused)
+              when command == current && alike old_result.theorem result.theorem ->
+                (* The lemma whose proof alone was edited proved what it
+                   proved before, so the commands after it read exactly
+                   what they read before and keep their results. *)
+                (match relocate_reused ~input:result.theory after with
+                 | exception Invalid_argument _ -> continue ()
+                 | kept ->
+                     let checked = checked + List.length kept in
+                     reused_suffix := List.length kept;
+                     report checked [];
+                     let theory = match List.rev kept with (last : result) :: _ -> last.theory | [] -> result.theory in
+                     commands theory (List.rev_append kept (result :: results)) checked [])
+            | Some _ | None -> continue () in
+  match forking with
+  | None -> commands theory reversed reused remaining
+  | Some forking ->
+      Theory_scheduler.lend forking.places ~control ~helper:(help forking) (fun ~recruit ->
+          forking.recruit <- recruit;
+          commands theory reversed reused remaining)
 
 let forget_caches (checked : checked) =
   Theory.forget_caches (checked.initial :: List.map (fun (result : result) -> result.theory) checked.results)
 
 type failure = { command : Source.range; diagnostic : Diagnostic.t; dependencies : (string * Source.range) list }
-
-(* A command's tokens, without documentation; as many as lex where the rest
-   does not. *)
-let words range =
-  let partial = ref [||] in
-  let tokens = try Lexer.scan_theory ~on_failure:(fun tokens -> partial := tokens) range with Lexer.Error _ -> !partial in
-  List.filter (fun (token : Lexer.token) -> not (Lexer.is_documentation token.kind)) (Array.to_list tokens)
 
 let symbol (token : Lexer.token) text = Lexer.symbol_text token.kind = Some text
 let keyword (token : Lexer.token) text = Lexer.name_text token.kind = Some text
@@ -2250,14 +2773,49 @@ let read_presentation reader (document : Theory_syntax.t) theory =
       let warnings = C.read_list read_diagnostic reader in
       Some scope,
       {theory = Theory.with_scope theory scope; source_checked = false; theorem; proof = no_observations; occurrences;
-       declared; documented; allowed; locales; warnings; timing = None} :: results) (None, []) document.commands))
+       declared; documented; allowed; locales; warnings; timing = None; provenance = Installed} :: results) (None, []) document.commands))
 
 (* A theory installed from its image elaborated no command.  With its
    presentation, each command has the result a page reads; its
    documentation is resolved as a checked theory's is. *)
 let installed ?(results = []) (document : Theory_syntax.t) ~initial theory =
   let theory, results, warnings = resolve document theory results in
-  {document; initial; theory; results; warnings; reused = 0; reusable = true; source_checked = false}
+  {document; initial; theory; results; warnings; reused = 0; reused_suffix = 0; forked = 0; reusable = true; source_checked = false}
+
+type resolution = { resolved : Documentation.t; resolution_warnings : Diagnostic.t list; asked : string list }
+
+let header_resolution (document : Theory_syntax.t) theory =
+  Option.map (fun _ ->
+      let asked = ref [] in
+      let theory_exists name = asked := Ident.to_string name :: !asked; false in
+      let resolved_theory, _, warnings = resolve ~theory_exists document theory [] in
+      let entity = Documentation.theory_entity (Theory.name theory) in
+      match Theory.documentation resolved_theory entity with
+      | Some resolved -> {resolved; resolution_warnings = warnings; asked = List.sort_uniq String.compare !asked}
+      | None -> Internal_error.violated "a theory's resolved documentation is recorded")
+    document.documentation
+
+let write_resolution writer resolution =
+  C.option (fun writer {resolved; resolution_warnings; asked} ->
+      Documentation.write writer resolved; C.list write_diagnostic writer resolution_warnings; C.list C.string writer asked)
+    writer resolution
+
+let read_resolution reader =
+  C.read_option (fun reader ->
+      let resolved = Documentation.read reader in
+      let resolution_warnings = C.read_list read_diagnostic reader in
+      {resolved; resolution_warnings; asked = C.read_list C.read_string reader}) reader
+
+let resolution_holds ~linked resolution =
+  Option.fold ~none:true ~some:(fun {asked; _} -> not (List.exists linked asked)) resolution
+
+let installed_resolved resolution (document : Theory_syntax.t) ~initial theory =
+  let theory, warnings = match resolution with
+    | None -> theory, []
+    | Some {resolved; resolution_warnings; _} ->
+        Theory.document theory (Documentation.theory_entity (Theory.name theory)) resolved, resolution_warnings in
+  {document; initial; theory; results = []; warnings; reused = 0; reused_suffix = 0; forked = 0; reusable = true;
+   source_checked = false}
 
 (* Navigation to a source theory does not import it. Refresh this metadata
    even for reused proofs: adding or removing the target must update links.

@@ -652,7 +652,9 @@ module Algebra = struct
                 in
                 Arithmetic.Rational.Basic.add operand_1 (bound d));
            }
-            : (Graded_rational.natural, Graded_rational.rational) constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              constraint_type)
 
         (** The complement of a constraint, which holds exactly where the
             constraint fails: {m \\llbracket p\\rrbracket(x)\\le b} fails
@@ -672,7 +674,9 @@ module Algebra = struct
              strict = operand_1;
              bound = Arithmetic.Rational.Basic.negate (bound c);
            }
-            : (Graded_rational.natural, Graded_rational.rational) constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              constraint_type)
 
         (** The sum of weighted constraints: the weighted sums of the forms and
             of the bounds, strict when some strict constraint has a positive
@@ -682,7 +686,9 @@ module Algebra = struct
           match list with
           | [] ->
               ({ form = []; strict = false; bound = Graded_rational.zero }
-                : (Graded_rational.natural, Graded_rational.rational) constraint_type)
+                : ( Graded_rational.natural,
+                    Graded_rational.rational )
+                  constraint_type)
           | product :: l ->
               let w = fst product in
               let c = Stdlib.snd product in

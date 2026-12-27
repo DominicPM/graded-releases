@@ -20,13 +20,27 @@
     fault of Graded. New code refuses with {!Refused} or a typed refusal of
     its own, never with [Failure], [Invalid_argument] or [Not_found]. *)
 
-exception Refused of string
-(** What a reader wrote cannot be accepted, or a kernel rule's condition did
-    not hold, and no narrower refusal applies: a case analysis that covers too little or too much, a
-    malformed notation, a package whose laws do not have their declared
-    shape, a tactic that does not apply to its goal. The string says why,
-    for the reader, usually after the name of the operation or package that
-    refuses, as in ["changed: the goal is unchanged"]. *)
+type origin = Kernel.origin = Kernel_condition | Grade_exceeded | Not_applicable | Fault
+(** Where a refusal comes from ({!Kernel.origin}). A layer that tries
+    something and falls back when it does not apply decides by the origin:
+    a handler that recovers from {!Not_applicable} lets a kernel rejection
+    or a fault pass on to the boundary that reports it. *)
+
+exception Refused of {origin : origin; reason : string}
+(** {!Kernel.Refused} under this layer's name. What a reader wrote cannot
+    be accepted, a kernel rule's condition did not hold, a proof exceeded
+    its goal's grade, or a proof procedure rejected its own certificate, and
+    no narrower refusal applies: a case analysis that covers too little or
+    too much, a malformed notation, a package whose laws do not have their
+    declared shape, a tactic that does not apply to its goal. The reason says why, for the reader, usually
+    after the name of the operation or package that refuses, as in
+    ["changed: the goal is unchanged"]. *)
 
 val refuse : string -> 'a
-(** [refuse reason] raises {!Refused}. *)
+(** [refuse reason] raises {!Refused} with [reason] and origin
+    {!Not_applicable}. *)
+
+val refuse_as : origin -> string -> 'a
+(** [refuse_as origin reason] raises {!Refused} with [reason] and [origin].
+    A handler that restates a refusal under a new reason passes its origin
+    on. *)

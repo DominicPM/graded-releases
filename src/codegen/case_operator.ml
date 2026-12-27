@@ -167,7 +167,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax theory
     Ok {operator = selection.constant; equations = selection.equations; input; result; branches; exhaustion;
         coverage; datatype_evidence; distinctness}
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make ?primary:selection.origin.source Problem.CaseProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make ?primary:selection.origin.source Problem.CaseProof message]
 
 let validate ?control ?(world = World.intuitionistic) ?context ?syntax theory
     (selection : Equation_bundle.entry) receipt =

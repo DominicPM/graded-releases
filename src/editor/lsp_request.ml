@@ -34,7 +34,8 @@ type (_, _) t =
   | Checking : (checking, unit) t
   | Check : (string list, (string * string) list) t
   | CheckCancel : (unit, unit) t
-  | Goals : (goals, Json.t) t
+  | Ping : (unit, unit) t
+  | Goals : (goals, Goals_reply.t) t
 
 type request = Request : ('parameters, 'reply) t -> request
 
@@ -59,8 +60,15 @@ let of_method = function
   | "graded/checking" -> Some (Request Checking)
   | "graded/check" -> Some (Request Check)
   | "graded/checkCancel" -> Some (Request CheckCancel)
+  | "graded/ping" -> Some (Request Ping)
   | "graded/goals" -> Some (Request Goals)
   | _ -> None
+
+let replays : type parameters reply. (parameters, reply) t -> bool = function
+  | Hover | Definition | References | DocumentHighlight | PrepareRename | Rename | Completion | CodeAction | Syntax
+  | Search | Goals -> true
+  | ResolveCompletion | DocumentSymbols | WorkspaceSymbols | FoldingRange | SemanticTokens | EntityDefinition
+  | EntityDocumentation | Checking | Check | CheckCancel | Ping -> false
 
 let position_codec = {Codec.encode = Lsp_json.position; decode = Lsp_json.read_position}
 
@@ -129,6 +137,7 @@ let decode : type parameters reply. (parameters, reply) t -> Json.t -> parameter
   | Checking -> fun json -> ({uri = uri_of json; action = Codec.member "action" checking_action json} : checking)
   | Check -> Codec.member "names" (Codec.list Codec.string)
   | CheckCancel -> ignore
+  | Ping -> ignore
   | Goals -> goals_of
 
 let refused_json refused =
@@ -153,7 +162,8 @@ let encode : type parameters reply. (parameters, reply) t -> reply -> Json.t = f
   | SemanticTokens -> Fun.id
   | CodeAction -> Fun.id
   | Search -> Fun.id
-  | Goals -> Fun.id
+  | Goals -> Goals_reply.encode
   | Checking -> fun () -> Json.Null
   | Check -> refused_json
   | CheckCancel -> fun () -> Json.Null
+  | Ping -> fun () -> Json.Null

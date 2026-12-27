@@ -148,6 +148,7 @@ through `wedge_shares_nonnegative` and `cluster_share_nonnegative`).
 `packing_density_of_rows` is the density bound in this form.
 [Wedges](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Wedges/Basic.grd),
 [Decomposition](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Wedges/Decomposition.grd),
+[Critical edges](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Critical/Critical.grd),
 [Clusters](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Cluster.grd),
 [Kinds](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Kinds.grd)
 
@@ -158,7 +159,7 @@ requires two further hypotheses for a packing of unit balls.
 
 | Hypothesis | Statement | Consumed by |
 | --- | --- | --- |
-| `kind_table` | a table of kinds of wedges about a critical edge: rows bounding every wedge's share linearly in its angle, nonnegative shares with fewer than two leaves, and multipliers for every admissible count of at most ten wedges | `wedge_shares_nonnegative`, `cluster_share_nonnegative`, `cell_cluster_inequality_of_rows`, `packing_density_of_rows` |
+| `kind_table` | a table of kinds of wedges about a critical edge: rows bounding the share of every geometric wedge (leaves at least 2 apart; angle above 0.606 and equal to the dihedral angle of the tetrahedron on its leaves, or at least π) linearly in its angle, nonnegative shares with fewer than two leaves, and multipliers for every admissible count of at most ten wedges | `wedge_shares_nonnegative`, `cluster_share_nonnegative`, `cell_cluster_inequality_of_rows`, `packing_density_of_rows` |
 | `marchal_neighbour_bound` | the local annulus inequality: total truncation weight at most $12$ about each centre. `neighbour_bound_reduction` derives it from the case of $13$ and $14$ neighbours (`annulus_bound_thirteen_fourteen`): at most $12$ is trivial, and $15$ or more is excluded by shell-kernel certificates (`annulus_weight_crowded`) | `marchal_balls_volume_lower`, `marchal_count`, `marchal_ball_count`, `kepler_conjecture_of_marchal`, `packing_density_of_marchal`, `packing_density_of_rows` |
 
 `kepler_conjecture_of_marchal` and `packing_density_of_marchal` take the
@@ -230,7 +231,31 @@ with several of its ingredients:
 The wedge decomposition is proved (`wedge_decomposition_holds`) from the
 arrangement of the cells about the edge: each tetrahedron fills one wedge
 (`filled_wedge_index`), and each triangle's tops lie in the unfilled wedges
-beside its leaf (`leaf_top_sides`). No table of kinds is assembled.
+beside its leaf (`leaf_top_sides`). A table of kinds is assembled, and its
+count clause is proved by exact integer checks (`count_clause`). The kinds
+are binned by the spine into sixteen half-open bins (`bin_kinds`,
+`bin_spines`) with 75 angle kinds and 246 rows in all. The counts of each
+bin are enumerated by `kind_counts_checked`, and that enumeration splits
+into evaluations of at most 200 nodes (`explore_drop`).
+`binned_count_clause` derives the clause from the bin checks and
+$3.14159 < \pi < 3.1416$.
+[Binned](../../src/mathematics/Optimisation/Linear/Binned.grd),
+[Counts](../../src/mathematics/Optimisation/Linear/Counts.grd),
+[Table](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Table/Counts.grd),
+[Bins](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Table/Bins/Bins.grd),
+[Checked](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Table/Checked.grd).
+The rows are lower lines fitted to sampled envelopes, with worst count
+margins near $4 \cdot 10^{-4}$. The wedge clause reduces to one inequality
+for each row on its bin and angle range (`rows_bound_wedges`,
+`binned_wedge_clause`), given kinds that cover the angles of each bin
+(`kinds_cover`). Those row inequalities are not proved yet. The first two
+clauses are `bare_edge_share_nonnegative` and `lone_leaf_share_nonnegative`.
+[Rows](../../src/mathematics/Geometry/Packing/Kepler/Marchal/Table/Rows.grd).
+Without the geometric premises of its wedge clause (`wedge_bounds`) no
+table could be certified: at spine $x_1 = 6.3$, three nearly regular
+quarters, a tetrahedron with $(x_2, \dots, x_6) = (4, 4, 6.35, 4, 4)$ and
+a narrow empty wedge between two nearly flat tops have total share
+$-0.002046$, evaluated to 50 digits.
 
 Why classify wedges? In a numerical experiment, three nearly sharp quarter
 tetrahedra and a fourth cell shared a critical edge. Combining the best
@@ -260,6 +285,36 @@ $2$ from the origin. The library develops the following results:
   and lower bounds on admissible weights by weak duality.
   [Annulus](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Annulus.grd)
 
+Quadrilateral faces. A quadrilateral face of the local annulus turns convexly
+at each corner (`Annulus.Quadrilateral.quadrilateral_face_corners`, from the
+convexity of fan faces). Its shorter diagonal has squared length at most
+$2(2h_0)^2$, by Euler's quadrilateral theorem
+(`Geometry.Euclidean.Isometry.squared_distance_quadrilateral`,
+`quadrilateral_diagonal_range`). Its squander is the sum of the squanders of
+the two triangles cut off by a diagonal (`quadrilateral_diagonal_split`).
+Each half with a diagonal of squared length in $[(2h_0)^2, 8]$ squanders at
+least $0.103$ (`half_face_squander`): monotonicity in the short sides
+(`Inequalities.Squander.Quadrilateral.Sides`) reduces the bound to sides
+pinned at $2$, which interval certificates on six pieces of the diagonal
+range then prove (`Inequalities.Squander.Quadrilateral.Diagonal`). So a face
+with such a diagonal squanders at least $d(4) = 0.206$
+(`quadrilateral_face_squander`). For longer diagonals the chain of bounds
+for a pinned half (`Inequalities.Squander.Quadrilateral.Chain`) holds for
+diagonals up to $\sqrt{37}/2$, with a floor for each radial edge; since the
+dihedral angle at the vertex opposite the long side is obtuse throughout
+$x_6 \ge 8$, its floor lies above a right angle
+(`edge_dihedral_floor_obtuse`). Sixteen cells of radial lengths, each closed
+by interval certificates, cover squared diagonals in $[8, 9]$
+(`Inequalities.Squander.Quadrilateral.Diagonal.Long`, `long_half_squander`).
+Still open: squared diagonals in $[9, 37/4]$, the join into `half_squander`,
+and the high range $[37/4, 2(2h_0)^2]$, where the bound must couple the two
+halves.
+[Quadrilateral](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Quadrilateral.grd),
+[Sides](../../src/mathematics/Geometry/Packing/Kepler/Inequalities/Squander/Quadrilateral/Sides.grd),
+[Chain](../../src/mathematics/Geometry/Packing/Kepler/Inequalities/Squander/Quadrilateral/Chain.grd),
+[Diagonal](../../src/mathematics/Geometry/Packing/Kepler/Inequalities/Squander/Quadrilateral/Diagonal/Diagonal.grd),
+[Long](../../src/mathematics/Geometry/Packing/Kepler/Inequalities/Squander/Quadrilateral/Diagonal/Long/Long.grd)
+
 Proved: with $15$ or more points in the local annulus, the weight is below
 $12$ (`annulus_weight_crowded`), by a positive-definite Legendre kernel on
 the shell with one certificate for $15$ points and one with a diagonal tail
@@ -268,12 +323,37 @@ points (`neighbour_bound_reduction`).
 [Kernel](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Kernel/Kernel.grd),
 [Reduction](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Reduction.grd)
 
+A counterexample to the annulus bound yields a packing of maximal weight
+(`Annulus.Maximum.annulus_weight_maximum`), whose points are surrounded by
+the points they touch or lie on the inner sphere
+(`Annulus.Surrounding.maximal_surrounded`, proved: a point not surrounded is
+turned away from its contacts and pushed inwards, raising the weight). The
+rearrangement for standard edges is proved in `Annulus.Rearrangement`
+(`standard_rearrangement`, for any number of points given by a finite index
+type): a packing maximising the capped pair potential
+$\sum \min\bigl((2h_0)^2, d^2\bigr)$ among packings in the annulus with as
+many points and the same weight has every point surrounded by its standard
+neighbours or at distance at least $2h_0$ from every other point, since a
+point that is neither can be turned away from its neighbours, raising the
+potential. The remaining alternative is ruled out: a packing with a point on
+the inner sphere at distance at least $2h_0$ from every other point weighs
+at most $12$ (`Annulus.Isolated.Bound.isolated_inner_bound`). The isolated
+point is marked as a second class in Delsarte's bound
+(`Geometry.Packing.Delsarte.Marked`): its kernel factors are free numbers, a
+product indicator separates it from the other points without deciding
+equality, and a mark residual bounds its pairs. One rational certificate
+with Legendre degrees up to $5$ bounds the weight of the other points by
+$11$ for twelve and thirteen of them, while two-point Delsarte alone gives
+only $13.000$ at $N = 13$. So `Annulus.Existence` derives a contravening
+configuration from a counterexample with no further hypothesis.
+[Maximum](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Maximum.grd),
+[Surrounding](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Surrounding.grd),
+[Rearrangement](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Rearrangement.grd),
+[Isolated](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Isolated/Isolated.grd),
+[Existence](../../src/mathematics/Geometry/Packing/Kepler/Annulus/Existence.grd)
+
 Not yet proved, for $13$ and $14$ points:
 
-- that if the bound fails, a counterexample of maximal weight exists and
-  satisfies both conditions on surrounding edges;
-- that ruling out all such configurations suffices to prove
-  `marchal_neighbour_bound`;
 - the main estimate and the admissibility of the squander, which show that
   the face list of a contravening configuration is tame;
 - that every tame face list is excluded.

@@ -60,7 +60,7 @@ let make ~codata ~ty ~observation ~layer ~constructors ~case ~view_constructors 
 
 let constructor_names view = List.map (fun constructor -> fst (Syntax.destruct_constant constructor)) view.constructors
 
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 
 type state = t Names.t
 

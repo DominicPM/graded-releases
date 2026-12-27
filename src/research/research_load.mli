@@ -50,18 +50,19 @@ val advice : t -> string list
     calls, each drawn from a condition that holds now: operations queued,
     the wait a new one faces, the footprint's share of the host's memory,
     the connection at its share, cores all
-    checking, checks held back by memory pressure, theory
+    checking, checks held back by memory pressure or by a drain to compact the heap, theory
     workers all taken while cores are free, waits for other loads' checks,
     abandoned operations, and the domains busy for the cores. None when the pressure is {!Low}. *)
 
 val to_json : t -> Graded_wire.Json.t
 (** [{pressure, activeOperations, operationCapacity, queuedOperations,
     connectionCapacity, theoriesChecking, theoriesDiscovering, theoriesQueued,
-    cores, waitingOperations, abandonedOperations, busyDomains,
+    theoriesDraining, cores, waitingOperations, abandonedOperations, busyDomains,
     estimatedWaitSeconds, advice?}], [pressure] one of [low], [moderate],
     [high] and [saturated], [theoriesChecking] the theory workers checking
     theories, [theoriesDiscovering] those helping a load discover the
-    theories it imports, [cores] the most theory workers running at once, [waitingOperations] the waits
+    theories it imports, [theoriesDraining] whether the theory pool is draining to compact the heap
+    ({!Graded.Theory_scheduler.usage}), [cores] the most theory workers running at once, [waitingOperations] the waits
     of running operations for other loads' checks or the theory lock,
     [busyDomains] the domains {!busy},
     [estimatedWaitSeconds] what a new operation would wait for a place,

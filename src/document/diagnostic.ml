@@ -64,11 +64,13 @@ type code =
   | Extension_warning
   | Fact_unknown
   | Import_conflict
+  | Import_boundary
   | Import_cycle
   | Import_name
   | Import_reserved
   | Import_resource
   | Import_source
+  | Import_unused_alias
   | Instance_missing_superclass
   | Internal_exception
   | Lex_antiquotation
@@ -163,7 +165,7 @@ type presentation = Advice | Unnecessary | Performance | Plain
 
 let presentation = function[@warning "-4"]
   | Name_shorter | Notation_available | Style_advice | Syntax_redundant_parentheses -> Advice
-  | Proof_unreached_method | Statement_unused_premise -> Unnecessary
+  | Import_unused_alias | Proof_unreached_method | Statement_unused_premise -> Unnecessary
   | Performance_slow_proof | Performance_slow_theory -> Performance
   | _ -> Plain
 
@@ -204,11 +206,13 @@ let code_name = function
   | Extension_warning -> "extension.warning"
   | Fact_unknown -> "fact.unknown"
   | Import_conflict -> "import.conflict"
+  | Import_boundary -> "import.boundary"
   | Import_cycle -> "import.cycle"
   | Import_name -> "import.name"
   | Import_reserved -> "import.reserved"
   | Import_resource -> "import.resource"
   | Import_source -> "import.source"
+  | Import_unused_alias -> "import.unused_alias"
   | Instance_missing_superclass -> "instance.missing_superclass"
   | Internal_exception -> "internal.exception"
   | Lex_antiquotation -> "lex.antiquotation"
@@ -336,11 +340,13 @@ let named_codes = [
   Extension_warning;
   Fact_unknown;
   Import_conflict;
+  Import_boundary;
   Import_cycle;
   Import_name;
   Import_reserved;
   Import_resource;
   Import_source;
+  Import_unused_alias;
   Instance_missing_superclass;
   Internal_exception;
   Lex_antiquotation;
@@ -506,7 +512,7 @@ exception Rejected of t
 let protect ~code ~phase range f =
   try Ok (f ()) with
   | Rejected diagnostic -> Error diagnostic
-  | Refusal.Refused message -> Error (error ~code ~phase range message)
+  | Refusal.Refused {reason = message; _} -> Error (error ~code ~phase range message)
 
 (** The zero-based line and column of a byte offset as a terminal shows
     them: the column counts code points, where an editor's counts UTF-16
@@ -521,12 +527,15 @@ let terminal_position source byte =
     else count (index + Uchar.utf_decode_length (String.get_utf_8_uchar text index)) (columns + 1) in
   line, count first 0
 
-(** The number of code points in a string. *)
-let code_points text =
-  let rec count index points =
-    if index >= String.length text then points
-    else count (index + Uchar.utf_decode_length (String.get_utf_8_uchar text index)) (points + 1) in
-  count 0 0
+(** The columns a terminal draws the bytes [first] to [stop] of [text] in:
+    one for each code point but a combining mark, which it draws over the
+    character before it, as the bar of [x̄]. *)
+let drawn_columns text first stop =
+  let rec count index columns =
+    if index >= stop then columns
+    else count (index + Uchar.utf_decode_length (String.get_utf_8_uchar text index))
+        (if Ident.mark text index > 0 then columns else columns + 1) in
+  count first 0
 
 let location uri fmt (range : Source.range) =
   let line, column = terminal_position range.source range.start in
@@ -537,19 +546,24 @@ let rec pp_pretty ?(uri = Fun.id) ?(color = false) fmt diagnostic =
   let severity = match diagnostic.severity with Error -> "error", "31" | Warning -> "warning", "33" | Information -> "note", "36" in
   let label, tint = severity in
   let location = location uri in
-  let line, column = terminal_position diagnostic.primary.source diagnostic.primary.start in
+  let line = (Source.position diagnostic.primary.source diagnostic.primary.start).line in
   Format.fprintf fmt "%s%s: %s@\n" (paint tint label) (paint "2" ("[" ^ code_name diagnostic.code ^ "]")) diagnostic.message;
   Format.fprintf fmt "  %s %a@\n" (paint "36" "-->") location diagnostic.primary;
   let excerpt = Source.line diagnostic.primary.source line in
+  let text = Source.text diagnostic.primary.source in
+  let line_start = Source.offset diagnostic.primary.source {line; character = 0} in
+  let line_stop = line_start + String.length excerpt in
   let number = string_of_int (line + 1) in
   let gutter = String.make (String.length number) ' ' in
   Format.fprintf fmt " %s %s@\n" gutter (paint "2" "|");
   Format.fprintf fmt " %s %s %s@\n" (paint "2" number) (paint "2" "|") excerpt;
-  let end_line, end_column = terminal_position diagnostic.primary.source diagnostic.primary.stop in
-  let width = if end_line = line then max 1 (end_column - column)
-              else max 1 (code_points excerpt - column) in
+  (* The carets sit under the text drawn, so they count the columns it is
+     drawn in, which a combining mark adds none to. *)
+  let start = min diagnostic.primary.start line_stop in
+  let indent = drawn_columns text line_start start in
+  let width = max 1 (drawn_columns text start (min diagnostic.primary.stop line_stop)) in
   Format.fprintf fmt " %s %s %s%s@\n" gutter (paint "2" "|")
-    (String.make column ' ') (paint tint (String.make (min width 200) '^'));
+    (String.make indent ' ') (paint tint (String.make (min width 200) '^'));
   List.iter (fun (item : related) ->
       Format.fprintf fmt "  %a: %s@\n" location item.range item.message) diagnostic.related;
   List.iter (function

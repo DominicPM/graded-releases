@@ -61,7 +61,7 @@ let join (client : client) =
       Unix.close client.control_fd;
       Printexc.raise_with_backtrace error (Printexc.get_raw_backtrace ())
 
-let listen ?(wait = 0.) ?(endpoint = Editor) ?(buffers = no_buffers) ~root ~build ~unsaved session =
+let listen ?(wait = 0.) ?(endpoint = Editor) ?(buffers = no_buffers) ?marker ~root ~build ~unsaved session =
   let checkpoint_owner = ref (Some (Domain.DLS.get For_test.hook)) in
   let checkpoint phase = match !checkpoint_owner with Some callback -> callback phase | None -> () in
   let program = match endpoint with Editor -> "graded_lsp" | Headless -> "graded_mcp" in
@@ -114,10 +114,11 @@ let listen ?(wait = 0.) ?(endpoint = Editor) ?(buffers = no_buffers) ~root ~buil
          served. A connection that begins with neither is closed unanswered. *)
       let attach client =
         match Option.bind (read_line client.fd) parse_line with
-        | Some query when text "graded" query = Some "unsaved" -> answer_unsaved unsaved client.fd query; false
-        | Some query when text "graded" query = Some "buffers" -> answer_buffers buffers client.fd; false
+        | Some query when text "graded" query = Some "unsaved" -> answer_unsaved unsaved client.fd query; None
+        | Some query when text "graded" query = Some "buffers" -> answer_buffers buffers client.fd; None
         | Some hello when text "graded" hello = Some "attach" ->
             let theirs = Option.value ~default:"unknown" (text "build" hello) in
+            let peer = {build = theirs; allow_build_mismatch = member "allowBuildMismatch" hello = Some (J.Bool true)} in
             let refused = match member "protocol" hello with
               | Some version when version = J.integer protocol -> None
               | spoken ->
@@ -134,9 +135,12 @@ let listen ?(wait = 0.) ?(endpoint = Editor) ?(buffers = no_buffers) ~root ~buil
                   Some (true, Printf.sprintf "the %s already serves %d agents" (description endpoint) max_clients)
                 else (client.serving <- true; None)) in
             (match refused with
-             | None -> send_line client.fd ["graded", J.String "attached"; "protocol", J.integer protocol; "build", J.String build]; true
-             | Some (retry, reason) -> send_line client.fd (refusal ~build ~retry reason); false)
-        | _ -> false in
+             | None ->
+                 send_line client.fd (["graded", J.String "attached"; "protocol", J.integer protocol; "build", J.String build]
+                                      @ Option.fold ~none:[] ~some:(fun marker -> ["handleMarker", J.String marker]) marker);
+                 Some peer
+             | Some (retry, reason) -> send_line client.fd (refusal ~build ~retry reason); None)
+        | _ -> None in
       (* Static exception frames cover ownership immediately, including all setup
          allocations after acquiring a channel or a session. Mark completion before
          diagnostic rendering so an exhausted logger cannot strand a client. *)
@@ -146,13 +150,15 @@ let listen ?(wait = 0.) ?(endpoint = Editor) ?(buffers = no_buffers) ~root ~buil
              | input ->
                  (match
                     checkpoint For_test.Input_opened;
-                    if attach client then (
+                    match attach client with
+                    | None -> ()
+                    | Some peer -> (
                       let fd = Unix.dup ~cloexec:true client.fd in
                       match Unix.out_channel_of_descr fd with
                       | output ->
                           (match
                              checkpoint For_test.Output_opened;
-                             let owned : Mcp_server.session = session () in
+                             let owned : Mcp_server.session = session peer in
                              match
                                checkpoint For_test.Session_created;
                                Mcp_server.serve (Mcp_server.create ~load:owned.load ~version:build owned.tools) input output
@@ -445,14 +451,14 @@ let try_claim claim =
   | exception Unix.Unix_error (error, operation, _) ->
       claim.abandoned <- true;
       claim.report (Printf.sprintf "the research socket is unavailable (%s: %s); live MCP attachment is disabled" operation (Unix.error_message error))
-  | exception Graded.Refusal.Refused reason ->
+  | exception Graded.Refusal.Refused {reason; _} ->
       claim.abandoned <- true;
       claim.report (reason ^ "; live MCP attachment is disabled")
 
-let claim ?(interval = 1.) ?(report = ignore) ?endpoint ?buffers ~root ~build ~unsaved session =
+let claim ?(interval = 1.) ?(report = ignore) ?endpoint ?buffers ?marker ~root ~build ~unsaved session =
   if not (Float.is_finite interval) || interval <= 0. then invalid_arg "claim interval must be positive";
   let claim = {listener = None; abandoned = false; waited = false; next = Deadline.after 0.; interval; report;
-               attempt = (fun () -> listen ?endpoint ?buffers ~root ~build ~unsaved session)} in
+               attempt = (fun () -> listen ?endpoint ?buffers ?marker ~root ~build ~unsaved session)} in
   try_claim claim;
   claim
 
@@ -469,15 +475,16 @@ let abandon claim =
   claim.abandoned <- true;
   Option.iter stop claim.listener
 
-type attachment = Attached of {descriptor : Unix.file_descr; build : string} | Refused of string | Unavailable of string | Absent
+type attachment = Attached of {descriptor : Unix.file_descr; build : string; marker : string option}
+  | Refused of string | Unavailable of string | Absent
 
 (* Only an authority's capacity, or its responsiveness, can change while it
    runs: a refusal it marks for retry, and a handshake it did not complete,
    are transient. Any other refusal, as of another protocol, lasts until
    another authority replaces it. *)
-let attach_to endpoint ~root ~build =
+let attach_to ?(allow_build_mismatch = false) endpoint ~root ~build =
   match connect endpoint ~root with
-  | exception Graded.Refusal.Refused reason -> Refused reason
+  | exception Graded.Refusal.Refused {reason; _} -> Refused reason
   | exception Unix.Unix_error (error, _, _) -> Unavailable ("the research socket cannot be reached: " ^ Unix.error_message error)
   | None -> Absent
   | Some fd ->
@@ -487,7 +494,8 @@ let attach_to endpoint ~root ~build =
       (match
          (Domain.DLS.get For_test.hook) For_test.Attach_connected;
          let answer = try
-             send_line fd ["graded", J.String "attach"; "protocol", J.integer protocol; "build", J.String build];
+             send_line fd (["graded", J.String "attach"; "protocol", J.integer protocol; "build", J.String build]
+                           @ if allow_build_mismatch then ["allowBuildMismatch", J.Bool true] else []);
              (Domain.DLS.get For_test.hook) For_test.Attach_sent;
              let answer = Option.bind (read_line fd) parse_line in
              (Domain.DLS.get For_test.hook) For_test.Attach_answered;
@@ -495,7 +503,8 @@ let attach_to endpoint ~root ~build =
            with Unix.Unix_error _ -> None in
          match answer with
          | Some answer when text "graded" answer = Some "attached" && member "protocol" answer = Some (J.integer protocol) ->
-             Attached {descriptor = fd; build = Option.value ~default:"unknown" (text "build" answer)}
+             Attached {descriptor = fd; build = Option.value ~default:"unknown" (text "build" answer);
+                       marker = Option.bind (text "handleMarker" answer) (fun marker -> if marker = "" then None else Some marker)}
          | Some answer when text "graded" answer = Some "refused" ->
              let reason = Option.value ~default:("the " ^ description endpoint ^ " refused the attachment") (text "reason" answer) in
              if member "retry" answer = Some (J.Bool true) then Unavailable reason else Refused reason

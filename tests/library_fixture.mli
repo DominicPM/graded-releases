@@ -21,8 +21,8 @@ val source_files : string -> string list
 val verifier : unit -> Theory_loader.verifier option
 
 (** [load_text foundation name text] checks the theory [name], given by
-    [text], with the library's sources, in [../src/mathematics], as its
-    imports. *)
+    [text], with the sources of the repository's libraries as its imports,
+    each read from the library that owns it ({!Repository_libraries}). *)
 val load_text : Theory.t -> string -> string -> Theory_loader.entry
 
 val load_with : ?on_steps:(int -> unit) -> Theory.t -> string -> string -> Theory_loader.t * Theory_loader.entry

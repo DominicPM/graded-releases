@@ -745,7 +745,7 @@ let parse_term session st ?expected ?(rest = fun _ -> false) ?(stops = []) ?defa
 (** Declaration framing errors use the cursor; mathematical errors already
     carry the more precise offending syntax range. *)
 let diagnose st action =
-  try action () with Refusal.Refused message ->
+  try action () with Refusal.Refused {reason = message; _} ->
     raise (Rejected (Diagnostic.error ~code:Diagnostic.Parse_input ~phase:Diagnostic.Parsing (cursor st) message))
 
 let parse_type_in session ?scope pending s =
@@ -800,9 +800,16 @@ let read_local session ?scope ?(fixed = []) ?assumptions ?thesis ?(abbreviations
       refused range "local parameters must have fresh, distinct names";
     st.bound <- parameters @ inherited;
     let proposition (label, range) =
-      label, term_fragment session st ~expected:(Ptycon ("prop", [])) range in
+      label, term_fragment session st ~expected:(Ptycon ("prop", [])) ~default:false range in
     let premises = List.map proposition claim.assumptions in
     let conclusions = List.map proposition claim.conclusions in
+    (* The claim is typed as a whole, as a statement is: a type one clause
+       leaves open is settled by another before the dictionaries in scope
+       are offered, so in [obtain V where P V and V ⊆ S] the type [S]
+       gives [V] is not first taken from a dictionary of the scope at
+       another type. *)
+    List.iter (fun (_, pt) -> default_dictionaries session st pt) (premises @ conclusions);
+    List.iter (fun (_, pt) -> take_type_defaults session pt) (premises @ conclusions);
     let used = List.fold_left (fun acc (_, ty) -> user_tyvars session ty acc) (abbreviation_types session st) (parameters @ inherited) in
     let used = List.fold_left (fun used (_, body) -> preterm_tyvars session body used) used (premises @ conclusions) in
     let names = namer session used in

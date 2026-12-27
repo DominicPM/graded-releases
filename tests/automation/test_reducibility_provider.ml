@@ -72,7 +72,7 @@ let decided environment certificate =
   match Reflective.reconstruct environment procedure
           {Reflective.problem; certificate; reification = Conversion.reflexive claim.w} claim with
   | theorem -> Ok theorem
-  | exception Refusal.Refused reason -> Error reason
+  | exception Refusal.Refused {reason; _} -> Error reason
 
 let proposed environment =
   match Native_search.propose ~allowance:Computation.default_limit ~accept:Fun.id environment goal ~search problem with
@@ -83,9 +83,8 @@ let proposed environment =
 let () =
   Native_providers.install ();
   run "the native provider was generated for the current search" (fun () ->
-      match Native_search.stale (environment ()) ~search with
-      | None -> ()
-      | Some reason -> check (reason ^ "; see docs/contributing.md to regenerate the export") false);
+      check_eq "the provider is current; docs/contributing.md says how to regenerate a stale export"
+        ~show:(Option.value ~default:"current") None (Native_search.stale (environment ()) ~search));
   run "the native certificate is the kernel's" (fun () ->
       let environment = environment () in
       check "the certificates agree"

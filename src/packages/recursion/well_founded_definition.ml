@@ -459,8 +459,14 @@ let finish environment ?control ?(simp = true) ~tuple ~fact ~bound prepared term
         let target = substitute [constant, to_variable original] clause.body in
         let left = normalise (left_side (conclusion computed)) and right = normalise (right_side (conclusion computed)) in
         let written = normalise target in
-        if not (alpha_equal (right_side (conclusion left)) (make_applications (constant, columns)) && alpha_equal (right_side (conclusion right)) (right_side (conclusion written))) then
-          Refusal.refuse "recursion: the equation and its relational value disagree";
+        let syntax = Environment.syntax environment in
+        let call = make_applications (constant, columns) in
+        if not (alpha_equal (right_side (conclusion left)) call) then
+          Package_diagnostic.mismatch ~syntax "recursion: the equation's left side does not read back as the call"
+            ~expected:call ~reached:(right_side (conclusion left));
+        if not (alpha_equal (right_side (conclusion right)) (right_side (conclusion written))) then
+          Package_diagnostic.mismatch ~syntax "recursion: the equation and its relational value disagree"
+            ~expected:(right_side (conclusion written)) ~reached:(right_side (conclusion right));
         generalise_list columns (transitivity (sym left) (transitivity computed (transitivity right (sym written)))) in
       let candidate = variant (constant :: prepared.parameters @ Recursive_expression.variables prepared.expression
                                @ Function_induction.tree_variables compiled)
@@ -477,7 +483,9 @@ let finish environment ?control ?(simp = true) ~tuple ~fact ~bound prepared term
       let pointwise =
         let written = normalise (right_side (conclusion source_clause)) and evaluated = normalise candidate_value in
         if not (alpha_equal (right_side (conclusion written)) (right_side (conclusion evaluated))) then
-          Refusal.refuse "recursion: the equation and its relational value disagree";
+          Package_diagnostic.mismatch ~syntax:(Environment.syntax environment)
+            "recursion: the equation and its relational value disagree"
+            ~expected:(right_side (conclusion written)) ~reached:(right_side (conclusion evaluated));
         transitivity source_clause (transitivity written (sym evaluated)) in
       let candidate_solution = apply_constant signature "Prelude.Recursion.solution" [step; candidate_tuple] prop_type in
       let candidate_output = make_applications (candidate, prepared.parameters @ prepared.projections) in

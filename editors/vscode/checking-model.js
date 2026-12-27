@@ -20,10 +20,11 @@ const { isCount: count } = require('./server-protocol');
 
 /**
  * The states that are no verdict, of documents, theories and commands: being
- * checked, waiting, paused, or left [stopped] by a server that went away
- * before reaching a verdict.
+ * checked, a lemma whose proof runs [ahead] of the ordered check, waiting,
+ * paused, or left [stopped] by a server that went away before reaching a
+ * verdict.
  */
-const unsettled = new Set([states.checking, states.pending, states.paused, states.stopped]);
+const unsettled = new Set([states.checking, states.ahead, states.pending, states.paused, states.stopped]);
 
 /** A short, stable digest of a document's text, to recognise it when it is opened again. */
 function digest(text) {
@@ -207,7 +208,7 @@ class CheckingModel {
     }
     // Pausing stops the check where it is: nothing waits or runs until it resumes.
     if (message.state === states.paused && entry.commands && entry.commandsVersion === message.version) {
-      entry.commands = entry.commands.map(command => [states.checking, states.pending].includes(command.state) ? { ...command, state: states.paused } : command);
+      entry.commands = entry.commands.map(command => [states.checking, states.ahead, states.pending].includes(command.state) ? { ...command, state: states.paused } : command);
     }
     if (verdicts.has(message.state)) entry.verdict = message.state;
     const queuedBehind = message.state === states.pending && typeof message.queuedBehind === 'string' ? message.queuedBehind : undefined;

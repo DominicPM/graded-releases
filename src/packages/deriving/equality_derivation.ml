@@ -311,7 +311,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
                     Syntax.make_applications (constant, List.map Definition_spec.pattern_term clause.arguments),
                     clause.body)) in
                 try Tactics.prove ~bound:context.bound statement Tactics.(repeat gen_tac >> Simp.simp_tactic ss [])
-                with Refusal.Refused message -> refuse ("the equations could not be stated through the containers' tests: " ^ message))
+                with Refusal.Refused {reason = message; _} -> refuse ("the equations could not be stated through the containers' tests: " ^ message))
                 (spec ~readable:true constant).clauses) in
         equations :: base @ laws, equations, !used, member test_name "simps" in
   check_grade field_dictionaries;
@@ -351,7 +351,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
         >> Datatype.induction_tactic datatype >> repeat conj_tac >> constructor_case
         >> asm_rewrite_tac rewrites >> finish in
   let reflected = try prove ~bound:context.bound reflected tactic
-    with Refusal.Refused message -> refuse ("the law could not be proved: " ^ message) in
+    with Refusal.Refused {reason = message; _} -> refuse ("the law could not be proved: " ^ message) in
   let obligation = Type_class.obligation class_ spec in
   let proof = if Kernel.alpha_equal (conclusion reflected) obligation then reflected
     else prove ~bound:context.bound obligation (rewrite_tac [ reflected ]) in
@@ -408,7 +408,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
                  ~field_test container with
          | Some derived -> container.offer Container_interface_registry.Equal_by derived.constant derived.laws; derived.facts
          | None -> []
-         | exception Refusal.Refused message -> refuse ("the test of its container could not be derived: " ^ message))
+         | exception Refusal.Refused {reason = message; _} -> refuse ("the test of its container could not be derived: " ^ message))
     | Some _ | None -> [] in
   { instances = [ class_, instance ]; operations = []; laws = [];
     (* The test's own equations simplify as well as those of the method,

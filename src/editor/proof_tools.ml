@@ -216,7 +216,7 @@ let search_context ?(cancelled = fun () -> false) ?(work = default_work) renderi
       "compatible", (match compatible c with None -> Null | Some b -> Bool b);
       "locations", Array (List.filter_map request.locate c.origins)] in
   let fields = ["items", Array (List.map item page);
-                "total", integer count; "truncated", Bool (count > last || not complete);
+                "total", integer count;
                 "complete", Bool complete]
                @ (if count > last then ["nextOffset", integer last] else []) in
   Object (if complete then fields else

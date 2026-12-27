@@ -68,7 +68,7 @@ let site store =
       ~read (Theory_name.of_string "Top") |> success in
   I.drain store;
   let theories = List.filter_map (fun (name, (entry : Theory_loader.entry)) ->
-      Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) entry.checked)
+      Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) (Theory_loader.checked entry))
       (Theory_loader.entries loaded) in
   let output = Filename.concat (temporary_directory "graded-image-site-") "site" in
   let report = Site_fixture.write ~base ~output ~roots:[] theories in

@@ -1,0 +1,339 @@
+/// Uniform sampling of a natural number below a bound, with its exact law.
+///
+/// To draw uniformly from $\{0,\dots,n-1\}$ the sampler reads $k=\lceil\log_2 n\rceil$
+/// fair bits, which are uniform on $\{0,\dots,2^k-1\}$ ([`expectation_bits`]),
+/// and accepts the result when it is below $n$ ([`try_below`]); otherwise it
+/// draws again, up to a given number of rounds. A draw is rejected with
+/// probability $r=(2^k-n)/2^k$ ([`rejected`]), which is less than one half
+/// because $2^{k-1}<n$. The law is exact and holds for every number of rounds
+/// ([`expectation_try_below`]): each number below $n$ has probability
+/// $(1-r^{\text{fuel}})/n$ and the sampler gives up, returning `Nothing`, with
+/// probability $r^{\text{fuel}}$. This is the rejection law of
+/// [`theory@Data.Random.Monad.Rejection`] with the proposal and acceptance of
+/// this sampler.
+/// Drawing from an interval `[low, high)` shifts the draw below the width by `low`
+/// ([`try_between`]).
+theory Data.Random.Sampler.Uniform where
+
+open import Algebra.BigOperators.Geometric
+open import Algebra.BigOperators.Interval
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Threshold
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Logarithm
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Enumeration
+open import Data.Maybe.Basic as Maybe
+open import Data.Prompt.Basic as Prompt
+import Data.Random.Generator.SplitMix as SplitMix
+open import Data.Random.Monad.Basic
+open import Data.Random.Monad.Law
+open import Data.Random.Monad.Rejection
+open import Data.Random.Monad.Run
+open import Order.Linear
+
+/// Draw a natural number below `bound` by rejection: read $\lceil\log_2 \mathrm{bound}\rceil$
+/// fair bits and accept them when they are below the bound, trying at most `fuel`
+/// times. It returns `Nothing` when every attempt was rejected, and always
+/// returns `Nothing` for the bound zero, which has no number below it.
+def try_below : ℕ → ℕ → random (maybe ℕ) where
+  try_below fuel bound = attempt fuel (bits ⌈log₂ bound⌉) (· <? bound)
+
+/// One round of rejection.
+section Rejection
+
+context includes NaturalCast.Notation where
+
+  /// The probability that $\lceil\log_2 \mathrm{bound}\rceil$ fair bits are not below `bound`:
+  /// the $2^k-n$ rejected words among the $2^k$ equally likely ones.
+  def rejected : field γ ⇒ ℕ → γ where
+    rejected bound = ↑(2 ^ ⌈log₂ bound⌉ - bound) ⋅ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹
+end
+
+/// The bound fits in the words that are read: $n\le 2^{\lceil\log_2 n\rceil}$.
+lemma bound_within_words:
+  fixes bound : ℕ
+  shows bound ≤ 2 ^ ⌈log₂ bound⌉
+proof -
+  have ⌈log₂ bound⌉ ≤ ⌈log₂ bound⌉ ⇔ bound ≤ 2 ^ ⌈log₂ bound⌉
+    by (rule ceiling_log_le_iff; simp)
+  then show ?thesis
+    by simp
+qed
+
+/// The accepted part of one round: a payoff on the words below the bound, each
+/// of weight $2^{-k}$.
+lemma accepted_mass:
+  fixes γ : {linear_ordered_field}
+  shows expectation (bits ⌈log₂ bound⌉) (λx. if x <? bound then payoff x else 0) =
+    (Σx < bound. payoff x) ⋅ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹
+by (simp only: expectation_bits sum_below[OF bound_within_words])
+
+/// A round is rejected with probability [`rejected`].
+lemma rejected_mass:
+  fixes γ : {linear_ordered_field}
+  shows probability (bits ⌈log₂ bound⌉) (λx. notb (x <? bound)) = rejected bound
+proof -
+  have probability (bits ⌈log₂ bound⌉) (λx. notb (x <? bound)) =
+      expectation (bits ⌈log₂ bound⌉) (λx. if x <? bound then (0 : γ) else 1)
+    by (rule probability_rejected[where accept = (· <? bound)])
+  then show ?thesis
+    by (simp only: expectation_bits sum_above[OF bound_within_words] rejected.def)
+qed
+
+/// Field arithmetic for the law.
+section Arithmetic
+
+/// A factor `x` cancels against its inverse around a product.
+lemma cancel_factor:
+    fixes γ : {field}
+      and x : γ
+  assumes nonzero: x ≠ 0
+    shows total ⋅ weight ⋅ series = total ⋅ x⁻¹ ⋅ (x ⋅ weight ⋅ series)
+using nonzero
+by field
+
+/// If the miss probability and the acceptance probability add to one and the
+/// partial geometric series of the miss probability satisfies its recurrence,
+/// then the acceptance probability times the series is one less the last power.
+lemma geometric_scaled:
+    fixes γ : {comm_ring}
+      and miss accept series last : γ
+  assumes complement: miss + accept = 1
+      and geometric: miss ⋅ series + 1 = series + last
+    shows accept ⋅ series = 1 - last
+proof -
+  have miss_eq: miss = 1 - accept
+    using complement
+    by (simp only: add_eq_subtract_iff[symmetric]; assumption)
+  have shifted: (1 - accept) ⋅ series + 1 = series + last
+    using geometric
+    by (simp only: miss_eq)
+  have accept ⋅ series + last = (series + last) - (1 - accept) ⋅ series
+    by ring
+  also have ... = 1
+    by (simp only: shifted[symmetric]; ring)
+  finally have accept ⋅ series + last = 1
+    by (exact this)
+  then show ?thesis
+    by (simp only: add_eq_subtract_iff)
+qed
+
+context includes NaturalCast.Notation where
+
+  /// The rejection and acceptance probabilities of a round add to one:
+  /// $(2^k-n)/2^k+n/2^k=1$.
+  lemma rejected_complement:
+    fixes γ : {linear_ordered_field}
+    shows rejected bound + ↑bound ⋅ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹ = 1
+  proof -
+    have positive: 0 < (2 : γ) ^ ⌈log₂ bound⌉
+      by (rule power_pos; simp)
+    have words: (2 : γ) ^ ⌈log₂ bound⌉ ≠ 0
+      using positive
+      by (auto simp: less.def)
+    have inverse: (2 : γ) ^ ⌈log₂ bound⌉ ⋅ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹ = 1
+      by (rule mul_inverse_cancel[OF words])
+    have cast: (↑(2 ^ ⌈log₂ bound⌉ - bound) : γ) = (2 : γ) ^ ⌈log₂ bound⌉ - ↑bound
+      by (simp only: cast_subtract[OF bound_within_words] two_power_cast)
+    have ((2 : γ) ^ ⌈log₂ bound⌉ - ↑bound) ⋅ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹ +
+        ↑bound ⋅ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹ =
+        (2 : γ) ^ ⌈log₂ bound⌉ ⋅ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹
+      by ring
+    then show ?thesis
+      by (simp only: rejected.def cast inverse)
+  qed
+
+  /// **The exact law of uniform rejection sampling.** For a positive bound, after
+  /// `fuel` rounds a payoff has expectation $(1-r^{\text{fuel}})/n$ times its sum over the
+  /// numbers below the bound, plus its value on the exhausted outcome `Nothing`
+  /// weighted by $r^{\text{fuel}}$, where $r$ is [`rejected`]. Each number below the bound
+  /// is therefore equally likely.
+  theorem expectation_try_below:
+      fixes γ : {linear_ordered_field}
+    assumes positive: 0 < bound
+      shows expectation (try_below fuel bound) payoff =
+        (Σx < bound. payoff (Just x)) ⋅ (↑bound)⁻¹ ⋅ (1 - rejected bound ^ fuel) +
+        rejected bound ^ fuel ⋅ payoff Nothing
+  proof -
+    let ?words = ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹
+    let ?series = (Σi < fuel. rejected bound ^ i)
+    have nonzero: (↑bound : γ) ≠ 0
+      by (rule cast_nonzero[OF positive])
+    have geometric: rejected bound ⋅ ?series + 1 = ?series + rejected bound ^ fuel
+      by (rule geometric_series)
+    have scaled: ↑bound ⋅ ?words ⋅ ?series = 1 - rejected bound ^ fuel
+      by (rule geometric_scaled[OF rejected_complement geometric])
+    have cancel: (Σx < bound. payoff (Just x)) ⋅ ?words ⋅ ?series =
+        (Σx < bound. payoff (Just x)) ⋅ (↑bound)⁻¹ ⋅ (↑bound ⋅ ?words ⋅ ?series)
+      by (rule cancel_factor[OF nonzero])
+    have expectation (try_below fuel bound) payoff =
+        (Σx < bound. payoff (Just x)) ⋅ ?words ⋅ ?series +
+          rejected bound ^ fuel ⋅ payoff Nothing
+      by (simp only: try_below.def expectation_attempt accepted_mass rejected_mass)
+    then show ?thesis
+      by (simp only: cancel scaled)
+  qed
+end
+
+/// Giving up.
+section Exhaustion
+
+/// The words that are read are fewer than twice the bound: $2^{\lceil\log_2 n\rceil}\le 2n$
+/// for $n>0$, since the previous power of two is below $n$.
+lemma words_within_double:
+  assumes positive: 0 < bound
+    shows 2 ^ ⌈log₂ bound⌉ ≤ 2 ⋅ bound
+proof (cases ⌈log₂ bound⌉)
+  case Zero
+  show ?thesis
+    using positive Zero
+    by (simp; arith)
+next
+  case (Suc previous)
+  have ceiling: ⌈log₂ bound⌉ ≤ previous ⇔ bound ≤ 2 ^ previous
+    by (rule ceiling_log_le_iff; simp)
+  have not_below: ¬ ⌈log₂ bound⌉ ≤ previous
+    using Suc
+    by omega
+  have previous_power: 2 ^ previous < bound
+    using ceiling not_below
+    by omega
+  show ?thesis
+    using Suc previous_power
+    by (simp; arith)
+qed
+
+context includes NaturalCast.Notation where
+
+  /// A round is rejected with probability at most a half: $(2^k-n)/2^k\le 1/2$.
+  lemma rejected_half:
+      fixes γ : {linear_ordered_field}
+    assumes positive: 0 < bound
+      shows (rejected bound : γ) ≤ (2 : γ)⁻¹
+  proof -
+    let ?words = (2 : γ) ^ ⌈log₂ bound⌉
+    have words_positive: 0 < ?words
+      by (rule power_pos; simp)
+    have words_nonzero: ?words ≠ 0
+      using words_positive
+      by (auto simp: less.def)
+    have inverse_positive: 0 ≤ ?words⁻¹
+      by (rule inverse_nonneg; rule power_nonneg; arith)
+    have cast_double: (↑(2 ⋅ bound) : γ) = 2 ⋅ ↑bound
+      by (simp only: cast_multiply cast_numeral)
+    have words_double: ?words ≤ 2 ⋅ ↑bound
+      using cast_monotone[OF words_within_double[OF positive], where α = γ]
+      by (simp only: two_power_cast cast_double)
+    have unit: ?words ⋅ ?words⁻¹ = 1
+      by (rule mul_inverse_cancel[OF words_nonzero])
+    have 1 = ?words ⋅ ?words⁻¹
+      by (simp only: unit)
+    also have ... ≤ 2 ⋅ ↑bound ⋅ ?words⁻¹
+      by (rule mul_right_mono[OF words_double inverse_positive])
+    also have ... = 2 ⋅ (↑bound ⋅ ?words⁻¹)
+      by ring
+    finally have accepted: 1 ≤ 2 ⋅ (↑bound ⋅ ?words⁻¹)
+      by (exact this)
+    have half: (2 : γ) ⋅ (2 : γ)⁻¹ = 1
+      by field
+    have rejected bound + ↑bound ⋅ ?words⁻¹ = 1
+      by (rule rejected_complement)
+    then show ?thesis
+      using accepted half
+      by arith
+  qed
+
+  /// A round is rejected with a nonnegative probability.
+  lemma rejected_nonnegative:
+    fixes γ : {linear_ordered_field}
+    shows 0 ≤ (rejected bound : γ)
+  proof -
+    have 0 ≤ (↑(2 ^ ⌈log₂ bound⌉ - bound) : γ)
+      by (rule cast_nonnegative)
+    moreover have 0 ≤ ((2 : γ) ^ ⌈log₂ bound⌉)⁻¹
+      by (rule inverse_nonneg; rule power_nonneg; arith)
+    ultimately show ?thesis
+      by (simp only: rejected.def; rule mul_nonneg; assumption)
+  qed
+
+  /// **The probability of giving up is exact.** For a positive bound, the sampler
+  /// returns `Nothing` with probability $r^{\text{fuel}}$, where $r$ is [`rejected`].
+  theorem probability_exhausted:
+      fixes γ : {linear_ordered_field}
+    assumes positive: 0 < bound
+      shows probability (try_below fuel bound) is_nothingb = (rejected bound : γ) ^ fuel
+  proof -
+    have (Σx < bound. if is_nothingb (Just x) then (1 : γ) else 0) = 0
+      by (rule sum_vanishing; simp)
+    then show ?thesis
+      by (simp only: probability.def expectation_try_below[OF positive]; simp)
+  qed
+
+  /// **Giving up is exponentially unlikely.** For a positive bound the probability that
+  /// every one of `fuel` rounds is rejected is at most $2^{-\text{fuel}}$.
+  theorem exhaustion_bound:
+      fixes γ : {linear_ordered_field}
+    assumes positive: 0 < bound
+      shows probability (try_below fuel bound) is_nothingb ≤ (2 : γ)⁻¹ ^ fuel
+  by (simp only: probability_exhausted[OF positive];
+    rule power_mono[OF rejected_nonnegative rejected_half[OF positive]])
+end
+
+/// Drawing from an interval of numbers.
+section Intervals
+
+/// Draw a number from the interval `[low, high)` by drawing below the width `high - low`
+/// and adding `low`, with the same rounds `fuel` and giving up as [`try_below`].
+def try_between : ℕ → ℕ → ℕ → random (maybe ℕ) where
+  try_between fuel low high = Prompt.map (Maybe.map (low + ·)) (try_below fuel (high - low))
+
+context includes NaturalCast.Notation where
+  /// **The law of an interval draw.** For a nonempty interval, a payoff has the expectation
+  /// of [`expectation_try_below`] for the width `high - low`, with the number drawn
+  /// shifted by `low`: each number of the interval is equally likely, and giving up has
+  /// the same probability.
+  theorem expectation_try_between:
+      fixes γ : {linear_ordered_field}
+    assumes below: low < high
+      shows expectation (try_between fuel low high) payoff =
+        (Σx < high - low. payoff (Just (low + x))) ⋅ (↑(high - low))⁻¹ ⋅
+          (1 - rejected (high - low) ^ fuel) + rejected (high - low) ^ fuel ⋅ payoff Nothing
+  proof -
+    have positive: 0 < high - low
+      using below
+      by omega
+    show ?thesis
+      by (simp only: try_between.def expectation_map expectation_try_below[OF positive]; simp)
+  qed
+end
+
+/// Runs against SplitMix64.
+section Examples
+
+/// The first word of SplitMix64 seeded with zero begins with the nibbles fourteen and
+/// two: fourteen is rejected for the bound ten and two is accepted.
+example try_below_accepts:
+  shows fst (run (try_below 8 10) (SplitMix.seed 0)) = Just (2 : ℕ)
+by compute
+
+/// With a single round the rejected fourteen exhausts the fuel.
+example try_below_exhausts:
+  shows fst (run (try_below 1 10) (SplitMix.seed 0)) = (Nothing : maybe ℕ)
+by compute

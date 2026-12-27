@@ -7,14 +7,6 @@ open Check
 open Kernel
 module I = Functional_ir
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 600.)
-        ~description:"subtype IR" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "SubtypeIR" {|theory SubtypeIR where
 open import Data.Boolean.Basic
 
@@ -168,17 +160,17 @@ let () =
       let both = Option.get (code built "both") in
       check "subtypes may be constructor fields" (List.length (restrictions both) = 2));
   run "both backends present a subtype as its carrier" (fun () ->
-      Native_client.ocaml ~client:{|let () =
+      succeeds "the OCaml client's assertions hold" (fun () -> Native_client.ocaml ~client:{|let () =
   assert (advance Red = Green && advance Blue = Red);
   assert (red Red = True && red Green = False);
-  assert (both Blue Red = Couple (Blue, Red))|} (generate "ocaml");
-      Native_client.rust ~external_client:true ~client:{|fn main() {
+  assert (both Blue Red = Couple (Blue, Red))|} (generate "ocaml"));
+      succeeds "the Rust client's assertions hold" (fun () -> Native_client.rust ~external_client:true ~client:{|fn main() {
     assert!(matches!(advance(Colour::Red), Colour::Green));
     assert!(matches!(advance(Colour::Blue), Colour::Red));
     assert!(matches!(red(Colour::Red), Bool::True));
     assert!(matches!(red(Colour::Green), Bool::False));
     assert!(matches!(both(Colour::Blue, Colour::Red), Couple(Colour::Blue, Colour::Red)));
-}|} (generate "rust"));
+}|} (generate "rust")));
   run "evidence is rechecked against its guards" (fun () ->
       match Source_subtype.restrict theory (term "tag Red") with
       | None -> failwith "tag Red is a restriction"

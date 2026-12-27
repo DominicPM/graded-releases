@@ -79,14 +79,43 @@ class AttachmentTests(unittest.TestCase):
         context = client.call("graded_context")["context"]
         self.disconnect(editor)
         # The session carries on without initializing again; handles the
-        # language server issued are gone.
+        # language server issued are gone, and a call naming one is told so.
         self.assertEqual(client.call("graded_status")["engine"], "standalone")
-        self.assertIn("unknown or released", client.error("graded_formulate", context=context,
-                                                          declaration="lemma identity: shows p ==> p"))
+        failure = client.failure("graded_formulate", context=context, declaration="lemma identity: shows p ==> p")
+        self.assertEqual(failure["code"], "handle.lost")
+        self.assertIn(context, failure["error"])
         context = client.call("graded_context")["context"]
         goal = client.call("graded_formulate", context=context, declaration="lemma identity: shows p ==> p")["branch"]
         self.assertEqual(client.call("graded_experiment", branch=goal, method="intro; assumption")["status"], "proved")
         self.assertIn("continuing with a standalone research service", self.disconnect(client))
+
+    def test_handles_of_a_restarted_language_server_are_reported_lost(self):
+        """An editor that restarts its language server hands the session to
+        the new one; a job, context or other handle of the old one is then
+        refused as lost, naming it, not as unknown to the new server."""
+        editor = self.connect(lsp=True)
+        client = self.connect()
+        first = client.call("graded_status")["processId"]
+        context = client.call("graded_context")["context"]
+        job = client.call("graded_manage", action="submit", tool="graded_context", arguments={})["job"]
+        self.disconnect(editor)
+        successor = self.connect(lsp=True)
+        status = client.call("graded_status")
+        self.assertEqual((status["engine"], status["processId"]), ("editor", successor.process.pid))
+        self.assertNotEqual(first, successor.process.pid)
+        failure = client.failure("graded_manage", action="poll", handle=job)
+        self.assertEqual(failure["code"], "handle.lost")
+        self.assertNotIn("retryable", failure)
+        self.assertIn(job, failure["error"])
+        self.assertIn("the language server closed the research connection", failure["error"])
+        failure = client.failure("graded_manage", action="release", handles=[context, job])
+        self.assertEqual(failure["code"], "handle.lost")
+        self.assertIn(context, failure["error"])
+        self.assertIn(job, failure["error"])
+        # Handles the new server issues serve as usual.
+        context = client.call("graded_context")["context"]
+        goal = client.call("graded_formulate", context=context, declaration="lemma identity: shows p ==> p")["branch"]
+        self.assertEqual(client.call("graded_experiment", branch=goal, method="intro; assumption")["status"], "proved")
 
     def test_a_call_cancelled_before_the_language_server_exits_is_not_answered(self):
         editor = Client(self.root, lsp=True)
@@ -106,7 +135,11 @@ class AttachmentTests(unittest.TestCase):
             client.next(lambda message: "16 MiB" in message.get("error", {}).get("message", ""))
             os.kill(editor.process.pid, signal.SIGKILL)
             answer = client.next(lambda message: message.get("id") == awaited)
-            self.assertIn("outcome is unknown: the language server closed the research connection", answer["error"]["message"])
+            failure = answer["result"]["structuredContent"]
+            self.assertTrue(answer["result"]["isError"])
+            self.assertEqual(failure["code"], "research.authority_lost")
+            self.assertNotIn("retryable", failure)
+            self.assertIn("outcome is unknown: the language server closed the research connection", failure["error"])
             # The bridge answers unanswered requests in the order they came,
             # so an answer to the cancelled one would have come first.
             self.assertFalse(client.answered(cancelled))
@@ -153,7 +186,23 @@ class AttachmentTests(unittest.TestCase):
             # The authority reports its own build and process.
             self.assertEqual((status["build"], status["processId"]), ("research-probe", probe.pid))
             self.assertIsNone(status["fallback"])
-            self.assertNotIn("not attaching", self.disconnect(client))
+            # Its rules would decide an edit, so it prepares and applies none
+            # unless the agent accepts them, and then each receipt says so.
+            uri = (self.root / "Built.grd").as_uri()
+            failure = client.failure("graded_commit", action="prepare", uri=uri, text="theory Built where\n")
+            self.assertEqual(failure["code"], "commit.build_mismatch")
+            self.assertIn("--allow-build-mismatch", failure["error"])
+            self.assertEqual(client.failure("graded_apply", token="t", idempotencyKey="k")["code"], "commit.build_mismatch")
+            stderr = self.disconnect(client)
+            self.assertNotIn("not attaching", stderr)
+            self.assertIn("graded_commit and graded_apply are refused with commit.build_mismatch", stderr)
+            accepting = self.connect(options=("--allow-build-mismatch",))
+            prepared = accepting.call("graded_commit", action="prepare", uri=uri, text="theory Built where\n")
+            applied = accepting.call("graded_apply", token=prepared["token"], idempotencyKey="accepted")
+            for receipt in (prepared, applied):
+                self.assertEqual((receipt["build"], receipt["buildMismatch"]), ("research-probe", True))
+                self.assertRegex(receipt["clientBuild"], "^[0-9a-f]{64}$")
+            self.assertTrue((self.root / "Built.grd").exists())
         finally:
             probe.stdin.close()
             probe.wait(timeout=PATIENCE)
@@ -298,8 +347,11 @@ class AttachmentTests(unittest.TestCase):
         after = formulate(client.call("graded_context")["context"])
         self.assertEqual(prove(after), "proved")
         self.assertEqual(prove(standalone), "proved")
-        # Only the handles of the language server that exited are gone.
-        self.assertIn("unknown or released", client.error("graded_experiment", branch=before, method="intro; assumption"))
+        # Only the handles of the language server that exited are gone, and
+        # are refused as lost.
+        failure = client.failure("graded_experiment", branch=before, method="intro; assumption")
+        self.assertEqual(failure["code"], "handle.lost")
+        self.assertIn(before, failure["error"])
         stderr = self.disconnect(client)
         self.assertIn("continuing with a standalone research service", stderr)
         self.assertEqual(stderr.count("accepted the session"), 2)

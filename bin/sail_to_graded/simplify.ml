@@ -77,7 +77,8 @@ let rec rebinds name term =
 (* A term that no binder of a body can capture: a literal, a truth value,
    or a variable that the body does not bind again. *)
 let closed_in body = function
-  | G.Literal _ | G.Name ("True" | "False") | G.Ascription (G.Literal _, _) -> true
+  | G.Literal _ | G.Ascription (G.Literal _, _) -> true
+  | G.Name _ as value when truth_value value <> None -> true
   | G.Name y -> not (rebinds y body)
   | _ -> false
 
@@ -271,7 +272,7 @@ let rec conjuncts = function
   | G.Infix (op, l, r) when op.G.symbol = G.conjunction.G.symbol -> conjuncts l @ conjuncts r
   | other -> [other]
 
-let rec conjoin_all = function [] -> G.Name "True" | [t] -> t | t :: rest -> both t (conjoin_all rest)
+let rec conjoin_all = function [] -> truth true | [t] -> t | t :: rest -> both t (conjoin_all rest)
 
 (* Alternatives over the same tests share them: [a && b || a && c] is
    [a && (b || c)]. *)
@@ -305,12 +306,14 @@ let factor_disjunction term =
 (* The comparisons of one term with constructors that a test makes, as a
    [||] chain or as the case analysis it becomes. *)
 let tests_of = function
-  | G.Case (s, [(G.Alternatives cs, G.Name "True"); (G.Wildcard, G.Name "False")]) -> Some (s, cs)
+  | G.Case (s, [(G.Alternatives cs, yes); (G.Wildcard, no)])
+    when truth_value yes = Some true && truth_value no = Some false -> Some (s, cs)
   | term -> constructor_tests term
 
 let negated_tests = function
   | G.Apply (G.Library "notb", [t]) -> tests_of t
-  | G.Case (s, [(G.Alternatives cs, G.Name "False"); (G.Wildcard, G.Name "True")]) -> Some (s, cs)
+  | G.Case (s, [(G.Alternatives cs, yes); (G.Wildcard, no)])
+    when truth_value yes = Some false && truth_value no = Some true -> Some (s, cs)
   | _ -> None
 
 let unit_result = G.Apply (G.Library "pure", [G.Literal "()"])
@@ -373,8 +376,8 @@ let rec truth_difference y n =
   if y = n then Same
   else
     match (y, n) with
-    | G.Name "True", G.Name "False" -> Differs (hole, true)
-    | G.Name "False", G.Name "True" -> Differs (hole, false)
+    | G.Name _, G.Name _ when truth_value y <> None && truth_value n = Option.map not (truth_value y) ->
+        Differs (hole, Option.get (truth_value y))
     | G.Apply (f, ys), G.Apply (g, ns) when f = g -> children ys ns (fun ts -> G.Apply (f, ts))
     | G.Infix (o, a, b), G.Infix (o', c, d) when o = o' ->
         children [a; b] [c; d] (function [l; r] -> G.Infix (o, l, r) | _ -> assert false)
@@ -456,14 +459,14 @@ let rec simplify term =
         match simplify inner with
         | G.Apply (G.Library "when", [b; x]) -> (simplify (both a b), x)
         | inner -> (simplify a, inner) in
-      (match (a, tests_of a, negated_tests a) with
-       | G.Name "True", _, _ -> inner
-       | G.Name "False", _, _ -> unit_result
+      (match (truth_value a, tests_of a, negated_tests a) with
+       | Some true, _, _ -> inner
+       | Some false, _, _ -> unit_result
        | _, Some tests, _ -> constructor_case tests inner unit_result
        | _, None, Some tests -> constructor_case tests unit_result inner
        | _, None, None -> G.Apply (G.Library "when", [a; inner]))
-  | G.If (c, y, n) when (match simplify c with G.Name ("True" | "False") -> true | _ -> false) ->
-      simplify (if simplify c = G.Name "True" then y else n)
+  | G.If (c, y, n) when truth_value (simplify c) <> None ->
+      simplify (if truth_value (simplify c) = Some true then y else n)
   | G.If (c, y, n) ->
       let c = simplify c and y = simplify y and n = simplify n in
       (match (tests_of c, negated_tests c, truth_difference y n) with
@@ -509,9 +512,10 @@ let rec simplify term =
            match merge_arms (List.map (fun (p, t) -> (p, simplify t)) arms) with
            (* A test of a constructor without arguments of a type with an
               equality is that equality's test. *)
-           | [(G.Constructor_pattern (c, []), G.Name ("True" | "False" as yes)); (G.Wildcard, G.Name ("True" | "False" as no))]
-             when yes <> no && Types.constructor_has_equality c ->
-               if yes = "True" then (use "equal"; G.Infix (G.equal, scrutinee, G.Name c))
+           | [(G.Constructor_pattern (c, []), yes); (G.Wildcard, no)]
+             when truth_value yes <> None && truth_value no = Option.map not (truth_value yes)
+                  && Types.constructor_has_equality c ->
+               if truth_value yes = Some true then (use "equal"; G.Infix (G.equal, scrutinee, G.Name c))
                else (use "unequal"; G.Infix (G.unequal, scrutinee, G.Name c))
            | arms -> G.Case (scrutinee, arms))
   | G.Apply (f, arguments) ->
@@ -520,16 +524,15 @@ let rec simplify term =
        | G.Library "of_nat", [G.Case (scrutinee, arms)]
          when List.for_all (function (_, G.Literal _) -> true | _ -> false) arms -> G.Case (scrutinee, arms)
        (* A digit read as a truth value. *)
-       | G.Library "word_boolean", [G.Literal "1"] -> use "boolean"; G.Name "True"
-       | G.Library "word_boolean", [G.Literal "0"] -> use "boolean"; G.Name "False"
+       | G.Library "word_boolean", [G.Literal "1"] -> use "boolean"; truth true
+       | G.Library "word_boolean", [G.Literal "0"] -> use "boolean"; truth false
        | G.Library "word_boolean", [G.Apply (G.Library "boolean_word", [b])] -> b
        | G.Library "word_boolean", [digit] when digit_read digit <> None -> bit_read (Option.get (digit_read digit))
        | G.Library "word_boolean", [G.Apply (G.Library "slice", [i; word])] -> bit_read (word, i)
-       | G.Library "notb", [G.Name "True"] -> G.Name "False"
-       | G.Library "notb", [G.Name "False"] -> G.Name "True"
+       | G.Library "notb", [value] when truth_value value <> None -> truth (truth_value value = Some false)
        | G.Library "notb", [t] when tests_of t <> None ->
            let s, cs = Option.get (tests_of t) in
-           constructor_case (s, cs) (G.Name "False") (G.Name "True")
+           constructor_case (s, cs) (truth false) (truth true)
        | f, arguments -> G.Apply (f, arguments))
   | G.Infix (op, _, _) when op.G.symbol = G.disjunction.G.symbol ->
       (* [||] is associative, so a chain is written without brackets; a
@@ -538,20 +541,20 @@ let rec simplify term =
       let rec disjuncts = function
         | G.Infix (op', l, r) when op'.G.symbol = op.G.symbol -> disjuncts l @ disjuncts r
         | other -> [other] in
-      let parts = List.filter (fun t -> t <> G.Name "False") (List.map simplify (disjuncts term)) in
-      if List.mem (G.Name "True") parts then G.Name "True"
-      else if parts = [] then G.Name "False"
+      let parts = List.filter (fun t -> truth_value t <> Some false) (List.map simplify (disjuncts term)) in
+      if List.exists (fun t -> truth_value t = Some true) parts then truth true
+      else if parts = [] then truth false
       else
       let chain = match List.rev parts with last :: earlier -> List.fold_left (fun r t -> G.Infix (op, t, r)) last earlier | [] -> term in
       (match constructor_tests chain with
-       | Some tests -> constructor_case tests (G.Name "True") (G.Name "False")
+       | Some tests -> constructor_case tests (truth true) (truth false)
        | None -> factor_disjunction chain)
   | G.Infix (op, _, _) when op.G.symbol = G.conjunction.G.symbol ->
       let rec parts = function
         | G.Infix (op', l, r) when op'.G.symbol = op.G.symbol -> parts l @ parts r
         | other -> [other] in
-      let parts = List.filter (fun t -> t <> G.Name "True") (List.concat_map (fun t -> conjuncts (simplify t)) (parts term)) in
-      if List.mem (G.Name "False") parts then G.Name "False" else conjoin_all parts
+      let parts = List.filter (fun t -> truth_value t <> Some true) (List.concat_map (fun t -> conjuncts (simplify t)) (parts term)) in
+      if List.exists (fun t -> truth_value t = Some false) parts then truth false else conjoin_all parts
   (* A one-digit subrange compared with a digit is the bit read, or its
      negation. *)
   | G.Infix (op, l, G.Literal ("1" | "0" as digit))
@@ -559,9 +562,9 @@ let rec simplify term =
       let read = bit_read (Option.get (digit_read (simplify l))) in
       if digit = "1" then read else negated read
   | G.Infix (op, l, r) when op.G.symbol = G.equal.G.symbol && constructor_tests term <> None ->
-      constructor_case (Option.get (constructor_tests (G.Infix (op, simplify l, simplify r)))) (G.Name "True") (G.Name "False")
+      constructor_case (Option.get (constructor_tests (G.Infix (op, simplify l, simplify r)))) (truth true) (truth false)
   | G.Infix (op, l, r) when op.G.symbol = G.unequal.G.symbol && constructor_tests (G.Infix (G.equal, l, r)) <> None ->
-      constructor_case (Option.get (constructor_tests (G.Infix (G.equal, simplify l, simplify r)))) (G.Name "False") (G.Name "True")
+      constructor_case (Option.get (constructor_tests (G.Infix (G.equal, simplify l, simplify r)))) (truth false) (truth true)
   | G.Infix (op, l, r) -> G.Infix (op, simplify l, simplify r)
   | G.Prefix (symbol, level, t) -> G.Prefix (symbol, level, simplify t)
   | G.Subrange (a, b, c) -> G.Subrange (simplify a, simplify b, simplify c)

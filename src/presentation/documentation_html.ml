@@ -29,6 +29,8 @@ let named (target : Documentation.entity) href =
 
 let tags ?expansion ~popups target href =
   let open Html in
+  (* Another site's declaration opens no popup here. *)
+  let popups = popups && not (Option.fold ~none:false ~some:Entity_index.elsewhere href) in
   let attributes =
     if not popups then empty
     else (match href with
@@ -47,8 +49,10 @@ let deferred_closing = "<!--graded-theory-end:"
 
 let link_tags ?expansion linker target =
   if linker.popups then linker.referenced target;
+  (* Whether a theory has a page here is known once every theory is; the
+     page of one published elsewhere is known now. *)
   match Documentation.named_theory target, expansion with
-  | Some theory, None when linker.deferred ->
+  | Some theory, None when linker.deferred && not (Option.fold ~none:false ~some:Entity_index.elsewhere (linker.href target)) ->
       let name = Html.text (Theory_name.to_string theory) in
       Html.(markup "<!--graded-theory:" ++ (if linker.popups then markup "e:" else markup "n:") ++ name ++ markup "-->",
             markup "<!--graded-theory-end:" ++ name ++ markup "-->")

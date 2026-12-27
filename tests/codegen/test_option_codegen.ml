@@ -2,7 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 let theory = (Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "OptionClient" ({|theory OptionClient where
 open import Data.Maybe.Basic
 |} ^ Presentations.imports ^ {|data flag = Off | On
@@ -54,19 +54,13 @@ let generate ?presentations ?layout profile names =
   let plan = plan ?presentations profile names in
   if not (Plan.successful plan) then failwith (Plan.text plan);
   Generation.build ~registry:Backend.defaults ~target:(target ?layout profile) theory plan
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let native_client profile (candidate : Native.candidate) =
-  let directory = Filename.temp_file "graded-option-client-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output text) in
-  let execute program arguments =
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
-        ~description:"native option client" ~program ~arguments () in
-    if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name))
-      (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-option-client-" (fun directory ->
+    let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output text) in
+    let execute program arguments =
+      let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
+          ~description:"native option client" ~program ~arguments () in
+      if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
     List.iter (fun (artifact : Native.artifact) -> write artifact.path artifact.contents) candidate.artifacts;
     let source = List.find (fun (artifact : Native.artifact) -> artifact.role = Source) candidate.artifacts in
     let executable = Filename.concat directory "client" in

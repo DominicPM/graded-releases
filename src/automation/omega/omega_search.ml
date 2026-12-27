@@ -166,18 +166,26 @@ and modular ctx eqs ges =
 
 (** {1 Preparing inequalities} *)
 
-type prepared = Inequalities of C.cert list | Equalities of equation list * C.cert list
+(** Prepared inequalities, and whether [combined]: none was divided or
+    dropped for a stronger one, so that the counting rule of {!shadow} still
+    holds of the run. *)
+type prepared = Inequalities of { ges : C.cert list; combined : bool } | Equalities of equation list * C.cert list
 
 (** The inequalities divided by their divisors, the strongest of those with
     one variable part kept, and a pair [e + c₁ ≥ 0], [-e + c₂ ≥ 0] refuted
     or turned into the equation [e + c₁ = 0]. *)
 let prepare ctx ges =
-  let ges = List.filter_map (normalise_inequality ctx) ges in
+  let combined = ref true in
+  let ges = List.filter_map (fun (c : C.cert) ->
+      let normalised = normalise_inequality ctx c in
+      (match normalised with Some n when n != c -> combined := false | Some _ | None -> ());
+      normalised) ges in
   let table = F.Terms.create 64 in
   List.iter (fun (c : C.cert) ->
       match F.Terms.find_opt table (form c).terms with
-      | Some (d : C.cert) when Z.compare (form d).constant (form c).constant <= 0 -> ()
-      | _ -> F.Terms.replace table (form c).terms c) ges;
+      | Some (d : C.cert) when Z.compare (form d).constant (form c).constant <= 0 -> combined := false
+      | Some _ -> combined := false; F.Terms.replace table (form c).terms c
+      | None -> F.Terms.replace table (form c).terms c) ges;
   let kept = List.sort (fun (a : C.cert) (b : C.cert) -> Int.compare a.id b.id) (F.Terms.fold (fun _ c acc -> c :: acc) table []) in
   let equations = ref [] and merged = ref [] in
   List.iter (fun (c : C.cert) ->
@@ -191,7 +199,7 @@ let prepare ctx ges =
             merged := c :: d :: !merged
           end
       | _ -> ()) kept;
-  if List.is_empty !equations then Inequalities kept
+  if List.is_empty !equations then Inequalities {ges = kept; combined = !combined}
   else Equalities (List.rev !equations, List.filter (fun c -> not (List.memq c !merged)) kept)
 
 (** {1 Shadows} *)
@@ -323,12 +331,20 @@ let rec solve ?(depth = 0) ctx ~grey eqs ges : C.refutation option =
   match prepare ctx (eliminate ctx eqs ges) with
   | exception Refuted_with r -> Some r
   | Equalities (eqs, ges) -> solve ctx ~grey eqs ges
-  | Inequalities ges ->
+  | Inequalities {ges; combined} ->
       (* A run of eliminations begins with the constraints it is given, and
-         with the question whether they are false even over the rationals. *)
-      if depth > 0 then inequalities ctx ~depth ~grey ges
+         with the question whether they are false even over the rationals.
+         A constraint divided by its divisor is no longer the combination its
+         history names, and one dropped for a stronger with its variable part
+         takes with it the descendants by which the counting rule of
+         {!shadow} judges others implied: the run ends there, and the
+         constraints begin another. *)
+      let restart () = List.iter (fun (c : C.cert) -> Hashtbl.remove ctx.histories c.id) ges in
+      if depth > 0 then
+        if combined then inequalities ctx ~depth ~grey ges
+        else begin restart (); inequalities ctx ~depth:0 ~grey ges end
       else begin
-        List.iter (fun (c : C.cert) -> Hashtbl.remove ctx.histories c.id) ges;
+        restart ();
         match Option.bind ctx.relaxation (refute_relaxation ctx ges) with
         | Some c -> Some (Absurd c)
         | None -> inequalities ctx ~depth ~grey ges

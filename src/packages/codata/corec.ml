@@ -43,6 +43,51 @@ let layer_mapping observation head =
     List.find_opt (fun (mapping : Codata_registry.mapping) ->
       fst (destruct_constant mapping.constant) = fst (destruct_constant head)) (observation_mappings observation)
 
+(* {1 The guard grammar}
+
+   Below an observation's result type, a corecursive right side is read by
+   one grammar, which compiling a definition, reading its equations back
+   and checking computation rules share: an abstraction, a case analysis
+   by a registered case combinator over a scrutinee, a certified map of a
+   sublayer applied to a function and a source, or a constructor of a
+   datatype or of the observation's layers applied to arguments. Anything
+   else holds no guarded recursive call. Each reader decides what a form's
+   parts may contain. *)
+type layer_form =
+  | Bound of term * term  (* the bound variable and the body *)
+  | Case of string * term list * term  (* the combinator, its branches and the scrutinee *)
+  | Mapped of string * term * term  (* the map, the function mapped and the source *)
+  | Constructed of string * term * term list  (* the constructor's name, the constructor and its arguments *)
+  | Other
+
+let layer_form ~operators syntax observation term =
+  match[@warning "-4"] term with
+  | Abstraction (variable,body,_) -> Bound (var_term variable,body)
+  | _ ->
+    let head,arguments = strip_applications term in
+    let name = if is_constant head then fst (destruct_constant head) else "" in
+    match List.assoc_opt name operators with
+    | Some constructors when List.length arguments = List.length constructors + 1 ->
+        let count = List.length constructors in
+        Case (name,List.filteri (fun i _ -> i < count) arguments,Internal_error.nth arguments count)
+    | _ -> match arguments with
+      | [f;source] when Option.is_some (layer_mapping observation head) -> Mapped (name,f,source)
+      | _ when Datatype_registry.is_constructor syntax.Syntax_context.datatypes name || layer_constructor observation head ->
+          Constructed (name,head,arguments)
+      | _ -> Other
+
+(* The number of fields of a constructor the grammar reads: a datatype's
+   by its declaration, a layer's by its type. *)
+let constructor_arity syntax head =
+  let name = fst (destruct_constant head) in
+  if Datatype_registry.is_constructor syntax.Syntax_context.datatypes name then
+    let datatype = Datatype_registry.datatype_of_constructor syntax.datatypes (Ident.of_string name) in
+    match List.find_opt (fun (constructor : Datatype_registry.constructor) ->
+        Ident.to_string constructor.name = name) datatype.constructors with
+    | Some constructor -> List.length constructor.arguments
+    | None -> Internal_error.violated ("a datatype does not declare its constructor " ^ name)
+  else List.length (fst (function_domains (type_of head)))
+
 let prepare ?(proof = false) syntax (presentation : Corec_spec.t) =
   if not (Signature.admits_type syntax.Syntax_context.signature presentation.signature) then
     Refusal.refuse "cofun: the function type belongs to another signature";
@@ -235,6 +280,7 @@ let define_resuming ~datatype:(module D : Datatype.Package) ~unit:(module Unit :
     | None -> Refusal.refuse "cofun: an existing sublayer has no certified map" in
   let rec replace_result ty = if type_equal ty result_type then resume_type else match ty with
     | Type_variable _ -> ty | Type_application (name,arguments, _) -> make_type (signature ()) (name.name,List.map replace_result arguments) in
+  let syntax = Environment.syntax environment in
   let operators = Recursive_expression.case_operators environment in
   let rec encode observation term =
     if type_equal (type_of term) result_type then (
@@ -248,36 +294,28 @@ let define_resuming ~datatype:(module D : Datatype.Package) ~unit:(module Unit :
     else if type_equal (replace_result (type_of term)) (type_of term) then (
       if term_member function_ (free_variables term) then Refusal.refuse "cofun: a fixed layer field inspects a recursive result";
       term)
-    (* Anything else is an unguarded call. *)
-    else match[@warning "-4"] term with
-    | Abstraction (variable,body,_) -> make_abstraction (var_term variable,encode observation body)
-    | _ ->
-      let head,arguments = strip_applications term in
-      let name = if is_constant head then fst (destruct_constant head) else "" in
-      match List.assoc_opt name operators with
-      | Some constructors when List.length arguments = List.length constructors + 1 ->
-          let scrutinee = Internal_error.nth arguments (List.length constructors) in
-          if term_member function_ (free_variables scrutinee) then Refusal.refuse "cofun: a case scrutinee inspects a recursive result";
-          let branches = List.filteri (fun i _ -> i < List.length constructors) arguments in
-          let branches = List.map (fun branch ->
-            let binders,body = strip_abstractions branch in make_abstractions (binders,encode observation body)) branches in
-          Recursive_expression.apply_constant (signature ()) name (branches @ [scrutinee]) (replace_result (type_of term))
-      | _ when Option.is_some (layer_mapping observation head) && List.length arguments = 2 ->
-          let mapper = Internal_error.head arguments and source = Internal_error.nth arguments 1 in
-          if term_member function_ (free_variables source) then
-            Refusal.refuse "cofun: a certified map source inspects a recursive result";
-          let domain,_ = destruct_function_type (type_of mapper) in
-          let entry = variant (free_variables term) (make_variable ("entry",domain)) in
-          let body = right_side (conclusion (beta_normalise_conversion (make_application (mapper,entry)))) in
-          let encoded = make_abstraction (entry,encode observation body) in
-          Recursive_expression.apply_constant (signature ()) name [encoded;source] (replace_result (type_of term))
-      | _ when Datatype_registry.is_constructor (Environment.datatypes environment) name || layer_constructor observation head ->
-          if List.length arguments <> Recursive_expression.arity_of environment head then
-            Refusal.refuse "cofun: a layer constructor must be fully applied";
-          let arguments = List.map (encode observation) arguments in
-          Recursive_expression.apply_constant (signature ()) name arguments (replace_result (type_of term))
-      | _ when not (term_member function_ (free_variables term)) -> mapped observation existing term
-      | _ -> Refusal.refuse "cofun: recursive calls must be guarded by certified layer constructors or maps" in
+    else match layer_form ~operators syntax observation term with
+    | Bound (variable,body) -> make_abstraction (variable,encode observation body)
+    | Case (name,branches,scrutinee) ->
+        if term_member function_ (free_variables scrutinee) then Refusal.refuse "cofun: a case scrutinee inspects a recursive result";
+        let branches = List.map (fun branch ->
+          let binders,body = strip_abstractions branch in make_abstractions (binders,encode observation body)) branches in
+        Recursive_expression.apply_constant (signature ()) name (branches @ [scrutinee]) (replace_result (type_of term))
+    | Mapped (name,mapper,source) ->
+        if term_member function_ (free_variables source) then
+          Refusal.refuse "cofun: a certified map source inspects a recursive result";
+        let domain,_ = destruct_function_type (type_of mapper) in
+        let entry = variant (free_variables term) (make_variable ("entry",domain)) in
+        let body = right_side (conclusion (beta_normalise_conversion (make_application (mapper,entry)))) in
+        let encoded = make_abstraction (entry,encode observation body) in
+        Recursive_expression.apply_constant (signature ()) name [encoded;source] (replace_result (type_of term))
+    | Constructed (name,head,arguments) ->
+        if List.length arguments <> constructor_arity syntax head then
+          Refusal.refuse "cofun: a layer constructor must be fully applied";
+        let arguments = List.map (encode observation) arguments in
+        Recursive_expression.apply_constant (signature ()) name arguments (replace_result (type_of term))
+    | Other when not (term_member function_ (free_variables term)) -> mapped observation existing term
+    | Other -> Refusal.refuse "cofun: recursive calls must be guarded by certified layer constructors or maps" in
   let helpers = List.mapi (fun i (observation : Codata_registry.observation) ->
     let recursive,domains,result = match observation.result with
       | Nested {parameter;body} ->
@@ -491,25 +529,21 @@ let define_resuming ~datatype:(module D : Datatype.Package) ~unit:(module Unit :
       | _ -> Internal_error.violated "a malformed cofun resume equation"
     else if type_equal (restore_type (type_of term)) (type_of term) then term
     else
-      let name = if is_constant head then fst (destruct_constant head) else "" in
-      (* Anything else is a malformed layer equation. *)
-      match[@warning "-4"] term,arguments with
-      | Abstraction (variable,body,_),_ -> make_abstraction (var_term variable,decode observation body)
-      | _,[f;value] when term_equal f existing && List.exists (fun (mapping : Codata_registry.mapping) ->
-          name = fst (destruct_constant mapping.constant)) (observation_mappings observation) -> value
-      | _,[f;value] when Option.is_some (layer_mapping observation head) ->
+      (* A map of a sublayer applied to the existing value's injection
+         preserves the value. *)
+      match layer_form ~operators syntax observation term with
+      | Mapped (_,f,value) when term_equal f existing -> value
+      | Mapped (name,f,value) ->
           Recursive_expression.apply_constant (signature ()) name [decode observation f;value] (restore_type (type_of term))
-      | _ -> match List.assoc_opt name operators with
-        | Some constructors when List.length arguments = List.length constructors + 1 ->
-            let scrutinee = Internal_error.nth arguments (List.length constructors) in
-            let branches = List.filteri (fun i _ -> i < List.length constructors) arguments in
-            let branches = List.map (fun branch ->
-              let binders,body = strip_abstractions branch in make_abstractions (binders,decode observation body)) branches in
-            Recursive_expression.apply_constant (signature ()) name (branches @ [scrutinee]) (restore_type (type_of term))
-        | _ when Datatype_registry.is_constructor (Environment.datatypes environment) name || layer_constructor observation head ->
-            Recursive_expression.apply_constant (signature ()) name (List.map (decode observation) arguments)
-              (restore_type (type_of term))
-        | _ -> Internal_error.violated "a malformed cofun guarded layer equation" in
+      | Bound (variable,body) -> make_abstraction (variable,decode observation body)
+      | Case (name,branches,scrutinee) ->
+          let branches = List.map (fun branch ->
+            let binders,body = strip_abstractions branch in make_abstractions (binders,decode observation body)) branches in
+          Recursive_expression.apply_constant (signature ()) name (branches @ [scrutinee]) (restore_type (type_of term))
+      | Constructed (name,_,arguments) ->
+          Recursive_expression.apply_constant (signature ()) name (List.map (decode observation) arguments)
+            (restore_type (type_of term))
+      | Other -> Internal_error.violated "a malformed cofun guarded layer equation" in
   let rec case_scrutinee term =
     let head,arguments = strip_applications term in
     let name = if is_constant head then fst (destruct_constant head) else "" in
@@ -642,32 +676,19 @@ let computation_rules syntax presentation equations =
   let rec guarded observation result_type term =
     if not (contains term) then true
     else if type_equal (type_of term) result_type then direct result_type term
-    (* Anything else is not a guarded call. *)
-    else match[@warning "-4"] term with
-    | Abstraction (_,body,_) -> guarded observation result_type body
-    | _ ->
-      let head,arguments = strip_applications term in
-      let name = if is_constant head then fst (destruct_constant head) else "" in
-      match List.assoc_opt name operators with
-      | Some constructors when List.length arguments = List.length constructors + 1 ->
-          not (contains (Internal_error.nth arguments (List.length constructors))) &&
-          List.for_all (fun branch -> guarded observation result_type (snd (strip_abstractions branch)))
-            (List.filteri (fun i _ -> i < List.length constructors) arguments)
-      | _ when Option.is_some (layer_mapping observation head) && List.length arguments = 2 ->
-          let mapper = Internal_error.head arguments and source = Internal_error.nth arguments 1 in
-          let domain,_ = destruct_function_type (type_of mapper) in
-          let entry = variant (free_variables term) (make_variable ("entry",domain)) in
-          not (contains source) && guarded observation result_type
-            (right_side (conclusion (beta_normalise_conversion (make_application (mapper,entry)))))
-      | _ when Datatype_registry.is_constructor syntax.datatypes name ->
-          let datatype = Datatype_registry.datatype_of_constructor syntax.datatypes (Ident.of_string name) in
-          let constructor = List.find (fun (constructor : Datatype_registry.constructor) ->
-            Ident.to_string constructor.name = name) datatype.constructors in
-          List.length arguments = List.length constructor.arguments && List.for_all (guarded observation result_type) arguments
-      | _ when layer_constructor observation head ->
-          List.length arguments = List.length (fst (function_domains (type_of head)))
-          && List.for_all (guarded observation result_type) arguments
-      | _ -> false in
+    else match layer_form ~operators syntax observation term with
+    | Bound (_,body) -> guarded observation result_type body
+    | Case (_,branches,scrutinee) ->
+        not (contains scrutinee) &&
+        List.for_all (fun branch -> guarded observation result_type (snd (strip_abstractions branch))) branches
+    | Mapped (_,mapper,source) ->
+        let domain,_ = destruct_function_type (type_of mapper) in
+        let entry = variant (free_variables term) (make_variable ("entry",domain)) in
+        not (contains source) && guarded observation result_type
+          (right_side (conclusion (beta_normalise_conversion (make_application (mapper,entry)))))
+    | Constructed (_,head,arguments) ->
+        List.length arguments = constructor_arity syntax head && List.for_all (guarded observation result_type) arguments
+    | Other -> false in
   List.iter (fun theorem ->
     let theorem = specialise_all theorem in
     let rec premises theorem =

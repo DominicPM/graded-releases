@@ -72,8 +72,31 @@ end
 let names (vector : _ Generated.Data.Vector.Basic.vector) =
   Array.of_list (List.map text_of (Generated.Persistent_array.to_list vector.storage))
 
+type model_check =
+  | Passed
+  | Partial of int
+  | Unchecked of int
+
+type answer =
+  | Unsat of string option
+  | Sat of model_check
+  | Unknown of string
+  | Invalid_model
+  | Invalid_refutation of string
+  | Timeout
+  | Unsupported of string
+
+let answer_text = function
+  | Unsat _ -> "unsat"
+  | Sat _ -> "sat"
+  | Unknown _ -> "unknown"
+  | Invalid_model -> "invalid-model"
+  | Invalid_refutation _ -> "invalid-refutation"
+  | Timeout -> "timeout"
+  | Unsupported _ -> "unsupported"
+
 type run = {
-  answer : string;
+  answer : answer;
   expected : string option;
   logic : string option;
   seconds : float;
@@ -157,7 +180,7 @@ let certificate_statistics certificate =
    other term, a formula or not, is read from the model as a leaf, which the
    check takes on trust. The operators of the terms that are left without a
    value are counted in [unvalued]. *)
-type model_check = {
+type model_evaluation = {
   violations : int;
   unchecked : int;
   leaves : int;
@@ -814,7 +837,8 @@ let constant_values (problem : Elaboration.problem) outcome =
 
 let reason_text (reason : Certificate.reason) = match reason with
   | Budget budget -> Printf.sprintf "budget %d" (small budget)
-  | Unsupported fragment -> Printf.sprintf "unsupported fragment %d" (small fragment)
+  | Unsupported fragment ->
+      Printf.sprintf "no theory of the engine supports the problem's fragment %d" (small fragment)
   | Incomplete -> "incomplete"
 
 let status_text (status : Generated.status) = match status with
@@ -835,13 +859,13 @@ let summary ~models (answer : Solve.script_answer) =
   let counts = ["queries", Json.integer count;
                 "nodes", Json.integer (small (Table.size problem.terms))] in
   match last with
-  | None -> "unknown", None, logic, counts, None, None
+  | None -> Unknown "the script has no query", None, logic, counts, None, None
   | Some ((query : Elaboration.check_query), outcome) ->
       let counts = counts @ ["assertions", Json.integer (List.length query.query_assertions);
                              "facts", Json.integer (List.length query.query_facts)] in
       let answer, details, refutation, model = match (outcome : (_, _) Certificate.outcome) with
         | Refuted certificate ->
-            "unsat", ["certificate", certificate_statistics certificate],
+            Unsat None, ["certificate", certificate_statistics certificate],
             Some (Smt_independent.problem problem query, certificate), None
         | Model _ ->
             let formulas = List.map small (query.query_assertions @
@@ -849,10 +873,16 @@ let summary ~models (answer : Solve.script_answer) =
             let check = check_model problem formulas outcome in
             let values = if models then ["model", Json.Object (constant_values problem outcome)]
               else [] in
-            let passed = check.violations = 0 && check.unchecked = 0 && check.leaves = 0 in
-            (if check.violations > 0 then "invalid-model" else "sat"), model_fields check @ values, None,
-            (if passed then check.entries else None)
-        | Unknown reason -> "unknown", ["unknown_reason", Json.String (reason_text reason)], None, None in
+            let answer =
+              if check.violations > 0 then Invalid_model
+              else if check.unchecked > 0 then Sat (Unchecked check.unchecked)
+              else if check.leaves > 0 then Sat (Partial check.leaves)
+              else Sat Passed in
+            answer, model_fields check @ values, None,
+            (if answer = Sat Passed then check.entries else None)
+        | Unknown reason ->
+            let reason = reason_text reason in
+            Unknown reason, ["unknown_reason", Json.String reason], None, None in
       answer, status_text query.query_status, logic, counts @ details, refutation, model
 
 let independent_limit = 60.
@@ -861,15 +891,23 @@ let independent_limit = 60.
    the checker exported on its own, after solving and outside its deadline,
    within [independent_limit] seconds of the process's processor time: the
    answer, a refused one being an invalid refutation, and the fields of the
-   verdict. Out-of-date exports judge nothing, and say so. *)
+   verdict. A timeout or out-of-date exports judge nothing, and the answer
+   says so. *)
 let audit (problem, certificate) =
   let number value = Json.Number (Printf.sprintf "%.6g" value) in
   let judged, _, seconds = monitored ~clock:Sys.time ~deadline:(Sys.time () +. independent_limit)
       (fun () -> Smt_independent.check problem certificate) in
   match judged with
-  | None -> "unsat", ["independent", Json.String "timeout"; "independent_seconds", number seconds]
+  | None ->
+      Unsat (Some (Printf.sprintf "the independent certificate checker did not finish within %g s of \
+                                   processor time" independent_limit)),
+      ["independent", Json.String "timeout"; "independent_seconds", number seconds]
   | Some judged ->
-      (match judged.verdict with Accepted | Stale _ -> "unsat" | Refused | Failed _ -> "invalid-refutation"),
+      (match judged.verdict with
+       | Accepted -> Unsat None
+       | Stale reason -> Unsat (Some ("the independent certificate checker did not run: " ^ reason))
+       | Refused -> Invalid_refutation "the independent certificate checker refuses it"
+       | Failed reason -> Invalid_refutation ("the independent certificate checker cannot read it: " ^ reason)),
       ["independent", Json.String (Smt_independent.verdict_text judged.verdict);
        "independent_seconds", number seconds;
        "independent_transfer_seconds", number judged.transfer_seconds]
@@ -901,10 +939,8 @@ let run ?clock ?eager_blasting ?solve_equations ?(models = false) ~steps ~deadli
       let offset = match offset with
         | Some offset -> ["offset", Json.integer (small offset)]
         | None -> [] in
-      {answer = "unsupported"; expected = None; logic = None; seconds; ticks;
-       fields = ["error", Json.String name; "reason", Json.String (String.trim message)] @ offset;
+      let reason = String.trim message in
+      {answer = Unsupported reason; expected = None; logic = None; seconds; ticks;
+       fields = ["error", Json.String name; "reason", Json.String reason] @ offset;
        model = None}
-  | None -> {answer = "timeout"; expected = None; logic = None; seconds; ticks; fields = []; model = None}
-
-let answer ?clock ?eager_blasting ?solve_equations ~steps ~deadline text =
-  (run ?clock ?eager_blasting ?solve_equations ~steps ~deadline text).answer
+  | None -> {answer = Timeout; expected = None; logic = None; seconds; ticks; fields = []; model = None}

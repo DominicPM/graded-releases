@@ -10,5 +10,5 @@ val source : t -> Graded.Source.t
 val tokens : t -> Graded.Lexer.token array
 (** The theory lexer's tokens, with headings and embedded OCaml. After a
     lexical error, only the tokens completed before it. Computed on first use
-    and then retained; a value must not be shared between domains before its
-    tokens have been computed. *)
+    and then retained ({!Graded.Shared_lazy}): domains may share a value and
+    ask for its tokens at once. *)

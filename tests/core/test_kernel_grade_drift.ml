@@ -13,7 +13,7 @@ let name = "KernelGradeDrift"
 let () =
   let scenario = Kernel_cases.scenario () in
   let text = Kernel_cases.support_theory_text ~name scenario in
-  if Array.length Sys.argv > 1 && Sys.argv.(1) = "--dump" then print_string text else begin
+  if Array.length Sys.argv > 1 && Sys.argv.(1) = "--dump" then (helper (); print_string text) else begin
 
     run "the kernel's records" (fun () ->
         List.iter (fun (d : Kernel_cases.declaration) ->
@@ -35,10 +35,11 @@ let () =
       | None -> "no position" in
 
     run "the formalisation agrees with the kernel" (fun () ->
-        match Drift_check.verdict name text with
-        | None -> ()
-        | Some message ->
-            check (Printf.sprintf "disagreement at lemma %s\n%s" (failure_at message text) message) false);
+        let verdict = Drift_check.verdict name text in
+        check (match verdict with
+            | None -> "the formalisation agrees with the kernel"
+            | Some message -> Printf.sprintf "disagreement at lemma %s\n%s" (failure_at message text) message)
+          (Option.is_none verdict));
 
     (* Negative controls on small texts, so that each costs little: one fact is changed and the failure must be
        reported at the lemma that states it. *)

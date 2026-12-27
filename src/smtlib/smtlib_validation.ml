@@ -97,7 +97,7 @@ let law_names theory (vocabulary : vocabulary) =
           let environment = Graded.Environment.create (Graded.Theory.environment theory) in
           match Graded.Registration.register environment ~scope ~parameters:[] ~assumptions:[] spec
                   ~facts:(List.concat_map snd cited) with
-          | exception Graded.Refusal.Refused reason ->
+          | exception Graded.Refusal.Refused {reason; _} ->
               Error ("the vocabulary's register " ^ handler ^ " declaration is refused: " ^ one_line reason)
           | registration ->
               let name law =
@@ -635,6 +635,18 @@ let literal_reads_back text =
 
 type certificate = { source : string; account : string }
 
+let statement_comments (statement : Smtlib_statement.statement) =
+  List.map (fun (variable, written) ->
+      Printf.sprintf "// %s is the declared sort %s" variable (Graded.Lexer.quote written)) statement.sorts
+  @ List.map (fun (name, written) ->
+      Printf.sprintf "// %s is the declared symbol %s" name (Graded.Lexer.quote written)) statement.renamed
+
+let statement_source ~imports (statement : Smtlib_statement.statement) =
+  let imports = List.map (fun theory -> "open import " ^ theory) imports in
+  String.concat "\n\n" (List.filter (fun part -> part <> "") [
+      String.concat "\n" imports; String.concat "\n" (statement_comments statement); statement.declaration])
+  ^ "\n"
+
 (* A failure while a proof runs, such as an exhausted resource, is the
    proof's, not the statement's. *)
 let extend environment context ~failure text =
@@ -655,10 +667,7 @@ let theorem_named (context : Branches.context) name =
 
 let certify environment context vocabulary ~work ~validate ~text (statement : Smtlib_statement.statement) =
   let imports = List.map (fun theory -> "open import " ^ theory) vocabulary.imports in
-  let comments = List.map (fun (variable, written) ->
-      Printf.sprintf "// %s is the declared sort %s" variable written) statement.sorts
-                 @ List.map (fun (name, written) ->
-                     Printf.sprintf "// %s is the declared symbol %s" name written) statement.renamed in
+  let comments = statement_comments statement in
   let source parts = String.concat "\n\n" (List.filter (( <> ) "") parts) in
   try
     let checked context =

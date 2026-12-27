@@ -46,7 +46,11 @@
     of a type visit each physically distinct node once, so their work is linear
     in the number of distinct nodes.  {!is_free_in} rules a variable out from
     its term's filter in constant time and otherwise looks it up in the term's
-    free-variable set.  {!free_set} visits each
+    free-variable set.  An abstraction clears its binder's bit from the
+    filter where a walk of at most 64 nodes of its body, entering only
+    those whose filters hold that bit, finds no other free variable setting
+    it ({!Summary}), so that a closed term, its own binders included, is
+    usually known closed in constant time and no traversal enters it.  {!free_set} visits each
     distinct node whose set is not cached once, merging the sets of its parts,
     so its work is linear in the total size of the sets it computes.
     {!free_variables}, {!free_variables_of_list} and {!free_variables_within}
@@ -101,15 +105,32 @@
     defect of the kernel or of its caller, never a judgement about the
     input. *)
 
-exception Refused of string
-(** A kernel operation refused its input: a rule's side condition did not
-    hold, a declaration clashed with one already made, or a theory image's
-    bytes were malformed or did not match the signature.  The message reads
-    ["<operation>: <condition>"], naming the kernel operation and the
-    condition that did not hold.  Clients that try a rule and fall back
-    when it does not apply catch exactly this exception.  It is also the
-    refusal of every layer above the kernel, where it is named
-    [Refusal.Refused]. *)
+type origin =
+  | Kernel_condition
+      (** A kernel rule's side condition did not hold, a declaration clashed
+          with one already made, or a theory image was malformed or did not
+          match its signature.  The kernel refuses with this origin alone. *)
+  | Grade_exceeded
+      (** A proof was found, but its grade is above the bound of the goal it
+          was to prove. *)
+  | Not_applicable
+      (** What a reader wrote cannot be accepted, or a method or derived rule
+          does not apply to what it was given: an answer about the input,
+          which a caller may meet by trying something else. *)
+  | Fault
+      (** A proof procedure's own certificate or replay was rejected: a
+          defect of Graded, not an answer about the goal, for which no other
+          method stands in. *)
+(** Where a refusal comes from.  Handlers decide by the origin, never by
+    the wording of the reason. *)
+
+exception Refused of {origin : origin; reason : string}
+(** An operation refused its input.  A kernel operation refuses with origin
+    {!Kernel_condition} and a reason that reads ["<operation>: <condition>"],
+    naming the kernel operation and the condition that did not hold.
+    Clients that try a rule and fall back when it does not apply catch this
+    exception.  It is also the refusal of every layer above the kernel,
+    where it is named [Refusal.Refused] and carries the other origins. *)
 
 type signature
 (** Immutable declaration environment. Operations return extensions without
@@ -414,6 +435,26 @@ val free_variables_within : term list -> term -> bool
 (** Whether a variable occurs free in a term. *)
 val is_free_in : term -> term -> bool
 
+(** What a term records of its free variables when it is built, read as
+    plain data, for tests and diagnostics: no inference rests on it. *)
+module Summary : sig
+  val filter : term -> int
+  (** The term's filter of its free variables: it holds the bit of every
+      free variable, and a variable's filter is its bit alone. *)
+
+  val admits : term -> term -> bool
+  (** [admits tm v] is whether the term's filter of its free variables
+      leaves the variable [v] possible: it is [true] for every variable
+      free in [tm], and [false] proves [v] not free. Fails on a term that
+      is not a variable. *)
+
+  val closed : term -> bool
+  (** Whether the filter rules out every variable, which proves the term
+      closed in constant time. Where every walk that built the term
+      finished, it holds exactly when the term is closed, binders and
+      all. *)
+end
+
 (** The type variables occurring anywhere in a term, each once, ordered as
     by {!type_variables}, reading a term's binders before their bodies and
     functions before their arguments. *)
@@ -496,6 +537,18 @@ val transitivity : thm -> thm -> thm
 
 (** From [f = g] and [x = y] derive [f x = g y]: the paper's MkComb. *)
 val application_congruence : thm -> thm -> thm
+
+(** [application_congruence_at node th1 th2] is [application_congruence th1
+    th2] with [node] itself as the left side [f x] of its conclusion, where
+    [node] is an application whose function and argument are physically [f]
+    and [x], and is [application_congruence th1 th2] otherwise.  The
+    conclusion is the same term either way: no node is built that
+    [application_congruence] would not build.  A caller rebuilding a term it
+    holds, as a congruence over the spine of an evaluated call does, so
+    keeps its own node as the left side, and a later transitivity meets the
+    middle terms physically rather than comparing two separately built
+    copies. *)
+val application_congruence_at : term -> thm -> thm -> thm
 
 (** [abstraction_congruence x th]: from [ctx, x; hyps |- l = r], with [x] free
     in no hypothesis, derive [ctx; hyps |- (\x. l) = (\x. r)], removing [x] from
@@ -598,6 +651,11 @@ module Signature : sig
   (** Commutative import join; conflicting identities at the same name are rejected.
       Declaration enumeration is independent of import and allocation order. *)
 
+  val declarations : t -> int
+  (** The number of declarations, in constant time.  A join copies the
+      smaller of two signatures into the larger, so joining a list in
+      decreasing order of this number copies least. *)
+
   val admits : t -> thm -> bool
   (** Whether the signature declares every declaration the theorem depends
       on, including those erased by inference. *)
@@ -646,10 +704,10 @@ val make_sharer : unit -> thm -> thm
     synchronised, so a call from any other domain raises [Invalid_argument]. *)
 
 val forget_caches : unit -> unit
-(** Drop the calling domain's memos of certificate unions and of constant
-    instances. They are recomputed alike when next asked for, so this
-    changes no result; it lets an idle domain hold no certificate of a
-    signature nothing else uses. *)
+(** Drop the calling domain's memos of certificate unions, of constant
+    instances and of free-variable sets. They are recomputed alike when next
+    asked for, so this changes no result; it lets an idle domain hold no
+    term, nor certificate of a signature, that nothing else uses. *)
 
 (** {1 Theory images}
 
@@ -679,7 +737,9 @@ val forget_caches : unit -> unit
     certificate joins the receiving declarations' certificates, so its
     {!axiom_dependencies} contain the recorded ones; its grade is the recorded
     grade, which must lie above the support of every recorded declaration and
-    of its statement. *)
+    of its statement.  A recorded basic definition is made again by
+    {!new_basic_definition}, admitting nothing, so that it and every theorem
+    over it have the certificates they had when recorded. *)
 module Image : sig
   val format : int
   (** The version of the byte format, part of every image. *)
@@ -736,11 +796,16 @@ module Image : sig
 
   val declare : authority -> signature -> t -> signature
   (** Make the recorded declarations in [signature], in order: a constant
-      by {!new_specification} from the unique existence of its recorded
-      predicate at its recorded support, which is admitted as the image's
-      other theorems are, keeping in the constant's certificate every axiom
-      that unique existence depended on, and a comprehension type by
-      {!new_basic_type_definition}.  Each declaration made must have its
+      recorded with the predicate [λc. c = r], for a closed [r], and only
+      axioms as uses by {!new_basic_definition} from [c = r], admitting
+      nothing, as it was made, so that it has the certificate it had; that
+      certificate must then hold exactly the recorded uses beyond [r].  Any
+      other constant is made by {!new_specification} from the unique
+      existence of its recorded predicate at its recorded support, which is
+      admitted as the image's other theorems are, keeping in the constant's
+      certificate every axiom that unique existence depended on, and a
+      comprehension type by {!new_basic_type_definition}.  Each declaration
+      made must have its
       recorded fingerprint, so it means exactly what it meant; the
       declarations a recorded predicate mentions must have theirs, as for
       {!theorem}.  Fails, declaring nothing, if one does not. *)
@@ -771,7 +836,8 @@ module Image : sig
   val admitted : unit -> int
   (** How many times this process has used the authority to make a theorem
       without a derivation: each theorem admitted by {!theorem}, and each
-      recorded unique existence {!stages} admits to declare a constant. *)
+      recorded unique existence {!stages} admits to declare a constant that
+      is not a basic definition. *)
 
   val disable : unit -> unit
   (** Refuse every later {!theorem}, {!stages}, {!declare}, {!type_} and

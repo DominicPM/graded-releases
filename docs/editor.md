@@ -25,6 +25,12 @@ add the following setting to the workspace configuration.
 
 Theory names are relative to this root. For example, `Order/Bounds.grd`
 declares `Order.Bounds`. Files outside the root have no theory name in this workspace.
+When the root is a [library](libraries.md) built on others, the files of the
+libraries it requires have their theory names too, and you can check and step
+through them, but research edits change only your library's theories. Set
+`graded.libraryPath` when those libraries are neither beside the root,
+[fetched](libraries.md#fetch-the-libraries-yours-requires) into it, nor on
+`GRADED_LIBRARY_PATH`.
 
 The extension activates when the workspace holds a `.grd` file and starts
 `graded_lsp` for a folder when you open one of its theories. It looks for
@@ -72,6 +78,7 @@ and press Enter on a report to open the method.
 | Hover | Read a variable's type or a declaration's signature and documentation |
 | Go to Definition (Ctrl+click or Cmd+click) | Reach the canonical declaration behind a constant, type or notation |
 | Find All References (Shift+F12) | List the uses of a declaration in the theories you have open |
+| Go to Symbol in Workspace (Ctrl+T or Cmd+T) | Find a declaration by name in the theories you have open and checked; closed theories are not searched |
 | Rename Symbol (F2) | Rename a constant, type or fact, its derived facts and the documentation links to it |
 | Completion | Discover facts, methods, bundles and local abbreviations |
 | Quick fixes | Correct unknown names and insert missing `qed`/`end` where offered |
@@ -103,6 +110,14 @@ blocked, stopped and outdated source. An edit invalidates affected later
 commands. Use the tooltip to distinguish an earlier result from the current
 server’s verdict.
 
+While a theory is checked in order, idle cores check the proofs of later
+lemmas that do not depend on the lemmas before them. Such a lemma is marked
+as running ahead, with a dashed bar in the gutter, until the ordered check
+reaches it. Running ahead is not a verdict: a lemma becomes checked or failed
+only when the ordered check decides it, and a proof ahead that fails leaves its
+lemma pending until then. The diagnostics are those of a check in order.
+A check that reuses an earlier one after an edit runs every proof in order.
+
 **Pause Checking**, **Resume Checking** and **Recheck Theory** control the
 active document, from the keyboard, the editor's title menu or the command
 palette. One key pauses and resumes (see the [key table](../editors/vscode/README.md#commands)).
@@ -120,8 +135,9 @@ before it is queued.
 | `graded.serverPath` | Select a local build or an installed language server |
 | `graded.autoRestartOnRebuild` | Restart a server by itself when its executable is rebuilt |
 | `graded.theoryRoot` | Align theory names with source paths |
+| `graded.libraryPath` | Say where the libraries a [library](libraries.md) root requires are, when they are neither beside it nor on `GRADED_LIBRARY_PATH` |
 | `graded.jobs` | Limit the number of theories checked at once |
-| `graded.memoryLimit` | Limit live data in the major heap (MiB). A value of `null` uses `GRADED_MEMORY_LIMIT_MB` if set. Use `0` for no limit. |
+| `graded.memoryLimit` | Limit live data in the major heap (MiB). A value of `null` uses `GRADED_MEMORY_LIMIT_MB` if set, otherwise there is no limit. Use `0` for no limit. |
 | `graded.artefacts`, `graded.artefactCache` | Choose the artefact mode, `cache` (trusted theory images) by default, and override the shared store |
 | `graded.ocamlc`, `graded.mlSdk` | Override embedded-OCaml compiler/SDK discovery |
 | `graded.abbreviations` | Enable LaTeX-like Unicode input such as `\forall` → `∀` |
@@ -152,3 +168,10 @@ restart the server. This still writes images. Choose `off` to disable both
 reading and writing. See [trusted theory images](checking.md#trusted-theory-images)
 for the trust assumptions and the meaning of the counts in
 `graded_status.artefacts`.
+
+To start a library's language server from a build machine's packs of the
+libraries it requires, set `GRADED_REMOTE_CACHE` to the [remote
+cache](checking.md#remote-caches) in the environment VS Code starts the
+server in, and trust the builder's key in `~/.config/graded/trusted-builders`.
+The server fetches the packs once, when it starts. Without the variable it
+reads no remote cache.

@@ -9,8 +9,17 @@ val protocol : int
     [id], [method], [params] and [result] members of MCP JSON-RPC. Builds
     speaking one protocol attach to each other, so that a rebuilt authority
     keeps serving bridges started before it. It changes whenever any of
-    these does. Each handshake and query is one JSON line, read a byte at a
+    these does, except by a member that a peer without it can ignore, such
+    as the [handleMarker] of an accepting handshake. Each handshake and query is one JSON line, read a byte at a
     time so that nothing after it is consumed. *)
+
+type peer = {
+  build : string;  (** Its build, as its handshake names it, or ["unknown"]. *)
+  allow_build_mismatch : bool;
+      (** Whether it accepts edits prepared and applied by an authority of
+          another build ([allowBuildMismatch] in its handshake). *)
+}
+(** A process attached to an authority by the bridge handshake. *)
 
 val handshake_bytes : int
 (** The longest handshake or query line, and what a refused peer's input is

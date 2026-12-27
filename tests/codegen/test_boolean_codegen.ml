@@ -1,6 +1,7 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
 module Fixture = struct
   let foundation = Foundation.create (Bootstrap.create ())
@@ -68,10 +69,6 @@ let selected name =
 let source name = Kernel.make_constant_at_type (Theory.signature theory)
     ("BooleanExample." ^ name, Kernel.constant_type (Theory.signature theory) ("BooleanExample." ^ name))
 let refused code = function Ok _ -> false | Error problems -> List.exists (fun problem -> problem.Problem.code = code) problems
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec loop index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || loop (index + 1)) in loop 0
 let origin = {Equation_bundle.label = "BooleanExample.slow_optimized"; source = None}
 let optimized_equations = (Theory.fact theory (Ident.of_string origin.label)).theorems
 let optimized_entry = chosen (Equation_bundle.entry (Theory.signature theory) ~constant:(source "slow")
@@ -206,9 +203,6 @@ let () =
         chosen (G.serialize settings ~linker (chosen (G.lower settings input))) in
       let ml = generate Compatibility.ocaml ["Logic"] and rs = generate Compatibility.rust ["logic"] in
       let artifact candidate path = (List.find (fun artifact -> artifact.Native.path = path) candidate.Native.artifacts).contents in
-      let contains text part =
-        let rec loop i = i + String.length part <= String.length text &&
-          (String.sub text i (String.length part) = part || loop (i + 1)) in loop 0 in
       let implementation = artifact ml "graded.ml" and signature = artifact ml "graded.mli" in
       check "native OCaml operators and source parameter names" (contains implementation "let logical_and a b = a && b");
       check "OCaml negation uses the unqualified prelude" (contains implementation "let logical_not flag = not flag");
@@ -229,16 +223,13 @@ let () =
       check "private Rust function" (contains rust "\n    fn logical_or" && not (contains rust "pub fn logical_or"));
       check "Rust docs attached" (contains rust "/// Both arguments must hold");
       begin
-      let directory = Filename.temp_file "graded-native-" "" in
-      Sys.remove directory; Unix.mkdir directory 0o700;
-      let write artifact = Out_channel.with_open_bin (Filename.concat directory artifact.Native.path)
-          (fun output -> output_string output artifact.contents) in
-      let execute program arguments =
-        let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
-            ~description:"native code-generator integration test" ~program ~arguments () in
-        if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-      Fun.protect ~finally:(fun () -> Array.iter (fun file -> Sys.remove (Filename.concat directory file)) (Sys.readdir directory); Unix.rmdir directory)
-        (fun () ->
+      Scratch.within "graded-native-" (fun directory ->
+          let write artifact = Out_channel.with_open_bin (Filename.concat directory artifact.Native.path)
+              (fun output -> output_string output artifact.contents) in
+          let execute program arguments =
+            let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
+                ~description:"native code-generator integration test" ~program ~arguments () in
+            if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
           List.iter write ml.artifacts;
           execute (Native_compiler.ocaml ()) ["-c"; "-o"; Filename.concat directory "graded.cmi"; Filename.concat directory "graded.mli"];
           execute (Native_compiler.ocaml ()) ["-I"; directory; "-c"; "-o"; Filename.concat directory "graded.cmo"; Filename.concat directory "graded.ml"];
@@ -400,11 +391,7 @@ parameters = ['left', 'right']
       let plan = Plan.build ~mappings:(presented target.profile) ~registry:Backend.defaults ~profile:target.profile ~contexts:(theory :: Fixture.contexts) theory ["BooleanExample.logical_and"] in
       let generated = Generation.build ~registry:Backend.defaults ~target theory plan in
       check "publication input generated" (Generation.successful generated);
-      let directory = Filename.temp_file "graded-publication-" "" in
-      Sys.remove directory; Unix.mkdir directory 0o700;
-      let rec remove path = if (Unix.lstat path).st_kind = Unix.S_DIR then
-          (Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path) else Unix.unlink path in
-      Fun.protect ~finally:(fun () -> remove directory) (fun () ->
+      Scratch.within "graded-publication-" (fun directory ->
           let output = Filename.concat directory "package" in
           let targets = ["rust", generated] in
           let result = chosen (Publication.publish_external ~output ~targets ~validate:(fun ~directory:_ -> Ok Graded_wire.Json.Null) ()) in

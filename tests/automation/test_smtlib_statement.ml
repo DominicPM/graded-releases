@@ -6,15 +6,7 @@
    library's vocabulary is the command's own check, which the CLI tests
    exercise. *)
 
-let failures = ref 0
-
-let fail name detail =
-  incr failures;
-  Printf.printf "FAIL %s: %s\n%!" name detail
-
-let same name what expected actual =
-  if expected <> actual then
-    fail name (Printf.sprintf "%s\n  expected: %s\n  actual:   %s" what expected actual)
+open Check
 
 (* The front end charges the work hook, so it runs under a monitor, as the
    command runs it; no deadline stops these small scripts. *)
@@ -35,22 +27,24 @@ let cited : Smtlib_statement.fact -> string = function
 
 (* A script's exact statement. The declaration is given by its lines. *)
 let exact ?(classical = false) ?(facts = []) ?(sorts = []) ?(renamed = []) name text lines =
-  match of_script text with
-  | Error reason -> fail name ("refused: " ^ reason)
-  | Ok (statement : Smtlib_statement.statement) ->
-      same name "declaration" (String.concat "\n" lines) statement.declaration;
-      same name "grade C" (string_of_bool classical) (string_of_bool statement.classical);
-      same name "facts" (String.concat "; " facts)
-        (match statement.facts with
-         | Ok facts -> String.concat "; " (List.map cited facts)
-         | Error reason -> "Error " ^ reason);
-      same name "sorts" (String.concat ", " (pairs sorts)) (String.concat ", " (pairs statement.sorts));
-      same name "renamed" (String.concat ", " (pairs renamed)) (String.concat ", " (pairs statement.renamed))
+  run name (fun () ->
+      match of_script text with
+      | Error reason -> check ("refused: " ^ reason) false
+      | Ok (statement : Smtlib_statement.statement) ->
+          check_eq "declaration" ~show:Fun.id (String.concat "\n" lines) statement.declaration;
+          check_eq "grade C" ~show:string_of_bool classical statement.classical;
+          check_eq "facts" ~show:Fun.id (String.concat "; " facts)
+            (match statement.facts with
+             | Ok facts -> String.concat "; " (List.map cited facts)
+             | Error reason -> "Error " ^ reason);
+          check_eq "sorts" ~show:Fun.id (String.concat ", " (pairs sorts)) (String.concat ", " (pairs statement.sorts));
+          check_eq "renamed" ~show:Fun.id (String.concat ", " (pairs renamed)) (String.concat ", " (pairs statement.renamed)))
 
 let refused name text expected =
-  match of_script text with
-  | Ok statement -> fail name ("translated as\n" ^ statement.declaration)
-  | Error reason -> same name "reason" expected reason
+  run name (fun () ->
+      match of_script text with
+      | Ok statement -> check ("translated as\n" ^ statement.declaration) false
+      | Error reason -> check_eq "reason" ~show:Fun.id expected reason)
 
 let () =
   (* Formulas. *)
@@ -260,23 +254,6 @@ let () =
      "    fixes s_x : ℤ";
      "  assumes (((s_x + (1 : ℤ)) < (0 : ℤ)) ∧ ((s_x + (1 : ℤ)) > (10 : ℤ)))";
      "    shows ⊥"];
-  (* The source: the vocabulary's imports, each opened, in order; the sorts
-     and renamed symbols, as comments; and the declaration. *)
-  (match of_script (script "QF_UF" ["(declare-sort U 0)"; "(declare-const |a b| U)"; "(declare-const c U)";
-                                    "(assert (not (= |a b| c)))"]) with
-   | Error reason -> fail "source" ("refused: " ^ reason)
-   | Ok statement ->
-       same "source" "text"
-         (String.concat "\n"
-            ["open import Z.Vocabulary"; "open import A.Vocabulary"; "";
-             "// α is the declared sort U"; "// s_a_b is the declared symbol a b"; "";
-             "lemma script:"; "    fixes s_a_b s_c : α"; "  assumes (¬(s_a_b = s_c))"; "    shows ⊥"; ""])
-         (Smtlib_statement.source ~imports:["Z.Vocabulary"; "A.Vocabulary"] statement);
-       same "source without imports" "text"
-         (String.concat "\n"
-            ["// α is the declared sort U"; "// s_a_b is the declared symbol a b"; "";
-             "lemma script:"; "    fixes s_a_b s_c : α"; "  assumes (¬(s_a_b = s_c))"; "    shows ⊥"; ""])
-         (Smtlib_statement.source ~imports:[] statement));
   (* Refusals. SMT-LIB leaves division by zero unspecified, while Graded's
      gives zero. *)
   refused "integer division by a variable"
@@ -354,4 +331,4 @@ let () =
   refused "ill-sorted assertion"
     (script "QF_LIA" ["(declare-const x Int)"; "(assert x)"])
     "the front end refuses the script: (error \"line 3 column 9: the term is not a formula\")";
-  if !failures > 0 then exit 1
+  finish ()

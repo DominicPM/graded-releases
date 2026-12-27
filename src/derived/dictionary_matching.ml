@@ -240,43 +240,105 @@ let remove_equations dictionaries ths =
   { (with_equations dictionaries (kept dictionaries.equations)) with coherence = kept dictionaries.coherence }
 
 module Theorems = Set.Make (struct type t = thm let compare = compare_thm end)
+
+(* Theorems by physical identity, hashed by the identity of their
+   conclusions' nodes. *)
+module Met = Hashtbl.Make (struct type t = thm let equal = ( == ) let hash th = node_hash (conclusion th) end)
 module Terms = Set.Make (struct type t = term let compare = term_compare end)
 
 (* Every operation and coercion is gathered first, so that the equations of
    each import are read against all of them; each is kept at its first
    registration, and each set is searched in logarithmic time rather than
-   along the list joined so far. *)
-let merge_dictionaries = function
+   along the list joined so far. A list met before, physically, adds
+   nothing, as the records of theories that declare no class share their
+   imports' lists, and is passed over; and a list the join adds nothing to
+   is kept physically, with what was computed from it. *)
+let join_dictionaries = function
   | [] -> no_dictionaries
   | first :: rest ->
+      let unseen seen list = not (List.is_empty list) && not (List.memq list !seen) && (seen := list :: !seen; true) in
+      let lists part from = let seen = ref from in List.filter (unseen seen) (List.map part rest) in
+      let extended known added = match added with [] -> known | added -> known @ added in
       let fresh_by key known items =
         List.filter (fun item -> let k = key item in
                       not (Hashtbl.mem known k) && (Hashtbl.replace known k (); true)) items in
       let stamps = Hashtbl.create 64 in
       List.iter (fun s -> Hashtbl.replace stamps s.stamp ()) first.operations;
       let coercions = ref (Terms.of_list first.coercions) in
-      let new_coercions = List.concat_map (fun d ->
-          List.filter (fun c -> not (Terms.mem c !coercions) && (coercions := Terms.add c !coercions; true)) d.coercions) rest in
+      let new_coercions = List.concat_map (List.filter (fun c ->
+          not (Terms.mem c !coercions) && (coercions := Terms.add c !coercions; true)))
+          (lists (fun d -> d.coercions) [first.coercions]) in
       let classes = add_classes first.classes new_coercions in
-      let operations = first.operations
-                       @ fresh_by (fun s -> s.stamp) stamps
-                           (List.concat_map (fun d -> d.operations) rest
-                            @ List.filter_map (function Constant (s, _) -> Some s | Variable _ | Application _ | Abstraction _ -> None) new_coercions) in
-      let merged =
-        with_coercions { first with operations; operation_stamps = symbol_stamps operations; classes; class_stamps = symbol_stamps classes }
-          (first.coercions @ new_coercions) in
+      let operations = extended first.operations
+          (fresh_by (fun s -> s.stamp) stamps
+             (List.concat (lists (fun d -> d.operations) [first.operations])
+              @ List.filter_map (function Constant (s, _) -> Some s | Variable _ | Application _ | Abstraction _ -> None)
+                  new_coercions)) in
+      let stamps_of list known recorded = if list == known then recorded else symbol_stamps list in
+      let merged = { first with operations; operation_stamps = stamps_of operations first.operations first.operation_stamps;
+                                classes; class_stamps = stamps_of classes first.classes first.class_stamps } in
+      let merged = if List.is_empty new_coercions then merged else with_coercions merged (first.coercions @ new_coercions) in
       let equations = ref (Theorems.of_list first.equations) and coherence = ref (Theorems.of_list first.coherence) in
-      let candidates = List.concat_map (fun d -> d.equations @ d.coherence) rest in
-      let added known recorded classify = List.filter (fun th ->
-          classify merged th && not (Theorems.mem th !known) && (known := Theorems.add th !known; true)) candidates
-        |> fun added -> recorded @ added in
-      { (with_equations merged (added equations first.equations dictionary_equation)) with
+      (* A theorem met before was settled then, as [classify] reads only
+         [merged]: one met before physically, as the hidden theories'
+         records repeat their imports' equations, is passed over at the
+         cost of a hash, before an equal one is searched for. *)
+      let candidates = let seen = ref [] in
+        List.concat_map (fun d -> List.concat (List.filter (unseen seen) [d.equations; d.coherence])) rest in
+      let added known recorded classify =
+        let met = Met.create 256 in
+        List.iter (fun th -> Met.replace met th ()) recorded;
+        List.filter (fun th ->
+            not (Met.mem met th) && (Met.replace met th (); true)
+            && not (Theorems.mem th !known) && classify merged th
+            && (known := Theorems.add th !known; true)) candidates
+        |> extended recorded in
+      let equations = added equations first.equations dictionary_equation in
+      { (if equations == first.equations then merged else with_equations merged equations) with
         coherence = added coherence first.coherence coherence_equation;
         resolver = List.find_map (fun d -> d.resolver) (first :: rest);
         unfoldings = List.find_map (fun d -> d.unfoldings) (first :: rest) }
 
+(* The last few joins of two records on this domain: a theory's successive
+   states join their own simplifier's and reasoner's records with the same
+   hidden theories' again and again, and a join reads every equation of
+   both. The records key ephemerons, so the cache keeps neither alive. *)
+let recent_joins = Domain.DLS.new_key (fun () -> [])
+
+let recent_join_capacity = 4
+
+(* The last join of other than two records on this domain, with them. *)
+let last_join = Domain.DLS.new_key (fun () -> None)
+
+let merge_dictionaries = function
+  | [first; second] as both -> (
+      let recent = Domain.DLS.get recent_joins in
+      match List.find_map (fun entry -> Ephemeron.K2.query entry first second) recent with
+      | Some joined -> joined
+      | None ->
+          let joined = join_dictionaries both in
+          Domain.DLS.set recent_joins
+            (List.filteri (fun index _ -> index < recent_join_capacity) (Ephemeron.K2.make first second joined :: recent));
+          joined)
+  | dictionaries -> (
+      (* A theory's simpset and rule set hold records of one join, which
+         the hidden theories' are joined for each of in turn. *)
+      match Domain.DLS.get last_join with
+      | Some (records, joined) when List.equal ( == ) records dictionaries -> joined
+      | Some _ | None ->
+          let joined = join_dictionaries dictionaries in
+          Domain.DLS.set last_join (Some (dictionaries, joined));
+          joined)
+
+let same_dictionaries left right =
+  left == right
+  || (List.equal symbol_equal left.operations right.operations && List.equal ( == ) left.equations right.equations
+      && List.equal ( == ) left.coercions right.coercions && List.equal symbol_equal left.classes right.classes
+      && List.equal ( == ) left.coherence right.coherence && Option.equal ( == ) left.resolver right.resolver
+      && Option.equal ( == ) left.unfoldings right.unfoldings)
+
 let difference_dictionaries left right =
-  with_equations left (Context_merge.difference ~compare:compare_thm left.equations right.equations)
+  with_equations left (if left == right then [] else Context_merge.difference ~compare:compare_thm left.equations right.equations)
 
 let with_resolver dictionaries resolve = { dictionaries with resolver = Some resolve }
 
@@ -304,17 +366,13 @@ let instance_equations dictionaries tm =
   match dictionaries.unfoldings with
   | None -> []
   | Some _ ->
+      (* Each node once, charged, so that a shared subterm is searched once. *)
       let found = ref [] in
-      let rec visit tm =
-        match tm with
-        | Application (f, x, _) ->
-            List.iter (fun th -> if not (List.memq th !found) then found := th :: !found)
-              (superclass_equations dictionaries f x);
-            visit f;
-            visit x
-        | Abstraction (_, body, _) -> visit body
-        | Variable _ | Constant _ -> () in
-      visit tm;
+      Term_nodes.visit (function
+          | Application (f, x, _) ->
+              List.iter (fun th -> if not (List.memq th !found) then found := th :: !found)
+                (superclass_equations dictionaries f x)
+          | Abstraction _ | Variable _ | Constant _ -> ()) [tm];
       List.rev !found
 
 let resolve_dictionary dictionaries ~scope ty =
@@ -543,6 +601,8 @@ let route_cache_capacity = 4096
 let route_cache = Domain.DLS.new_key (fun () -> { laws = []; coercions = []; routes = Term_table.create 256 })
 
 let () = Domain_cache.register (fun () ->
+    Domain.DLS.set recent_joins [];
+    Domain.DLS.set last_join None;
     let cache = Domain.DLS.get route_cache in
     cache.laws <- [];
     cache.coercions <- [];
@@ -591,14 +651,30 @@ let local_step dictionaries tm =
 let local_steps = 8
 
 (** [None] for a term whose dictionaries are all canonical already, so that
-    a term with nothing to do costs no inference. *)
-let rec canonical_walk ?(fuel = local_steps) ~settled dictionaries tm =
+    a term with nothing to do costs no inference. A subterm shared within
+    the term is walked once for each fuel it is met with, its result kept
+    in [memo], and each node walked charges the work budget a step: a term
+    whose tree is exponentially larger than its graph, such as a doubling
+    [x + x] nested many times, costs the size of its graph, and a walk of a
+    large term is bounded and observes cancellation as any work does. *)
+let rec canonical_walk ~memo ?(fuel = local_steps) ~settled dictionaries tm =
+  if List.exists (fun s -> s == tm) settled then None
+  else
+    let known = Option.value ~default:[] (Term_nodes.find_opt memo tm) in
+    match List.assoc_opt fuel known with
+    | Some result -> result
+    | None ->
+        Work_budget.step ();
+        let result = canonical_node ~memo ~fuel ~settled dictionaries tm in
+        Term_nodes.replace memo tm ((fuel, result) :: known);
+        result
+
+and canonical_node ~memo ~fuel ~settled dictionaries tm =
   match tm with
-  | _ when List.exists (fun s -> s == tm) settled -> None
   | Application (f, _, _) when is_coercion dictionaries f ->
       let root, route = chain dictionaries tm in
       let lifted = Option.map (fun th ->
-          List.fold_left (fun th c -> apply_to_term c th) th route) (canonical_walk ~settled dictionaries root) in
+          List.fold_left (fun th c -> apply_to_term c th) th route) (canonical_walk ~memo ~settled dictionaries root) in
       let current = match lifted with Some th -> right_side (conclusion th) | None -> tm in
       let root', route' = chain dictionaries current in
       let by_laws = match lifted, cached_route dictionaries root' route' current with
@@ -615,18 +691,19 @@ let rec canonical_walk ?(fuel = local_steps) ~settled dictionaries tm =
          | None -> by_laws
          | Some step ->
              let step = match by_laws with Some th -> transitivity th step | None -> step in
-             match canonical_walk ~fuel:(fuel - 1) ~settled dictionaries (right_side (conclusion step)) with
+             match canonical_walk ~memo ~fuel:(fuel - 1) ~settled dictionaries (right_side (conclusion step)) with
              | None -> Some step
              | Some th -> Some (transitivity step th))
   | Application (f, x, _) -> (
-      match canonical_walk ~fuel ~settled dictionaries f, canonical_walk ~fuel ~settled dictionaries x with
+      match canonical_walk ~memo ~fuel ~settled dictionaries f, canonical_walk ~memo ~fuel ~settled dictionaries x with
       | None, None -> None
       | l, r -> Some (application_congruence (Option.value l ~default:(reflexive f)) (Option.value r ~default:(reflexive x))))
-  | Abstraction (v, body, _) -> Option.map (abstraction_congruence (var_term v)) (canonical_walk ~fuel ~settled dictionaries body)
+  | Abstraction (v, body, _) -> Option.map (abstraction_congruence (var_term v)) (canonical_walk ~memo ~fuel ~settled dictionaries body)
   | Variable _ | Constant _ -> None
 
 let canonical_dictionaries ?(settled = []) dictionaries tm =
-  if List.is_empty dictionaries.coherence then None else canonical_walk ~settled dictionaries tm
+  if List.is_empty dictionaries.coherence then None
+  else canonical_walk ~memo:(Term_nodes.create 32) ~settled dictionaries tm
 
 let canonical_dictionaries_conversion ?settled dictionaries tm =
   match canonical_dictionaries ?settled dictionaries tm with Some th -> th | None -> reflexive tm

@@ -2,10 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 
 let theory, contexts = Library_fixture.load_export (Foundation.create (Bootstrap.create ())) "NativeListClient" {|theory NativeListClient where
 open import Data.Boolean.Basic
@@ -122,6 +120,35 @@ fun separated : (α → list bool) → list α → list bool where
 /// Pair each entry with one computed value.
 def pair_computed : (α → α) → α → list α → list (duo α) where
   pair_computed f x xs = map (Duo (f x)) xs
+
+/// Whether every entry is true.
+fun all_true : list bool → bool where
+  all_true [] = True |
+  all_true (b # bs) = (if b then all_true bs else False)
+
+/// Whether every entry of a list, and the list with an entry in front, is
+/// true: the longer list, built as a block, is the sole argument a call
+/// borrows.
+def all_true_with : bool → list bool → bool where
+  all_true_with b bs = (if all_true (b # bs) then all_true bs else False)
+
+/// Combine each entry, from the last, with two values computed before the
+/// self call from the entry and the initial value, which wait on a stack as
+/// a frame of two.
+fun combine_steps : (α → α → α → α) → (α → α → α → α) → α → list α → α where
+  combine_steps combine step_value initial_value [] = initial_value |
+  combine_steps combine step_value initial_value (x # xs) =
+    combine (step_value x initial_value initial_value) (step_value initial_value x x)
+      (combine_steps combine step_value initial_value xs)
+
+/// Retain a closure that drops the first entry of a list, or gives a
+/// fallback for the empty list. Its parameter is named so that the shared
+/// closure's first line is 60 columns wide, the widest that overflows its
+/// call.
+def stored_case : list α → list_slot α where
+  stored_case fallback =
+    keep_list_callback (λlists_whose_first_entry_the_slot_drops : list α.
+      case lists_whose_first_entry_the_slot_drops of [] ⇒ fallback | x # rest ⇒ rest)
 |}
 
 let generate backend =
@@ -130,7 +157,7 @@ let generate backend =
       List.map (( ^ ) "NativeListClient.")
         (if backend = "ocaml" then ["pair_computed"; "both_computed"; "helper_computed"; "invoke_curried"]
          else ["constructor_after"; "marked_twice"; "stored_cons"; "stored_append"; "stored_map"; "tagged_entries";
-               "combined_onto"; "separated"]) in
+               "combined_onto"; "separated"; "all_true_with"; "combine_steps"; "stored_case"]) in
   let parsed = chosen (Profile.parse (Source.make ~uri:"memory:///native-list.toml" ~version:0
       (Printf.sprintf {|version = 1
 theories = ["NativeListClient"]
@@ -191,6 +218,10 @@ let () =
         (contains text "pending.push(a.clone());" && contains text "result = f(&frame, result);");
       check "a list read twice is not copied" (not (List.exists (fun (clone : Native.clone) ->
           contains clone.item "marked") candidate.clones));
+      (* A borrowed block as a sole argument, a frame of several values
+         pushed as a tuple, and a shared closure up to 60 columns wide on
+         its first line, overflow their calls. *)
+      Native_client.rust_formatted text;
       Native_client.rust ~external_client:true ~client:{|use std::collections::VecDeque;
 fn main() {
     let marks = VecDeque::from([Mark::Plain, Mark::Marked]);

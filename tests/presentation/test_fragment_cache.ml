@@ -201,7 +201,7 @@ let checked ?(edits = []) root =
     | Ok (loader, _) -> loader
     | Error diagnostic -> failwith (Diagnostic.to_string diagnostic) in
   List.filter_map (fun (name, (entry : Theory_loader.entry)) ->
-      Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) entry.checked)
+      Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) (Theory_loader.checked entry))
     (Theory_loader.entries loader)
 
 (* Every file of the site written from the theories, by its path below the

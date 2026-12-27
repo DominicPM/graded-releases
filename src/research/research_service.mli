@@ -10,9 +10,14 @@ val create : ?jobs:int -> ?capacity:int -> ?grace:float -> ?authority:Graded.The
   ?backend:Graded.Theory_document.backend -> ?theory_images:Graded.Theory_image.t ->
   ?headless:bool -> ?fallback:(unit -> string) ->
   ?before_install:(string -> unit) -> ?after_install:(string -> unit) ->
-  ?after_remove:(string -> unit) ->
-  build:string -> root:string -> Graded.Theory.t -> t
-(** The supplied foundation's nominal identity is retained throughout the
+  ?after_remove:(string -> unit) -> ?libraries:Library.t ->
+  build:string -> workspace:Workspace.t -> Graded.Theory.t -> t
+(** The service of [workspace]: with libraries, it reads every resolved
+    library's theories and edits only those of the libraries it writes
+    ({!Workspace.with_libraries}); given the [libraries] the workspace was
+    made from ({!Library.workspace}), its edits may also create or change a
+    library's manifest and move theories between the libraries it writes,
+    after which the workspace takes the libraries the edit made. The supplied foundation's nominal identity is retained throughout the
     workspace. Newly submitted scratch source has no extension host. Imports
     load through [authority], which an editor shares so that research reuses
     every theory it has checked, with [jobs] concurrent theory checks, as
@@ -37,8 +42,8 @@ val create : ?jobs:int -> ?capacity:int -> ?grace:float -> ?authority:Graded.The
     cooperatively. [capacity] bounds those running at once, at most
     {!Graded.Domain_budget.operations}, and defaults to twice [jobs] within
     that bound. A lone connection may run all of them; while another
-    connection is attached, or has operations running or waiting, each runs
-    at most half of them.
+    connection has operations running or waiting, or is attached and had
+    one end in the last two minutes, each runs at most half of them.
     The rest wait in a queue, taking
     turns across connections, until admitted or until a call's limit or
     cancellation, and [graded_status] reports their positions; a submitted
@@ -67,11 +72,17 @@ val create : ?jobs:int -> ?capacity:int -> ?grace:float -> ?authority:Graded.The
     either hook raises is the installation's. *)
 
 val tools : ?wrap:(string -> (Graded_wire.Json.t -> Graded_wire.Json.t) -> Graded_wire.Json.t -> Graded_wire.Json.t) ->
-  t -> Mcp_server.session
+  ?peer:Research_wire.peer -> t -> Mcp_server.session
 (** One connection's session over this authority: its MCP tools, the
     server's load as the session sees it, and the function that ends the
     session. Every result and failure of a tool carries that load
-    ({!Research_load.to_json}) as [load], beside its [usage]. Handles are opaque and belong to the
+    ({!Research_load.to_json}) as [load], beside its [usage]. [peer] is the
+    bridge whose connection the session serves, if any: when its build is
+    not this authority's, [graded_commit]'s prepare and refresh and
+    [graded_apply] are refused with [commit.build_mismatch] unless it
+    allows a mismatch, and every receipt of [graded_commit] and
+    [graded_apply] says [buildMismatch], true with the bridge's
+    [clientBuild] in that case and false otherwise. Handles are opaque and belong to the
     session: another session's calls never see them. Tool/schema construction
     completes before either live-session or scheduler ownership is published;
     a failed constructor leaves neither behind. Ending the session
@@ -118,6 +129,35 @@ val idle : t -> bool
 (** Whether no operation, an application among them, runs or waits, and no
     job runs. *)
 
+val maintenance_interval : float
+(** How often the process hosting a service calls {!maintain}: every ten
+    seconds. *)
+
+val maintain : t -> busy:bool -> swap_used_bytes:int -> unit
+(** What the process hosting the service, a language server or a shared
+    headless authority, calls every {!maintenance_interval}, from one domain,
+    whether or not anyone calls the service, so that its memory is looked
+    after between calls as well as at their start and release. [busy] says
+    whether the host has had work of its own since the last call, such as an
+    editor's message or check; [swap_used_bytes] is the swap the host uses
+    now ({!Graded_host.Process_memory.swap_used_bytes}), which is judged by
+    how it grows.
+
+    While the host is short of memory ({!Graded.Runtime_memory.host_short}),
+    swapping (its swap use grew by 64 MiB since the last call), or under the
+    pressure {!Graded.Runtime_memory.confirmed_pressure} or
+    {!Graded.Runtime_memory.footprint_pressured} report, at most once a
+    minute: drop the rendered proof states, the least recently used quarter
+    of the warm theories and the oldest quarter of failed prefixes
+    ({!Graded.Theory_loader.relieve_pressure}, keeping proposals that an
+    application may promote), and, for the host's sake, compact the heap.
+    Otherwise, once the service and its host have had no work for five
+    minutes, drop the rendered proof states and compact the heap once,
+    returning the free space the last work left while keeping the warm
+    theories; as soon as neither has work after work that grew the major
+    heap by 256 MiB since it was last compacted, compact it without waiting
+    for those minutes, keeping the proof states too. Neither waits for a busy authority or another collector. *)
+
 val issued : t -> string -> bool
 (** Whether a string has the form of a handle this service issues, to any
     session, held or not. *)
@@ -127,7 +167,11 @@ val handle_marker : t -> string
 
 val standalone : ?before_handoff:(Mcp_server.session -> unit) -> (unit -> t) -> Research_bridge.service
 (** Package a freshly created private authority for {!Research_bridge.serve_agent}.
-    The producer must transfer a new, unshared authority. Successful return
+    The producer must transfer a new, unshared authority. Since the bridge's
+    loop waits on its agent's input, the package looks after the service's
+    memory from a domain of its own, calling {!maintain} every
+    {!maintenance_interval} with only the service's operations counting as
+    work, as a headless authority does, until it is closed. Successful return
     transfers ownership to the router; every later constructor failure ends an
     acquired session and closes the authority before propagating. The producer
     owns its own failed construction. [before_handoff] is a synchronous internal

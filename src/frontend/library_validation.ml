@@ -28,7 +28,7 @@ let same_identity one other =
 
 type source = { identity : identity; digest : string }
 
-type source_snapshot = { root : string; files : source Files.t }
+type source_snapshot = { roots : string list; files : source Files.t }
 
 let source_digest text = Digest.BLAKE256.to_hex (Digest.BLAKE256.string text)
 
@@ -39,21 +39,24 @@ let identity (stat : Unix.LargeFile.stats) =
 (* Each source's digest, read a block at a time so that no source is held
    whole, unless [previous] already has it for a file of the same identity.
    The identity is taken before the file is read: an edit during the read
-   changes it, so a later capture reads the file again. *)
-let fingerprint_sources ?(previous = Files.empty) root =
-  List.fold_left (fun files path ->
-      let relative = String.sub path (String.length root + 1) (String.length path - String.length root - 1) in
-      let identity = identity (Unix.LargeFile.lstat path) in
-      let digest = match Files.find_opt relative previous with
-        | Some known when same_identity known.identity identity -> known.digest
-        | Some _ | None -> Digest.BLAKE256.to_hex (Digest.BLAKE256.file path) in
-      Files.add relative {identity; digest} files) Files.empty (source_files root)
+   changes it, so a later capture reads the file again. A path beneath
+   several roots is the first root's. *)
+let fingerprint_sources ?(previous = Files.empty) roots =
+  List.fold_left (fun files root ->
+      List.fold_left (fun files path ->
+          let relative = String.sub path (String.length root + 1) (String.length path - String.length root - 1) in
+          if Files.mem relative files then files else
+          let identity = identity (Unix.LargeFile.lstat path) in
+          let digest = match Files.find_opt relative previous with
+            | Some known when same_identity known.identity identity -> known.digest
+            | Some _ | None -> Digest.BLAKE256.to_hex (Digest.BLAKE256.file path) in
+          Files.add relative {identity; digest} files) files (source_files root)) Files.empty roots
 
-let snapshot_sources root =
-  let root = Unix.realpath root in
-  {root; files = fingerprint_sources root}
+let snapshot_sources roots =
+  let roots = List.map Unix.realpath roots in
+  {roots; files = fingerprint_sources roots}
 
-let refresh snapshot = {snapshot with files = fingerprint_sources ~previous:snapshot.files snapshot.root}
+let refresh snapshot = {snapshot with files = fingerprint_sources ~previous:snapshot.files snapshot.roots}
 
 let fingerprint snapshot =
   let buffer = Buffer.create 4096 in
@@ -61,7 +64,7 @@ let fingerprint snapshot =
     Printf.bprintf buffer "%d:" (String.length text);
     Buffer.add_string buffer text in
   field "graded-library-source-inventory-v1";
-  field snapshot.root;
+  List.iter field snapshot.roots;
   field (string_of_int (Files.cardinal snapshot.files));
   Files.iter (fun path source -> field path; field source.digest) snapshot.files;
   Digest.BLAKE256.to_hex (Digest.BLAKE256.string (Buffer.contents buffer))
@@ -77,7 +80,7 @@ let consumed theory (checked : Theory_document.checked) =
 
 let source_changes snapshot consumed =
   try
-  let current = fingerprint_sources ~previous:snapshot.files snapshot.root in
+  let current = fingerprint_sources ~previous:snapshot.files snapshot.roots in
   let disk = Files.merge (fun path before after ->
       match before, after with
       | None, Some _ -> Some (path ^ ": source was added during publication")

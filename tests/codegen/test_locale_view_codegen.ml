@@ -2,12 +2,9 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
 let source text = Source.make ~uri:"file:///export.toml" ~version:7 text
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec loop index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || loop (index + 1)) in loop 0
 
 let () =
   run "interpreted locale roots retain checked specialisation evidence" (fun () ->

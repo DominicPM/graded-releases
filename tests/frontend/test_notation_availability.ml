@@ -26,7 +26,48 @@ let hints body =
   List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
   |> List.filter (fun (hint : Diagnostic.t) -> hint.code = Diagnostic.Notation_available)
 
+(* The source of a hint with its fix applied. *)
+let fixed_source (hint : Diagnostic.t) =
+  let text = Source.text hint.primary.source in
+  List.fold_left (fun text (edit : Diagnostic.edit) ->
+      String.sub text 0 edit.range.start ^ edit.replacement
+      ^ String.sub text edit.range.stop (String.length text - edit.range.stop))
+    text (match hint.suggestions with [{edits; _}] -> List.rev edits | _ -> [])
+
 let () =
+  run "a fix keeps the line breaks of a term that spans lines" (fun () ->
+      let statement = "lemma broken:\n  shows plus\n      (p ∧ q)\n      r ⇒ ⊤\n  by (intro; truth)\n" in
+      match hints statement with
+      | [hint] ->
+          check_eq "the fix writes the display's tokens with the term's line breaks" ~show:Fun.id
+            "(p ∧ q) +\n      r" (match hint.suggestions with [{edits = [edit]; _}] -> edit.replacement | _ -> "");
+          let checked = success (check_document foundation (fixed_source hint)) in
+          check "the fixed source checks without notation hints"
+            (List.for_all (fun (result : Theory_document.result) ->
+                 not (List.exists (fun (hint : Diagnostic.t) -> hint.code = Diagnostic.Notation_available) result.warnings))
+                checked.results)
+      | found -> check (Printf.sprintf "one hint, got %d" (List.length found)) false);
+  run "a fix breaks a line it would make longer than the limit" (fun () ->
+      let group = "(proposition_one ∧ proposition_two ∧ proposition_three ∧ proposition_four ∧ proposition_five ∧ proposition_six)" in
+      let statement = "lemma wide:\n  shows plus\n      " ^ group ^ "\n      r ⇒ ⊤\n  by (intro; truth)\n" in
+      match hints statement with
+      | [hint] ->
+          let source = fixed_source hint in
+          let lines = String.split_on_char '\n' source in
+          let characters line = String.fold_left (fun n c -> if Char.code c land 0xC0 = 0x80 then n else n + 1) 0 line in
+          check "no line is over the limit" (List.for_all (fun line -> characters line <= 120) lines);
+          let statement_text =
+            let start = Option.get (Text.find source "  shows") in
+            String.sub source start (Option.get (Text.find ~from:start source "⇒ ⊤") + String.length "⇒ ⊤" - start) in
+          check_eq "the display is written, broken at a blank" ~show:Fun.id
+            "  shows (proposition_one ∧ proposition_two ∧ proposition_three ∧ proposition_four ∧ proposition_five ∧\n\
+             \      proposition_six) +\n      r ⇒ ⊤" statement_text;
+          let checked = success (check_document foundation source) in
+          check "the fixed source checks without notation hints"
+            (List.for_all (fun (result : Theory_document.result) ->
+                 not (List.exists (fun (hint : Diagnostic.t) -> hint.code = Diagnostic.Notation_available) result.warnings))
+                checked.results)
+      | found -> check (Printf.sprintf "one hint, got %d" (List.length found)) false);
   run "a hint keeps the grouping the source wrote" (fun () ->
       (* The statement as the hint's fix leaves it. *)
       let fixed (hint : Diagnostic.t) =
@@ -327,6 +368,29 @@ notation released : "⟪" g:0 ";" h:0 "⟫" "(" x:0 ")" at 1001 = release (g ⇒
                  List.map (fun (edit : Diagnostic.edit) -> Source.slice edit.range, edit.replacement) suggestion.edits)
                hint.suggestions = [["(bounded p) ∧ (p ⇒ q)", "p ≼ q"]])
       | found -> check (Printf.sprintf "one hint, got %d" (List.length found)) false);
+  run "a display that leaves open a type the source's ascription fixed is not hinted" (fun () ->
+      (* The display writes the binder without its type. Where nothing else
+         fixes that type, the term it reads as has a type of its own, not the
+         type variable the context fixes, so the fix would change the claim. *)
+      let within have = Printf.sprintf {|
+lemma ascribed:
+  fixes y : α
+  shows y = y ⇒ y = y
+proof -
+  have %s ⇒ y = y ⇒ y = y
+    by (intro; assumption)
+  show ?thesis
+    by (intro; assumption)
+qed
+|} have in
+      check "an ascription that alone fixes the type keeps the negation"
+        (hints (within "¬((λx : α. x) = (λx : α. x))") = []);
+      match hints (within "¬((λx : α. x) = (λx. y))") with
+      | [hint] ->
+          check_eq "one the rest of the term fixes is still hinted" ~show:Fun.id
+            "write “(λx. x) ≠ (λx. y)” with the notation Foundation.inequality, which writes more of the term than \
+             Foundation.negation" hint.message
+      | found -> check (Printf.sprintf "one hint, got %d" (List.length found)) false);
   run "a negation that no wider notation writes is not hinted" (fun () ->
       check "of a conjunction" (hints "lemma neither: shows ¬(p ∧ q) ⇔ ¬(p ∧ q) by (intro; refl)\n" = []);
       check "of an equivalence, which ≠ does not write" (hints "lemma nonequivalent: shows ¬(p ⇔ q) ⇔ ¬(p ⇔ q) by (intro; refl)\n" = []);
@@ -356,6 +420,33 @@ notation released : "⟪" g:0 ";" h:0 "⟫" "(" x:0 ")" at 1001 = release (g ⇒
       check "a binder that would capture the spelling keeps the qualified name"
         (named "lemma bound: shows (λother. Hints.other other) = (λother. Hints.other other) by refl\n" = []);
       check "the shortest spelling is not hinted" (named "lemma short: shows other p ⇒ other p by (intro; assumption)\n" = []));
+  run "a fact cited with a name qualified more than its scope needs is hinted with the shorter spelling" (fun () ->
+      let theory body = "/// Hints.\ntheory Hints where\n/// The identity on propositions.\ndef other : prop → prop where other p = p\n\
+                         /// Unfolding it.\nlemma unfold: shows other p ⇔ p by (simp add: other.def)\n" ^ body in
+      let named body =
+        let checked = success (check_document foundation (theory body)) in
+        List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
+        |> List.filter (fun (hint : Diagnostic.t) -> hint.code = Diagnostic.Name_shorter) in
+      let fixes hints = List.concat_map (fun (hint : Diagnostic.t) ->
+          List.concat_map (fun (fix : Diagnostic.suggestion) ->
+              List.map (fun (edit : Diagnostic.edit) -> Source.slice edit.range, edit.replacement) fix.edits) hint.suggestions) hints in
+      let cited = "lemma simplified: shows other p ⇔ p by (simp add: Hints.other.def)\n\
+                   lemma expression: shows other p ⇔ p using Hints.unfold by simp\n" in
+      (match named cited with
+       | [method_; expression] as hints ->
+           check_eq "names the spelling" ~show:Fun.id
+             "write “other.def”, which names the same fact here, rather than “Hints.other.def”" method_.message;
+           check "is advice" (Diagnostic.presentation method_.code = Diagnostic.Advice);
+           check "lies on the name in a fact expression" (Source.slice expression.primary = "Hints.unfold");
+           check_eq "each fix writes the shorter spelling" ~show:(fun pairs -> String.concat "; " (List.map (fun (a, b) -> a ^ " -> " ^ b) pairs))
+             ["Hints.other.def", "other.def"; "Hints.unfold", "unfold"] (fixes hints);
+           check "the fixed theory checks without the hints"
+             (named "lemma simplified: shows other p ⇔ p by (simp add: other.def)\n\
+                     lemma expression: shows other p ⇔ p using unfold by simp\n" = [])
+       | found -> check (Printf.sprintf "two hints, got %d" (List.length found)) false);
+      check "a name a local fact takes keeps its qualifier"
+        (named "lemma captured: shows other p ⇔ p\nproof -\n  have unfold: ⊤\n    by truth\n  show ?thesis\n    using Hints.unfold\n    by simp\nqed\n" = []);
+      check "the shortest spelling is not hinted" (named "lemma short: shows other p ⇔ p using unfold by simp\n" = []));
     run "a hint that cannot be computed is dropped and cancellation still propagates" (fun () ->
       let source = Source.make ~uri:"memory:///advisory.grd" ~version:0 "x" in
       let failure = Diagnostic.error ~code:Diagnostic.Declaration_failed ~phase:Diagnostic.Parsing (Source.range source 0 1) "too large to lex" in

@@ -2,8 +2,11 @@
     its own value raises [Lazy.Undefined] as a lazy value does, two values
     whose computations force each other on two domains raise it there too
     rather than wait for each other forever, and a domain waiting for
-    another's computation still observes its own cancellation. Domains meet
-    at barriers, never after a sleep. *)
+    another's computation still observes its own cancellation. A
+    computation charges no work to the proof that forces it, which still
+    observes its cancellation within it, and its work is counted as
+    uncharged work. Domains meet at barriers, never
+    after a sleep. *)
 open Graded
 open Check
 
@@ -53,4 +56,43 @@ let () =
       Atomic.set cancelled true;
       check "the waiter stops waiting when cancelled" (Domain.join waiter);
       await finish;
-      check "the owner keeps its value" (Domain.join owner = 42 && Deferred.peek deferred = Some 42))
+      check "the owner keeps its value" (Domain.join owner = 42 && Deferred.peek deferred = Some 42));
+  run "a deferred computation is charged to no proof, whichever forces it first" (fun () ->
+      let deferred = Deferred.defer (fun () -> Work_budget.charge 1000; 7) in
+      let forced () = Work_budget.measured (fun () -> Deferred.force deferred) in
+      let first = forced () and again = forced () in
+      check "computing the value charges what reading it kept charges" (first = (7, 0) && again = (7, 0));
+      let within = Work_budget.with_limit ~steps:10 ~poll:ignore (fun () ->
+          Deferred.force (Deferred.defer (fun () -> Work_budget.charge 1000; 8))) in
+      check "a small budget does not stop a computation it is not charged" (within = 8));
+  run "a deferred computation's work is counted as uncharged work, once" (fun () ->
+      let deferred = Deferred.defer (fun () -> Work_budget.charge 1000; Work_budget.uncharged (fun () -> Work_budget.charge 10); 7) in
+      let (forced, charged), uncharged = Work_budget.measured_uncharged (fun () ->
+          Work_budget.measured (fun () -> Work_budget.charge 3; Deferred.force deferred)) in
+      check "the charged work and the uncharged are counted apart, a nested section once"
+        ((forced, charged, uncharged) = (7, 3, 1010));
+      let (), again = Work_budget.measured_uncharged (fun () -> ignore (Deferred.force deferred)) in
+      check "a value kept is not computed again" (again = 0);
+      let (inner, outer) = Work_budget.measured_uncharged (fun () ->
+          snd (Work_budget.measured_uncharged (fun () -> Work_budget.uncharged (fun () -> Work_budget.charge 5)))) in
+      check "an enclosing count counts what a nested count does" ((inner, outer) = (5, 5));
+      let stopped = match Work_budget.with_limit ~steps:4 ~poll:ignore (fun () ->
+          Work_budget.measured_uncharged (fun () -> Work_budget.uncharged (fun () -> Work_budget.charge 100); Work_budget.charge 10)) with
+        | _ -> false
+        | exception Work_budget.Exhausted -> true in
+      check "counting leaves the budget of the charged work as it was" stopped);
+  run "a deferred computation observes the cancellation of the proof that forces it" (fun () ->
+      let cancelled = Atomic.make false and charges = Atomic.make 0 in
+      let deferred = Deferred.defer (fun () ->
+          while true do
+            Work_budget.step ();
+            if Atomic.fetch_and_add charges 1 = 100 then Atomic.set cancelled true
+          done) in
+      let observe () = if Atomic.get cancelled then raise Exit in
+      let stopped = match Work_budget.with_limit ~steps:max_int ~poll_every:8 ~observe ~poll:observe
+                            (fun () -> Deferred.force deferred) with
+        | () -> false
+        | exception Exit -> true in
+      check "the computation stops once its forcer is cancelled" stopped;
+      check "nothing is kept" (Deferred.peek deferred = None));
+  Check.finish ()

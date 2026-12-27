@@ -25,7 +25,7 @@ type message =
   | Initialiser_failed of int * string
   | Stop
 
-let name = map (fun parts -> try Ident.make parts with Refusal.Refused message -> reject message) Ident.components (list string)
+let name = map (fun parts -> try Ident.make parts with Refusal.Refused {reason = message; _} -> reject message) Ident.components (list string)
 
 let argument = variant [
   case "term" Kernel_rpc.reference (fun term -> Term term) (function Term term -> Some term | _ -> None);

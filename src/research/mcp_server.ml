@@ -22,9 +22,14 @@ type session = { tools : tool list; load : unit -> J.t; finish : unit -> unit }
 type phase = New | Initializing | Ready
 (* The protocol versions served, the oldest first, and the first of them
    whose tool results carry structured content and whose tools declare
-   output schemas. *)
-let protocol_versions = ["2024-11-05"; "2025-03-26"; "2025-06-18"; "2025-11-25"]
+   output schemas. 2025-03-26 is not served: it requires JSON-RPC batches,
+   which this server does not accept, and which later versions removed. *)
+let protocol_versions = ["2024-11-05"; "2025-06-18"; "2025-11-25"]
 let structured_from = "2025-06-18"
+
+(* The severities of RFC 5424, the least severe first, by which a client
+   chooses the log messages it receives. *)
+let log_levels = ["debug"; "info"; "notice"; "warning"; "error"; "critical"; "alert"; "emergency"]
 
 type t = { tools : tool list; version : string; mutable phase : phase; mutable structured : bool;
            load : (unit -> J.t) option }
@@ -34,6 +39,26 @@ let phase state = state.phase
 let obj fields = J.Object fields
 let str value = J.String value
 let max_bytes = Graded_wire.Limits.agent.max_bytes
+
+(* The version served to a client that asks for [requested]: that one if it
+   is served, else the latest. *)
+let negotiate requested =
+  if List.mem requested protocol_versions then requested
+  else List.nth protocol_versions (List.length protocol_versions - 1)
+
+let structured_for requested = match requested with
+  | Some requested -> negotiate requested >= structured_from
+  | None -> true
+
+let severity level =
+  let rec index position = function
+    | [] -> None
+    | name :: rest -> if name = level then Some position else index (position + 1) rest in
+  index 0 log_levels
+
+let logs ~level message = match severity level, severity message with
+  | Some threshold, Some severity -> severity >= threshold
+  | None, _ | _, None -> true
 let error id code message = obj ["jsonrpc", str "2.0"; "id", id;
     "error", obj ["code", J.integer code; "message", str message]]
 let response id result = obj ["jsonrpc", str "2.0"; "id", id; "result", result]
@@ -66,6 +91,11 @@ let result ?(structured = true) ~failed value =
 (* Resource tool-result bodies are immutable and shared. Per-call envelopes
    are prepared before queue admission, so early setup failure needs no result
    encoding allocation to choose its compact response. *)
+let failure ~structured ~tool_call id code failure =
+  if tool_call then response id (result ~structured ~failed:true (Tool_failure.to_json failure))
+  else obj ["jsonrpc", str "2.0"; "id", id;
+            "error", obj ["code", J.integer code; "message", str failure.error; "data", Tool_failure.to_json failure]]
+
 let resource_result ~structured exn = match Tool_failure.of_exception exn with
   | Some failure -> result ~structured ~failed:true (Tool_failure.to_json failure)
   | None -> assert false
@@ -94,6 +124,18 @@ let instructions =
 exception Invalid_request of string
 let invalid_request message = raise (Invalid_request message)
 
+(* Request parameters this server cannot accept, answered as invalid
+   parameters (-32602). *)
+exception Invalid_params of string
+let invalid_params message = raise (Invalid_params message)
+
+(* A text member of a request's parameters, which must be present. *)
+let required_text params name =
+  match[@warning "-4"] (try J.member_opt name params with J.Schema _ -> None) with
+  | Some (J.String value) -> value
+  | Some _ -> invalid_params (Printf.sprintf "params.%s must be a string" name)
+  | None -> invalid_params (Printf.sprintf "params.%s is required" name)
+
 let receive state message =
   let id = ref None in
   try
@@ -114,9 +156,7 @@ let receive state message =
         if method_ = "ping" then answer (obj [])
         else if method_ = "initialize" then (
           if state.phase <> New then invalid_request "Connection already initialized";
-          let requested = J.field "protocolVersion" J.as_string params in
-          let version = if List.mem requested protocol_versions then requested
-            else List.nth protocol_versions (List.length protocol_versions - 1) in
+          let version = negotiate (required_text params "protocolVersion") in
           state.phase <- Initializing;
           state.structured <- version >= structured_from;
           (* A bridged session can move to an authority of another build,
@@ -126,6 +166,13 @@ let receive state message =
             "serverInfo", obj ["name", str "graded"; "version", str state.version];
             "instructions", str instructions]))
         else if state.phase <> Ready then Some (error id (-32002) "Initialize this connection first")
+        else if method_ = "logging/setLevel" then (
+          (* The server itself logs nothing: the bridge, which sends the
+             session's warnings, follows the level it sees requested. *)
+          let level = required_text params "level" in
+          if Option.is_none (severity level) then
+            invalid_params ("params.level must be one of " ^ String.concat ", " log_levels);
+          answer (obj []))
         else if method_ = "tools/list" then answer (obj ["tools", J.Array (List.map (describe ~structured:state.structured) state.tools)])
         else if method_ = "tools/call" then (
           let name = J.field "name" J.as_string params in
@@ -145,6 +192,7 @@ let receive state message =
   with
   | J.Schema { path; message } -> Some (error (Option.value ~default:J.Null !id) (-32600) (J.schema_message path message))
   | Invalid_request message -> Some (error (Option.value ~default:J.Null !id) (-32600) message)
+  | Invalid_params message -> Some (error (Option.value ~default:J.Null !id) (-32602) message)
   | exn when Graded.Control_exception.confined exn -> Some (request_failure (Option.value ~default:J.Null !id) exn)
 
 (* The cancellation of the tools/call request running on this domain. *)

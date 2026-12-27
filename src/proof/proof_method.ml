@@ -46,8 +46,9 @@ let refuse name condition = Refusal.refuse (name ^ ": " ^ condition)
 
 let within_grade name (goal : Tactics.goal) grade =
   if not (World.leq grade goal.bound) then
-    refuse name (Printf.sprintf "grade %s exceeds the goal's grade %s"
-                   (World_name.name grade) (World_name.name goal.bound))
+    Refusal.refuse_as Grade_exceeded
+      (Printf.sprintf "%s: grade %s exceeds the goal's grade %s" name
+         (World_name.name grade) (World_name.name goal.bound))
 
 (* The basic methods say what they need of the goal before asking a tactic
    for it, so that a goal of the wrong shape is reported in the method's own
@@ -133,6 +134,11 @@ let alternative (diagnostic : Diagnostic.t) = {diagnostic with details = []; cau
 
 let alternatives (diagnostic : Diagnostic.t) = diagnostic.causes @ [alternative diagnostic]
 
+(* What a citation may explain of a call that fails: a clause for its
+   message, with an edit to the citation when one would mend it. It is
+   worked out only when a call fails, and once. *)
+type citation_note = (string * Diagnostic.suggestion option) option Lazy.t
+
 (* What every method of one run of a script reads: what the run was started
    with and the automation derived from it, each computed once. *)
 type invocation = {
@@ -165,12 +171,12 @@ type invocation = {
   on_occurrences : (Parser.occurrence list -> unit) option;
   observing : bool;
   observations : observation list ref;
-  omitted : string list ref;
+  notes : citation_note list ref;
+      (* What the calls' citations may have to say should a call fail,
+         newest first ({!cite_fact}). *)
   reached : (int * int, unit) Hashtbl.t;
       (* The calls of the script run at least once, by their extents,
          whether or not they succeeded or their effect was kept. *)
-      (* What citations of rule sets left out above their goals' grades,
-         newest first, for a failing call to name. *)
       (* The selected execution only: a failed alternative or the terminating
          attempt of repeat must not appear as a successful step. The method
          step limit also bounds the retained observation count. *)
@@ -215,10 +221,10 @@ let time_call {control; _} range name run goal =
   match Domain.DLS.get recorder_key with
   | Some recorder when not recorder.running ->
       recorder.running <- true;
-      let started = Unix.gettimeofday () and steps = Search_control.used control in
+      let timer = Runtime_memory.start_timer () and steps = Search_control.used control in
       Control_exception.cleanup_first ~finally:(fun () ->
           recorder.running <- false;
-          remember_call recorder {range; name; seconds = Float.max 0. (Unix.gettimeofday () -. started);
+          remember_call recorder {range; name; seconds = Runtime_memory.working_seconds timer;
                                   steps = Search_control.used control - steps;
                                   budget = Search_control.maximum_steps control}) (fun () -> run goal)
   | Some _ | None -> run goal
@@ -227,7 +233,7 @@ let time_call {control; _} range name run goal =
 let reject range message = raise (Elaboration (error Diagnostic.Proof_argument range message))
 
 let elaborate range action =
-  try action () with Refusal.Refused message ->
+  try action () with Refusal.Refused {reason = message; _} ->
     raise (Elaboration (error Diagnostic.Proof_method range message))
 
 let restore (goal : Tactics.goal) = {goal with asl = goal.asl @ goal.ambient; ambient = []}
@@ -348,9 +354,15 @@ let record {observing; observations; _} range before after =
 
 (* A hygienic macro's ranges lie in the macro's own source, not the text
    being checked, so only its caller's citations are recorded. *)
-let cited {hygienic; on_occurrences; _} site (fact : Theory.fact) =
+let cited {hygienic; on_occurrences; names; _} (goal : Tactics.goal) ~written site (fact : Theory.fact) =
   if not hygienic then Option.iter (fun report ->
-      report [{Parser.range = site; kind = Fact (Ident.to_string fact.name)}]) on_occurrences
+      let name = Ident.to_string fact.name in
+      (* A citation by a qualified name is also reported as one a shorter
+         spelling might write, which no label of the goal's takes. *)
+      let shorter () = Proof_facts.shorter_citation names ~bound:goal.bound
+          ~local:(fun short -> List.exists (fun (label, _) -> label = short) goal.asl) ~written site fact in
+      let qualified = if String.contains (Source.slice site) '.' then [{Parser.range = site; kind = Qualified (name, Fact_name shorter)}] else [] in
+      report ({Parser.range = site; kind = Fact name} :: qualified)) on_occurrences
 
 let read_term ({names; reading_abbreviations; control; on_occurrences; _} as invocation) ?expected goal range =
   match Parser.parse_term_range ~abbreviations:reading_abbreviations ?expected ?on_occurrences ~cancelled:(fun () -> Search_control.poll control; false)
@@ -365,9 +377,12 @@ let local_value ~annotate invocation fact = if annotate then annotated invocatio
 
 let fact_values ~annotate (fact : Theory.fact) = if annotate then fact.values else List.map Fact_value.make fact.theorems
 
-(* A theory fact a call cites at its goal's grade ({!Theory.cite}), noting
-   the members of a rule set it leaves out. *)
-let cite_fact invocation (goal : Tactics.goal) name =
+(* A theory fact a call cites at its goal's grade ({!Theory.cite}) by the
+   name written at [site], noting the members of a rule set it leaves out,
+   and, in a locale, the open locale's copy of a fact an ancestor locale
+   declares, which a failure names with an edit to cite it
+   ({!Theory.copy_note}). *)
+let cite_fact invocation (goal : Tactics.goal) site name =
   Option.map (fun ((fact : Theory.fact), omitted) ->
       if omitted <> [] then begin
         let note = Printf.sprintf "the rule set %s leaves out its members above the goal's grade %s: %s"
@@ -378,8 +393,15 @@ let cite_fact invocation (goal : Tactics.goal) name =
                       (Kernel.conclusion theorem))
                    (World_name.name (Tactics.support theorem))) omitted)) in
         Proof_trace.event Proof_trace.Event "rule set members left out" (fun () -> note);
-        invocation.omitted := note :: !(invocation.omitted)
+        invocation.notes := Lazy.from_val (Some (note, None)) :: !(invocation.notes)
       end;
+      if Option.is_some (Theory.target invocation.names) then
+        invocation.notes := lazy (Option.map (fun (note, spelling) ->
+            let spelling = Ident.to_string spelling in
+            note, if invocation.hygienic then None
+              else Some {Diagnostic.title = "Cite the open locale's copy as " ^ spelling;
+                         edits = [{Diagnostic.range = site; replacement = spelling}]})
+            (Theory.copy_note invocation.names name fact)) :: !(invocation.notes);
       fact) (Theory.cite invocation.names ~bound:goal.bound name)
 
 let evaluate_fact ~annotate ({theory; hygienic; control; environment; theory_simplifier; _} as invocation) goal reference =
@@ -388,8 +410,9 @@ let evaluate_fact ~annotate ({theory; hygienic; control; environment; theory_sim
     let local = if hygienic then [] else List.filter_map (fun (label, th) ->
         if label = name_text then Some (local_value ~annotate invocation th) else None) goal.asl in
     if local <> [] then Some local
-    else Option.map (fun (fact : Theory.fact) -> cited invocation reference.site fact; fact_values ~annotate fact)
-        (cite_fact invocation goal reference.name) in
+    else Option.map (fun (fact : Theory.fact) ->
+        cited invocation goal ~written:reference.name reference.site fact; fact_values ~annotate fact)
+        (cite_fact invocation goal reference.site reference.name) in
   let term ?expected range = read_term invocation ?expected goal range in
   let stated proposition = if hygienic then None else List.find_map (fun (_, th) ->
       if Kernel.alpha_equal (Kernel.conclusion th) proposition then Some (local_value ~annotate invocation th) else None)
@@ -408,8 +431,8 @@ let named_values ~annotate ({names; hygienic; _} as invocation) goal = function
       match local with
       | _ :: _ -> local
       | [] ->
-          match cite_fact invocation goal name with
-          | Some fact -> cited invocation range fact; fact_values ~annotate fact
+          match cite_fact invocation goal range name with
+          | Some fact -> cited invocation goal ~written:name range fact; fact_values ~annotate fact
           | None -> raise (Elaboration (error Diagnostic.Fact_unknown range (Theory.unknown_fact names name))))
   | Fact reference -> elaborate reference.range (fun () -> evaluate_fact ~annotate invocation goal reference)
   | Term range | Bare_term range -> raise (Elaboration (error Diagnostic.Proof_argument range "expected a fact name"))
@@ -480,6 +503,19 @@ let exact_implicit ({theory; _} as invocation) name theorem (goal : Tactics.goal
     else try Rewrite.dictionaries_bridge dictionaries goal.w theorem with Refusal.Refused _ -> theorem in
   exact name theorem goal
 
+(* The label of the open locale's assumption that a rule's premise states,
+   its variables other than the goal's fixed ones taken as the rule's own:
+   the context already discharges it, so a rule that keeps it as a premise
+   is a fact of another locale, not the open locale's copy of it. *)
+let locale_assumption {names; _} (goal : Tactics.goal) premise =
+  match Theory.target names with
+  | None -> None
+  | Some (_, specification) ->
+      Work_budget.uncharged (fun () -> List.find_map (fun (label, assumption) ->
+          match Matching.first_order goal.ctx premise assumption with
+          | _ -> Some label
+          | exception (Matching.Match_miss _ | Refusal.Refused _) -> None) (Locale.assumptions specification))
+
 (* Facts chained into a rule method discharge the rule's premises in order,
    as Isabelle's rule methods use theirs: each is matched against the next
    premise, which may instantiate the rule, before the rule meets the goal. *)
@@ -506,14 +542,19 @@ let supply ({theory; chained_values; _} as invocation) name goal facts rule =
           | rule -> index + 1, rule
           | exception Refusal.Refused _ ->
               let fact_shown = fact_text () and premise_shown = show invocation goal premise in
-              refuse name (Printf.sprintf "the %s chained fact %s does not match the rule's premise %s%s"
+              refuse name (Printf.sprintf "the %s chained fact %s does not match the rule's premise %s%s%s"
                              (Proof_facts.ordinal index) fact_shown premise_shown
                              (let missing = Proof_facts.missing_instance ~scope:(Theory.scope theory) (Theory.syntax theory) rule premise (Kernel.conclusion fact) in
                               if missing <> "" then missing
                               else if fact_shown <> premise_shown then ""
                               else match Proof_report.distinction theory dictionaries ~fixed:goal.ctx (Kernel.conclusion fact) premise with
                                 | Some parts -> ", which displays alike but differs in " ^ parts
-                                | None -> "")))
+                                | None -> "")
+                             (match locale_assumption invocation goal premise with
+                              | Some label ->
+                                  Printf.sprintf ", which is the open locale's assumption %s, already discharged by its context: \
+                                                  the rule keeps it as a premise, as a fact of another locale does" label
+                              | None -> "")))
       (1, rule) facts)
 
 (* The goal is matched against the rule's conclusion before the facts
@@ -530,7 +571,7 @@ let introduce_with ({theory; control; _} as invocation) facts rule (goal : Tacti
   (* A rule that fails for want of an instance its conclusion needs at the
      goal's types, one that no import makes visible, says so. *)
   let explained () =
-    try as_stated () with Refusal.Refused message as failure ->
+    try as_stated () with Refusal.Refused {reason = message; _} as failure ->
       let _, body = Syntax.strip_forall (Kernel.conclusion rule) in
       let missing = Proof_facts.missing_instance ~scope:(Theory.scope theory) (Theory.syntax theory) rule
           (snd (Syntax.strip_implications body)) goal.w in
@@ -956,7 +997,7 @@ let parse_certify ({theory; names; computation; _} as invocation) ({site; argume
   let entry name range =
     let exists key = Option.is_some (registered names (Ident.of_string key)) in
     match Namespace.resolve (Theory.scope names) ~exists name with
-    | exception Refusal.Refused message -> reject range message
+    | exception Refusal.Refused {reason = message; _} -> reject range message
     | None -> reject range ("certify: " ^ Ident.to_string name ^ " is not a registered reflection")
     | Some canonical ->
         match registered theory canonical with
@@ -1019,7 +1060,7 @@ let parse_sat ({theory; control; reasoner; computation; _} as invocation) {facts
       let rec solve goal =
         match direct goal with
         | state -> state
-        | exception Refusal.Refused message ->
+        | exception Refusal.Refused {reason = message; _} ->
             if not (Bitvector_route.has_equation ~control interfaces goal) then
               Refusal.refuse message;
             let decompose tactic = Tactics.then_ tactic solve goal in
@@ -1200,7 +1241,7 @@ let methods = [
   parsed "smt" ~request:(solver_work ~admits_conflicts:false) "smt (work n): prove ordinary goals through the extracted SMT engine, whose refutations the kernel replays. A goal that no law decides follows from its premises by chaining over the refutation's lemmas, and two arrays that an extensionality lemma equates are first proved equal pointwise; reductio, or an extensionality lemma that remains, is used only where the goal's grade admits C. The optional positive work bound is the engine search's allowance of extracted steps, one million by default; caller limits still apply. Focused premises and chained facts supply the evidence, the engine instantiating universal ones at the problem's terms, each instance replayed by ∀-elimination; bounded search preserves the original statement, hypotheses and grade and is not a complete SMT decision procedure. Machine words of a numeral width are read as bit-vectors through the interface of Logic.SMT.BitVector.Theory.Reflection; words that only the registered word interface reads are left to sat." parse_smt;
   parsed "compute" ~request:rewrite_limit "compute (limit n) (opaque t) add: facts: evaluate a closed computation over Booleans, numerals, lists, pairs, options and records by the equations of the functions it calls, each step a kernel inference, and close the proposition or equation it forms when it computes to true; only the equations the theory's imports make visible are used." parse_compute;
   parsed "certify" ~request:certify_request "certify (limit n) (work n) (word n) names: close the goal by registered certified searches, in order: match a claim rule of the registration, run its untrusted search for a certificate, with the values of the options (word n) the registrations declare in place of their defaults, natively by a registered provider, or in the kernel by computation when no provider is registered or the provider generated for the visible equations cannot run, with a fallback warning unless the registration declares a kernel_search, which the kernel computes by design; a native search that spends its allowance, a certificate of such a provider that the checker refuses, and a build whose every provider was generated for other equations end the claim instead. Then check that certificate by computation through the registered soundness theorem, using only the visible and exported equations. The limit bounds the certified rewrites of each computation, five million by default; the work is a native search's allowance of steps, by default the limit. Library macros give these calls their family names." parse_certify;
-  parsed "sat" ~request:(solver_work ~admits_conflicts:true) "sat (conflicts n) (work n): prove registered fixed-width word equations, and Boolean equalities of two zero observations of registered words, by checked bitvector compilation, monitored native SAT search and kernel certificate replay, including equations beneath universal quantifiers, implications, negations and conjunctions; or prove an ordinary propositional goal from its premises and chained facts by the propositional route, which clausifies local definitions at fresh defined variables and reflected Boolean gates by their truth tables, once each. Logical decomposition is tried only after the intact propositional problem refuses, so one native SAT problem remains the default. Deterministic reasoning, checked Boolean decisions and equality tests preserve I proofs; other classical steps require a bound admitting C. The conflicts option bounds the conflicts of propositional search, ten thousand by default, and may be zero; a positive work allowance sets the word route's budget and raises the theory's step allowance, which bounds clausification, search and replay on both routes. The options may appear in either order." parse_sat;
+  parsed "sat" ~request:(solver_work ~admits_conflicts:true) "sat (conflicts n) (work n): prove registered fixed-width word equations, and Boolean equalities of two zero observations of registered words, by checked bitvector compilation, monitored native SAT search and kernel certificate replay, including equations beneath universal quantifiers, implications, negations and conjunctions; or prove an ordinary propositional goal from its premises and chained facts by the propositional route, which clausifies local definitions at fresh defined variables and reflected Boolean gates by their truth tables, once each. Logical decomposition is tried only after the intact propositional problem refuses, so one native SAT problem remains the default. Deterministic reasoning, checked Boolean decisions and equality tests preserve I proofs; other classical steps require a bound admitting C. The conflicts option bounds the conflicts of propositional search, ten thousand by default, and may be zero; a positive work allowance sets the word route's budget and raises the call's and the theory's step allowances, which bound clausification, search and replay on both routes. The options may appear in either order." parse_sat;
   nullary "evaluate" "Evaluate closed arithmetic on numerals over ℕ, commutative rings and ordered fields, bit operations and shifts, and values modulo the characteristic of a ring such as a machine word, and decide comparisons of the values, computing on binary digits." (fun invocation goal -> Evaluation.evaluate_tactic (algebra invocation goal) goal);
   parsed "sep" "sep (depth n) (stop_after n) (discharge …) wp: introductions spec: contracts sep: rules simp: facts: rewrite program goals with the cited simp rules, introduce matching assertions backwards through [wp] rules and prove an entailment P ⊢ Q of a registered separation logic by cancelling the atoms of Q against those of P, up to associativity, commutativity and the unit: pure atoms of P become assumptions and its existential witnesses are fixed; existential atoms of Q are opened with witnesses the cancellation determines; an atom no atom of P matches is reached by rewriting P with [sep] rules, at most depth of them on a branch, 8 by default; what is left of P is framed into true or a bare existential of Q. Pure conditions are tried by assumption, simp with the call's simp: sections only, then omega, or in the order (discharge …) names; those left, and a residual F ⊢ emp, become subgoals. A goal atom nothing cancels is reported with why each candidate failed." parse_sep;
   parsed "arith" "Prove linear arithmetic over natural numbers, ordered rings and fields using the chained facts and the goal’s premises. Graded tries Fourier–Motzkin elimination or a generated simplex solver and can fall back to omega for integer constraints. The kernel checks the refutation." (parse_arithmetic Linear_arithmetic.arithmetic_method_tactic);
@@ -1222,6 +1263,8 @@ let builtin_method name = match Ident.components name with
 
 let builtin_call invocation ~facts site name arguments =
   Option.map (fun (spec : method_spec) -> spec.parse invocation (call_of ~facts site name arguments)) (builtin_method name)
+
+let saturating_steps allowance work = if work >= max_int - allowance then max_int else allowance + work
 
 let requested_work site name arguments =
   match builtin_method name with
@@ -1297,7 +1340,7 @@ let start_invocation ?definition ?context ?steps ?(values = []) ?on_induction ~a
    theory_simplifier; simplifier; computation; chained_values; values; on_induction; context_facts;
    context_fact = lazy (Theorem_identity.membership context_facts); premise_statements = premises;
    steps; max_steps; start_inner = Proof_state.start_beside state; extensions; on_occurrences; observing; observations = ref [];
-   omitted = ref []; reached = Hashtbl.create 16}
+   notes = ref []; reached = Hashtbl.create 16}
 
 (* A parenthesised option, a word and a count such as [(work n)], is all a
    method macro may be given: its script's calls read it as their own. *)
@@ -1379,9 +1422,15 @@ and macro_call ({theory; control; context_facts; premise_statements; abbreviatio
           else Ident.to_string name ^ ": " ^ diagnostic.message in
         raise (Method_failure ({(error Diagnostic.Proof_failed range message) with causes = failed}, [goal]))
 
+(* A method call's tactic, the mechanism it names, and the steps one call
+   of it may take: the steps an ordinary declaration is allowed, and what
+   its work option requests besides. A macro's calls are each allowed their
+   own, and the macro call none beyond theirs. *)
 and method_call ({names; extensions; _} as invocation) ~facts range name arguments =
+  let allowed = Some (saturating_steps Search_control.default.max_steps
+                        (Option.value ~default:0 (requested_work range name arguments))) in
   match builtin_call invocation ~facts range name arguments with
-  | Some tactic -> tactic
+  | Some tactic -> Ident.to_string name, tactic, allowed
   | None ->
       let exists key =
         List.exists (fun (name, _) -> Ident.to_string name = key) extensions
@@ -1391,10 +1440,10 @@ and method_call ({names; extensions; _} as invocation) ~facts range name argumen
       | None -> raise (Elaboration (error Diagnostic.Proof_unknown_method range ("unknown proof method " ^ Ident.to_string name)))
       | Some canonical ->
           match Theory.find_macro names canonical with
-          | Some macro -> macro_call invocation ~facts range name arguments macro
+          | Some macro -> Ident.to_string canonical, macro_call invocation ~facts range name arguments macro, None
           | None ->
               let _, extension = List.find (fun (candidate, _) -> Ident.components candidate = Ident.components canonical) extensions in
-              fun goal ->
+              Ident.to_string canonical, (fun goal ->
                 (* Anything but a term names a fact. *)
                 let arguments = List.map (function[@warning "-4"]
                     | Proof_script.Term range | Bare_term range -> Term (read_term invocation goal range)
@@ -1411,11 +1460,11 @@ and method_call ({names; extensions; _} as invocation) ~facts range name argumen
                                                 (Printf.sprintf "method %s did not justify its refinement: %s" (Ident.to_string name) reason))) in
                 subgoals, fun theorems ->
                   match justify theorems with
-                  | exception Refusal.Refused reason -> fault reason
+                  | exception Refusal.Refused {reason; _} -> fault reason
                   | theorem ->
                       match Tactics.finalisation_failure goal theorem with
                       | Some failure -> fault (Tactics.explain_finalisation_failure failure)
-                      | None -> theorem
+                      | None -> theorem), allowed
 
 (* The chained facts go to the calls that meet the focused goal itself:
    both sides of [a | b] and the body of [try], but only the first of
@@ -1426,7 +1475,7 @@ and compile ({theory; steps; max_steps; observations; _} as invocation) ~facts (
          argument of the method itself. *)
       let requested = List.exists trace_modifier arguments in
       let arguments = List.filter (fun argument -> not (trace_modifier argument)) arguments in
-      let tactic = method_call invocation ~facts script.range name arguments in
+      let mechanism, tactic, allowed = method_call invocation ~facts script.range name arguments in
       let label = Ident.to_string name in
       let location = Trace_location.of_range ~theory:(Theory.name invocation.names) script.range in
       let run goal =
@@ -1436,20 +1485,33 @@ and compile ({theory; steps; max_steps; observations; _} as invocation) ~facts (
             (fun () -> guarded invocation tactic goal))
         else guarded invocation tactic goal in
       let run = if requested then fun goal -> Proof_trace.local ~label ~location (fun () -> run goal) else run in
+      (* One call that cannot finish spends its own allowance, not the
+         theory's: the steps it is allowed are charged to the request as
+         well, and once they are spent the call ends as the request's
+         exhaustion would end it. *)
+      let run = match allowed with
+        | None -> run
+        | Some steps -> fun goal -> match Search_control.limited ~steps (fun () -> run goal) with
+          | Some result -> result
+          | None ->
+              Search_control.exceeded ~cause:Control_exception.Steps
+                (Printf.sprintf "%s spent the %d steps one call of it may take" label steps) in
       let run = time_call invocation script.range label run in
       fun goal ->
         Hashtbl.replace invocation.reached (script.range.start, script.range.stop) ();
+        Mechanism_usage.note mechanism;
         incr steps;
         if !steps > max_steps then raise (Resource_limit (exhausted script.range "proof method step limit exceeded", [goal]));
-        let omitted = !(invocation.omitted) in
-        (* What this call's citations left out, which may be why it failed. *)
-        let noting message =
-          let rec since notes = if notes == omitted then [] else match notes with
+        let earlier = !(invocation.notes) in
+        (* What this call's citations say, which may be why it failed. *)
+        let noting diagnostic =
+          let rec since notes = if notes == earlier then [] else match notes with
               | note :: rest -> note :: since rest
               | [] -> [] in
-          match since !(invocation.omitted) with
-          | [] -> message
-          | notes -> message ^ "; " ^ String.concat "; " (List.rev notes) in
+          match List.filter_map Lazy.force (List.rev (since !(invocation.notes))) with
+          | [] -> diagnostic
+          | notes -> {diagnostic with Diagnostic.message = diagnostic.Diagnostic.message ^ "; " ^ String.concat "; " (List.map fst notes);
+                                      suggestions = diagnostic.suggestions @ List.filter_map snd notes} in
         (try
            let result = Proof_trace.source_scope Proof_trace.Method label ~location (fun () -> run goal) in
            record invocation script.range goal (Some (fst result));
@@ -1458,16 +1520,20 @@ and compile ({theory; steps; max_steps; observations; _} as invocation) ~facts (
          | Elaboration diagnostic -> raise (Elaboration (Proof_report.attach theory [goal] diagnostic))
          | Extension_error message -> raise (Elaboration
              (Proof_report.attach theory [goal] (Diagnostic.error ~code:Diagnostic.Extension_execution ~phase:Diagnostic.Extension script.range message)))
-         | Refusal.Refused message ->
+         | Refusal.Refused {origin = Fault; _} as fault ->
+             (* A procedure's fault is no failure of the method either. *)
              record invocation script.range goal None;
-             raise (Method_failure (error Diagnostic.Proof_failed script.range (noting message), [goal]))
+             raise (Diagnostic.Rejected (Proof_report.attach theory [goal] (Diagnostic.internal_exception script.range fault)))
+         | Refusal.Refused {reason = message; _} ->
+             record invocation script.range goal None;
+             raise (Method_failure (noting (error Diagnostic.Proof_failed script.range message), [goal]))
          | Search_control.Resource_limit {cause; message} ->
              (* What a source can do: the work options are the only way a
                 proof's text raises its theory's step allowance. *)
              let message = match cause with
                | Control_exception.Steps ->
                    message ^ "; in a source theory, a method's work option, (work n), (limit n), \
-                              (steps n) or (nodes n), raises the theory's step allowance by n; before raising it, repeat \
+                              (steps n) or (nodes n), raises its call's and the theory's step allowances by n; before raising it, repeat \
                               the step in graded_experiment with trace: true to see where the steps go, and prefer \
                               splitting the goal or citing fewer facts"
                | Control_exception.(Memory | Allowance) -> message in
@@ -1515,7 +1581,7 @@ let execute ?abbreviations ?finish ?max_steps ?extensions ?chained ?values ?on_i
   | exception Elaboration diagnostic -> Error (Proof_report.attach theory (Proof_state.goals state) diagnostic)
   | exception (Method_failure (diagnostic, goals) | Resource_limit (diagnostic, goals)) ->
       Error (Proof_report.attach theory (if goals = [] then Proof_state.goals state else goals) diagnostic)
-  | exception Refusal.Refused message ->
+  | exception Refusal.Refused {reason = message; _} ->
       Error (Proof_report.attach theory (Proof_state.goals state) (error Diagnostic.Proof_failed script.range message))
 
 let check_macro ?(extensions = []) ?on_occurrences theory name script =

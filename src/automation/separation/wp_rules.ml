@@ -56,7 +56,9 @@ let replay =
 let delete rules theorems =
   make (List.filter (fun e -> not (List.exists (same e.theorem) theorems)) rules.entries)
 
-let difference left right = delete left (List.map (fun e -> e.theorem) right.entries)
+let difference left right = if left == right then empty else delete left (List.map (fun e -> e.theorem) right.entries)
+let same left right =
+  List.equal (fun a b -> Syntax.compare_thm a b = 0) (List.map (fun e -> e.theorem) left.entries) (List.map (fun e -> e.theorem) right.entries)
 let merge databases = make (List.fold_left (fun acc rules -> List.fold_left insert acc rules.entries) [] databases)
 
 let matching_assertion rules rhs = Rule_index.candidates ~wild:(fun _ -> false) rules.index rhs

@@ -49,11 +49,6 @@ let bad name fragment source =
       match check_theory initial "Patterns" (preamble ^ source) with
       | Ok _ -> check (name ^ " was accepted") false
       | Error d ->
-          let contains text part =
-            let n = String.length part in
-            let rec loop i = i + n <= String.length text && (String.sub text i n = part || loop (i + 1)) in
-            loop 0
-          in
           check (Diagnostic.to_string d) (contains d.message fragment && d.code <> Diagnostic.Internal_exception))
 
 let () =

@@ -369,4 +369,20 @@ let () =
       check "hover is descriptive" (Graded.Text.find (Graded_editor.Hover_markdown.render documentation) "Moving points" <> None);
       check "hover contains no script reference" (Graded.Text.find (Graded_editor.Hover_markdown.render documentation) ".js" = None));
 
+  run "entities are ordered by kind, then by the name as written" (fun () ->
+      (* A prime sorts before the dot that ends a component, and a digit,
+         letter or subscript after it, so comparing component by component
+         would order some of these pairs the other way. *)
+      let names = ["a"; "a'"; "a.b"; "a_b"; "a.b.c"; "a.b'"; "a0"; "ab"; "a.B"; "A.a"; "a₁"; "a₁.b"; "b"; "a'.b"; "a.a'"] in
+      let kinds = Documentation.[Theory; Constant; Fact; Rule_set] in
+      let entities = List.concat_map (fun kind -> List.map (entity kind) names) kinds in
+      let sign order = Int.compare order 0 in
+      List.iter (fun (left : Documentation.entity) ->
+          List.iter (fun (right : Documentation.entity) ->
+              let expected = match compare left.kind right.kind with
+                | 0 -> String.compare (Ident.to_string left.name) (Ident.to_string right.name)
+                | order -> order in
+              check_eq (Ident.to_string left.name ^ " against " ^ Ident.to_string right.name) ~show:string_of_int
+                (sign expected) (sign (Documentation.compare_entity left right))) entities) entities);
+
   finish ()

@@ -131,7 +131,7 @@ let () =
       let stronger = lift World.classical (List.hd (fact "ArrayObservations.wrapped_make.def")) in
       check "exposing the numeric state cannot bypass equation-grade admission"
         (match Computation.evaluator env (frame input) [stronger] with
-         | _ -> false | exception Refusal.Refused message -> contains message "stronger grade"));
+         | _ -> false | exception Refusal.Refused {reason = message; _} -> contains message "stronger grade"));
   run "numeric state access keeps original cancellation and callback failures" (fun () ->
       let cancel = ref false and fault = ref None in
       let control = Search_control.start {Search_control.default with cancelled = (fun () ->
@@ -272,4 +272,31 @@ let () =
            && Kernel.alpha_equal (Syntax.right_side (conclusion proof)) (parse "Just True")
            && grade proof = World.intuitionistic && hypotheses proof = []
            && Signature.admits signature proof)) [false; true]);
+  run "a computation of many steps needs no more stack than one of a few" (fun () ->
+      (* Each step of [down] leaves a call on a binary numeral, a term as
+         shallow as the first: the reduction is twenty thousand steps long,
+         and with the stack a hundred and twenty-eight thousand words deep,
+         a frame of the host's for each step would exhaust it. *)
+      let counting = (success (check_document Fixture.theory {|
+theory Counting where
+open Arithmetic.Natural.Basic
+
+/// Count [n] down to zero.
+fun down : ℕ → ℕ where
+  down Zero = Zero |
+  down (Suc n) = down n
+|})).theory in
+      let parse = Parser.parse_term (Theory.syntax counting) ~scope:(Theory.scope counting) in
+      let input = parse "Counting.down 20000" and expected = parse "(0:ℕ)" in
+      let control = Search_control.start Search_control.default in
+      let algebra = Theory.algebra counting ~control ~show:(fun _ -> "count") in
+      let env = Theory.computation counting ~simplifier:(Theory.simplifier counting ~control) algebra in
+      let settings = Gc.get () in
+      let proof = Fun.protect ~finally:(fun () -> Gc.set settings) (fun () ->
+          Gc.set {settings with stack_limit = 1 lsl 17};
+          Computation.compute_conversion env (frame input) [] input) in
+      check "the count is computed within the stack"
+        (Kernel.alpha_equal (Syntax.left_side (conclusion proof)) input
+         && Kernel.alpha_equal (Syntax.right_side (conclusion proof)) expected
+         && hypotheses proof = []));
   finish ()

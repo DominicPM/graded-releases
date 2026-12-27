@@ -107,7 +107,7 @@ let rule_label names (rule : rule) =
    one that fails costs its line its detail, not the report. *)
 let detail_of detail = match detail () with
   | text -> text
-  | exception Refusal.Refused reason -> "(no detail: " ^ reason ^ ")"
+  | exception Refusal.Refused {reason; _} -> "(no detail: " ^ reason ^ ")"
 
 let span_line ?(indent = 0) ~total (span : span) =
   let notes = List.filter (fun note -> not (String.equal note "")) [

@@ -40,10 +40,6 @@ let compare role files =
         Check.check (Printf.sprintf "%s is not the current export of the library; regenerate it with: %s"
                        path (regeneration role)) (read path = contents)) files
 
-let rec remove path = match (Unix.lstat path).Unix.st_kind with
-  | Unix.S_DIR -> Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path
-  | _ -> Sys.remove path
-
 (* Exports a killed run left in the temporary directory are removed once
    they are a day old, long after any run still using one has finished. *)
 let sweep_abandoned () =
@@ -52,7 +48,7 @@ let sweep_abandoned () =
   Array.iter (fun name ->
       if String.starts_with ~prefix:"graded-solver-" name then
         let path = Filename.concat directory name in
-        try if Unix.time () -. (Unix.lstat path).Unix.st_mtime > day then remove path
+        try if Unix.time () -. (Unix.lstat path).Unix.st_mtime > day then Scratch.remove path
         with Unix.Unix_error _ | Sys_error _ -> ())
     (try Sys.readdir directory with Sys_error _ -> [||])
 
@@ -62,9 +58,8 @@ let sweep_abandoned () =
 let export role =
   sweep_abandoned ();
   let program = Filename.concat (Filename.dirname Sys.executable_name) "../bin/graded_cli.exe" in
-  let directory = Filename.temp_dir "graded-solver-" "" in
-  let output = Filename.concat directory "export" in
-  Fun.protect ~finally:(fun () -> remove directory) (fun () ->
+  Scratch.within "graded-solver-" (fun directory ->
+      let output = Filename.concat directory "export" in
       let arguments = ["export"; "generate"; "--root"; "../src/mathematics";
                        "--profile"; Filename.concat solvers ("profiles/" ^ role ^ ".toml"); "--output"; output;
                        "--external-contract"; "--no-validate"; "--artefacts"; "cache"] in

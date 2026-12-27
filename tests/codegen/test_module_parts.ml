@@ -2,9 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 
 (* [Upper.Top] imports [Lower.Middle], which imports [Upper.Base]: the
    theories are ordered, but the namespace modules [Upper] and [Lower] each
@@ -267,7 +266,6 @@ let position text part =
     else if String.sub text index (String.length part) = part then Some index else loop (index + 1) in
   loop 0
 
-let contains text part = Option.is_some (position text part)
 
 let parts ?(layout = "") name roots ~ocaml ~rust ~check:checked =
   run name (fun () ->
@@ -284,8 +282,8 @@ let parts ?(layout = "") name roots ~ocaml ~rust ~check:checked =
           if profile = Compatibility.ocaml.id then begin
             let text role = (List.find (fun (artifact : Native.artifact) -> artifact.role = role) candidate.artifacts).contents in
             checked (text Source) (text Interface);
-            Native_client.ocaml candidate ~client:ocaml
-          end else Native_client.rust candidate ~client:rust)
+            succeeds "the OCaml client's assertions hold" (fun () -> Native_client.ocaml candidate ~client:ocaml)
+          end else succeeds "the Rust client's assertions hold" (fun () -> Native_client.rust candidate ~client:rust))
         [Compatibility.ocaml.id; Compatibility.rust.id])
 
 let () =
@@ -344,16 +342,14 @@ let () =
            assert!(matches!(sized(Label { tint: Shade::Light }, parcel), Shade::Dark)); }";
   (* Placing a hundred thousand independent members of one module scales
      with their number: a ready list appended to member by member took
-     minutes here, the scheduler a fraction of a second. *)
+     minutes here, the scheduler a fraction of a second, and the processor
+     limit of every test executable ends a quadratic placement. *)
   (let count = 100_000 in
    let items = List.init count (fun index ->
        {Ocaml_scope.modules = ["Wide"]; name = "member" ^ string_of_int index; dependencies = []; value = index}) in
-   let started = Sys.time () in
-   let placed = Ocaml_scope.order items in
    check "a hundred thousand independent members are placed in one module, in order"
-     (match placed with
+     (match Ocaml_scope.order items with
       | Ok [Ocaml_scope.Module ("Wide", children)] ->
           children = List.init count (fun index -> Ocaml_scope.Declaration index)
-      | _ -> false);
-   check "placing them takes seconds at most" (Sys.time () -. started < 30.));
+      | _ -> false));
   finish ()

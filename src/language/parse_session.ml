@@ -15,7 +15,7 @@ let reraise_callback error backtrace = Printexc.raise_with_backtrace error backt
 module Int_map = Map.Make (Int)
 
 let located ?(code = Diagnostic.Elaboration_failed) range action =
-  try action () with Refusal.Refused message ->
+  try action () with Refusal.Refused {reason = message; _} ->
     raise (Rejected (Diagnostic.error ~code ~phase:Diagnostic.Elaboration range message))
 
 (** {2 Lexing} *)
@@ -220,6 +220,14 @@ type state = {
   mutable nonuniform : bool;
   mutable type_parameters : string list option;
   mutable defining : (string list * string * pretype * (string * pretype) list) list;
+  mutable recursive_calls : (string * pretype * pretype * Source.range) list option;
+  (** [None] while a definition is read as usual, its recursive calls at
+      the type of its header. [Some calls] while a clause that failed is
+      read again to find out whether it calls its function at another
+      instance of that type: each recursive reference is then given a
+      fresh instance of its function's type, and [calls] lists, newest
+      first, each reference's canonical name, declared type, instance and
+      range. *)
   mutable pattern_variables : bool;
   mutable patterned : string list;
   (** The variables a pattern introduced, as a definition's left-hand side
@@ -718,7 +726,7 @@ let refused range message =
 (** Run the check of a declaration read at [range], refusing the
     declaration there, as {!refused} does, when the check refuses it. *)
 let checked range check =
-  try check () with Refusal.Refused message -> refused range message
+  try check () with Refusal.Refused {reason = message; _} -> refused range message
 
 (** The token at an index, as the reader sees it. *)
 let token_at st index = view st.lexed index
@@ -1017,6 +1025,19 @@ let named_alias session ?range ?(rigid = []) ?(contracted = false) st canonical 
   st.named_aliases <- {placeholder = name; canonical; value; types; holes; contracted} :: st.named_aliases;
   Pvar (name, typ (type_of value))
 
+(** The pretype with each of its type variables replaced by a system
+    variable, the same for every occurrence of one. *)
+let instantiate session ty =
+  let variables = ref [] in
+  let rec replace = function
+    | Utv a ->
+        (match List.assoc_opt a !variables with
+         | Some instance -> instance
+         | None -> let instance = fresh session () in variables := (a, instance) :: !variables; instance)
+    | Ptycon (c, args) -> Ptycon (c, List.map replace args)
+    | Stv _ as other -> other in
+  replace ty
+
 let identifier session st ~range x =
   match List.assoc_opt x st.bound with
   | Some ty -> Pvar (x, ty)
@@ -1036,6 +1057,14 @@ let identifier session st ~range x =
          under the definition is at the same instance as the call that
          entered it, which is both the simple rule and the right one. *)
       | Some (_, canonical, ty, context) ->
+          (* A clause read again to find its polymorphic calls takes each
+             reference at an instance of the declared type of its own. *)
+          let ty = match st.recursive_calls with
+            | Some calls when context = [] ->
+                let instance = instantiate session ty in
+                st.recursive_calls <- Some ((canonical, ty, instance, range) :: calls);
+                instance
+            | Some _ | None -> ty in
           List.fold_left (fun head (d, dictionary) -> pcomb session head (Pvar (d, dictionary)))
             (Pvar (canonical, List.fold_right (fun (_, dictionary) rest -> pfun dictionary rest) context ty))
             context
@@ -1060,7 +1089,7 @@ let identifier session st ~range x =
    in it, which costs more than the application itself. *)
 let application session function_range argument_range f x =
   let before = !(session.bindings) in
-  try pcomb session f x with Refusal.Refused message ->
+  try pcomb session f x with Refusal.Refused {reason = message; _} ->
     let after = !(session.bindings) in
     session.bindings := before;
     let expected = match resolve session (pretype_of f) with

@@ -21,7 +21,7 @@ let seconds_description = Printf.sprintf
     default_seconds max_seconds max_job_seconds
 
 (* A call's seconds are bounded by the time a client awaits it, a job's by
-   the job limit; the schema states only the floor common to both. *)
+   the job limit. *)
 let seconds ~job = Schemas.bounded ~minimum:1 ~maximum:(if job then max_job_seconds else max_seconds) "seconds"
 
 let trace = Schemas.flag "trace" ~description:
@@ -32,8 +32,9 @@ let parse ?(job = false) params =
    seconds = Schemas.defaulted (seconds ~job) ~default:default_seconds params;
    trace = Schemas.defaulted trace ~default:false params}
 
+(* A tool's schema describes its direct call, whose bound is the lower; a
+   job's arguments are checked against the job limit when it is submitted. *)
 let properties =
   [Schemas.property steps;
-   "seconds", Graded_wire.Json.Object ["type", Graded_wire.Json.String "integer"; "minimum", Graded_wire.Json.integer 1;
-                                      "description", Graded_wire.Json.String seconds_description];
+   Schemas.property (Schemas.bounded ~description:seconds_description ~minimum:1 ~maximum:max_seconds "seconds");
    Schemas.property trace]

@@ -214,7 +214,11 @@ let () =
       Domain.join (Domain.spawn (fun () -> natural 65536))) in
   assert (equal_natural independent (natural 65536));
   let weak = Weak.create 1 in
-  let capture () =
+  (* The payload must be a local of a real function. Inlined into this
+     module's initialisation, which flambda does to a local function used
+     once unless told otherwise, it becomes a static field of the module,
+     which the collector never frees. *)
+  let[@inline never][@local never] capture () =
     let payload = Bytes.make 65536 'x' in
     Weak.set weak 0 (Some payload);
     match scope ~step:(fun () -> ignore (Sys.opaque_identity payload); raise Cancelled)

@@ -289,5 +289,6 @@ let exercise () =
     (fun () -> assert (layout (n 16) (n 16) (n 65) (n 5)))
 
 let () =
-  run "bounded scalar addition compiles to exact native wire clauses" exercise;
+  run "bounded scalar addition compiles to exact native wire clauses" (fun () ->
+      succeeds "every assertion of the exercise holds" exercise);
   finish ()

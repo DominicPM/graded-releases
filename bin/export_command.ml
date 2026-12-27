@@ -4,7 +4,7 @@ open Graded
 open Graded_codegen
 module J = Graded_wire.Json
 
-let synopsis = "graded_cli export plan --root DIRECTORY --profile FILE [--jobs N] [--quiet] [--json FILE] [--events FILE]\n       graded_cli export status --root DIRECTORY --profile FILE --exports DIRECTORY [--jobs N] [--quiet]\n       graded_cli export generate --root DIRECTORY --profile FILE --output DIRECTORY --external-contract [--jobs N] [--quiet] [--target NAME] [--validate | --no-validate] [--compiler PROGRAM] [--compiler-timeout SECONDS] [--include DIRECTORY]... [--json FILE] [--events FILE]\n       graded_cli export toolchain --profile FILE [--target NAME] [--compiler PROGRAM] [--compiler-timeout SECONDS] [--json FILE]"
+let synopsis = "graded_cli export plan --root DIRECTORY [--library-path DIRECTORY] --profile FILE [--jobs N] [--quiet] [--json FILE] [--events FILE]\n       graded_cli export status --root DIRECTORY [--library-path DIRECTORY] --profile FILE --exports DIRECTORY [--jobs N] [--quiet]\n       graded_cli export generate --root DIRECTORY [--library-path DIRECTORY] --profile FILE --output DIRECTORY --external-contract [--jobs N] [--quiet] [--target NAME] [--validate | --no-validate] [--compiler PROGRAM] [--compiler-timeout SECONDS] [--include DIRECTORY]... [--json FILE] [--events FILE]\n       graded_cli export toolchain --profile FILE [--target NAME] [--compiler PROGRAM] [--compiler-timeout SECONDS] [--json FILE]"
 
 let output_path path =
   let path = Filename.concat (Unix.realpath (Filename.dirname path)) (Filename.basename path) in
@@ -34,7 +34,7 @@ let status ~exports ~profile_path ~configuration theory plans =
           | None -> Printf.printf "%s: stale: %s records no digest; regenerate it with: %s\n" role path regenerate; false
           | Some recorded ->
               match Source_semantics.digest ~configuration theory plan with
-              | exception Refusal.Refused message ->
+              | exception Refusal.Refused {reason = message; _} ->
                   Printf.printf "%s: cannot digest the library's definitions and laws: %s\n" role message; false
               | current when current = recorded -> Printf.printf "%s: current (%s)\n" role current; true
               | current ->
@@ -157,7 +157,7 @@ let run () =
       let setup = Runtime_options.setup options in
       let {Runtime_options.base; read; backend; _} = setup in
       let names = List.map Theory_name.of_string profile.theories in
-      let root, read = Runtime_options.roots read names in
+      let root, read, admit = Runtime_options.roots ?admit:setup.admit read names in
       let progress = if !quiet then None else Some (Export_progress.create ()) in
       let phase text = Option.iter (fun progress -> Export_progress.phase progress text) progress in
       let report f = Option.iter f progress in
@@ -189,7 +189,7 @@ let run () =
           | Awaiting _ | Warned _ -> ())
           progress in
       let loaded = Theory_loader.load ~jobs:options.jobs ~backend:(backend ()) ~on_activity
-          (Theory_loader.create ?verifier:(Runtime_options.verifier setup) base) ~read root in
+          (Theory_loader.create ?verifier:(Runtime_options.verifier setup) ?recorded:(Runtime_options.recorded setup) ?admit base) ~read root in
       Runtime_options.report_artefacts setup;
       phase "theories loaded";
       match loaded with

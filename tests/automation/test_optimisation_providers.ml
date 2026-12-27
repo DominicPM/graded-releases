@@ -204,7 +204,7 @@ let refusal environment registration problem certificate =
       let candidate = {Reflective.problem; certificate; reification = Conversion.reflexive target.w} in
       match Reflective.reconstruct environment procedure candidate target with
       | _ -> None
-      | exception Refusal.Refused reason -> Some reason
+      | exception Refusal.Refused {reason; _} -> Some reason
 
 let () =
   Native_providers.install ();
@@ -214,10 +214,8 @@ let () =
   run "every registration's native provider was generated for its current search" (fun () ->
       let environment = environment () in
       List.iter (fun registration ->
-          match Native_search.stale environment ~search:(search registration) with
-          | None -> ()
-          | Some reason ->
-              check (registration ^ ": " ^ reason ^ "; see docs/contributing.md to regenerate the export") false)
+          check_eq (registration ^ ": the provider is current; docs/contributing.md says how to regenerate a stale export")
+            ~show:(Option.value ~default:"current") None (Native_search.stale environment ~search:(search registration)))
         ["Optimisation.Network.Reflection.MaxFlow.integer_max_flows";
          "Optimisation.Network.Reflection.MinCostFlow.integer_cost_flows";
          "Optimisation.Network.Reflection.Assignment.integer_assignments";
@@ -244,12 +242,13 @@ let () =
               (* The kernel may leave a value of a quotient, such as an
                  integer, as the class of a representative, where the native
                  search writes its numeral; the checker then decides both. *)
-              if not (Kernel.alpha_equal native kernel) then
-                List.iter (fun (which, certificate) ->
-                    match refusal environment registration problem certificate with
-                    | None -> ()
-                    | Some reason -> check (Printf.sprintf "%s: the checker accepts the %s certificate: %s" name which reason) false)
-                  ["native", native; "kernel's", kernel]
+              let refusals =
+                if Kernel.alpha_equal native kernel then []
+                else List.filter_map (fun (which, certificate) ->
+                    Option.map (fun reason -> Printf.sprintf "the checker refuses the %s certificate: %s" which reason)
+                      (refusal environment registration problem certificate))
+                    ["native", native; "kernel's", kernel] in
+              check_eq (name ^ ": the certificates agree, or the checker accepts both") ~show:(String.concat "; ") [] refusals
           | Unregistered -> check "a provider is registered" false
           | Unavailable reason | Exhausted reason | Refused reason | Stale reason -> check ("the provider proposes a certificate: " ^ reason) false))
     ["classic_problem", "Optimisation.Network.Reflection.MaxFlow.integer_max_flows";
@@ -316,8 +315,8 @@ let () =
           let target = Tactics.mk_goal ~bound:World.choice (Kernel.make_application (Reflective.interpretation procedure, problem "diet_problem")) in
           (match Reflective_search.tactic environment [entry] target with
            | _ -> ()
-           | exception Refusal.Refused reason -> check ("the default allowance suffices: " ^ reason) false);
+           | exception Refusal.Refused {reason; _} -> check ("the default allowance suffices: " ^ reason) false);
           match Reflective_search.tactic ~work:1 environment [entry] target with
           | _ -> check "the method fails when the native search runs out" false
-          | exception Refusal.Refused reason -> check "the reason names the allowance" (contains reason "allowance of 1 steps"));
+          | exception Refusal.Refused {reason; _} -> check "the reason names the allowance" (contains reason "allowance of 1 steps"));
   finish ()

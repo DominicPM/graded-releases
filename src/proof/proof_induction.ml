@@ -322,9 +322,11 @@ let decision rule =
    [u] matching [t], whose premises are decisions in turn, as
    [and_decidable] is, and whose other variables are dictionaries, as
    [equality_decidable]'s [eq] dictionary is, resolved at their classes
-   over the variables of [scope]. A theorem beyond the goal's [bound] is
-   not used, nor a rewrite the simplifier would make with one. *)
-let shown ~(environment : Environment.snapshot) ~simplifier ~scope ~bound theorems d =
+   over the variables of [scope]. The theorems concluding [d u] are
+   [concluding_theorems d] ({!Theory.support_concluding}). A theorem beyond
+   the goal's [bound] is not used, nor a rewrite the simplifier would make
+   with one. *)
+let shown ~(environment : Environment.snapshot) ~simplifier ~scope ~bound concluding_theorems d =
   let dictionaries = Simp.dictionaries simplifier in
   let concluding th =
     let _, body = Syntax.strip_forall (Kernel.conclusion th) in
@@ -346,7 +348,7 @@ let shown ~(environment : Environment.snapshot) ~simplifier ~scope ~bound theore
               | None -> None) (Simp.rules_for simplifier name)
     | Kernel.Variable _ | Kernel.Application _ | Kernel.Abstraction _ -> [] in
   let stated = List.filter concluding stated in
-  let rules = Seq.memoize (Seq.filter concluding theorems) in
+  let rules = Seq.memoize (Seq.filter (fun th -> World.leq (Tactics.support th) bound) (concluding_theorems d)) in
   let resolve v =
     let ty = Kernel.type_of v in
     match Dictionary.class_of environment.syntax ty with
@@ -390,17 +392,18 @@ let shown ~(environment : Environment.snapshot) ~simplifier ~scope ~bound theore
 (* [p ∨ ¬p] from a decision of [p], at the grade of the rules that decide
    it. Deciding [p] is the method's own side condition, as choosing a
    principle is for [induct], so it may consult the whole loaded ancestry
-   ({!Theory.support}) where what is imported does not decide [p]. *)
+   ({!Theory.support_concluding}) where what is imported does not decide
+   [p]. *)
 let decided ~control ~scope ~bound theory p =
   let target = Syntax.make_disjunction (p, Syntax.make_negation p) in
-  let attempt ((environment : Environment.snapshot), theorems) =
+  let attempt ((environment : Environment.snapshot), concluding) =
     let simplifier = Simp.with_bound (Simp.with_control environment.simplifier control) bound in
     List.find_map (fun rule ->
         match decision rule with
         | Some (d, v, q, variables) when World.leq (Tactics.support rule) bound ->
           begin
             try
-              match shown ~environment ~simplifier ~scope ~bound theorems d (Kernel.make_application (d, p)) with
+              match shown ~environment ~simplifier ~scope ~bound concluding d (Kernel.make_application (d, p)) with
               | None -> None
               | Some th ->
                   let instance = Logic.specialise_list (List.map (fun x ->
@@ -412,9 +415,9 @@ let decided ~control ~scope ~bound theory p =
             with Refusal.Refused _ -> None
           end
         | _ -> None) (Rules.elim_rules environment.reasoner) in
-  match attempt (Theory.environment theory, Seq.empty) with
+  match attempt (Theory.environment theory, fun _ -> Seq.empty) with
   | Some _ as result -> result
-  | None -> attempt (Theory.support theory)
+  | None -> attempt (Theory.support_concluding theory)
 
 let case_rule ~control ~scope ~bound theory value =
   if Kernel.type_equal (Kernel.type_of value) Kernel.prop_type then

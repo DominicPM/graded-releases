@@ -36,6 +36,7 @@ runs their OCaml code with your privileges.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `graded.theoryRoot` | `.` | Theory directory, relative to the workspace. The theory `Demo.Example` is `Demo/Example.grd` beneath it. Use `src/mathematics` for this repository's library. |
+| `graded.libraryPath` | `[]` | Where to find the libraries a library root requires, searched in order before `GRADED_LIBRARY_PATH` and the directory holding the root: each a library's root or a directory of library roots, relative to the workspace. |
 | `graded.serverPath` | empty | Language server executable. Leave empty to discover the executable as described above. |
 | `graded.jobs` | `0` | Theories checked at once. Use `0` for the available CPU domains or `1` to check one at a time. |
 | `graded.memoryLimit` | `null` | Limit on live data in the major heap (MiB) for the server and attached agents. `null` uses `GRADED_MEMORY_LIMIT_MB` if set. `0` disables the limit. The server checks the limit cooperatively and cannot interrupt native code. |
@@ -131,12 +132,13 @@ validation receipts, batch recovery and checkpoint details.
 | Command | Keys |
 | --- | --- |
 | Graded: Show Goals | Ctrl/Cmd+Alt+G (Shift+Alt+G on Windows) |
-| Graded: Previous Proof Step, Next Proof Step | Ctrl/Cmd+Alt+, and . (Shift+Alt on Windows) |
+| Graded: Previous Proof Step, Next Proof Step | Alt+, and Alt+. (Ctrl+Cmd+, and Ctrl+Cmd+. on a Mac) |
 | Graded: Choose Proof Step, Freeze Proof State, Pin Proof Location, Copy Proof State, Go to Proof State Source | Goals title menu |
 | Graded: Follow the Cursor, Stop Following the Cursor | Goals toolbar |
 | Graded: Search Theorems | Ctrl/Cmd+Alt+L (Shift+Alt+L on Windows and Linux, where Ctrl+Alt+L locks the screen) |
 | Graded: Clear Search | Library toolbar |
 | Graded: Refresh Notation in Scope | Symbols view |
+| Graded: Insert Symbol | Command Palette, choosing a symbol by its name or abbreviation, or the Symbols view |
 | Graded: Pause Checking, Resume Checking | Ctrl/Cmd+Alt+P for whichever applies (Shift+Alt+P on Windows), or the editor's title menu |
 | Graded: Recheck Theory | Ctrl/Cmd+Alt+U (Shift+Alt+U on Windows), or the editor's title menu |
 | Graded: Check Theories in Folder | Explorer folder menu |
@@ -146,8 +148,16 @@ validation receipts, batch recovery and checkpoint details.
 ## Development
 
 In `editors/vscode`, run `npm run test:unit` to build the extension, check its
-scripts and run the unit tests. `npm test` also runs the layout tests, which
-need Chromium: install it with `node_modules/.bin/playwright install chromium`. From the repository root, `make editor-host-test` runs
+scripts and run the unit tests. `npm test` also runs the layout tests in
+`test/layout`, which need Chromium: install it with
+`node_modules/.bin/playwright install chromium`. The tests are all in `test`,
+where a bare `node --test` finds them; the scripts that need a build, a
+package or VS Code itself are in `scripts`. From the repository root, `make editor-host-test` runs
 VS Code against the local language server. Set `GRADED_LSP` or
 `VSCODE_EXECUTABLE` to select a different server or editor. To pass arguments
 to VS Code, run `npm run test:host -- ARGUMENTS` in `editors/vscode`.
+
+The extension's keys keep clear of VS Code's own defaults, which
+`test/vscode-keybindings.json` lists for each platform. After a VS Code
+release, `node scripts/vscode-keybindings.js` rewrites it from the installed
+VS Code, and `test/keybindings.test.js` checks the keys against it.

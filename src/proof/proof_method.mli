@@ -63,6 +63,13 @@ val execute : ?abbreviations:(string * Kernel.term) list -> ?finish:bool -> ?max
     except the [chained] facts and the facts stating one of the [premises]:
     those are the goal's own, as the premise of an obtained thesis is.
 
+    One call of a built-in or extension method may spend at most
+    [Search_control.default.max_steps] of [control]'s steps, plus the work
+    its options request ({!requested_work}); past them it ends with a
+    [proof.resource] failure, which no alternative recovers from, as the
+    request's own exhaustion would, leaving the rest of the request's steps
+    to what follows. A macro's call is bounded by the calls of its script.
+
     [values] are the annotated facts of a calling structured proof. They
     are read for nothing but the case names of a rule [induct] is given by
     the label of one of them; facts of a theory carry their own.
@@ -120,6 +127,12 @@ val execute : ?abbreviations:(string * Kernel.term) list -> ?finish:bool -> ?max
     causes; where a macro's
     script fails so, the macro's failure is at the call and has the reason of
     each alternative as its causes.
+
+    Every call is noted in the {!Mechanism_usage} recording open on this
+    domain, whether it succeeds or not, a call in a macro's body or a failed
+    alternative included: a built-in method by its name, such as ["simp"],
+    and a method macro or extension by its canonical qualified name. The
+    engines the call enters note themselves.
 
     Each call runs in a {!Proof_trace} span when a recorder is installed. A
     call followed by the modifier [(trace)], as in [simp (trace)], records

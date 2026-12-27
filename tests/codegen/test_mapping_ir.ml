@@ -2,9 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module R = Native_mapping_registry
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let source = {|theory MappingIR where
 import Arithmetic.Natural.Addition
 open import Arithmetic.Natural.Basic

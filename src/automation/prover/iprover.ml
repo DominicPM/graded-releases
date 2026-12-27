@@ -1088,7 +1088,9 @@ let directions th =
 (** The greatest number of steps involving a choice the search may take
     along one branch; it works up to this, a step at a time. *)
 let iprover ?(depth = 8) ?control ?(dictionaries = Dictionary_matching.no_dictionaries) ?inhabitant ths : tactic =
- fun original -> Proof_trace.span Proof_trace.Engine "iprover" ~detail:(fun () -> show original.w) @@ fun () ->
+ fun original ->
+  Mechanism_usage.(note_engine Intuitionistic_search);
+  Proof_trace.span Proof_trace.Engine "iprover" ~detail:(fun () -> show original.w) @@ fun () ->
   if depth < 0 then invalid_arg "search depth must be nonnegative";
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -1175,6 +1177,6 @@ let lower ?depth ?control ?dictionaries ?inhabitant ths (original : goal) th =
       end
       else th
   | Some (_ :: _, _) | None -> th
-  | exception Refusal.Refused reason ->
+  | exception Refusal.Refused {reason; _} ->
       if Search_control.tracing control then report control "no intuitionistic proof lowers the grade of the classical one: %s" reason;
       th

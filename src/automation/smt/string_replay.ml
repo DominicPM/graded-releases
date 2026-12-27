@@ -205,7 +205,7 @@ let search t statement literals facts =
   match Iprover.iprover ~control:t.control [] goal with
   | [], justify -> Ok (equality_modus_ponens (Conversion.sym sought) (justify []))
   | _ :: _, _ -> Error ""
-  | exception Refusal.Refused message -> Error (": " ^ message)
+  | exception Refusal.Refused {reason = message; _} -> Error (": " ^ message)
 
 (* Falsity from the hypotheses of a clause's literals and the facts given,
    by [search]; given a [target], the atom of a positive literal, the

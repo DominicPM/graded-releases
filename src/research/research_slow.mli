@@ -12,8 +12,10 @@ val entries : theory:Graded.Theory_name.t -> uri:string -> Graded.Slow_proof.lim
     [kind] ([declaration] or [theory]), [line] from one, [seconds], [share] of
     the theory's total, [severity] ([slow] or [verySlow]) and [advice]:
     [closing_call], [spread] or [outside_methods] for a declaration, which
-    adds [declaration] (its first line), and for a call [method],
-    [methodLine], [methodSeconds], [steps] and [stepBudget]; and
+    adds [declaration] (its first line), [methods] (the methods its proofs
+    called and the engines they entered, sorted, as
+    {!Graded.Theory_document.timing.methods} names them), and for a call
+    [method], [methodLine], [methodSeconds], [steps] and [stepBudget]; and
     [split_theory] for a theory, which adds [slowDeclarations] and [sections],
     each [{title, firstLine, lastLine, seconds}]. Nothing else is measured:
     no entry is made for a check that measured nothing. *)

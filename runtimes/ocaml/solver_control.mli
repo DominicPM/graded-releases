@@ -88,4 +88,7 @@ val current : entry ref
 external domain_state : unit -> Obj.t = "%dls_get"
 (** The calling domain's local-state array, which an entry's [owner] is
     exactly when the entry is that domain's: OCaml 5's [%dls_get]
-    primitive, the one [Domain.DLS] reads, inlined at every use. *)
+    primitive, the one [Domain.DLS] reads, inlined at every use. Flambda
+    takes the primitive to read no mutable state and may move a read to
+    its use, past a growth of the array, so a caller compares the array
+    where it reads it. *)

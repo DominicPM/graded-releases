@@ -960,13 +960,13 @@ let named_root planning written =
   let {State.specialisations; root_problems; _} = planning.State.graph in
   let canonical = try Ok (Namespace.resolve (Theory.scope theory) ~exists:(fun name ->
       Option.is_some (constant_type_opt signature name)) (Ident.of_string written))
-    with Refusal.Refused message -> Error message in
+    with Refusal.Refused {reason = message; _} -> Error message in
   match canonical with
   | Error message -> root_problems := Problem.make Problem.Root message :: !root_problems; None
   | Ok None ->
       let aliases = (Theory.syntax theory).aliases in
       let view = try Ok (Namespace.resolve (Theory.scope theory) ~exists:(fun name -> Term_alias.mem name aliases)
-          (Ident.of_string written)) with Refusal.Refused message -> Error message in
+          (Ident.of_string written)) with Refusal.Refused {reason = message; _} -> Error message in
       (match view with
        | Error message -> root_problems := Problem.make Problem.Root message :: !root_problems; None
        | Ok None -> root_problems := Problem.make Problem.Root ("unknown entry constant " ^ written ^ Theory.hidden_note theory (Ident.of_string written)) :: !root_problems; None

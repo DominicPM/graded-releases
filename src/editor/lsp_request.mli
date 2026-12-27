@@ -62,7 +62,10 @@ type (_, _) t =
       (** The reply names each theory refused, with why; what is queued is
           counted by [graded/checks] and reported by [graded/theories]. *)
   | CheckCancel : (unit, unit) t
-  | Goals : (goals, Json.t) t
+  | Ping : (unit, unit) t
+      (** Answered at once by the protocol loop, so that a client can tell the
+          server still answers without asking it for any work. *)
+  | Goals : (goals, Goals_reply.t) t
 
 type request = Request : ('parameters, 'reply) t -> request
 
@@ -70,6 +73,12 @@ val of_method : string -> request option
 (** The request a method names, if the server supports it. [initialize] and
     [shutdown] are not among them: they change the server's lifecycle and are
     answered before any request is. *)
+
+val replays : ('parameters, 'reply) t -> bool
+(** Whether the request replays proofs or reads many documents, and changes
+    nothing in the session but, for the proof state, the document in view:
+    such a request is answered on a domain of its own, over the session as it
+    stood when the request arrived, so that edits are received meanwhile. *)
 
 val decode : ('parameters, 'reply) t -> Json.t -> 'parameters
 (** Read a request's parameters. A value of the wrong shape raises

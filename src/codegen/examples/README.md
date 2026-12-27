@@ -1,7 +1,8 @@
 # Extraction examples
 
-`naive_bayes.toml` exports the library's naïve Bayes predictor for
-Boolean features and observations. It processes the feature list in order,
+`naive_bayes.toml` exports the naïve Bayes predictor of the
+`machine-learning` [library](../../../docs/libraries.md) for Boolean
+features and observations. It processes the feature list in order,
 including repeated features, and selects `true` on a tie. It uses exact
 non-negative integer weights without requiring normalised probabilities.
 
@@ -12,7 +13,8 @@ page in one shell. They keep their files in a private directory that
 ```sh
 scratch=$(mktemp -d)
 opam exec -- _build/default/bin/graded_cli.exe export generate \
-  --root src/mathematics --profile src/codegen/examples/naive_bayes.toml \
+  --root src/libraries/machine-learning --library-path src/mathematics \
+  --profile src/codegen/examples/naive_bayes.toml \
   --output "$scratch/naive-bayes" --external-contract
 ```
 

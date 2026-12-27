@@ -1005,7 +1005,7 @@ let deepen ~depth round =
     make it, so it is not an ordinary failure for an alternative to
     swallow. *)
 let reconstruct name build =
-  try build () with Refusal.Refused reason -> Internal_error.violated (name ^ ": the kernel refused the proof the search found: " ^ reason)
+  try build () with Refusal.Refused {reason; _} -> Internal_error.violated (name ^ ": the kernel refused the proof the search found: " ^ reason)
 
 let conclude name (g : Tactics.goal) th =
   if not (Kernel.alpha_equal (conclusion th) g.w) then Internal_error.violated (name ^ ": the proof the search found has the wrong conclusion");

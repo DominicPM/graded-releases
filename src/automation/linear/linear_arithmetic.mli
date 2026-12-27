@@ -111,7 +111,10 @@ val arithmetic_tactic : Algebra_laws.environment -> thm list -> Tactics.tactic
     admission limits, outside any trace. A rejection of the method's own
     certificate or replay, which no other method stands in for, is a
     {!Replay_fault.Fault} inside the method and is refused as ["arith: internal:
-    ..."] where it leaves it ({!Replay_fault.confine}). Cheap elimination cases retain
+    ..."] where it leaves it ({!Replay_fault.confine}). A stale generated
+    export that the method would call is a {!Replay_fault.Stale}, for which
+    no slower search stands in, and is refused naming the command that
+    regenerates it. Cheap elimination cases retain
     the Fourier–Motzkin path. Dense multi-variable systems whose estimated
     shadow growth exceeds its retained cap can try simplex first; if
     elimination reaches that cap, it can also try the same backend. A
@@ -239,6 +242,19 @@ val quotient_laws : Algebra_laws.environment -> context:term list -> bound:World
     uninterpreted term needs these facts to know it. Terms of any other
     form give nothing. Callback faults, cancellation and exhaustion
     propagate unchanged. *)
+
+val negated_products : Algebra_laws.environment -> context:term list -> bound:World.t ->
+  term list -> thm list
+(** [negated_products env ~context ~bound terms] proves, for each product
+    [x ⋅ y] of [terms] at a ring in which a factor is a negation, that it
+    is the product of the factors without the negation, negated: [⊢ (-a) ⋅ y
+    = -(a ⋅ y)], [⊢ x ⋅ (-b) = -(x ⋅ b)], or [⊢ (-a) ⋅ (-b) = a ⋅ b], by
+    the ring normaliser's reading of both sides at or below [bound]; terms of
+    any other form, or of a carrier without negation, give no theorem. A
+    solver that reads a product of unknowns as an uninterpreted term, which
+    it does not relate to the product without the negation, needs these
+    facts to recognise one as the other. Callback faults, cancellation and
+    exhaustion propagate unchanged. *)
 
 val division_laws : Algebra_laws.environment -> context:term list -> bound:World.t ->
   term list -> thm list * string list

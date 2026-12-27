@@ -4,6 +4,7 @@ open Graded_codegen
 open Kernel
 open Syntax
 open Check
+open Codegen_check
 module R = Native_mapping_registry
 let source = {|theory StorageRequests where
 import Arithmetic.Natural.Addition
@@ -40,7 +41,6 @@ let package =
   R.make (Theory.signature theory) ~name:(Ident.of_string "Arbitrary.storage") ~source_type ~width:4 ~encode ~decode
     ~model:(Native_natural_model.make (Theory.signature theory) (evidence "Language.Extraction.BitVector.natural_arithmetic_model"))
     ~certificate ~width_equality:(reflexivity ~context:(Context.of_terms []) width) ~requests:[request "rust" [32]; request "ocaml" [32]] ~origin:None
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 let located code = function
   | Ok _ -> false
   | Error problems -> List.exists (fun (problem : Problem.t) -> problem.code = code &&

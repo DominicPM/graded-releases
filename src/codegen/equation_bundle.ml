@@ -65,15 +65,17 @@ let presentation ?control ?(context = []) (syntax : Syntax_context.t) (entry : e
           refuse Problem.EquationSignature "selected equation belongs to another signature") entry.equations;
     let rec pattern term =
       Search_control.step control;
-      (* Any other pattern is refused. *)
+      (* A pattern is a variable, or a datatype constructor or a codata
+         view's constructor, such as a lazy list's [Done], applied to
+         patterns; any other pattern is refused. *)
       match[@warning "-4"] term with
       | Variable _ -> Match_spec.Variable (destruct_variable term)
       | _ ->
           let constructor, arguments = strip_applications term in
           match constructor with
-          | Constant (symbol, _) when Extraction_proof.is_constructor syntax symbol.name ->
+          | Constant (symbol, _) when Syntax_context.is_constructor syntax symbol.name ->
               Match_spec.Constructor (constructor, List.map pattern arguments)
-          | _ -> refuse Problem.EquationPattern "selected equation arguments must be variables or declared constructor patterns" in
+          | _ -> refuse Problem.EquationPattern "selected equation arguments must be variables or declared datatype or codata view constructor patterns" in
     let rec clauses found = function
       | [] -> List.rev found
       | proposition :: pending ->
@@ -94,7 +96,7 @@ let presentation ?control ?(context = []) (syntax : Syntax_context.t) (entry : e
     let name = Ident.of_string (Syntax.symbol_of_constant (fst (strip_applications entry.constant))).name in
     let presentation = {Match_spec.name; signature = type_of entry.constant; clauses; context} in
     (try Match_validate.validate syntax presentation
-     with Refusal.Refused message -> refuse Problem.EquationPresentation message);
+     with Refusal.Refused {reason = message; _} -> refuse Problem.EquationPresentation message);
     Ok presentation
   with Refused problem -> Error [problem]
 
@@ -120,7 +122,7 @@ let of_facts ?source ~name theory ~constant:written ~facts =
     let signature = Theory.signature theory in
     let canonical = try Namespace.resolve (Theory.scope theory) ~exists:(fun name ->
         Option.is_some (constant_type_opt signature name)) (Ident.of_string written)
-      with Refusal.Refused message -> refuse Problem.EquationSource message in
+      with Refusal.Refused {reason = message; _} -> refuse Problem.EquationSource message in
     let constant = match canonical with
       | None -> refuse Problem.EquationSource ("unknown code-equation constant " ^ written ^ Theory.hidden_note theory (Ident.of_string written))
       | Some name -> make_constant signature (Ident.to_string name, []) in

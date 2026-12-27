@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 open Native_lowering
@@ -62,7 +64,7 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
           Problem.FunctionalMappingRepresentation (representation.contract.label ^ ": " ^ message)]) in
       (* A type variable needs no conversion: a generic item passes such a
          value on without inspecting it, whatever type its caller chose. *)
-      let rec scalar ty = Search_control.step control; match ty, Datatype_layout.find datatype_layout ty with
+      let rec scalar ty = Search_control.step control; match[@warning "-4"] ty, Datatype_layout.find datatype_layout ty with
         | Type_variable _, _ -> true
         | _, Some group -> (match group.binding.representation with
             | Some (Native_boolean _) -> true
@@ -172,7 +174,7 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
     List.iter (fun root -> if not (Terms.mem root definitions) then
         refuse Problem.FunctionalRoot "constructor roots need an explicit function wrapper in this functional backend") input.source.roots;
     (* Native options are written with the prelude's [Option], [None] and [Some]. *)
-    if List.exists (fun (group : Datatype_layout.group) -> match group.binding.representation with
+    if List.exists (fun (group : Datatype_layout.group) -> match[@warning "-4"] group.binding.representation with
         | Some (Native_option _) -> true | _ -> false) datatype_groups then
       List.iter (fun (destination : Layout.destination) ->
           if List.mem destination.name ["Option"; "None"; "Some"] then
@@ -219,7 +221,11 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
         | _ -> None) runtime_order in
     let rec named found value = match value with
       | Call (name, _) | Reference name -> List.fold_left named (name :: found) (children value)
-      | value -> List.fold_left named found (children value) in
+      | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Boolean _ | Decimal_string _
+        | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+        | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _
+        | Project _ | Observation _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _
+        | Match _ | Vector _) as value -> List.fold_left named found (children value) in
     let referenced = List.fold_left (fun found (definition : definition) ->
         List.fold_left named found (definition.body :: List.map snd definition.conversions)) [] definitions in
     let definitions = List.filter (fun (definition : definition) ->

@@ -195,7 +195,7 @@ let inhabited environment (datatype : t) =
          gave it. *)
       let sorts = match datatype.group with Some group -> group.sorts | None -> [ datatype.ty ] in
       Inhabitance.prove ~constructors:(List.map (fun (constructor : constructor) -> constructor.constant) constructors)
-        ?chosen:(Inhabitance.chosen ~sorts constructors) syntax ~parameters datatype.ty
+        ?chosen:(Inhabitance.chosen ~sorts constructors) ~sorts syntax ~parameters datatype.ty
 
 module Make (E : Environment.S) (Nat : Nat_representation.S) (Unit : Unit_representation.S) (Tuple : Tuple.S) = struct
   module Paths = struct
@@ -2160,14 +2160,17 @@ module Make (E : Environment.S) (Nat : Nat_representation.S) (Unit : Unit_repres
          theorem is the sort's published inhabitance. A type may be empty,
          as one of its fields' types may be: when the search finds no
          value, its inhabitance is conditional on the fields of its first
-         constructor holding no value of the group, and a record's is
-         conditional on its fields, read off it once it is registered. *)
+         constructor holding no value of the group, or else of the first
+         whose fields of the group the search fills, and a record's is
+         conditional on its fields, read off it once it is registered. A
+         refusal with a nested argument is then one no container can
+         satisfy. *)
       let inhabited = if record_applies then None else begin
         let nested (_, arguments) = List.exists (function Datatype_registry.Nested _ -> true | Rec | Field _ -> false) arguments in
         match Inhabitance.prove ~constructors:constants ?chosen:(Inhabitance.chosen ~sorts:sort_types constructors)
-                (Environment.syntax environment) ~parameters:params st.Subtype.ty with
+                ~sorts:sort_types (Environment.syntax environment) ~parameters:params st.Subtype.ty with
         | theorem -> Some theorem
-        | exception Refusal.Refused _ when List.exists nested ctors ->
+        | exception Refusal.Refused {origin = Not_applicable; _} when List.exists nested ctors ->
             let name = Ident.basename datatype in
             Refusal.refuse ("data: " ^ name ^ " has no finite constructor-generated value: no constructor builds one without a value of "
                       ^ name ^ ", counting nested arguments, as of " ^ Ident.basename (Ident.of_string (fst (List.find nested ctors)))

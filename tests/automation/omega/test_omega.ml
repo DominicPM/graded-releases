@@ -53,7 +53,7 @@ let listing_of ?(method_ = "arith") ~suffix message =
 let refused_listing name ?method_ ~suffix f =
   check name (match f () with
       | _ -> false
-      | exception Refusal.Refused actual -> listing_of ?method_ ~suffix actual)
+      | exception Refusal.Refused {reason = actual; _} -> listing_of ?method_ ~suffix actual)
 
 let within name ~steps body =
   let result, used = check_lemmas body in
@@ -333,7 +333,7 @@ by omega
       check "the exact allowance reaches the Fourier refusal"
         (match Linear_arithmetic.arithmetic_tactic exact [] refused with
          | _ -> false
-         | exception Refusal.Refused message ->
+         | exception Refusal.Refused {reason = message; _} ->
              listing_of ~suffix:"" message && Search_control.used exact.control = steps);
       let fallback = ref false in
       let limited = fresh_environment ~steps () in

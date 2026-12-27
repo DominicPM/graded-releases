@@ -4,19 +4,36 @@ After [installation](installation.md), you can prove your first theorem without
 writing any OCaml. Start with an implication, then define a function on trees
 and prove a property of it by induction.
 
-In a separate project, save the examples in one file and check it with the
-CLI or editor. Use the [checked MCP workflow](../AGENTS.md#checked-mathematics-workflow)
-when changing this repository's `.grd` files.
+Your theories form a [library](libraries.md) of their own, built on the
+mathematics library, in a directory outside the Graded checkout. Save the
+examples in one file and check it with the CLI or editor. Use the
+[checked MCP workflow](../AGENTS.md#checked-mathematics-workflow) when
+changing this repository's `.grd` files.
 
-## A file, a statement and a proof
+## A library, a statement and a proof
 
-Create a directory called `my-theories` and save the following text in
-`my-theories/Identity.grd`. The theory name comes from the file’s path relative
-to the source root, `my-theories`.
+Create a directory called `my-theories` and describe the library in
+`my-theories/library.json`:
+
+```json
+{
+  "name": "my-theories",
+  "requires": ["mathematics"],
+  "namespaces": ["Tutorial"]
+}
+```
+
+The library is called `my-theories` and builds on the mathematics library,
+which provides the prelude every theory imports. It owns the theories whose
+names begin with `Tutorial`.
+
+Save the following text in `my-theories/Tutorial/Identity.grd`. The theory
+name comes from the file's path relative to the library's root,
+`my-theories`.
 
 ```text
 /// A first constructive proof.
-theory Identity where
+theory Tutorial.Identity where
 
 /// A proposition implies itself.
 lemma identity:
@@ -37,8 +54,34 @@ resulting proof.
 From the parent directory of `my-theories`, run
 
 ```sh
-graded_cli check --root my-theories Identity
+graded_cli check --root my-theories Tutorial.Identity
 ```
+
+Graded finds the mathematics library on `GRADED_LIBRARY_PATH`, which
+[installation](installation.md#6-make-the-mathematics-library-available)
+sets. You can also name it with
+`--library-path /path/to/graded/src/mathematics`. The check also writes
+`my-theories/library.lock`, which records the Graded release and the
+mathematics library it used; see [lock files](libraries.md#record-the-build-in-a-lock-file).
+
+If you published the mathematics library into a library store during
+installation, fetch it into your library instead:
+
+```sh
+graded_cli fetch --root my-theories --cold
+```
+
+```text
+Fetched mathematics (sources f5ce1cff42af) into .graded/libraries/mathematics; no pack is read, so its theories are checked from source.
+```
+
+The copy in `my-theories/.graded/libraries/mathematics` is found before
+`GRADED_LIBRARY_PATH`, and the lock pins its sources, so your library is
+checked against the same mathematics until you fetch again with `--update`.
+`--cold` checks the theories you import from source the first time you
+need them, and reuses their images afterwards. Without it, fetch copies a
+pack of checked theories signed by a builder you trust
+([fetching](libraries.md#fetch-the-libraries-yours-requires)).
 
 In VS Code, open that source folder and its theory. Inspect the goal at the
 proof step. With MCP, formulate the declaration on a private branch and run
@@ -46,7 +89,7 @@ the proof method. Wait for the reconstructed result to report `proved`.
 
 ## State assumptions explicitly
 
-Append this lemma to `Identity.grd` to try a proof with an explicit assumption.
+Append this lemma to `Tutorial/Identity.grd` to try a proof with an explicit assumption.
 
 ```text
 /// Reverse the order of two conjuncts.

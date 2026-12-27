@@ -285,6 +285,7 @@ open Tactics
 
 let backchain ?(depth = 1000) ?control ?(dictionaries = Dictionary_matching.no_dictionaries) ?inhabitant ths : tactic =
  fun original ->
+  Mechanism_usage.(note_engine Backchaining);
   Proof_trace.span Proof_trace.Engine "backchain" ~detail:(fun () -> show original.w) @@ fun () ->
   if depth < 0 then invalid_arg "search depth must be nonnegative";
   let control = Search_control.resolve control in

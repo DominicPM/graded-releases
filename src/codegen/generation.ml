@@ -32,8 +32,11 @@ let generate ~control ~world ~memo ~jobs ~configuration ~on_event ~on_functional
   let emit_native (event : Functional_native.event) =
     native_states := Terms.add event.constant event !native_states;
     on_native_event event in
+  let items = List.fold_left (fun items (item : Functional_program.item) ->
+      if Terms.mem item.symbol.constant items then items else Terms.add item.symbol.constant item items)
+      Terms.empty source.items in
   let roots = List.map (fun constant ->
-      let item = List.find_opt (fun (item : Functional_program.item) -> term_equal item.symbol.constant constant) source.items in
+      let item = Terms.find_opt constant items in
       let state, problems = match item with
         (* Any other state is still blocked. *)
         | Some item -> (match[@warning "-4"] item.state with Functional_program.Source_certified -> Source_certified, []
@@ -88,14 +91,23 @@ let generate ~control ~world ~memo ~jobs ~configuration ~on_event ~on_functional
                     List.map (fun (constructor : Functional_ir.constructor) -> constructor.constant) datatype.constructors)
                   definition.code.datatypes) runtime_definitions @ input.source.roots
             |> List.sort_uniq term_compare in
-          (* Only a constant is linked. *)
-          let[@warning "-4"] linker (entity : Documentation.entity) = match entity.kind with
-            | Constant -> List.find_map (fun (binding : Layout.binding) ->
-                if Symbol_reference.name binding.constant = Ident.to_string entity.name then
-                  Some (N.documentation_destination binding.destination) else None) input.values
-            | Type -> List.find_map (fun (binding : Functional_native.datatype_binding) -> match binding.source with
-                | Type_application (symbol, _, _) when symbol.name = Ident.to_string entity.name -> Some (N.documentation_destination binding.destination)
-                | _ -> None) input.datatypes
+          (* Only a constant is linked, to the first value or datatype of
+             its name; each is indexed once, not searched per reference. *)
+          let first_by_name name destination entries =
+            let index = Hashtbl.create 64 in
+            List.iter (fun entry -> Option.iter (fun key -> if not (Hashtbl.mem index key) then
+                Hashtbl.add index key (destination entry)) (name entry)) entries;
+            index in
+          let values = first_by_name (fun (binding : Layout.binding) -> Some (Symbol_reference.name binding.constant))
+              (fun (binding : Layout.binding) -> binding.destination) input.values in
+          let types = first_by_name (fun (binding : Functional_native.datatype_binding) -> match binding.source with
+              | Type_application (symbol, _, _) -> Some symbol.name
+              | Type_variable _ -> None) (fun (binding : Functional_native.datatype_binding) -> binding.destination) input.datatypes in
+          let[@warning "-4"] linker (entity : Documentation.entity) =
+            let lookup index = Option.map N.documentation_destination (Hashtbl.find_opt index (Ident.to_string entity.name)) in
+            match entity.kind with
+            | Constant -> lookup values
+            | Type -> lookup types
             | _ -> None in
           let failed = ref Terms.empty in
           let emit (event : Functional_native.event) =
@@ -111,13 +123,13 @@ let generate ~control ~world ~memo ~jobs ~configuration ~on_event ~on_functional
             match N.lower ~control ~on_event:emit settings input with
           | Error problems -> finish input.values None problems
           | Ok program -> on_phase "serializing the native program";
-            match N.serialize ~control settings ~linker program with
+            match N.serialize ~control ~on_event:emit settings ~linker program with
           | Error problems -> finish input.values None problems
           | Ok candidate ->
               (* Every source file opens with its provenance and the warning
                  that it is generated and uncertified. *)
               match Option.map (fun _ -> Source_semantics.digest ?configuration theory plan) plan.inputs with
-              | exception Refusal.Refused message ->
+              | exception Refusal.Refused {reason = message; _} ->
                   finish input.values None [Problem.make Problem.ProvenanceContext
                       ("the definitions and laws the export implements cannot be digested: " ^ message)]
               | digest ->

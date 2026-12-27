@@ -157,6 +157,16 @@ val summary : Diagnostic.t * Diagnostic.t list -> Diagnostic.t
     the first error, with each further error as a related location that
     carries its message. *)
 
+val parse_header : Source.t -> t option
+(** The theory's name, documentation, pragmas, imports and theory links, its
+    only commands the import declarations among them, read without the
+    commands after the imports, and lexing only as much of the source as they
+    take unless it writes a theory link, which may be anywhere; or [None]
+    when the header fails to parse. For a source that {!parse} reads without
+    failure, every field is {!parse}'s but [commands], of which it holds the
+    prefix up to the first command after the imports. Nothing is shared or
+    remembered. *)
+
 val parse : ?cancelled:(unit -> bool) -> ?on_failure:(t -> unit) -> Source.t -> (t, Diagnostic.t * Diagnostic.t list) result
 (** Read [theory Name where import A open import B as C import D public ...].
     Successful immutable parses are shared by exact source identity through

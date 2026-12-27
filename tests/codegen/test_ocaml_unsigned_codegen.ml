@@ -2,12 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module R = Native_mapping_registry
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let occurrences text part =
   let rec count index total =
     if index + String.length part > String.length text then total
@@ -79,15 +75,12 @@ let candidate generated =
   if not (Generation.successful generated) then failwith (String.concat "\n" (List.map Problem.text generated.Generation.problems));
   Option.get generated.candidate
 let native ?client candidate =
-  let directory = Filename.temp_file "graded-ocaml-unsigned-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun out -> output_string out text) in
-  let execute program arguments =
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
-        ~description:"native checked unsigned identity client" ~program ~arguments () in
-    if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name))
-      (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-ocaml-unsigned-" (fun directory ->
+    let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun out -> output_string out text) in
+    let execute program arguments =
+      let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
+          ~description:"native checked unsigned identity client" ~program ~arguments () in
+      if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
     List.iter (fun (artifact:Native.artifact) -> write artifact.path artifact.contents) candidate.Native.artifacts;
     let source = artifact Source candidate and interface = artifact Interface candidate in
     let unit_name = Filename.remove_extension (Filename.basename source.path) in

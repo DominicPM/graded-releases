@@ -263,7 +263,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
 
   let certify ?providers environment ~name ~hole body =
     let shown = Printer.string_of_type_in (Printer.options (Environment.syntax environment)) Namespace.empty body in
-    let layer = try Layers.create environment ~name ~parameter:hole body with Refusal.Refused message ->
+    let layer = try Layers.create environment ~name ~parameter:hole body with Refusal.Refused {reason = message; _} ->
       uncertified ?providers environment body ~advice:""
         ~reason:("data: the nested argument type " ^ shown ^ " has no certified container: " ^ message) in
     let container = layer.container and mapping = layer.mapping in

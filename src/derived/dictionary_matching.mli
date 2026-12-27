@@ -76,6 +76,12 @@ val merge_dictionaries : dictionaries list -> dictionaries
     are generated with each class and stay whole with it. *)
 val difference_dictionaries : dictionaries -> dictionaries -> dictionaries
 
+(** Whether two records hold the same operations, equations, coercions,
+    classes and coherence laws, physically and in the same order, and the
+    same resolver and unfoldings: whether two ways of making one join agree,
+    as a validation asks. *)
+val same_dictionaries : dictionaries -> dictionaries -> bool
+
 (** Settle a dictionary by class inference as well: [resolve ~scope ty] is
     the canonical dictionary of the class type [ty] among the variables of
     [scope], reaching one by superclass coercions where it must, or [None].

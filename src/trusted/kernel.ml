@@ -50,10 +50,18 @@ and type_summary = { type_hash : int; type_dependencies : certificate; type_grad
 (** A compound term records a structural hash, its certificate, its support
     and its type, all computed from its parts when it is built, so none is
     ever recomputed by walking the term.  [variable_filter] is a bloom filter
-    of the term's variables: every variable free in the term sets its bit in
-    the filter ({!variable_bit}), so a variable whose bit is clear is not free
-    in the term.  A set bit proves nothing, so the filter only ever rules a
-    variable out.  [identity] tells the node apart from the nodes built
+    of the term's free variables: every variable free in the term sets its
+    bit in the filter ({!variable_bit}), so a variable whose bit is clear is
+    not free in the term.  A set bit proves nothing, so the filter only ever
+    rules a variable out.  The filter usually holds the bits of the free
+    variables alone, so that a closed term has the empty filter even where
+    it binds variables: an abstraction clears its binder's bit when
+    {!binder_bit_shared} finds no other free variable that sets it.  Every
+    free variable has its bit in the filter by induction on the building of
+    terms by {!comb} and {!abs}, the only constructors of compound terms:
+    the filter of an application is the union of its parts', and that of
+    an abstraction its body's, less the binder's bit only where no free
+    variable of the abstraction sets that bit.  [identity] tells the node apart from the nodes built
     near it, for the tables that compare nodes physically ({!Term_nodes}):
     structurally equal copies built apart have different identities, so
     they do not all fall into one bucket.  It is not structure: it never
@@ -130,11 +138,13 @@ let rec term_compare a b =
 
 (** {2 Refusal} *)
 
-exception Refused of string
+type origin = Kernel_condition | Grade_exceeded | Not_applicable | Fault
+
+exception Refused of {origin : origin; reason : string}
 
 (** [refuse rule condition] refuses an operation of the rule or operation
     [rule] whose [condition] did not hold. *)
-let refuse rule condition = raise (Refused (rule ^ ": " ^ condition))
+let refuse rule condition = raise (Refused {origin = Kernel_condition; reason = rule ^ ": " ^ condition})
 
 (** {2 Declaration identities and certificates} *)
 
@@ -162,38 +172,40 @@ let fresh_stamp rule =
     no allocation.
 
     Every application and abstraction joins the certificates of its parts,
-    and the same few pairs recur, so the latest union of each of a fixed
-    number of pairs is remembered.  A remembered result is used only for the
-    physically same ordered pair of certificates; certificates are immutable,
-    so the union of that pair is the result recorded for it.  A conflict is
+    and the same few pairs recur, so the latest unions of a fixed number of
+    pairs are remembered ({!Certificate.Memo}): 2048 sets of four, chosen by
+    a hash of both digests, each set's most recently used first.  A
+    remembered result is used only for the physically same ordered pair of
+    certificates; certificates are immutable, so the union of that pair is
+    the result recorded for it, in whichever set and way it is kept, and the
+    placement decides only which pairs are still remembered.  A conflict is
     never remembered: it is detected again and raised under the current
-    rule.  An entry is a single immutable record replaced in one write, so
-    a reader sees a whole entry, never a pair with another pair's result. *)
-type union_entry = { left : Certificate.t; right : Certificate.t; union : Certificate.t }
+    rule.  The memo belongs to one domain and is never shared. *)
+let union_sets = 2048
 
-let union_entries = 8192
+(** What the kernel keeps for each domain: the memo of certificate unions
+    above, the counter of {!next_identity} and the cache of {!constant_at}.
+    They share one record so that a constructor, which wants an identity and
+    usually a union, reads domain-local state once. *)
+type domain_state = {
+  unions : Certificate.Memo.memo;
+  mutable identity : int;
+  constants : (constant symbol * simple_type * term) option array;
+}
 
-let empty_union = { left = Certificate.empty; right = Certificate.empty; union = Certificate.empty }
+let domain_state = Domain.DLS.new_key (fun () ->
+    { unions = Certificate.Memo.create ~sets:union_sets;
+      identity = (Domain.self () :> int) lsl 40;
+      constants = Array.make 1024 None })
 
-let union_memo = Domain.DLS.new_key (fun () -> Array.make union_entries empty_union)
+(* The union of two distinct certificates, through [local]'s memo. *)
+let union_within local rule a b =
+  try Certificate.Memo.union local.unions a b
+  with Certificate.Conflict key -> refuse rule ("conflicting declarations of " ^ Certificate.describe key)
 
-let union_certificate rule a b =
-  if a == b then a
-  else
-    let table = Domain.DLS.get union_memo in
-    let index = (Certificate.digest a * 65599 + Certificate.digest b) land (union_entries - 1) in
-    let entry = table.(index) in
-    if entry.left == a && entry.right == b then entry.union
-    else
-      let union =
-        if Certificate.subset b a then a
-        else if Certificate.subset a b then b
-        else
-          try Certificate.union a b
-          with Certificate.Conflict key ->
-            refuse rule ("conflicting declarations of " ^ Certificate.describe key) in
-      table.(index) <- { left = a; right = b; union };
-      union
+let union_certificate rule a b = if a == b then a else union_within (Domain.DLS.get domain_state) rule a b
+
+let union_in local rule a b = if a == b then a else union_within local rule a b
 
 let fresh_symbol rule key declaration dependencies =
   let stamp = fresh_stamp rule in
@@ -255,24 +267,23 @@ let type_support = function
     counter, so that taking one needs no synchronisation. Each domain starts
     at its own offset. The memo tables still compare nodes physically, so a
     collision affects lookup cost alone. *)
-let identities = Domain.DLS.new_key (fun () -> ref ((Domain.self () :> int) lsl 40))
-
-let fresh_identity () =
-  let counter = Domain.DLS.get identities in
-  incr counter;
-  !counter
+let next_identity local =
+  local.identity <- local.identity + 1;
+  local.identity
 
 (** The only constructor of compound types.  It records the summary of the
     result from those of its arguments, failing in the name of [rule] if
     they combine conflicting declarations.  It checks no arity: every
     caller passes as many arguments as the constructor takes. *)
-let type_application rule symbol args =
+let type_application_in local rule symbol args =
   let hash, dependencies, grade = List.fold_left (fun (hash, dependencies, grade) arg ->
-      mix hash (type_hash arg), union_certificate rule dependencies (type_certificate arg),
+      mix hash (type_hash arg), union_in local rule dependencies (type_certificate arg),
       World.join grade (type_support arg))
       (mix 2 symbol.stamp, symbol.certificate, declared_type_support symbol) args in
   Type_application (symbol, args, { type_hash = hash; type_dependencies = dependencies; type_grade = grade;
-                                    type_identity = fresh_identity () })
+                                    type_identity = next_identity local })
+
+let type_application rule symbol args = type_application_in (Domain.DLS.get domain_state) rule symbol args
 
 let prop_type = type_application "initial" prop_symbol []
 
@@ -296,11 +307,36 @@ let term_hash = function
     hash alike, so they set the same bit. *)
 let variable_bit v = 1 lsl (v.var_hash mod 62)
 
-(** A filter of the variables of [tm]; see {!summary.variable_filter}. *)
+(** A filter of the free variables of [tm]; see {!summary.variable_filter}. *)
 let variable_filter = function
   | Variable v -> variable_bit v
   | Constant _ -> 0
   | Application (_, _, summary) | Abstraction (_, _, summary) -> summary.variable_filter
+
+(** The most nodes {!binder_bit_shared} visits: enough to reach the
+    occurrences of a binder in the closures a computation builds, few
+    enough that building an abstraction costs a constant. *)
+let binder_walk_bound = 64
+
+exception Walk_exhausted
+
+(** Whether a free variable of [λv. b] may set the bit of [v]: [false] only
+    where none does.  The walk enters only the nodes whose filter holds the
+    bit, since a filter without it proves that no free variable sets it,
+    and passes over [v] and the binders it meets under it; it answers
+    [true] once it has visited {!binder_walk_bound} nodes. *)
+let binder_bit_shared v b =
+  let bit = variable_bit v in
+  let budget = ref binder_walk_bound in
+  let rec shared bound tm =
+    variable_filter tm land bit <> 0 &&
+    match tm with
+    | Variable u -> not (List.exists (var_equal u) bound)
+    | Constant _ -> false
+    | Application (f, x, _) -> visit (); shared bound f || shared bound x
+    | Abstraction (w, c, _) -> visit (); shared (w :: bound) c
+  and visit () = decr budget; if !budget < 0 then raise Walk_exhausted in
+  try shared [ v ] b with Walk_exhausted -> true
 
 (** The variable of the given name and type, with its hash computed once. *)
 let make_var name ty = { var_name = name; var_ty = ty; var_hash = mix (mix 3 (Hashtbl.hash name)) (type_hash ty) }
@@ -362,7 +398,11 @@ type type_variable = simple_type
 (** Invariant: the certificate of every symbol in an index is contained in
     [certificate].  Each extension joins the new symbol's certificate into
     the signature's, {!initial}'s certificate is that of [=], which contains
-    those of [fun] and [prop], and a merge joins both certificates. *)
+    those of [fun] and [prop], and a merge joins both certificates.
+    [declarations] counts the certificate's entries: an extension adds the
+    one entry its fresh symbol's certificate has beyond the dependencies the
+    signature already holds, and a merge the entries it copies.  It decides
+    nothing but which side of a merge is copied into the other. *)
 type signature = {
   type_index : type_constructor symbol Names.t;
   const_index : constant symbol Names.t;
@@ -370,6 +410,7 @@ type signature = {
   definitions : thm Names.t;
   type_definitions : (string * thm * thm) Names.t;
   certificate : certificate;
+  declarations : int;
 }
 
 (** The generic type and support of a declared constant. *)
@@ -401,6 +442,11 @@ end)
 
 (** {2 Summaries of terms} *)
 
+let term_certificate_in local rule = function
+  | Variable v -> type_certificate v.var_ty
+  | Constant (symbol, ty) -> union_in local rule symbol.certificate (type_certificate ty)
+  | Application (_, _, summary) | Abstraction (_, _, summary) -> summary.dependencies
+
 let term_certificate rule = function
   | Variable v -> type_certificate v.var_ty
   | Constant (symbol, ty) -> union_certificate rule symbol.certificate (type_certificate ty)
@@ -422,24 +468,31 @@ let type_of = function
     use compatible declarations and records the summary of the result.
     Neither checks types: every caller passes parts of matching types,
     either checked, as {!make_application} does, or built so by construction.
-    The filter of an abstraction is that of its body, which holds the bit of
-    every variable free in the abstraction; a binder occurring in the body
-    keeps its bit there, a harmless over-approximation. *)
+    The filter of an application is the union of its parts', and that of
+    an abstraction its body's, less the binder's bit where
+    {!binder_bit_shared} finds that no free variable of the abstraction
+    sets it.  Where the parts' filters hold the bits of their free
+    variables alone, so does the result's, unless the walk gave up. *)
 let comb rule f x =
   let ty = match type_of f with
     | Type_application (s, [ _; cod ], _) when s == fun_symbol -> cod
     | Type_variable _ | Type_application _ -> refuse rule "the function does not have a function type" in
-  Application (f, x, { hash = mix (mix 5 (term_hash f)) (term_hash x);
-                dependencies = union_certificate rule (term_certificate rule f) (term_certificate rule x);
+  let local = Domain.DLS.get domain_state in
+  let dependencies = union_in local rule (term_certificate_in local rule f) (term_certificate_in local rule x) in
+  let variable_filter = variable_filter f lor variable_filter x in
+  Application (f, x, { hash = mix (mix 5 (term_hash f)) (term_hash x); dependencies;
                 support = World.join (term_grade f) (term_grade x); ty;
-                variable_filter = variable_filter f lor variable_filter x; identity = fresh_identity () })
+                variable_filter; identity = next_identity local })
 
 let abs rule v b =
-  Abstraction (v, b, { hash = mix (mix 6 v.var_hash) (term_hash b);
-               dependencies = union_certificate rule (type_certificate v.var_ty) (term_certificate rule b);
-               support = World.join (type_support v.var_ty) (term_grade b);
-               ty = type_application rule fun_symbol [v.var_ty; type_of b];
-               variable_filter = variable_filter b; identity = fresh_identity () })
+  let local = Domain.DLS.get domain_state in
+  let dependencies = union_in local rule (type_certificate v.var_ty) (term_certificate_in local rule b) in
+  let ty = type_application_in local rule fun_symbol [v.var_ty; type_of b] in
+  let filter = variable_filter b and bit = variable_bit v in
+  let variable_filter = if filter land bit = 0 || binder_bit_shared v b then filter else filter land lnot bit in
+  Abstraction (v, b, { hash = mix (mix 6 v.var_hash) (term_hash b); dependencies;
+               support = World.join (type_support v.var_ty) (term_grade b); ty;
+               variable_filter; identity = next_identity local })
 
 let admits_certificate signature certificate = Certificate.subset certificate signature.certificate
 
@@ -462,8 +515,9 @@ let require_certificate rule what signature certificate =
     pass them as [dependencies]. *)
 let sequent rule ?(premises = []) ?(dependencies = Certificate.empty) ?(introduced = [])
     ~context ~hypotheses ~grade conclusion =
+  let local = Domain.DLS.get domain_state in
   let certificate = List.fold_left (fun acc (Sequent { certificate; _ }) ->
-      union_certificate rule acc certificate) dependencies premises in
+      union_in local rule acc certificate) dependencies premises in
   (* The entries of a context are mostly of a few types, whose certificates
      are shared.  A union is idempotent and only grows its first argument,
      so a part physically equal to the accumulated certificate, or to the
@@ -473,8 +527,8 @@ let sequent rule ?(premises = []) ?(dependencies = Certificate.empty) ?(introduc
   let rec join acc last = function
     | [] -> acc
     | tm :: rest ->
-        let part = term_certificate rule tm in
-        if part == last || part == acc then join acc last rest else join (union_certificate rule acc part) part rest in
+        let part = term_certificate_in local rule tm in
+        if part == last || part == acc then join acc last rest else join (union_in local rule acc part) part rest in
   let certificate = join certificate Certificate.empty (conclusion :: introduced) in
   Sequent { context; hypotheses; conclusion; grade; certificate; listed = None }
 
@@ -516,7 +570,8 @@ let add_type rule signature name arity support dependencies =
   require_certificate rule "the type" signature dependencies;
   let symbol = fresh_symbol rule (Type_name name) (Type_declaration (arity, support)) dependencies in
   { signature with type_index = Names.add name symbol signature.type_index;
-    certificate = union_certificate rule signature.certificate symbol.certificate }
+    certificate = union_certificate rule signature.certificate symbol.certificate;
+    declarations = signature.declarations + 1 }
 
 let apply_type symbol args =
   match symbol.declaration with
@@ -619,17 +674,16 @@ let subst_type_raw rule i ty = match i with [] -> ty | _ -> subst_type_memo rule
 
 let substitute_types theta ty = subst_type_raw "substitute_types" theta ty
 
-(** A bounded per-domain cache of instances of the logic's constants at [α],
-    from {!constant_at}.  A slot holds one instance; a miss or a hash collision
-    rebuilds it.  The instance is determined by the declaration and type,
-    so neither a hit nor a miss charges proof work.  An entry reaches no
-    signature or theorem. *)
-let constant_cache = Domain.DLS.new_key (fun () -> Array.make 1024 None)
+(* The domain's [constants] cache holds instances of the logic's constants
+   at [α], from {!constant_at}.  A slot holds one instance; a miss or a hash
+   collision rebuilds it.  The instance is determined by the declaration and
+   type, so neither a hit nor a miss charges proof work.  An entry reaches
+   no signature or theorem. *)
 
 (** The constant [symbol] at the instance of its generic type taking the type
     variable [α] to [ty]. *)
 let constant_at (symbol : constant symbol) ty =
-  let cache = Domain.DLS.get constant_cache in
+  let cache = (Domain.DLS.get domain_state).constants in
   let slot = mix symbol.stamp (type_hash ty) land (Array.length cache - 1) in
   match cache.(slot) with
   | Some (cached, key, constant) when cached == symbol && type_equal key ty -> constant
@@ -641,14 +695,6 @@ let constant_at (symbol : constant symbol) ty =
       ignore (term_certificate "constant_at" constant);
       cache.(slot) <- Some (symbol, ty, constant);
       constant
-
-(** The calling domain's memos of certificate unions and of constant
-    instances, dropped: each entry is recomputed alike when next asked
-    for, so this changes no result, but an idle domain holds no
-    certificate of a signature nothing else uses any more. *)
-let forget_caches () =
-  Array.fill (Domain.DLS.get union_memo) 0 union_entries empty_union;
-  Array.fill (Domain.DLS.get constant_cache) 0 (Array.length (Domain.DLS.get constant_cache)) None
 
 (** {2 Constants and terms} *)
 
@@ -684,7 +730,8 @@ let add_const rule signature name ty support dependencies =
   let symbol = fresh_symbol rule (Constant_name name)
       (Constant_declaration (ty, support)) dependencies in
   { signature with const_index = Names.add name symbol signature.const_index;
-    certificate = union_certificate rule signature.certificate symbol.certificate }
+    certificate = union_certificate rule signature.certificate symbol.certificate;
+    declarations = signature.declarations + 1 }
 
 (** A total order on terms identifying exactly the alpha-equivalent ones. *)
 let rec variable_order_under env x1 x2 =
@@ -700,9 +747,11 @@ let rec variable_order_under env x1 x2 =
     correspondence that reaches them.  [renamed] holds the bits of the
     variables of each pair of [env] whose binders differ.  A variable that
     is in no such pair is matched by a pair of equal binders, or by none, so
-    it corresponds to itself; a term none of whose variables can be in such
-    a pair therefore compares equal to itself under [env] whichever pair
-    each of its variables finds. *)
+    it corresponds to itself, and a variable bound within the term is
+    matched by the pair of equal binders its own binder adds on both sides;
+    a term none of whose free variables can be in such a pair therefore
+    compares equal to itself under [env] whichever pair each of its
+    variables finds. *)
 let unaffected_by_renaming renamed tm = variable_filter tm land renamed = 0
 
 (** The bits to add to [renamed] on passing binders [x1] and [x2]. *)
@@ -745,27 +794,136 @@ let rec equal_under renamed env tm1 tm2 =
       type_equal x1.var_ty x2.var_ty && equal_under (renamed lor renamed_bits x1 x2) ((x1, x2) :: env) t1 t2
   | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> false
 
-(** Pairs of term nodes, by physical identity. *)
-module Node_pairs = Hashtbl.Make (struct
-  type t = term * term
-  let equal (a, b) (c, d) = a == c && b == d
-  let hash (a, b) = mix (term_hash a) (term_hash b)
-end)
+(** Pairs of application nodes, by physical identity, in an open-addressed
+    table of the two nodes of each pair side by side.  A pair is hashed by
+    the identities of its nodes, not their structures: the pairs a
+    comparison of two copies finds equal are pairs of structurally equal
+    nodes, and many of them, such as the copies of a numeral's tail, have
+    one structure, which would put them all at one place and make each
+    lookup a scan of them.  The slots are compared physically, so a
+    collision of identities costs time alone.  The table records which
+    slots it has filled, so that emptying it costs the pairs it holds. *)
+module Node_pairs = struct
+  type t = {
+    mutable slots : term array;
+    mutable count : int;
+    mutable filled : int array;  (** the left slot of each pair, in its first [count] entries *)
+    mutable lent : bool;
+  }
+
+  (** The filler of an empty slot: a node of its own, which no pair holds. *)
+  let vacant = Variable (make_var "" prop_type)
+
+  let initial = 64
+
+  let create () = { slots = Array.make (2 * initial) vacant; count = 0; filled = Array.make initial 0; lent = false }
+
+  (* The slot of the pair's left node, an even index below [length]; the
+     right node is in the next. *)
+  let start length a b = (mix (node_hash a) (node_hash b) land (length / 2 - 1)) * 2
+
+  let mem table a b =
+    let slots = table.slots in
+    let mask = Array.length slots - 1 in
+    let rec look i =
+      let left = slots.(i) in
+      left != vacant && ((left == a && slots.(i + 1) == b) || look ((i + 2) land mask)) in
+    look (start (Array.length slots) a b)
+
+  let rec place slots a b i =
+    if slots.(i) == vacant then (slots.(i) <- a; slots.(i + 1) <- b; i)
+    else place slots a b ((i + 2) land (Array.length slots - 1))
+
+  (** Remember a pair not yet in the table, which is kept at most half full. *)
+  let add table a b =
+    if 4 * (table.count + 1) > Array.length table.slots then begin
+      let old = table.slots in
+      let slots = Array.make (2 * Array.length old) vacant and filled = Array.make (Array.length old) 0 in
+      for k = 0 to table.count - 1 do
+        let left = old.(table.filled.(k)) and right = old.(table.filled.(k) + 1) in
+        filled.(k) <- place slots left right (start (Array.length slots) left right)
+      done;
+      table.slots <- slots;
+      table.filled <- filled
+    end;
+    table.filled.(table.count) <- place table.slots a b (start (Array.length table.slots) a b);
+    table.count <- table.count + 1
+
+  (* Each domain lends its table to one comparison at a time, so that a
+     comparison neither allocates a table nor makes the collector mark one;
+     a comparison that finds it lent makes its own. *)
+  let lendable = Domain.DLS.new_key create
+
+  let borrow () =
+    let table = Domain.DLS.get lendable in
+    if table.lent then create () else (table.lent <- true; table)
+
+  (* The most pairs a returned table keeps room for: a quarter of a
+     million, four mebibytes of slots, so that the comparisons of copies a
+     computation makes, of thousands of nodes each, reuse its room. *)
+  let largest = 1 lsl 18
+
+  (* Emptying the table costs the pairs it holds, which the comparison has
+     already paid for, and keeps none of its nodes alive.  One that a
+     larger comparison grew is replaced, so that it holds no more than
+     room for [largest] pairs once returned. *)
+  let return table =
+    if table == Domain.DLS.get lendable then
+      if Array.length table.slots > 2 * largest then Domain.DLS.set lendable (create ())
+      else begin
+        for k = 0 to table.count - 1 do
+          let i = table.filled.(k) in
+          table.slots.(i) <- vacant;
+          table.slots.(i + 1) <- vacant
+        done;
+        table.count <- 0;
+        table.lent <- false
+      end
+end
 
 (** The application nodes {!alpha_equal} compares before it remembers the
     pairs it has found equal. *)
 let remembered_after = 64
 
-(** The pairs of application nodes outside every binder that a comparison
-    has found equal, made once more than {!remembered_after} have been
-    compared, so that a comparison of copies built apart is linear in their
-    nodes, not in the paths through them. *)
-let remembered pairs compared =
-  incr compared;
-  if !compared <= remembered_after then None
-  else match !pairs with
+(** What one comparison keeps: how many pairs of application nodes it has
+    compared, and the pairs it has found equal, borrowed once more than
+    {!remembered_after} have been compared, so that a comparison of copies
+    built apart is linear in their nodes, not in the paths through them. *)
+type comparison = { mutable compared : int; mutable found : Node_pairs.t option }
+
+let remembered comparison =
+  comparison.compared <- comparison.compared + 1;
+  if comparison.compared <= remembered_after then None
+  else match comparison.found with
     | Some found -> Some found
-    | None -> let found = Node_pairs.create 64 in pairs := Some found; Some found
+    | None -> let found = Node_pairs.borrow () in comparison.found <- Some found; Some found
+
+(* Run a comparison from its root, returning the table it borrowed however
+   it ends. *)
+let from_root walk tm1 tm2 =
+  let comparison = { compared = 0; found = None } in
+  match walk comparison tm1 tm2 with
+  | result -> Option.iter Node_pairs.return comparison.found; result
+  | exception error ->
+      let backtrace = Printexc.get_raw_backtrace () in
+      Option.iter Node_pairs.return comparison.found;
+      Printexc.raise_with_backtrace error backtrace
+
+(* {!alpha_compare} below the root, with what the comparison keeps. *)
+let rec order_outside_binders comparison tm1 tm2 =
+  match tm1, tm2 with
+  | Application (s1, t1, _), Application (s2, t2, _) when tm1 != tm2 ->
+      Work_budget.step ();
+      let ordered () =
+        match order_outside_binders comparison s1 s2 with 0 -> order_outside_binders comparison t1 t2 | c -> c in
+      (match remembered comparison with
+       | None -> ordered ()
+       | Some found ->
+           if Node_pairs.mem found tm1 tm2 then 0
+           else match ordered () with
+             | 0 -> Node_pairs.add found tm1 tm2; 0
+             | c -> c)
+  | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> order_under 0 [] tm1 tm2
 
 (** A total order on terms identifying exactly the alpha-equivalent ones:
     {!order_under} outside every binder, where the order of two nodes found
@@ -773,21 +931,23 @@ let remembered pairs compared =
     does, so that ordering hypotheses built apart, as a theorem's
     hypotheses are joined and sorted, costs work linear in their nodes. *)
 let alpha_compare tm1 tm2 =
-  let pairs = ref None and compared = ref 0 in
-  let rec outside_binders tm1 tm2 =
-    match tm1, tm2 with
-    | Application (s1, t1, _), Application (s2, t2, _) when tm1 != tm2 ->
-        Work_budget.step ();
-        let ordered () = match outside_binders s1 s2 with 0 -> outside_binders t1 t2 | c -> c in
-        (match remembered pairs compared with
-         | None -> ordered ()
-         | Some found ->
-             if Node_pairs.mem found (tm1, tm2) then 0
-             else match ordered () with
-               | 0 -> Node_pairs.replace found (tm1, tm2) (); 0
-               | c -> c)
-    | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> order_under 0 [] tm1 tm2 in
-  outside_binders tm1 tm2
+  match tm1, tm2 with
+  | Application _, Application _ when tm1 != tm2 ->
+      from_root order_outside_binders tm1 tm2
+  | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> order_under 0 [] tm1 tm2
+
+(* {!alpha_equal} below the root, with what the comparison keeps. *)
+let rec equal_outside_binders comparison tm1 tm2 =
+  match tm1, tm2 with
+  | Application (s1, t1, _), Application (s2, t2, _) when tm1 != tm2 ->
+      Work_budget.step ();
+      (match remembered comparison with
+       | None -> equal_outside_binders comparison s1 s2 && equal_outside_binders comparison t1 t2
+       | Some found ->
+           Node_pairs.mem found tm1 tm2
+           || (equal_outside_binders comparison s1 s2 && equal_outside_binders comparison t1 t2
+               && (Node_pairs.add found tm1 tm2; true)))
+  | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> equal_under 0 [] tm1 tm2
 
 (** Alpha-equivalence, exactly the terms {!alpha_compare} orders as [0].
     Two copies of a term built apart, such as the sides that a congruence
@@ -797,20 +957,13 @@ let alpha_compare tm1 tm2 =
     alone, a pair of application nodes found equal is remembered once more
     than {!remembered_after} have been compared, so that each pair is
     compared once and the comparison is linear in the nodes of the copies,
-    not in the paths through them. *)
+    not in the paths through them.  A comparison that meets no two distinct
+    applications at its root keeps nothing. *)
 let alpha_equal tm1 tm2 =
-  let pairs = ref None and compared = ref 0 in
-  let rec outside_binders tm1 tm2 =
-    match tm1, tm2 with
-    | Application (s1, t1, _), Application (s2, t2, _) when tm1 != tm2 ->
-        Work_budget.step ();
-        (match remembered pairs compared with
-         | None -> outside_binders s1 s2 && outside_binders t1 t2
-         | Some found ->
-             Node_pairs.mem found (tm1, tm2)
-             || (outside_binders s1 s2 && outside_binders t1 t2 && (Node_pairs.replace found (tm1, tm2) (); true)))
-    | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> equal_under 0 [] tm1 tm2 in
-  outside_binders tm1 tm2
+  match tm1, tm2 with
+  | Application _, Application _ when tm1 != tm2 ->
+      from_root equal_outside_binders tm1 tm2
+  | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> equal_under 0 [] tm1 tm2
 
 (** A list with the tail [t'] in place of its own tail [t], returning the
     list [l] itself where the tail is physically unchanged. *)
@@ -925,37 +1078,56 @@ let make_application (f, a) =
       else refuse "make_application" "the argument's type is not the function's domain"
   | Type_variable _ | Type_application _ -> refuse "make_application" "the function does not have a function type"
 
-(** A bounded weak cache of the free-variable sets of compound terms, like
-    the cache of type summaries: physical identity is checked after
-    hashing, so a collision never answers for another term, and an evicted
-    set is recomputed from the term. *)
+(** A bounded cache of the free-variable sets of compound terms, one entry
+    in each slot, the term's hash choosing the slot. The entry names its
+    term, which is compared physically, so a collision never answers for
+    another term, and an evicted set is recomputed from the term. The cache
+    holds its terms strongly: at most its size of them, per domain, until
+    they are evicted or {!forget_caches} empties it, which a domain does
+    when it goes idle. *)
 module Free_sets = struct
   (** A term's set, and the list {!free_set} returns for it once asked, so
       that repeated requests return one list. *)
-  type entry = { set : Variables.t; mutable listed : term list option }
+  type entry = { key : term; set : Variables.t; mutable listed : term list option }
 
-  (** An entry is retained only while its physical term key is live,
-      including when the entry itself reaches that key's declaration graph. *)
-  type t = (term, entry) Ephemeron.K1.t option array
+  type t = entry array
 
-  let create size : t = Array.make size None
+  (* The entry of no term: its key is made here and never handed out. *)
+  let vacant = { key = Variable { var_name = ""; var_ty = Type_variable ""; var_hash = 0 };
+                 set = Variables.empty; listed = None }
+
+  let create size : t = Array.make size vacant
 
   let index cache key = term_hash key mod Array.length cache
 
-  let find cache key =
-    match cache.(index cache key) with
-    | None -> None
-    | Some slot -> Ephemeron.K1.query slot key
+  (** The entry in [key]'s slot, which is [key]'s only if its [key] is. *)
+  let slot cache key = cache.(index cache key)
 
-  let add cache key value =
-    let i = index cache key in
-    (* Construct the complete immutable key/data pair before replacement;
-       allocation failure leaves the old slot intact. Query checks identity. *)
-    let slot = Some (Ephemeron.K1.make key value) in
-    cache.(i) <- slot
+  let find cache key = let entry = slot cache key in if entry.key == key then Some entry else None
+
+  let add cache entry = cache.(index cache entry.key) <- entry
+
+  let clear cache = Array.fill cache 0 (Array.length cache) vacant
 end
 
-let free_set_cache = Domain.DLS.new_key (fun () -> Free_sets.create 4096)
+(** A domain's cache of free-variable sets, and the table of one traversal
+    computing sets, which the domain lends to one {!free_entry} at a time
+    and takes back emptied: a table made for each cache miss was most of
+    what a miss allocated. *)
+type free_state = { cache : Free_sets.t; values : Variables.t Term_nodes.t; mutable values_lent : bool }
+
+let free_state = Domain.DLS.new_key (fun () ->
+    { cache = Free_sets.create 4096; values = Term_nodes.create 16; values_lent = false })
+
+(** The calling domain's memos of certificate unions, of constant instances
+    and of free-variable sets, dropped: each entry is recomputed alike when
+    next asked for, so this changes no result, but an idle domain holds no
+    term, nor certificate of a signature, that nothing else uses any more. *)
+let forget_caches () =
+  let local = Domain.DLS.get domain_state in
+  Certificate.Memo.clear local.unions;
+  Array.fill local.constants 0 (Array.length local.constants) None;
+  Free_sets.clear (Domain.DLS.get free_state).cache
 
 (** The work left after one subterm's free-variable set is known: what
     follows from that set, innermost first.  Each frame holds the sets it
@@ -989,8 +1161,10 @@ let compute_free_set cache values root =
   let known tm =
     match Term_nodes.find_opt values tm with
     | Some _ as found -> found
-    | None -> Option.map (fun (entry : Free_sets.entry) -> entry.set) (Free_sets.find cache tm) in
-  let finish tm set = Term_nodes.replace values tm set; Free_sets.add cache tm { set; listed = None }; set in
+    | None ->
+        let entry = Free_sets.slot cache tm in
+        if entry.Free_sets.key == tm then Some entry.set else None in
+  let finish tm set = Term_nodes.replace values tm set; Free_sets.add cache { Free_sets.key = tm; set; listed = None }; set in
   let rec descend tm pending =
     match tm with
     | Variable v -> complete (Variables.singleton v) pending
@@ -1020,15 +1194,30 @@ let compute_free_set cache values root =
     sets of a term's subterms and then of the term itself do the work of
     one traversal. *)
 let free_entry root =
-  let cache = Domain.DLS.get free_set_cache in
+  let state = Domain.DLS.get free_state in
+  let cache = state.cache in
   match Free_sets.find cache root with
   | Some entry -> entry
   | None ->
-      let set = compute_free_set cache (Term_nodes.create 16) root in
+      let set =
+        if state.values_lent then compute_free_set cache (Term_nodes.create 16) root
+        else begin
+          (* A table only grows while lent, so one taken back with few
+             entries has few buckets and is cheap to empty; a larger one is
+             replaced, so that no later small miss pays for its buckets. *)
+          let return () =
+            if Term_nodes.length state.values > 64 then Term_nodes.reset state.values
+            else Term_nodes.clear state.values;
+            state.values_lent <- false in
+          state.values_lent <- true;
+          match compute_free_set cache state.values root with
+          | set -> return (); set
+          | exception error -> return (); raise error
+        end in
       (* The parts' entries computed after the root's may have evicted it. *)
       match Free_sets.find cache root with
       | Some entry -> entry
-      | None -> let entry = { Free_sets.set; listed = None } in Free_sets.add cache root entry; entry
+      | None -> let entry = { Free_sets.key = root; set; listed = None } in Free_sets.add cache entry; entry
 
 (** The free variables of a term as a set. *)
 let free_variable_set root =
@@ -1062,7 +1251,7 @@ let free_set_within values root =
       match Term_nodes.find values root with
       | set -> set
       | exception Not_found ->
-          let cache = Domain.DLS.get free_set_cache in
+          let cache = (Domain.DLS.get free_state).cache in
           match Free_sets.find cache root with
           | Some entry -> Term_nodes.replace values root entry.set; entry.set
           | None -> compute_free_set cache values root
@@ -1234,6 +1423,16 @@ let is_free_in v tm =
 
 let term_type_variables tm = occurring_type_variables [ Term tm ]
 
+module Summary = struct
+  let filter = variable_filter
+
+  let admits tm = function
+    | Variable v -> variable_filter tm land variable_bit v <> 0
+    | Constant _ | Application _ | Abstraction _ -> invalid_arg "Kernel.Summary.admits: not a variable"
+
+  let closed tm = variable_filter tm = 0
+end
+
 (** The first variant of the variable [v] by priming that is not in the
     set [avoid]. *)
 let rec variant_outside avoid v =
@@ -1284,16 +1483,19 @@ module Traversal (Image : sig
     let hash = function [] -> 0 | (_, x) :: _ -> x.var_hash
   end)
 
+  (** The tables of free-variable sets and of long substitutions are made
+      when first wanted: a traversal that meets no abstraction, or only
+      short substitutions, never wants them. *)
   type t = {
     results : ((Image.t * var) list * term) list Term_nodes.t;
-    sets : Variables.t Term_nodes.t;
+    sets : Variables.t Term_nodes.t Lazy.t;
     representatives : (Image.t * var) list Substitutions.t;
-    lookups : Image.t By_variable.t Lookups.t;
+    lookups : Image.t By_variable.t Lookups.t Lazy.t;
   }
 
   let create () =
-    { results = Term_nodes.create 16; sets = Term_nodes.create 16; representatives = Substitutions.create 8;
-      lookups = Lookups.create 8 }
+    { results = Term_nodes.create 16; sets = lazy (Term_nodes.create 16); representatives = Substitutions.create 8;
+      lookups = lazy (Lookups.create 8) }
 
   (** Substitutions this long or shorter are searched; a longer one is
       looked up in a table made once for it. *)
@@ -1306,17 +1508,18 @@ module Traversal (Image : sig
     if List.compare_length_with substitution searched <= 0 then
       Option.map fst (List.find_opt (fun (_, x) -> var_equal x v) substitution)
     else
-      let table = match Lookups.find_opt traversal.lookups substitution with
+      let lookups = Lazy.force traversal.lookups in
+      let table = match Lookups.find_opt lookups substitution with
         | Some table -> table
         | None ->
             let table = By_variable.create 16 in
             List.iter (fun (image, x) -> if not (By_variable.mem table x) then By_variable.add table x image) substitution;
-            Lookups.add traversal.lookups substitution table;
+            Lookups.add lookups substitution table;
             table in
       By_variable.find_opt table v
 
   (** The free variables of [tm], from this traversal's table of sets. *)
-  let free_set traversal tm = free_set_within traversal.sets tm
+  let free_set traversal tm = free_set_within (Lazy.force traversal.sets) tm
 
   let memoised traversal key tm compute =
     let cached = Option.value ~default:[] (Term_nodes.find_opt traversal.results tm) in
@@ -1700,7 +1903,7 @@ let transitivity th1 th2 =
       ~grade:(World.join g1 g2)
       (make_equation "transitivity" l r)
 
-let application_congruence th1 th2 =
+let congruence_of_applications node th1 th2 =
   let (Sequent { context = c1; hypotheses = a1; conclusion = e1; grade = g1; _ }) = th1
   and (Sequent { context = c2; hypotheses = a2; conclusion = e2; grade = g2; _ }) = th2 in
   let l1, r1 = equation_sides "application_congruence" "first" e1 and l2, r2 = equation_sides "application_congruence" "second" e2 in
@@ -1709,13 +1912,28 @@ let application_congruence th1 th2 =
       if not (type_equal ty (type_of r2)) then
         refuse "application_congruence" "the argument's type is not the function's domain"
       else
+        (* A node whose parts are physically [l1] and [l2] is the term
+           [comb] would build from them: terms are private, so the node was
+           built by [comb] from those parts, and its summary is theirs.  Only
+           its identity differs from a new node's, and identity is not
+           structure.  Reusing it changes no conclusion, but keeps the left
+           side the caller's own term, which later comparisons meet
+           physically rather than walking as a separate copy. *)
+        let left = match node with
+          | Some (Application (f, x, _) as node) when f == l1 && x == l2 -> node
+          | Some (Variable _ | Constant _ | Application _ | Abstraction _) | None ->
+              comb "application_congruence" l1 l2 in
         sequent "application_congruence" ~premises:[th1; th2]
           ~context:(context_union c1 c2)
           ~hypotheses:(term_union a1 a2)
           ~grade:(World.join g1 g2)
-          (make_equation "application_congruence" (comb "application_congruence" l1 l2) (comb "application_congruence" r1 r2))
+          (make_equation "application_congruence" left (comb "application_congruence" r1 r2))
   | Type_variable _ | Type_application _ ->
       refuse "application_congruence" "the first theorem does not equate functions"
+
+let application_congruence th1 th2 = congruence_of_applications None th1 th2
+
+let application_congruence_at node th1 th2 = congruence_of_applications (Some node) th1 th2
 
 let abstraction_congruence binder th =
   let (Sequent { context = ctx; hypotheses = asl; conclusion = c; grade = g; _ }) = th in
@@ -1797,9 +2015,11 @@ let instantiate_type_variables theta th =
      through the type substitution alone and does not enter the state shared
      by the hypotheses and conclusion, which would collide variables made
      equal by the instantiation in the context but not in those terms. *)
-  let types = Type_nodes.create 8 in
+  let types = lazy (Type_nodes.create 8) in
   let context_image v =
-    let ty' = match theta with [] -> v.var_ty | _ -> subst_type_memo "instantiate_type_variables" types theta v.var_ty in
+    let ty' = match theta with
+      | [] -> v.var_ty
+      | _ -> subst_type_memo "instantiate_type_variables" (Lazy.force types) theta v.var_ty in
     if ty' == v.var_ty then v else make_var v.var_name ty' in
   (* A context none of whose types changes is the premise's own set. *)
   let images = Variables.fold (fun v images -> (v, context_image v) :: images) ctx [] in
@@ -1971,7 +2191,7 @@ let initial =
     type_index = Names.of_seq (List.to_seq ["fun", fun_symbol; "prop", prop_symbol]);
     const_index = Names.singleton "=" eq_symbol;
     axioms = Names.empty; definitions = Names.empty; type_definitions = Names.empty;
-    certificate = eq_symbol.certificate } in
+    certificate = eq_symbol.certificate; declarations = List.length (Certificate.difference eq_symbol.certificate Certificate.empty) } in
   let ( $ ) = comb rule and lam v = abs rule (to_variable v) and eq = make_equation rule in
   let constant name = let s = get_const_decl rule !signature name in Constant (s, fst (const_info s)) in
   let var name ty = make_variable (name, ty) in
@@ -2030,7 +2250,8 @@ let initial =
       ~grade:(World.join w (term_support tm))
       tm in
     signature := { !signature with axioms = Names.add name (symbol, th) !signature.axioms;
-      certificate = union_certificate rule !signature.certificate symbol.certificate }
+      certificate = union_certificate rule !signature.certificate symbol.certificate;
+      declarations = !signature.declarations + 1 }
   in
   let tv = var "t" (fun_ty alpha_type beta_type) in
   axiom World.intuitionistic "eta_ax" (forall_tm tv (eq (lam x (tv $ x)) tv));
@@ -2144,27 +2365,33 @@ module Signature = struct
 
   let same_declarations a b = Certificate.equal a.certificate b.certificate
 
+  let declarations signature = signature.declarations
+
   (** A signature whose certificate contains another's declares all of its
       declarations, and the indexes record exactly the declared names with
-      their unique entries, so it is their join. *)
+      their unique entries, so it is their join.  Only the smaller can be
+      contained in the larger, unless the two declare the same, so only
+      that is tested.  A successful union gives no name two identities,
+      and every table entry is added in the same step as its declaring
+      symbol, so the names both sides declare carry the same entries: only
+      those the smaller declares beyond the larger need copying, into the
+      larger's tables, which are kept. *)
   let merge a b =
-    if a == b || Certificate.subset b.certificate a.certificate then a
-    else if Certificate.subset a.certificate b.certificate then b
+    if a == b then a else
+    let into, from = if a.declarations >= b.declarations then a, b else b, a in
+    if Certificate.subset from.certificate into.certificate then into
     else
       let certificate = union_certificate "merge" a.certificate b.certificate in
-      (* A successful union gives no name two identities, and every table
-         entry is added in the same step as its declaring symbol, so the
-         names both sides declare carry the same entries: only those [b]
-         declares beyond [a] need copying. *)
+      let added = Certificate.difference from.certificate into.certificate in
       let copy name from into = match Names.find_opt name from with
         | Some entry -> Names.add name entry into | None -> into in
       List.fold_left (fun signature (key : Certificate.key) -> match key with
-          | Type_name name -> { signature with type_index = copy name b.type_index signature.type_index;
-                                               type_definitions = copy name b.type_definitions signature.type_definitions }
-          | Constant_name name -> { signature with const_index = copy name b.const_index signature.const_index;
-                                                   definitions = copy name b.definitions signature.definitions }
-          | Axiom_name name -> { signature with axioms = copy name b.axioms signature.axioms })
-        { a with certificate } (Certificate.difference b.certificate a.certificate)
+          | Type_name name -> { signature with type_index = copy name from.type_index signature.type_index;
+                                               type_definitions = copy name from.type_definitions signature.type_definitions }
+          | Constant_name name -> { signature with const_index = copy name from.const_index signature.const_index;
+                                                   definitions = copy name from.definitions signature.definitions }
+          | Axiom_name name -> { signature with axioms = copy name from.axioms signature.axioms })
+        { into with certificate; declarations = into.declarations + List.length added } added
 
   let declared_since ~origin signature =
     List.fold_right (fun key (types, constants) ->
@@ -2362,19 +2589,8 @@ module Image = struct
 
   (* {3 Fingerprints} *)
 
-  let world_code = function
-    | World.Ch -> 21
-    | World.Below (level, choice) ->
-        let level = match level with World.I -> 0 | Kp -> 1 | W -> 2 | D -> 3 | Sm -> 4 | C -> 5 | C_bpi -> 6 in
-        let choice = match choice with World.Plain -> 0 | Cc -> 1 | Dc -> 2 in
-        level * 3 + choice
-
   let world_of_code code =
-    if code = 21 then World.Ch
-    else if code < 0 || code > 20 then refuse "image" "a grade is not a world"
-    else
-      let level = match code / 3 with 0 -> World.I | 1 -> Kp | 2 -> W | 3 -> D | 4 -> Sm | 5 -> C | _ -> C_bpi in
-      World.Below (level, (match code mod 3 with 0 -> World.Plain | 1 -> Cc | _ -> Dc))
+    match World.of_index code with Some world -> world | None -> refuse "image" "a grade is not a world"
 
   (** A digest of length-prefixed fields, so that no two field lists share one. *)
   let digest fields =
@@ -2385,7 +2601,7 @@ module Image = struct
         Buffer.add_string buffer field) fields;
     Digest.BLAKE256.string (Buffer.contents buffer)
 
-  let world_field world = string_of_int (world_code world)
+  let world_field world = string_of_int (World.index world)
 
   (* The fingerprints of declarations, by symbol.  A stamp names one
      declaration, made once with its defining theorem, so its fingerprint
@@ -2536,8 +2752,10 @@ module Image = struct
      A magic line, the format, then five tables: strings, declarations with
      their fingerprints, types, terms and theorems.  Integers are unsigned
      LEB128.  An entry refers only to entries of earlier tables or before it
-     in its own, so reading never recurses on the input and every reference
-     is checked against what has been read. *)
+     in its own, so decoding is one pass over the input that checks every
+     reference against what has been read.  Building a type or term from
+     the decoded tables then recurses through its references, as deep as
+     the recorded term is nested. *)
 
   let magic = "GRADED-KERNEL-IMAGE\n"
 
@@ -2813,7 +3031,7 @@ module Image = struct
         list (List.map (write_term writer) context);
         list (List.map (write_term writer) hyps);
         add_int theorem_table (write_term writer c);
-        add_int theorem_table (world_code g);
+        add_int theorem_table (World.index g);
         list (List.sort Int.compare (Hashtbl.fold (fun index () acc -> index :: acc) used [])))
       theorems;
     (* Types and terms recorded as roots of their own, carrying no authority. *)
@@ -2865,7 +3083,7 @@ module Image = struct
     add_int output (List.length declared);
     List.iter (function
         | Constant_declared (name, predicate, support, uses, print) ->
-            add_int output 0; add_int output name; add_int output predicate; add_int output (world_code support);
+            add_int output 0; add_int output name; add_int output predicate; add_int output (World.index support);
             add_int output (Array.length uses); Array.iter (add_int output) uses;
             Buffer.add_string output print
         | Type_declared (name, rep_name, parameters, predicate, print) ->
@@ -3107,23 +3325,71 @@ module Image = struct
             let signature = match declared with
             | Constant_declared (name, predicate, support, uses, print) ->
                 let name = image.strings.(name) in
-                let v, body = match build_term signature image predicate with
+                let built = build_term signature image predicate in
+                let v, body = match built with
                   | Abstraction (v, body, _) -> v, body
                   | Variable _ | Constant _ | Application _ ->
                       refuse "image" ("the recorded predicate of " ^ name ^ " is not an abstraction") in
+                (* As {!theorem} admits only propositions over the theorem's
+                   context: [binder] does not check its body's type, and the
+                   witness below has no context, so the unique existence must
+                   be a closed proposition. *)
+                if not (type_equal (type_of body) prop_type) then
+                  refuse "image" ("the recorded predicate of " ^ name ^ " is not a predicate");
                 let unique = binder rule signature "?!" v body in
+                if not (Variables.is_empty (free_variable_set unique)) then
+                  refuse "image" ("the recorded predicate of " ^ name ^ " has free variables");
                 let dependencies, used = received signature image uses in
                 if not (World.leq (World.join (term_support unique) used) support) then
                   refuse "image" ("the recorded support of " ^ name ^ " lies below what it depends on");
-                (* The unique existence the declaration was made from, which
-                   the image is trusted to record, depending on what it used. *)
-                let witness = sequent rule ~dependencies
-                  ~context:Variables.empty
-                  ~hypotheses:[]
-                  ~grade:support
-                  unique in
-                Atomic.incr minted;
-                let signature, _ = new_specification signature name witness in
+                (* A constant {!new_basic_definition} made from [c = r] is
+                   recorded with the predicate [λc. c = r] and, as uses, only
+                   the axioms [r] depends on.  It is made again the same way,
+                   admitting nothing, so that its certificate is [r]'s and its
+                   own, as the original's was; it must then depend on exactly
+                   the recorded uses.  Made from the unique existence instead,
+                   it would also hold [?!] and every declaration the
+                   definition of [?!] uses, so that a theorem over it would
+                   have another certificate than when checked from source. *)
+                let axiomatic use = match image.declarations.(use).kind with
+                  | Axiom_kind -> true
+                  | Type_kind | Constant_kind -> false in
+                let defining = match body with
+                  | Application (Application (Constant (equality, _), Variable bound, _), r, _)
+                    when is_eq_symbol equality && var_equal bound v && Variables.is_empty (free_variable_set r)
+                         && Array.for_all axiomatic uses -> Some r
+                  | Variable _ | Constant _ | Application _ | Abstraction _ -> None in
+                let signature = match defining with
+                  | Some r ->
+                      let signature, _ = new_basic_definition signature (make_equation rule (Variable (make_var name v.var_ty)) r) in
+                      let symbol = get_const_decl rule signature name in
+                      let syntax = union_certificate rule (term_certificate rule built)
+                          (Certificate.singleton (Certificate.Constant_name name) symbol.stamp) in
+                      let named = function
+                        | Certificate.Type_name name -> Type_kind, name
+                        | Constant_name name -> Constant_kind, name
+                        | Axiom_name name -> Axiom_kind, name in
+                      let depends = List.map named (Certificate.difference symbol.certificate syntax)
+                                    @ List.map (fun name -> Axiom_kind, name) (Certificate.axiom_dependencies symbol.certificate) in
+                      let recorded = Array.to_list (Array.map (fun use -> let { kind; name; _ } = image.declarations.(use) in kind, name) uses) in
+                      let order (left_kind, left) (right_kind, right) =
+                        match Int.compare (kind_code left_kind) (kind_code right_kind) with
+                        | 0 -> String.compare left right
+                        | order -> order in
+                      if not (List.equal (fun left right -> order left right = 0)
+                                (List.sort_uniq order depends) (List.sort_uniq order recorded)) then
+                        refuse "image" ("the replayed definition of " ^ name ^ " does not depend on its recorded uses");
+                      signature
+                  | None ->
+                      (* The unique existence the declaration was made from, which
+                         the image is trusted to record, depending on what it used. *)
+                      let witness = sequent rule ~dependencies
+                        ~context:Variables.empty
+                        ~hypotheses:[]
+                        ~grade:support
+                        unique in
+                      Atomic.incr minted;
+                      fst (new_specification signature name witness) in
                 same name print (constant_symbol_print signature (get_const_decl rule signature name));
                 signature
             | Type_declared (name, rep_name, parameters, predicate, print) ->

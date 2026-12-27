@@ -1,9 +1,11 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 open Native_lowering
 open Ocaml_ir
 
-let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
+let serialize ?control ?on_event:_ (settings : Ocaml_backend.settings) ~linker program =
   let control = Search_control.resolve control in
   Ocaml_check.require program;
   (* A reference to a source constructor names its target spelling, such as
@@ -124,7 +126,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     | Named (name, _) ->
         let path = String.split_on_char '.' (type_reference name) in
         String.concat "." (List.rev (field :: Internal_error.tail (List.rev path)))
-    | _ -> field in
+    | Variable _ | Arrow _ | External_type _ | Unsigned _ -> field in
   let constructor = function Named_constructor name -> constructor_reference name | Boolean_literal value -> string_of_bool value
     | Option_constructor present -> if present then "Some" else "None"
     | Record_constructor _ | Tuple_constructor | List_constructor _ -> Internal_error.violated "a constructor of this form is written only as a pattern or an expression of its own" in
@@ -172,21 +174,26 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
   let tuple items = group (tuple_breaks items) in
   (* A type too wide for its line breaks as ocamlformat breaks it: a type
      constructor moves under its arguments, several of which then break as a
-     tuple, and an arrow breaks after each [->], a parenthesised one keeping
-     the indentation around it. A group, as in ocamlformat, fits without
-     room for a closing parenthesis or an arrow ending its line. *)
-  let rec type_document outer value = match value with
-    | Named (name, (_ :: _ as parameters)) ->
-        let arguments = match parameters with
-          | [parameter] -> type_document 91 parameter
-          | _ -> tuple_breaks (List.map (type_document 0) parameters) in
-        group (align (arguments ^^ space ^^ text (type_reference name)))
+     tuple, and an arrow breaks after each [->], a parenthesised one
+     continuing at the column of its parenthesis. A group, as in
+     ocamlformat, fits without room for a closing parenthesis or an arrow
+     ending its line. The first argument of a broken tuple of arguments
+     stays on one line when it ends a column past the margin, as
+     ocamlformat does not count the space after the parenthesis for it. A
+     qualified type name breaks as a value's does. *)
+  let rec type_document outer value = match[@warning "-4"] value with
+    | Named (name, []) -> longident (type_reference name)
+    | Named (name, first :: rest) ->
+        let arguments = match rest with
+          | [] -> type_document 91 first
+          | _ :: _ -> tuple_breaks (slack 1 (type_document 0 first) :: List.map (type_document 0) rest) in
+        group (align (arguments ^^ space ^^ longident (type_reference name)))
     | Arrow _ ->
         let rec arrows = function
           | Arrow (domain, range) -> type_document 11 domain :: arrows range
-          | range -> [type_document 10 range] in
+          | (Variable _ | Named _ | External_type _ | Unsigned _) as range -> [type_document 10 range] in
         let document = group (separate (overhang " ->" ^^ space) (arrows value)) in
-        if outer > 10 then text "(" ^^ closed_by ")" document else document
+        if outer > 10 then align (text "(" ^^ closed_by ")" document) else document
     | _ -> text (ty outer value) in
   (* A binder the body never reads, or one a later binder shadows, is a wildcard. *)
   let unused_among used fields =
@@ -200,14 +207,16 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     | Tuple_constructor -> (match fields with [] -> "()" | _ -> String.concat ", " fields)
     | List_constructor false -> "[]"
     | List_constructor true -> (match fields with [head; tail] -> head ^ " :: " ^ tail | _ -> Internal_error.violated "a cons pattern has a head and a tail")
-    | _ -> constructor form ^ (match fields with [] -> "" | [field] -> " " ^ field | _ -> " (" ^ String.concat ", " fields ^ ")") in
+    | Named_constructor _ | Boolean_literal _ | Option_constructor _ -> constructor form ^ (match fields with [] -> "" | [field] -> " " ^ field | _ -> " (" ^ String.concat ", " fields ^ ")") in
   (* The operands of a chain of conses, its last tail among them; whether
      the chain is a list literal, ending in the empty list after more than
      one element; and the elements of such a literal. *)
-  let rec cons_operands = function
+  let rec cons_operands = function[@warning "-4"]
     | Construct (List_constructor true, [head; tail]) -> head :: cons_operands tail
-    | last -> [last] in
-  let list_literal value = match List.rev (cons_operands value) with
+    | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as last -> [last] in
+  let list_literal value = match[@warning "-4"] List.rev (cons_operands value) with
     | Construct (List_constructor false, []) :: _ :: _ :: _ -> true
     | _ -> false in
   let literal_elements value = List.rev (Internal_error.tail (List.rev (cons_operands value))) in
@@ -219,10 +228,12 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
      the margin. *)
   let rec expression ?(guarded = false) ?(infix = false) ?(leading = 0) outer value =
     Search_control.step control;
-    match value with
+    match[@warning "-4"] value with
     | Construct (Tuple_constructor, [field]) -> expression ~guarded ~leading outer field
-    | _ ->
-    let precedence, document = match value with
+    | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+    | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ ->
+    let precedence, document = match[@warning "-4"] value with
       | Local name -> 100, text name
       | Unsigned_input (_, value) -> let level, value = Ocaml_word.render_ranked ~spell:word_spell value in level, text value
       | Word (value, operands) ->
@@ -236,12 +247,17 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
       | External_call (path, []) -> 90, text (spell Value path ^ " ()")
       | External_call (path, arguments) -> 90, slack leading (application (text (spell Value path)) arguments)
       | Apply _ ->
-          let rec spine value arguments = match value with Apply (f, x) -> spine f (x :: arguments) | f -> f, arguments in
+          let rec spine value arguments = match value with Apply (f, x) -> spine f (x :: arguments) | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as f -> f, arguments in
           let head, arguments = spine value [] in
           (* The attribute that marks a call as knowingly not a tail call
              belongs to its function. *)
+          let named = match head with
+            | Local _ | Global _ | External_value _ -> true
+            | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | Lambda _ | Construct _ | Let_tuple _
+            | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+            | Unsigned_input _ | Word _ | Match _ -> false in
           let head = expression ~leading 90 head in
-          90, slack leading (application ~infix
+          90, slack leading (application ~infix ~named
             (if List.memq value !not_tail then text "(" ^^ head ^^ text " [@tailcall false])" else head) arguments)
       (* In parentheses, the body is indented from the parenthesis. *)
       | Lambda _ when outer > 10 ->
@@ -260,7 +276,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
              match before it. *)
           let rec arms = function
             | Conditional (condition, yes, no) -> let rest, last = arms no in (condition, yes) :: rest, last
-            | last -> [], last in
+            | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+              | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Negate _
+              | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as last -> [], last in
           let arms, last = arms value in
           let arm (condition, yes) =
             let condition = group (expression 10 condition) in
@@ -277,8 +295,8 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
       (* In parentheses, the operators of a broken chain align with the
          parenthesis, as ocamlformat writes them. *)
       | Equal _ | Conjoin _ | Disjoin _ ->
-          let precedence = match value with Equal _ -> 40 | Conjoin _ -> 30 | _ -> 20 in
-          if outer > precedence then 100, align (closed_by ")" (group (text "(" ^^ operator_chain ~parenthesized:true value)))
+          let precedence = match value with Equal _ -> 40 | Conjoin _ -> 30 | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Disjoin _ | Unsigned_input _ | Word _ | Match _ -> 20 in
+          if outer > precedence then 100, parenthesized_chain value
           else precedence, group (align (operator_chain ~bare:(outer <= 10 && not guarded) value))
       (* A field of an annotated record, as ocamlformat breaks one too wide
          for its line: the field moves to a line of its own, and then the
@@ -309,20 +327,27 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
             nest 2 (space ^^ separate (closer ";" ^^ space) items ^^ if_broken (closer ";") empty) ^^ space ^^ text "]"))
       (* Any other chain of conses is laid out as an operator chain. *)
       | Construct (List_constructor true, [_; _]) ->
-          if outer > 50 then 100, align (closed_by ")" (group (text "(" ^^ operator_chain ~parenthesized:true value)))
+          if outer > 50 then 100, parenthesized_chain value
           else 50, group (align (operator_chain value))
       (* A local definition ending a tuple needs no parentheses. *)
       | Construct (Tuple_constructor, fields) -> 100, tuple (tuple_fields fields)
       | Construct (Record_constructor (names, annotation), fields) ->
           let items = List.map2 (fun name field -> match field with
-              | Local local when name = local -> text (label annotation name)
-              | _ -> group (text (label annotation name ^ " =") ^^ nest 2 (space ^^ expression 11 field))) names fields in
+              | Local local when name = local -> longident (label annotation name)
+              (* A qualified label breaks on its own, as a name does, and its
+                 [=] may end past the margin; the value follows on the line
+                 when it fits there. *)
+              | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+              | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+              | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ ->
+                  longident (label annotation name) ^^ overhang " =" ^^ group (nest 2 (space ^^ expression 11 field)))
+              names fields in
           (* A record too long for its annotation's line leaves the
              annotation a line of its own; broken itself, every field ends
              with a semicolon. *)
           100, group (text "(" ^^ align (group (text "{" ^^
             nest 2 (space ^^ separate (closer ";" ^^ space) items ^^ if_broken (closer ";") empty) ^^ space ^^ text "}") ^^
-            nest 1 (space ^^ text (": " ^ ty 0 annotation ^ ")"))))
+            nest 1 (space ^^ text ": " ^^ type_document 0 annotation ^^ closer ")")))
       | Construct (form, []) -> 100, longident ~slack:leading (constructor form)
       | Construct (form, [field]) -> 90, group (longident ~slack:leading (constructor form) ^^ nest 2 (space ^^ expression 91 field))
       | Construct (form, fields) ->
@@ -336,10 +361,12 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
        arguments, and a conditional outside its own box, which fit without
        the closing parenthesis; the enclosing group counts it. *)
     if outer <= precedence then document
-    else match value with
+    else match[@warning "-4"] value with
       | Construct ((Named_constructor _ | Option_constructor _), _ :: _) | Conditional _ ->
           text "(" ^^ align (document ^^ closer ")")
-      | _ -> parens document
+      | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Negate _ | Conjoin _ | Disjoin _
+      | Equal _ | Unsigned_input _ | Word _ | Match _ -> parens document
   (* A chain of one infix operator, laid out as ocamlformat lays one out: a
      run of simple operands fills its lines, and each other operand is alone,
      every operand after the first following its operator and aligned after
@@ -350,10 +377,20 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
      belong to the group the caller puts it in. In parentheses, the
      continuation lines of the first run start a column before the
      parenthesis, as ocamlformat indents them. *)
+  (* A chain of operators in parentheses. On one line, its closing
+     parenthesis may end a column past the margin when nothing follows it
+     on the line, as a tuple's may: ocamlformat does not count it. Broken
+     over lines, the chain is closed on its last line when the parenthesis
+     fits there, and otherwise on a line of its own under the opening one. *)
+  and parenthesized_chain value =
+    align (group (text "(" ^^ operator_chain ~parenthesized:true value
+                  ^^ if_broken (group (cut ^^ text ")")) (overhang ")")))
   and operator_chain ?(parenthesized = false) ?(bare = parenthesized) value =
     let operand first level value = match value with
       | Apply _ when not first -> expression ~infix:true level value
-      | _ -> align (expression level value) in
+      | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> align (expression level value) in
     (* A local definition ending a chain of conjunctions or disjunctions is
        bare, and so is a match where nothing follows the chain that its
        cases would take in, as ocamlformat writes them. *)
@@ -364,24 +401,28 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
         when bare && operator chain -> [value], Some (expression 10 last)
       | (Conjoin (value, rest) | Disjoin (value, rest)) as chain when operator chain ->
           let earlier, last = split operator rest in value :: earlier, last
-      | value -> [value], None in
-    let symbol, operands, last = match value with
+      | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+        | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+        | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> [value], None in
+    let symbol, operands, last = match[@warning "-4"] value with
       | Equal (equality, left, right) ->
           (match equality with Structural -> "=" | Physical -> "=="),
           [left, operand true 41 left; right, operand false 41 right], None
       (* A local definition, match or conditional ending a chain of conses
          keeps its parentheses. *)
       | Construct (List_constructor true, _) ->
-          let rec split = function
+          let rec split = function[@warning "-4"]
             | Construct (List_constructor true, [head; tail]) -> let earlier, last = split tail in head :: earlier, last
             | (Let_tuple _ | Match _ | Conditional _) as last -> [], Some (align (expression 50 last))
-            | last -> [last], None in
+            | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+              | External_value _ | Lambda _ | Construct _ | Project _ | Force _ | Delay _
+              | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _) as last -> [last], None in
           let earlier, last = split value in
           let count = List.length earlier in
           "::", List.mapi (fun index value ->
               value, operand (index = 0) (if index = count - 1 && Option.is_none last then 50 else 51) value) earlier, last
       | Conjoin _ ->
-          let earlier, last = split (function Conjoin _ -> true | _ -> false) value in
+          let earlier, last = split (function Conjoin _ -> true | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> false) value in
           "&&", List.mapi (fun index value -> value, operand (index = 0) 31 value) earlier, last
       | Disjoin _ ->
           (* A conjunction among disjuncts is parenthesized when it fits on
@@ -390,7 +431,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
           let rec ends_in_definition = function
             | Conjoin (_, Let_tuple _) -> true
             | Conjoin (_, rest) -> ends_in_definition rest
-            | _ -> false in
+            | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+            | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+            | Conditional _ | Negate _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
           (* A conjunction ending in a local definition is always
              parenthesized before a later disjunct, which the definition's
              body would otherwise take in. *)
@@ -398,8 +441,10 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
             | Conjoin _ when not final && ends_in_definition value ->
                 align (closed_by ")" (group (text "(" ^^ operator_chain ~parenthesized:true value)))
             | Conjoin _ -> group (if_broken empty (text "(") ^^ align (operator_chain value) ^^ if_broken empty (text ")"))
-            | _ -> operand first 21 value in
-          let earlier, last = split (function Disjoin _ -> true | _ -> false) value in
+            | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+            | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+            | Conditional _ | Negate _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> operand first 21 value in
+          let earlier, last = split (function Disjoin _ -> true | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> false) value in
           let count = List.length earlier in
           "||", List.mapi (fun index value ->
               value, disjunct (index = 0) (Option.is_none last && index = count - 1) value) earlier, last
@@ -424,13 +469,14 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
      or, narrower than a third of the margin, an application, negation or
      infix operation on trivial operands, or a tuple or cons of them. *)
   and simple value document =
-    let rec trivial = function
+    let rec trivial = function[@warning "-4"]
       | Local _ | Global _ | External_value _ | Decimal_string _ | Integer_literal _ | Construct (_, []) | Project _
       | Force _ -> true
       | Construct ((Option_constructor _ | Named_constructor _), [value]) | Negate value -> trivial value
-      | _ -> false in
+      | Apply _ | External_call _ | Lambda _ | Construct _ | Let_tuple _ | Delay _ | Conditional _ | Conjoin _
+      | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
     let narrow () = Option.fold ~none:false ~some:(fun width -> 3 * width < 80) (flat_width document) in
-    match value with
+    match[@warning "-4"] value with
     | Construct ((Option_constructor _ | Named_constructor _), [value]) -> trivial value
     | Construct (List_constructor true, _) -> List.for_all trivial (cons_operands value) && narrow ()
     | Construct ((Tuple_constructor | List_constructor _), values) | External_call (_, values) ->
@@ -438,7 +484,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     | Negate value -> trivial value && narrow ()
     | Equal (_, left, right) | Conjoin (left, right) | Disjoin (left, right) -> trivial left && trivial right && narrow ()
     | Apply _ ->
-        let rec spine = function Apply (f, x) -> trivial x && spine f | f -> trivial f in
+        let rec spine = function Apply (f, x) -> trivial x && spine f | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as f -> trivial f in
         spine value && narrow ()
     | value -> trivial value
   (* A local definition, an abstraction or a conditional ending a tuple
@@ -448,17 +494,22 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     let count = List.length fields in
     List.mapi (fun index field -> match field with
         | (Let_tuple _ | Lambda _ | Conditional _) when index = count - 1 -> expression 10 field
-        | _ -> expression ~leading:(if index = 0 then 1 else 0) 11 field) fields
-  (* [(value : annotation).field]. *)
+        | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+        | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+        | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> expression ~leading:(if index = 0 then 1 else 0) 11 field) fields
+  (* [(value : annotation).field]. A broken value is indented from its own
+     first column, after the parenthesis, as ocamlformat indents it. *)
   and annotated_field value field annotation =
-    group (align (group (text "(" ^^ value ^^ nest 2 (space ^^ text ": " ^^ type_document 0 annotation) ^^ text ")") ^^
+    group (align (group (text "(" ^^ align value ^^ nest 2 (space ^^ text ": " ^^ type_document 0 annotation) ^^ text ")") ^^
       nest 2 (cut ^^ text ("." ^ label annotation field))))
   (* The parameters of nested abstractions, [_] where the body does not use
      one, and their body. *)
   and abstraction_parameters value =
     let rec collect names = function
       | Lambda (name, body) -> collect (name :: names) body
-      | body -> List.rev names, body in
+      | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+        | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _
+        | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as body -> List.rev names, body in
     let names, body = collect [] value in
     unused body names, body
   (* The header [fun x y ->] of nested abstractions, and their body. *)
@@ -471,14 +522,18 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
      atoms stays on the first line, with its body indented under it. After an
      infix operator starting its line, the application aligns with its first
      column, and the body of a final abstraction whose header fits on that
-     line is indented from the operator instead. *)
-  and application ?(infix = false) head values =
+     line is indented from the operator instead. A function that is not
+     [named], such as a parenthesised local definition, may span lines, so
+     its first argument starts a line of its own once the application
+     breaks. *)
+  and application ?(infix = false) ?(named = true) head values =
     let atom = function
       | Local _ | Global _ | External_value _ | Decimal_string _ | Integer_literal _ | Construct (_, []) -> true
-      | _ -> false in
-    let applied value = match value with
+      | Apply _ | External_call _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+      | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
+    let applied value = match[@warning "-4"] value with
       | Apply _ ->
-          let rec spine value = match value with Apply (f, x) -> atom x && spine f | f -> atom f in
+          let rec spine value = match value with Apply (f, x) -> atom x && spine f | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as f -> atom f in
           spine value
       | External_call (_, arguments) -> List.for_all atom arguments
       | _ -> false in
@@ -491,7 +546,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
           let document = expression 91 value in
           let grouped = grouped value document in
           grouped, (if previous && grouped then group (space ^^ document) else space ^^ document) :: items)
-          (true, []) values in
+          (named, []) values in
       group (head ^^ nest 2 (concat (List.rev items))) in
     match List.rev values with
     (* After atoms and applications of atoms, however wide, a final function
@@ -510,7 +565,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
             | Some width when column + width <= margin -> align opening ^^ body
             | _ -> align (opening ^^ body)))
     | _ when infix -> align (arguments ())
-    | _ -> arguments ()
+    | [] | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) :: _ -> arguments ()
   and matching ?(parenthesized = false) scrutinee branches =
     let case (form, fields, body) =
       let fields = unused body fields in
@@ -525,14 +582,16 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
            local definition there. *)
         | Conjoin (_, (Conjoin _ as rest)) | Disjoin (_, (Disjoin _ as rest)) -> ends_in_match rest
         | Conjoin (_, (Match _ | Let_tuple _ as last)) | Disjoin (_, (Match _ | Let_tuple _ as last)) -> ends_in_match last
-        | _ -> false in
+        | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+        | External_value _ | Lambda _ | Construct _ | Project _ | Force _ | Delay _ | Negate _ | Conjoin _
+        | Disjoin _ | Equal _ | Unsigned_input _ | Word _ -> false in
       let body = if ends_in_match body then text " (" ^^ nest 4 (space ^^ expression 10 body ^^ group (cut ^^ text ")"))
         else nest 4 (space ^^ expression ~guarded:true 10 body) in
       (* A constructor pattern too wide for its line moves its arguments to
          the next, and breaks them as a tuple when they do not fit there
          either; an arrow that does not fit after the pattern starts a line
          of its own under it. *)
-      let header = match form, fields with
+      let header = match[@warning "-4"] form, fields with
         | Named_constructor _, _ :: _ :: _ ->
             let arguments = group (align (if_broken (text "( ") (text "(") ^^
                 nest 2 (separate (text "," ^^ space) (List.map text fields)) ^^ if_broken (text " )") (text ")"))) in
@@ -554,15 +613,18 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     (* ocamlformat keeps cases on one line only with two columns to spare,
        of which the closing parenthesis of a tuple ending the last case may
        take one. *)
-    let spare = match List.rev branches with
+    let spare = match[@warning "-4"] List.rev branches with
       | (_, _, Construct ((Tuple_constructor | Named_constructor _ | Option_constructor _), _ :: _ :: _)) :: _
       | (_, _, Construct ((Named_constructor _ | Option_constructor _), [Construct (Tuple_constructor, _ :: _ :: _)])) :: _ -> 1
       | _ -> 2 in
     (* A scrutinee too long for the line of [match] and [with] takes lines
        of its own between them, indented from [match] and with [with] under
-       it, even when a parenthesis before [match] aligns the cases. *)
+       it, even when a parenthesis before [match] aligns the cases. [with]
+       closes a local definition, conditional, abstraction or match there,
+       so ocamlformat writes one without parentheses. *)
+    let level = match[@warning "-4"] scrutinee with Let_tuple _ | Conditional _ | Lambda _ | Match _ -> 10 | _ -> 11 in
     group (group (nest (if parenthesized then 1 else 0)
-        (text "match" ^^ nest 2 (space ^^ expression 11 scrutinee) ^^ space ^^ text "with")) ^^
+        (text "match" ^^ nest 2 (space ^^ expression level scrutinee) ^^ space ^^ text "with")) ^^
       space ^^ if_broken (text "| ") empty ^^
       separate (space ^^ text "| ") (List.map case branches) ^^ reserve spare) in
   let documentation document =
@@ -711,8 +773,8 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
      call of another function there cannot be a tail call; these calls are
      returned, to be marked as knowingly not tail calls. *)
   let tail_mod_cons definition =
-    let rec head = function Apply (callee, _) -> head callee | value -> value in
-    let self = function Apply _ as value -> head value = Global (qualified definition.destination) | _ -> false in
+    let rec head = function Apply (callee, _) -> head callee | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> value in
+    let self = function Apply _ as value -> head value = Global (qualified definition.destination) | Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
     let rec mentions value = self value || match value with
       | Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_value _ | Unsigned_input _ -> false
       | Apply (callee, argument) -> mentions callee || mentions argument
@@ -726,7 +788,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
        transformable constructor, whether one is ambiguous, and the calls of
        other functions there. *)
     let join (found, ambiguous, calls) (found', ambiguous', calls') = found || found', ambiguous || ambiguous', calls @ calls' in
-    let rec tail = function
+    let rec tail = function[@warning "-4"]
       | Match (_, branches) -> List.fold_left (fun outcome (_, _, body) -> join outcome (tail body)) (false, false, []) branches
       | Conditional (_, yes, no) -> join (tail yes) (tail no)
       | Let_tuple (_, _, body) -> tail body
@@ -736,7 +798,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
            | [value] -> if self value then true, false, [] else tail value
            | _ -> false, true, [])
       | Apply _ as call when not (self call) -> false, false, [call]
-      | _ -> false, false, [] in
+      | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Project _ | Force _ | Delay _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+      | Unsigned_input _ | Word _ -> false, false, [] in
     match tail definition.body with
     | true, false, calls when definition.recursive -> Some calls
     | _ -> None in
@@ -811,8 +875,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     let rec computed = function
       | Local _ | Decimal_string _ | Integer_literal _ | External_value _ | Lambda _ -> false
       | Construct (_, fields) -> List.exists computed fields
-      | _ -> true in
-    let rec spine value arguments = match value with Apply (f, x) -> spine f (x :: arguments) | f -> f, arguments in
+      | Global _ | Apply _ | External_call _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _
+      | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> true in
+    let rec spine value arguments = match value with Apply (f, x) -> spine f (x :: arguments) | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as f -> f, arguments in
     let rec visit environment value = match value with
       | Apply _ ->
           let head, arguments = spine value [] in
@@ -834,7 +899,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
       | Match (value, branches) ->
           visit environment value;
           List.iter (fun (_, fields, body) -> visit (bind_components environment fields Other) body) branches
-      | value -> ignore (map_children (fun child -> visit environment child; child) value) in
+      | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _
+        | Construct _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+        | Unsigned_input _ | Word _) as value -> ignore (map_children (fun child -> visit environment child; child) value) in
     visit (snd (Array.fold_left (fun (index, environment) name ->
         index + 1, Native_names.add name (Parameter index) environment) (0, Native_names.empty) parameters))
       definition.body;
@@ -856,7 +923,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
                 (List.fold_left (fun f x -> Apply (f, x)) loop (List.filteri kept arguments)) dropped
             end
             else List.fold_left (fun f x -> Apply (f, x)) (rewrite head) arguments
-        | value -> map_children rewrite value in
+        | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _
+          | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+          | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> map_children rewrite value in
       let body = rewrite definition.body in
       if !reordered then None else Some (changing, body) in
   let definition ?keyword interface definition =
@@ -872,13 +941,15 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
         (group (text ("val " ^ definition.name ^ " :") ^^ nest 2 (space ^^ signature definition.signature))))
     else
       (* Parameters that do not fit fill the following lines, four columns
-         in. One the body never reads keeps its name, marked unused by a
-         leading underscore. *)
+         in, and so does the [=] after them: ocamlformat moves it alone to
+         the next line when the last parameter fits but it does not. One
+         the body never reads keeps its name, marked unused by a leading
+         underscore. *)
       let parameter name shown =
         if name = unit_parameter then name
         else if shown = "_" && not (String.starts_with ~prefix:"_" name) then "_" ^ name else shown in
       let parameters names shown =
-        nest 4 (concat (List.map (fun parameter -> group (space ^^ text parameter)) (List.map2 parameter names shown))) in
+        nest 4 (concat (List.map (fun parameter -> group (space ^^ text parameter)) (List.map2 parameter names shown @ ["="]))) in
       let charged body = match !work_hook with
         | Some path when definition.recursive && definition.parameters <> [] ->
             text ("let () = " ^ spell Value path ^ " () in") ^^ hardline ^^ body
@@ -891,8 +962,8 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
           let names = List.map (Internal_error.nth definition.parameters) changing in
           let used = Names.union (local_uses body) (Names.of_list names) in
           let header = text ("let " ^ definition.name) ^^
-            parameters definition.parameters (unused_among used definition.parameters) ^^ text " =" in
-          let inner = group (text ("let rec " ^ definition.name) ^^ parameters names (unused body names) ^^ text " =" ^^
+            parameters definition.parameters (unused_among used definition.parameters) in
+          let inner = group (text ("let rec " ^ definition.name) ^^ parameters names (unused body names) ^^
             nest 2 (space ^^ charged (expression 0 body))) in
           let call = application (text definition.name) (List.map (fun name -> Local name) names) in
           Some (before definition.documentation
@@ -904,14 +975,19 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
           | Some calls -> not_tail := calls; "let[@tail_mod_cons] rec "
           | None -> if definition.recursive then "let rec " else "let " in
       let header = text (keyword ^ definition.name) ^^
-        parameters definition.parameters (unused definition.body definition.parameters) ^^ text " =" in
+        parameters definition.parameters (unused definition.body definition.parameters) in
       let body = expression 0 definition.body in
       not_tail := [];
       Some (before definition.documentation (group (header ^^ nest 2 (space ^^ charged body)))) in
   (* ocamlformat separates items by an empty line, except consecutive
-     one-line items of the same kind. *)
+     one-line items of the same kind; [include], [open] and a module
+     declaration are of one kind, though a module type is not. *)
   let join items =
-    let kind item = Internal_error.head (String.split_on_char ' ' item) in
+    let kind item = match String.split_on_char ' ' item with
+      | "module" :: "type" :: _ -> "module type"
+      | ("include" | "open" | "module") :: _ -> "module"
+      | word :: _ -> word
+      | [] -> "" in
     let single item = not (String.contains item '\n') in
     let rec go = function
       | first :: (second :: _ as rest) ->
@@ -1026,15 +1102,15 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
   let term_codec interface unit (codecs : term_codecs) =
     current_modules := unit.prefix; current_printed := unit.prefix; current_part := None;
     let clash reason = refuse Problem.FunctionalName ("OCaml term codecs: " ^ reason) in
-    List.iter (function
+    List.iter (function[@warning "-4"]
         | Target_path.Module, ("T" | "Term_view" | "Term_codec") -> clash "a generated module is named T, Term_view or Term_codec"
         | _ -> ()) (declared unit.declarations);
-    List.iter (function
+    List.iter (function[@warning "-4"]
         | Ocaml_scope.Declaration (Datatypes group) -> List.iter (fun (datatype : datatype) ->
             if List.mem datatype.name ["codec"; "root"; "equations"; "roots"] then clash ("a generated type at the root is named " ^ datatype.name);
             Option.iter (List.iter (fun (field, _) -> if List.mem field ["ty"; "read"; "write"; "name"; "digest"; "run"] then
                 clash ("a record at the root has the field " ^ field ^ ", a label of Term_view"))) (record_fields datatype)) group
-        | _ -> ()) unit.declarations;
+        | Declaration _ | Module _ | Part _ -> ()) unit.declarations;
     (* An OCaml string literal: backslashes, quotes and control characters
        escaped, and UTF-8 kept as it is, so that a source name reads as
        written. *)
@@ -1090,7 +1166,7 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
       if closed annotation && not generic then "(" ^ text ^ " : " ^ ty 0 annotation ^ ")" else text in
     let native_value ~generic form fields = match form with
       | Record_constructor (names, annotation) -> record ~generic annotation names fields
-      | _ -> pattern form fields in
+      | Named_constructor _ | Boolean_literal _ | Tuple_constructor | Option_constructor _ | List_constructor _ -> pattern form fields in
     let fields count = List.init count (fun index -> "field_" ^ string_of_int index) in
     (* A constructor's term: its constant, at the type from its fields' types
        to the datatype's, applied to its fields' terms. *)
@@ -1225,7 +1301,8 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
                       let names = fields (List.length case.fields) in
                       let matched = match case.form with
                         | Record_constructor (labels, annotation) -> record ~generic:(parameters <> []) annotation labels names
-                        | form -> pattern form names in
+                        | (Named_constructor _ | Boolean_literal _ | Tuple_constructor | Option_constructor _
+                          | List_constructor _) as form -> pattern form names in
                       ["        | " ^ matched ^ " ->";
                        "            " ^ written case.constructor parameters (List.map snd case.fields) names]) cases in
                   ["      (fun term ->"; "        match T.head (T.evaluate term) with"] @ read @
@@ -1343,8 +1420,9 @@ let serialize ?control (settings : Ocaml_backend.settings) ~linker program =
     let codecs = Option.fold ~none:[] ~some:(fun codecs -> [term_codec interface unit codecs]) program.codecs in
     join (hook_aliases @ support @ generated @ codecs) ^ "\n" in
   let parents = List.map (fun (datatype : datatype) -> datatype.documentation) (List.concat program.datatypes) in
+  let destination = Layout.destinations program.source.values in
   let companion = List.filter_map (fun (definition : Functional_program.definition) ->
-      Option.map (fun doc -> "## " ^ qualified (Internal_error.expected "Layout.find" (Layout.find program.source.values definition.symbol.constant)) ^ "\n\n" ^
+      Option.map (fun doc -> "## " ^ qualified (Internal_error.expected "Layout.destinations" (destination definition.symbol.constant)) ^ "\n\n" ^
           (Doc_ir.markdown ~target_language:"ocaml" ~linker doc).companion)
         (Functional_native.definition_documentation parents definition)) program.source.source.order in
   let companion = companion @ List.filter_map (fun (datatype : datatype) ->

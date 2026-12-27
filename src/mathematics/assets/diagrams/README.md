@@ -9,13 +9,18 @@ reference in a documentation comment is a captioned fence:
 /// ```
 ````
 
-Paths are relative to `graded_cli --root`, not the theory's directory. Use
-ASCII letters, digits, hyphens and underscores in path components; dots are
-allowed within names. Components must start with a letter, digit, hyphen or
-underscore. Absolute paths, URLs, traversal, and symlinks escaping the diagram
-directory are rejected. The `.svg` companion is required. Both files are read
-before the publisher replaces an existing site; JavaScript is never executed
-by the checker or publisher. Only referenced pairs are copied.
+Paths are relative to the root of the library that owns the theory, not the
+theory's directory, so a theory of a library built on the mathematics library
+keeps its figures beneath that library's root. A site spanning several
+libraries publishes all their figures at their paths in one directory, so a
+path that two libraries both hold must have identical contents; give a new
+figure a path that no other library uses. Use ASCII letters, digits, hyphens and underscores in
+path components; dots are allowed within names. Components must start with a
+letter, digit, hyphen or underscore. Absolute paths, URLs, traversal, and
+symlinks escaping the diagram directory are rejected. The `.svg` companion is
+required. Both files are read before the publisher replaces an existing site;
+JavaScript is never executed by the checker or publisher. Only referenced
+pairs are copied.
 
 The runtime bundles JSXGraph and Anime.js. Scripts load once using classic
 script elements, so generated figures work from disk as well as HTTP. Keep
@@ -37,10 +42,10 @@ imports or network resources.
 | [Density integrals](analysis/density.js) | Reweighted masses, signed contributions and the zero-mass normalisation boundary | [Integral.grd](../../Analysis/Measure/Density/Integral.grd) |
 | [Product mediator](category/product-mediator.js) | Exhaustive finite maps and the unique compatible mediator | [BinaryProduct.grd](../../Category/Instances/Sets/BinaryProduct.grd) |
 | [Naturality](category/naturality.js) | All sixteen component families, commuting composites and pointwise invertibility | [Isomorphism.grd](../../Category/NaturalTransformation/Isomorphism.grd) |
-| [Parallel reduction](computation/parallel-reduction.js) | Duplicated redexes, two ordinary joining steps and a single parallel join | [Parallel.grd](../../Language/Lambda/Parallel.grd) |
+| [Parallel reduction](../../../libraries/programming-languages/assets/diagrams/computation/parallel-reduction.js) | Duplicated redexes, two ordinary joining steps and a single parallel join | [Parallel.grd](../../../libraries/programming-languages/Language/Lambda/Parallel.grd) |
 | [Parity automaton](computation/parity-automaton.js) | Prefix states and the invariant characterising acceptance | [Basic.grd](../../Computability/FormalLanguage/Automaton/Basic.grd) |
 | [Tape contents](computation/tape-contents.js) | Different finite descriptors, equal exterior-blank contents and paired operations | [Equivalence.grd](../../Computability/Turing/Tape/Equivalence.grd) |
-| [Branch allowances](computation/branch-allowance.js) | Existential acceptance versus all-branch bounds, including a nonaccepting loop | [Nondeterministic time](../../Complexity/Nondeterministic/Basic.grd) |
+| [Branch allowances](../../../libraries/complexity/assets/diagrams/computation/branch-allowance.js) | Existential acceptance versus all-branch bounds, including a nonaccepting loop | [Nondeterministic time](../../../libraries/complexity/Complexity/Nondeterministic/Basic.grd) |
 | [Dijkstra settling](discrete/dijkstra-settling.js) | Target-rooted minimum extraction, exact queue occurrences and filtered route witnesses | [LabelSetting.grd](../../Combinatorics/Graph/Algorithms/ShortestPath/Dijkstra/LabelSetting.grd) |
 | [Breadth-first search](discrete/breadth-first.js) | Successive frontiers and shortest-path witnesses | [BreadthFirst.grd](../../Combinatorics/Graph/Algorithms/BreadthFirst/BreadthFirst.grd) |
 | [Backward closure](discrete/reachability-closure.js) | Predecessor layers, forward path witnesses and closure idempotence | [Closure.grd](../../Order/Domain/Reachability/Closure.grd) |
@@ -48,13 +53,13 @@ imports or network resources.
 | [Mutual information](information/mutual-information.js) | Fixed marginals, conditional uncertainty and equal information at agreement and opposition | [MutualInformation.grd](../../InformationTheory/Entropy/MutualInformation.grd) |
 | [3-adic integer window](numbers/padic-window.js) | Exact distances and finite-window intersections of shrinking rational balls | [Valuation.grd](../../Numbers/Padic/Valuation.grd) |
 | [Residual automaton](computation/residual-automaton.js) | Word reading through an accessible redundant recogniser and its reduced parity quotient | [Uniqueness.grd](../../Computability/FormalLanguage/Automaton/Minimisation/Uniqueness.grd) |
-| [Reused pad posterior](cryptography/key-reuse.js) | Exact joint dependence despite identical uniform ciphertext marginals | [KeyReuse.grd](../../Cryptography/OneTimePad/KeyReuse.grd) |
+| [Reused pad posterior](../../../libraries/cryptography/assets/diagrams/cryptography/key-reuse.js) | Exact joint dependence despite identical uniform ciphertext marginals | [KeyReuse.grd](../../../libraries/cryptography/Cryptography/OneTimePad/KeyReuse.grd) |
 | [Source coding](information/source-coding.js) | Expected length as entropy, source mismatch and logarithmic Kraft slack | [SourceCoding.grd](../../InformationTheory/SourceCoding.grd) |
 | [Prefix decoding](information/prefix-decoding.js) | Completed codewords versus an unfinished prefix, with bit-by-bit decoding | [Prefix.grd](../../InformationTheory/Code/Prefix.grd) |
-| [Cooperative core](games/core.js) | Coalitional claims, feasible allocations and the exact empty-core boundary | [Cooperative.grd](../../GameTheory/Cooperative.grd) |
+| [Cooperative core](../../../libraries/economics/assets/diagrams/games/core.js) | Coalitional claims, feasible allocations and the exact empty-core boundary | [Cooperative.grd](../../../libraries/economics/GameTheory/Cooperative.grd) |
 | [Hensel lifting](algebra/hensel-coefficient.js) | How a bounded correction changes one coefficient | [Hensel](../../Algebra/Polynomial/Hensel/Basic.grd) |
 | [Newton weight](algebra/newton-weight.js) | Why attaining the minimum weight preserves a lower coefficient | [Newton slopes](../../Algebra/Polynomial/Newton/Slope.grd) |
-| [Infix parsing](computation/infix-stacks.js) | How the operator and operand stacks preserve grouping and precedence | [Infix parser](../../Language/Parser/Infix/Basic.grd) |
+| [Infix parsing](../../../libraries/parsing/assets/diagrams/computation/infix-stacks.js) | How the operator and operand stacks preserve grouping and precedence | [Infix parser](../../../libraries/parsing/Language/Parser/Infix/Basic.grd) |
 | [Pumping lemma](computation/pumping-loop.js) | A repeated state gives a non-empty loop that can be traversed any number of times | [Pumping](../../Computability/FormalLanguage/Automaton/Pumping.grd) |
 | [Kempe interchange](discrete/kempe-interchange.js) | Swapping colours throughout one connected component of a two-colour subgraph | [Kempe chains](../../Combinatorics/Graph/Kempe/Basic.grd) |
 | [Temporal logic](logic/ctl-continuation.js) | Why a successor can witness the next step but an eventuality needs a continuing path | [CTL](../../Logic/Temporal/CTL/Basic.grd) |
@@ -192,8 +197,7 @@ editor hovers name the figure without executing its script.
 Run parser and publisher tests with:
 
 ```sh
-opam exec -- dune exec tests/test_documentation.exe
-opam exec -- dune exec tests/test_site.exe
+opam exec -- dune build @tests/runtest-language_tests @tests/runtest-test_site
 ```
 
 `make test` runs every browser suite in Chromium, using the Playwright that the

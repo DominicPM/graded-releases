@@ -192,7 +192,7 @@ locale Outer = fixes q : prop assumes known: decided q where
             let loaded, _ = Theory_loader.load ~jobs:1 (Theory_loader.create ~verifier:(I.verifier ?whole ?results store) foundation)
                 ~read upper |> success in
             I.drain store;
-            let checked = Option.get (List.assoc lower (Theory_loader.entries loaded)).Theory_loader.checked in
+            let checked = Option.get (Theory_loader.checked (List.assoc lower (Theory_loader.entries loaded))) in
             checked.source_checked,
             List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
             |> List.filter (fun (report : Diagnostic.t) -> report.code = Diagnostic.Statement_excess_grade)

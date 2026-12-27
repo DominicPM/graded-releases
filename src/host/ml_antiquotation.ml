@@ -47,5 +47,5 @@ let resolve ?cancelled ~service ~theory (quote : Ocaml_fragment.quotation) =
         else Ok (Theorem_references (List.map (fun theorem -> Kernel_service.publish_theorem service theorem |> publish) theorems))
   with
   | Rejected diagnostic | Diagnostic.Rejected diagnostic | Lexer.Error diagnostic -> Error diagnostic
-  | Refusal.Refused message ->
+  | Refusal.Refused {reason = message; _} ->
       Error (Diagnostic.error ~code:Diagnostic.Extension_antiquotation ~phase:Diagnostic.Elaboration quote.body message)

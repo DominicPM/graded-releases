@@ -1764,7 +1764,9 @@ module Logic_part_14 : sig
             | Literal of Graded_rational.natural Data_part_10.List.Basic.list
                 (** The string literal whose characters have the given codes. *)
             | Regex of
-                Computability_part_1.FormalLanguage.Regular.Expression.Extended.Basic.regex
+                Computability_part_1.FormalLanguage.Regular.Expression.Extended
+                .Basic
+                .regex
                 (** A ground regular language, given by an extended regular
                     expression. *)
             | Concatenate
@@ -1830,7 +1832,9 @@ module Logic_part_14 : sig
             | Count of Graded_rational.integer
                 (** An integer: a position, a length, a count or a code. *)
             | Language of
-                Computability_part_1.FormalLanguage.Regular.Expression.Extended.Basic.regex
+                Computability_part_1.FormalLanguage.Regular.Expression.Extended
+                .Basic
+                .regex
                 (** A regular language, by an extended regular expression. *)
         end
       end
@@ -2246,7 +2250,8 @@ module Logic_part_12 : sig
               'a Data_part_10.List.Basic.list
               * Graded_rational.natural Data_part_11.Maybe.Basic.maybe
                 Data_part_10.List.Basic.list
-              * Logic_part_16.SMT.BitVector.Theory.Blast.Certificate.blast_certificate
+              * Logic_part_16.SMT.BitVector.Theory.Blast.Certificate
+                .blast_certificate
               * leaf Logic_part_20.Propositional.CNF.Proof.LRAT.step
                 Data_part_10.List.Basic.list
               (** [Refutation nodes atoms blast proof] adds [nodes] to the table

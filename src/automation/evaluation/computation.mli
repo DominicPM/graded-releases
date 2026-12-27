@@ -27,7 +27,14 @@
     passed to many calls, or a value met again
     is evaluated once however often it is used. Discarded inputs and their
     cached equations can be collected during the invocation; still-live
-    shared inputs retain their conversions across collection.
+    shared inputs retain their conversions across collection. A term whose
+    evaluation cost many rewrites of its own, as many as the node pairs a
+    lookup may compare, not counting those of such terms within it, is kept
+    with its theorem for the whole invocation, so that at most the rewrite
+    limit over that many are kept. An equal term built apart, as a closed
+    table rebuilt at each leaf of a certificate is, then costs fewer rewrites
+    than that to evaluate again. Which terms are kept depends only on the
+    rewrites counted, never on timing or collection.
 
     Evaluation retains the actual term nodes it receives. Interning an input
     into a separately built copy can make the kernel's next transitivity

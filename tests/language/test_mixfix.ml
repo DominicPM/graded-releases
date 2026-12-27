@@ -386,7 +386,7 @@ qed|} in
       check "a mismatch between numerals is reported in numerals"
         (match Theory.parse_term t "(a : sized 12) = (b : sized 6)" with
          | _ -> false
-         | exception Refusal.Refused message -> Check.contains message "sized 12" && Check.contains message "sized 6");
+         | exception Refusal.Refused {reason = message; _} -> Check.contains message "sized 12" && Check.contains message "sized 6");
       let make name arguments = Kernel.make_type (Theory.signature t) ("TypeNumerals." ^ name, arguments) in
       let sixteen_doublings = List.fold_left (fun ty () -> make "twice" [ty]) (make "leaf" []) (List.init 16 (fun _ -> ())) in
       check "a power of two is the base under that many doublings"
@@ -1227,7 +1227,7 @@ notation link : infixr "⊲" at 7 = Link
         |> fun t -> execute t {|notation conditional : "if" condition:0 "then" yes:0 "else" no:0 at 0 = pick condition yes no|}
         |> fun t -> execute t "def bind : prop → (prop → prop) → prop where bind p f = f p"
         |> fun t -> execute t {|notation binding : "let" binder x over body "←" p:1 "in" body:0 at 0 = bind p (λx. body)|} in
-      let refusal text = match Theory.parse_term t text with _ -> "none" | exception Refusal.Refused message -> message in
+      let refusal text = match Theory.parse_term t text with _ -> "none" | exception Refusal.Refused {reason = message; _} -> message in
       let chain count piece = String.concat "" (List.init count piece) ^ "z" in
       check_eq "two thousand conditionals read and elaborate" ~show:Fun.id "none"
         (refusal (chain 2000 (Printf.sprintf "if x = y%d then f z else ")));
@@ -1665,7 +1665,7 @@ lemma (at grade I) first: shows [p; q] ⇒ p by iprover
       let ten, accepted = work (fun () -> Theory.parse_term t (squares 10)) in
       check "ten squares expand to their meaning" (Kernel.alpha_equal ten (expected 10));
       let refusal, refused = work (fun () -> match Theory.parse_term t (squares 24) with
-          | _ -> "accepted" | exception Refusal.Refused message -> message) in
+          | _ -> "accepted" | exception Refusal.Refused {reason = message; _} -> message) in
       check ("twenty-four squares exceed the expansion limit: " ^ refusal)
         (contains refusal "notation expansion exceeds its size limit of 100000 nodes");
       (* Expanding them would cost 2^14 times the work of ten squares. *)
@@ -1816,7 +1816,11 @@ lemma (at grade I) first: shows [p; q] ⇒ p by iprover
       equal "f [a, b]" "f (interval a b)";
       equal "f[[a, b]]" "image f (interval a b)";
       equal "g |x|" "g (magnitude x)";
-      equal "g |x| = |f[s]|" "g (magnitude x) = magnitude (image f s)");
+      equal "g |x| = |f[s]|" "g (magnitude x) = magnitude (image f s)";
+      (* The middle bar closes [|x |] in a reading that fails, and opens the
+         inner bars in the one that succeeds, where the bracket after it
+         opens an interval. *)
+      equal "|x |[a, b]| |" "magnitude (x (magnitude (interval a b)))");
 
   run "consider tells separating bars from notation in a proof" (fun () ->
       let source = Source.make ~uri:"file:///Considered.grd" ~version:0 {|
@@ -1835,9 +1839,7 @@ qed
 
 
 |} in
-      match parse_theory source |> success |> Theory_document.check (theory "Considered") with
-      | Ok _ -> ()
-      | Error diagnostic -> check ("consider with bars: " ^ Diagnostic.to_string diagnostic) false);
+      check_ok "consider with bars" (parse_theory source |> success |> Theory_document.check (theory "Considered")));
 
   run "a term spells command and proof-step words where no command or step begins" (fun () ->
       let check_source name text =
@@ -2019,7 +2021,7 @@ qed
         if Theory_name.to_string name = "Overloaded" then Ok (Source.make ~uri:"memory:///Overloaded.grd" ~version:0 text)
         else Error "no source" in
       let _, entry = Theory_loader.load ~jobs:1 (Theory_loader.create base) ~read (Theory_name.of_string "Overloaded") |> success in
-      match entry.Theory_loader.checked with
+      match Theory_loader.checked entry with
       | None -> check "the overloaded theory checks" false
       | Some checked ->
           let report = Statement_round_trip.check checked in
@@ -2029,7 +2031,7 @@ qed
                                            :: List.map (Printf.sprintf "(∀p. holds %s p ⇔ ⊥)") shapes) in
           (match Parser.parse_prop (Theory.syntax checked.theory) ~scope:(Theory.scope checked.theory) plain with
            | _ -> ()
-           | exception Refusal.Refused message -> check ("the bundle reads without binder types: " ^ message) false);
+           | exception Refusal.Refused {reason = message; _} -> check ("the bundle reads without binder types: " ^ message) false);
           check "the equation bundles are examined" (report.theorems >= 2);
           check_eq "every statement reads back" ~show:(String.concat "\n") [] report.failures);
 
@@ -2043,7 +2045,7 @@ qed
       check "an unregistered dotted name is still split at its dot"
         (match Theory.parse_term t "B.EQ" with
          | _ -> false
-         | exception Refusal.Refused message -> Text.contains message "B"));
+         | exception Refusal.Refused {reason = message; _} -> Text.contains message "B"));
 
   run "translation coverage bounds the product before enumerating it" (fun () ->
       let declaration n =

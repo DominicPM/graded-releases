@@ -2,11 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec search index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || search (index + 1)) in
-  search 0
+open Codegen_check
 let theory = Foundation.create (Bootstrap.create ())
 let signature = Theory.signature theory
 let source text = Source.whole (Source.make ~uri:("memory:///" ^ text) ~version:0 text)

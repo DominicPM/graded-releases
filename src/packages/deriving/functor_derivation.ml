@@ -943,17 +943,25 @@ let extensionality layout =
    theorems. A case simplification closes alone is closed by it before any
    search: search takes an equation of propositions apart first, and
    through a composite container, as [list (list (T α))], the halves are
-   far harder for it than the whole is for the simplifier. *)
+   far harder for it than the whole is for the simplifier. A case is also
+   closed before the next variable is split: the cases of a law over
+   [s], [t] and [u] in which [s] and [t] have different constructors are
+   closed by their relation's falsity at once, so the splits cost the square
+   of the number of constructors, not the cube. *)
 let prove_law layout ~bound ~refuse ~rules law =
   let ss = simpset layout (rules @ if law.extensional then extensionality layout else []) in
   let open Tactics in
-  let tactic = cases layout ~assume:true >> every (List.map (fun _ -> cases layout ~assume:false) law.split)
-               >> ((Simp.assumptions_full_simp_tactic ss [] >> no_tac)
-                   <|> close ~rules:(nested_rules layout) ~dests:(nested_dests layout) ss) in
+  let closing = Simp.assumptions_full_simp_tactic ss [] >> no_tac in
+  let finish = closing <|> close ~rules:(nested_rules layout) ~dests:(nested_dests layout) ss in
+  let rec splits = function
+    | [] -> finish
+    | [ _ ] -> cases layout ~assume:false >> finish
+    | _ :: rest -> cases layout ~assume:false >> (closing <|> splits rest) in
+  let tactic = cases layout ~assume:true >> splits law.split in
   let quantified = law.induct :: law.split @ law.others in
   let statement = Syntax.make_iterated_forall (quantified, law.body) in
   let proved = try Tactics.prove ~bound statement tactic
-    with Refusal.Refused message -> refuse ("the law " ^ law.name ^ " could not be proved: " ^ message) in
+    with Refusal.Refused {reason = message; _} -> refuse ("the law " ^ law.name ^ " could not be proved: " ^ message) in
   Logic.generalise_list (law.fixed @ quantified) (Logic.specialise_list quantified proved)
 
 (* The laws simplification uses, as the table of the interface states. *)
@@ -1058,7 +1066,7 @@ let containing (context : Derivation_handler.context) =
               let nesting = resolve ~name ~hole:parameter ty in
               if usable nesting then nesting else Refusal.refuse "a map applying its function to parts") with
           | nesting -> Some (parameter, nesting)
-          | exception Refusal.Refused _ -> None
+          | exception Refusal.Refused {origin = Not_applicable; _} -> None
         end in
       fun ty ->
         match List.find_opt (fun (other, _) -> type_equal other ty) !resolved with

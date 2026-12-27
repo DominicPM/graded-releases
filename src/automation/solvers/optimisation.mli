@@ -1129,7 +1129,8 @@ module Optimisation_part_5 : sig
         | Cuts of
             ( Graded_rational.natural,
               'a )
-            Algebra_part_2.LinearInequalities.Sparse.Certificate.certificate_constraint
+            Algebra_part_2.LinearInequalities.Sparse.Certificate
+            .certificate_constraint
             * 'a node
             * 'a node
             (** A cut, its justification and the node with the cut added. *)
@@ -1370,7 +1371,8 @@ module Optimisation_part_2 : sig
         | Cut of
             ( 'a,
               'b )
-            Algebra_part_2.LinearInequalities.Sparse.Certificate.certificate_constraint
+            Algebra_part_2.LinearInequalities.Sparse.Certificate
+            .certificate_constraint
             * ('a, 'b) tree
             * ('a, 'b) tree
             (** A cut [c]: a subtree refuting the integral feasible assignments
@@ -1553,8 +1555,7 @@ module Optimisation : sig
         val search_int :
           ( Graded_rational.integer Knapsack.item Data_part_5.List.Basic.list,
             ( Graded_rational.natural,
-              ( Graded_rational.integer Knapsack.item
-                Data_part_5.List.Basic.list,
+              ( Graded_rational.integer Knapsack.item Data_part_5.List.Basic.list,
                 Graded_rational.integer )
               Basic.claim )
             Prelude.Product.product )

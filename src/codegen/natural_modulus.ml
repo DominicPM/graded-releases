@@ -62,7 +62,7 @@ let create ?control ?(world=World.intuitionistic) theory ~model ~width =
     let receipt = {model;width;modulus= !previous;initial;doublings=List.rev !proofs;addition} in
     List.iter (check control signature bound) (evidence receipt);
     Ok receipt
-  with Refused message | Refusal.Refused message -> Error [Problem.make Problem.ModulusEvidence message]
+  with Refused message | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.ModulusEvidence message]
 let validate ?control ?(world=World.intuitionistic) theory receipt =
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->

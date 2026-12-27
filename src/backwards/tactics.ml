@@ -49,25 +49,12 @@ type tactic = goal -> goalstate
 
 type thm_tactic = thm -> tactic
 
-(** How a refusal for grade is worded, so that it can be recognised. *)
-let grade_refusal = "exceeds the goal's grade"
-
-(** Fail unless a grade is within the goal's bound. *)
+(** Fail unless a grade is within the goal's bound, refusing for grade. *)
 let admit_grade what g gr =
   if not (World.leq gr g.bound) then
-    Refusal.refuse
-      (Printf.sprintf "%s: grade %s %s %s" what (World_name.name gr) grade_refusal
+    Refusal.refuse_as Grade_exceeded
+      (Printf.sprintf "%s: grade %s exceeds the goal's grade %s" what (World_name.name gr)
          (World_name.name g.bound))
-
-let is_grade_refusal message =
-  let n = String.length grade_refusal and m = String.length message in
-  let rec from i =
-    if i + n > m then false
-    else begin
-      Work_budget.step ();
-      (message.[i] = grade_refusal.[0] && String.sub message i n = grade_refusal) || from (i + 1)
-    end in
-  from 0
 
 (** A theorem's grade joined with the support of its statement and context:
     everything a proof that uses it comes to depend on. *)
@@ -211,7 +198,9 @@ let then_ (t1 : tactic) (t2 : tactic) : tactic =
 
 let thenl (t1 : tactic) (tacs : tactic list) : tactic = fun g -> apply_each tacs (t1 g)
 
-let orelse (t1 : tactic) (t2 : tactic) : tactic = fun g -> try t1 g with Refusal.Refused _ -> t2 g
+(* A combinator that tries something else recovers from a refusal of the
+   step, never from a fault ({!Refusal.Fault}), for which nothing stands in. *)
+let orelse (t1 : tactic) (t2 : tactic) : tactic = fun g -> try t1 g with Refusal.Refused {origin = Kernel_condition | Grade_exceeded | Not_applicable; _} -> t2 g
 
 let ( >> ) = then_
 
@@ -277,7 +266,7 @@ let repeat t g =
                | [] -> tasks
                | task :: pending -> Work_budget.step (); schedule pending (task :: tasks) in
              build (schedule pending (Finish_repetition (justify, count) :: rest)) trees goals
-         | exception Refusal.Refused _ -> build rest ((Repetition_leaf, 1) :: trees) (goal :: goals))
+         | exception Refusal.Refused {origin = Kernel_condition | Grade_exceeded | Not_applicable; _} -> build rest ((Repetition_leaf, 1) :: trees) (goal :: goals))
     | Finish_repetition (justify, count) :: rest ->
         Work_budget.step ();
         let children, trees = take count [] trees in
@@ -327,7 +316,7 @@ let first tacs goal =
         Work_budget.step ();
         match tac goal with
         | state -> state
-        | exception Refusal.Refused _ -> choose rest in
+        | exception Refusal.Refused {origin = Kernel_condition | Grade_exceeded | Not_applicable; _} -> choose rest in
   choose tacs
 
 let map_every f l = every (List.map (fun value -> Work_budget.step (); f value) l)
@@ -636,7 +625,7 @@ let first_assum ttac g =
         Work_budget.step ();
         match ttac th g with
         | state -> state
-        | exception Refusal.Refused _ -> choose rest in
+        | exception Refusal.Refused {origin = Kernel_condition | Grade_exceeded | Not_applicable; _} -> choose rest in
   choose g.asl
 
 (** {2 Working with the assumptions} *)
@@ -658,7 +647,7 @@ let first_x_assum (ttac : thm_tactic) : tactic =
         Work_budget.step ();
         match ttac th g with
         | state -> drop th state
-        | exception Refusal.Refused _ -> go rest
+        | exception Refusal.Refused {origin = Kernel_condition | Grade_exceeded | Not_applicable; _} -> go rest
   in
   go g.asl
 
@@ -716,7 +705,9 @@ let finalisation_failure g th =
 let finalise g th =
   match finalisation_failure g th with
   | None -> th
-  | Some failure -> Refusal.refuse (explain_finalisation_failure failure)
+  | Some Excessive_grade -> Refusal.refuse_as Grade_exceeded (explain_finalisation_failure Excessive_grade)
+  | Some (Wrong_conclusion | Unexpected_hypotheses | Variables_outside_context as failure) ->
+      Refusal.refuse (explain_finalisation_failure failure)
 
 let joined_grade theorems =
   List.fold_left (fun bound theorem -> World.join bound (grade theorem)) World.intuitionistic theorems

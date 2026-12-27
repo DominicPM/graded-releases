@@ -110,4 +110,5 @@ lemma good_zero [laws]: shows good 0 by (simp add: good.def)
       refused "at grade I" "the rule set Refused.laws leaves out its members above the goal's grade I: ∀p. p ∨ ¬p (grade C)"
         (excluded ^ "/// Constructive.\nlemma constructive: fixes q : prop shows q ∨ ¬q by (backchain intro: laws)");
       ignore (build "Classical" [] (excluded ^ "/// Classical.\n\
-                                                lemma (at grade C) classical: fixes q : prop shows q ∨ ¬q by (backchain intro: laws)")))
+                                                lemma (at grade C) classical: fixes q : prop shows q ∨ ¬q by (backchain intro: laws)")));
+  finish ()

@@ -26,10 +26,12 @@ function clock() {
     now: () => now,
     timers: { setTimeout: (callback, delay) => { timers.set(++id, { callback, due: now + delay, delay }); return id; }, clearTimeout: handle => timers.delete(handle) },
     pending: () => [...timers.values()],
-    /** Let [milliseconds] pass, running what falls due. */
+    /** Let [milliseconds] pass, running what falls due; resolves once the work those callbacks started has finished. */
     advance(milliseconds) {
       now += milliseconds;
-      for (const [handle, timer] of [...timers]) if (timer.due <= now) { timers.delete(handle); timer.callback(); }
+      const started = [];
+      for (const [handle, timer] of [...timers]) if (timer.due <= now) { timers.delete(handle); started.push(timer.callback()); }
+      return Promise.all(started);
     }
   };
 }
@@ -53,14 +55,13 @@ test('progress is saved at least every minute, even while checking never goes qu
     // A theory is reported every five seconds, as during a long check of a folder.
     for (let second = 0; second < 55; second += 5) {
       model.report([{ uri: `${uri}${second}`, state: 'checked', imports: [] }]);
-      time.advance(5000);
+      await time.advance(5000);
       assert.equal(fs.existsSync(file), false, `nothing is written before the longest wait (${second}s)`);
     }
     // No timer waits longer than the quiet period, nor past the longest wait.
     for (const timer of time.pending()) assert.ok(timer.delay <= 10000);
     model.report([{ uri, state: 'checked', imports: [] }]);
-    time.advance(5000);
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await time.advance(5000);
     assert.ok(fs.existsSync(file), 'a save fell due once a minute had passed since the first unsaved change');
     persistence.dispose();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
@@ -70,10 +71,9 @@ test('a quiet moment saves sooner than the longest wait', async () => {
   const { directory, model, persistence, time, uri, file } = setup();
   try {
     model.report([{ uri, state: 'checked', imports: [] }]);
-    time.advance(9000);
+    await time.advance(9000);
     assert.equal(fs.existsSync(file), false);
-    time.advance(1000);
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await time.advance(1000);
     assert.ok(fs.existsSync(file));
     persistence.dispose();
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }

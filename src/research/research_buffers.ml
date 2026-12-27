@@ -9,7 +9,7 @@ open Research_endpoint
    asker; any other failure is a fault of this process, whose details stay on
    its standard error and are not sent to the peer. *)
 let query_reason ~generic = function
-  | Graded.Refusal.Refused reason -> reason
+  | Graded.Refusal.Refused {reason; _} -> reason
   | exn ->
       (try Graded.Stderr_line.print (Printf.sprintf "graded: a buffer query failed: %s" (Printexc.to_string exn))
        with _ -> ());
@@ -111,7 +111,7 @@ let editors ~root =
 
 let unsaved ?(editor = true) ~root uris =
   let asked = match connect Editor ~root with
-    | exception Graded.Refusal.Refused reason -> Unknown reason
+    | exception Graded.Refusal.Refused {reason; _} -> Unknown reason
     | exception Unix.Unix_error (error, _, _) -> Unknown ("the research socket cannot be reached: " ^ Unix.error_message error)
     | None -> No_editor
     | Some fd when not editor -> Unix.close fd; No_editor
@@ -121,7 +121,7 @@ let unsaved ?(editor = true) ~root uris =
         | buffers -> buffers
         | exception Unix.Unix_error (error, _, _) -> Unknown ("a window's buffer socket cannot be reached: " ^ Unix.error_message error))
         pids
-    | exception (Graded.Refusal.Refused reason | Sys_error reason) -> [Unknown reason] in
+    | exception (Graded.Refusal.Refused {reason; _} | Sys_error reason) -> [Unknown reason] in
   (* Every editor must answer; the URIs any reports are unsaved. *)
   List.fold_left (fun merged buffers -> match merged, buffers with
       | Unknown _, _ -> merged
@@ -149,7 +149,7 @@ let open_buffers ?(editor = true) ~root () =
     | None -> []
     | Some fd -> [ask_open fd]
     | exception Unix.Unix_error (error, _, _) -> [Error ("its socket cannot be reached: " ^ Unix.error_message error)]
-    | exception Graded.Refusal.Refused reason -> [Error reason] in
+    | exception Graded.Refusal.Refused {reason; _} -> [Error reason] in
   let asked = if editor then reached (fun () -> connect Editor ~root) else [] in
   let window pid () =
     let fd = Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0 in
@@ -159,7 +159,7 @@ let open_buffers ?(editor = true) ~root () =
     | exception error -> Unix.close fd; raise error in
   let windows = match windows ~root with
     | pids -> List.concat_map (fun pid -> reached (window pid)) pids
-    | exception (Graded.Refusal.Refused reason | Sys_error reason) -> [Error reason] in
+    | exception (Graded.Refusal.Refused {reason; _} | Sys_error reason) -> [Error reason] in
   (* A document open in several editors is taken from the first to answer. *)
   List.fold_left (fun (buffers, failures) -> function
       | Ok found -> buffers @ List.filter (fun {uri; _} -> not (List.exists (fun (seen : buffer) -> seen.uri = uri) buffers)) found, failures

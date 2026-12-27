@@ -1,9 +1,17 @@
 (** [graded_cli html]: check theories and write their documentation site. *)
 
-val run : Runtime_options.t -> output:string -> ?publication_output:string -> require_documentation:bool -> validate_library:bool ->
+val run : Runtime_options.t -> output:string -> ?publication_output:string -> ?documentation:(string * string) list ->
+  require_documentation:bool -> validate_library:bool ->
   render_jobs:int -> tikz_jobs:int -> Graded.Theory_name.t list -> int
 (** [output] and, when [output] is a stage to be typeset first, the final
     [publication_output] are validated before any theory is checked.
+    Without [names], document the libraries the root and the library path
+    offer ({!Runtime_options.site_libraries}). A library the root's
+    requires, directly or not, whose site [documentation] gives by name,
+    or else its manifest's [documentation] field, is published there
+    rather than here: its theories are checked but get no page, and every
+    link to what they declare leads to their pages beneath that address
+    ({!Graded_presentation.Entity_index.create}).
     Check each theory and everything it imports in a fresh process, freeze a
     versioned snapshot and body store containing no theory or proof state, then let a
     second fresh process write one page for every theory checked, the front

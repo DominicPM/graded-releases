@@ -189,7 +189,7 @@ let rec ambiguous = function
   | G.Apply (G.Library ("resize" | "signed_resize" | "from_natural" | "of_int"
                        | "slice" | "repeat_digits" | "lem integer slice"), _) -> true
   | G.Subrange _ -> true
-  | G.Literal text -> text <> "()" && text <> "True" && text <> "False"
+  | G.Literal text -> text <> "()" && truth_value (G.Name text) = None
   | G.Prefix (symbol, _, operand) when symbol = Library.name "word not" -> ambiguous operand
   | G.Infix (op, l, r) when List.mem op [G.bit_and; G.bit_or; G.bit_xor; G.plus; G.minus] -> ambiguous l && ambiguous r
   | G.Infix (op, l, _) when List.mem op [G.shift_left; G.shift_right] -> ambiguous l
@@ -267,7 +267,7 @@ let assume test truth term =
     | G.Wildcard | G.Literal_pattern _ | G.List_nil_pattern -> false
     | G.List_cons_pattern (head, tail) -> bound head || bound tail
     | G.Tuple_pattern parts | G.Constructor_pattern (_, parts) | G.Alternatives parts -> List.exists bound parts in
-  let value = G.Name (if truth then "True" else "False") in
+  let value = Library_terms.truth truth in
   let rec go term =
     if term = test then value
     else
@@ -328,7 +328,8 @@ let rec open_numeric_carrier ?(power_base_only = false) term =
   let is_open = open_numeric_carrier ~power_base_only in
   match term with
   | G.Literal _ -> true
-  | G.Prefix ("-", _, operand) -> is_open operand
+  | G.Prefix (symbol, _, operand) when List.mem symbol [Library.name "integer negate"; Library.name "real negate"] ->
+      is_open operand
   | G.Infix (op, base, exponent) when op = G.power -> is_open base && (power_base_only || is_open exponent)
   | G.Infix (op, a, b) when List.mem op [G.plus; G.minus; G.times] ->
       is_open a && is_open b
@@ -1138,8 +1139,8 @@ let rec pattern ?storage ctx (P_aux (aux, annot) as whole) =
       let tail, ctx = pattern ctx tail in
       (G.List_cons_pattern (head, tail), ctx)
   | P_lit (L_aux (L_unit, _)) -> (G.Wildcard, ctx)
-  | P_lit (L_aux (L_true, _)) -> (G.Literal_pattern "True", ctx)
-  | P_lit (L_aux (L_false, _)) -> (G.Literal_pattern "False", ctx)
+  | P_lit (L_aux (L_true, _)) -> (truth_pattern true, ctx)
+  | P_lit (L_aux (L_false, _)) -> (truth_pattern false, ctx)
   | P_app (ctor, [argument]) when nullary_constructor env ctor ->
       require_constructor env ctor;
       (constructor_pattern (string_of_id ctor) [], unit_pattern ctx argument)
@@ -1196,7 +1197,7 @@ let real_literal value =
   let term =
     if Z.equal (Q.den value) Z.one then magnitude
     else infix "real divide" G.fraction magnitude (G.Literal (Z.to_string (Q.den value))) in
-  if Q.sign value < 0 then G.Prefix ("-", 10, term) else term
+  if Q.sign value < 0 then (use "real negate"; G.Prefix (Library.name "real negate", 10, term)) else term
 
 (* A checked [__FILE__] can record an absolute checkout path. Confirm
    the original token before rewriting a string to a source path. *)
@@ -1234,12 +1235,12 @@ let file_literal location value =
 let literal (L_aux (lit, location)) =
   match lit with
   | L_unit -> (G.Literal "()", None)
-  | L_true -> use "boolean"; (G.Name "True", None)
-  | L_false -> use "boolean"; (G.Name "False", None)
+  | L_true -> use "boolean"; (truth true, None)
+  | L_false -> use "boolean"; (truth false, None)
   | L_num n when Big_int.greater_equal n Big_int.zero -> (natural_literal n, Some Natural)
   | L_num n ->
       use "integer negate";
-      (G.Prefix ("-", 10, natural_literal (Big_int.negate n)), Some Integer)
+      (G.Prefix (Library.name "integer negate", 10, natural_literal (Big_int.negate n)), Some Integer)
   | L_bin digits -> (bits_literal (string_of_bin_lit ~group_separator:"" digits), None)
   | L_hex digits ->
       let text = string_of_hex_lit ~group_separator:"" ~case:Uppercase digits in
@@ -2233,10 +2234,10 @@ and size_number ctx env nexp =
            | _ -> None)
       | _ -> None in
     let direct () = match aux with
-    | NC_true -> G.Name "True"
-    | NC_false -> G.Name "False"
-    | NC_var _ when Numeric_proof.prove __POS__ env test -> G.Name "True"
-    | NC_var _ when Numeric_proof.prove __POS__ env (nc_not test) -> G.Name "False"
+    | NC_true -> truth true
+    | NC_false -> truth false
+    | NC_var _ when Numeric_proof.prove __POS__ env test -> truth true
+    | NC_var _ when Numeric_proof.prove __POS__ env (nc_not test) -> truth false
     | NC_equal (A_aux (A_nexp a, _), A_aux (A_nexp b, _)) -> compare G.equal a b
     | NC_not_equal (A_aux (A_nexp a, _), A_aux (A_nexp b, _)) -> compare G.unequal a b
     | NC_le (a, b) -> compare G.less_equal a b
@@ -2249,7 +2250,7 @@ and size_number ctx env nexp =
     | NC_set (n, values) ->
         (match List.map (fun value -> compare G.equal n (nconstant value)) values with
          | first :: rest -> List.fold_left either first rest
-         | [] -> G.Name "False")
+         | [] -> truth false)
     | _ -> unsupported "the width condition %s" (string_of_n_constraint test) in
     try direct () with Unsupported _ as error ->
       match List.find_map witness ctx.locals with Some term -> term | None -> raise error in
@@ -2458,10 +2459,10 @@ and value ctx exp : G.term =
         | Typ_aux (Typ_id id, _) -> Type_check.Env.is_enum id (env_of scrutinee)
         | _ -> false in
       (match enum, translated with
-       | true, [(G.Constructor_pattern (constructor, []), G.Name "True"); (G.Wildcard, G.Name "False")] ->
-           equal (value ctx scrutinee) (G.Name constructor)
-       | true, [(G.Constructor_pattern (constructor, []), G.Name "False"); (G.Wildcard, G.Name "True")] ->
-           unequal (value ctx scrutinee) (G.Name constructor)
+       | true, [(G.Constructor_pattern (constructor, []), yes); (G.Wildcard, no)]
+         when truth_value yes <> None && truth_value no = Option.map not (truth_value yes) ->
+           if truth_value yes = Some true then equal (value ctx scrutinee) (G.Name constructor)
+           else unequal (value ctx scrutinee) (G.Name constructor)
        | _ -> G.Case (match_value ctx scrutinee, translated))
   | _ -> unsupported "the expression %s" (string_of_exp exp)
 
@@ -2594,7 +2595,7 @@ and memory_request ctx record given_value =
   let tag =
     if record = "Mem_read_request" then field "tag"
     else match field "tag" with
-      | G.Name name when name = constructor_name "None" -> G.Name "False"
+      | G.Name name when name = constructor_name "None" -> truth false
       | _ -> unsupported "a write request whose allocation tag may carry a value, which is not represented" in
   use "memory access";
   let access =
@@ -2606,7 +2607,7 @@ and memory_request ctx record given_value =
 (* Test an option's constructor without requiring equality on its payload. *)
 and option_test ~present term =
   use "boolean";
-  let answer predicate = G.Name (if predicate then "True" else "False") in
+  let answer = truth in
   G.Case (term,
     [(G.Constructor_pattern (constructor_name "None", []), answer (not present));
      (G.Constructor_pattern (constructor_name "Some", [G.Wildcard]), answer present)])
@@ -2680,8 +2681,8 @@ and bit_value ctx exp =
   | E_app (f, [l; r]) when string_of_id f = "xor_vec" -> infix "boolean unequal" G.unequal (bit_value ctx l) (bit_value ctx r)
   | _ ->
       (match value ctx exp with
-       | G.Literal "1" -> G.Name "True"
-       | G.Literal "0" -> G.Name "False"
+       | G.Literal "1" -> truth true
+       | G.Literal "0" -> truth false
        | G.Apply (G.Library "boolean_word", [b]) -> b
        | term -> as_boolean term)
 
@@ -3049,7 +3050,7 @@ and application ctx exp f arguments =
       library "show_decimal" [library "decimal" [integer; G.Literal "0"]]
   | (("hex_str" | "hex_str_upper") as name), [number] ->
       use "boolean";
-      let uppercase = G.Name (if name = "hex_str_upper" then "True" else "False") in
+      let uppercase = truth (name = "hex_str_upper") in
       library "show_hex_integer" [uppercase; coerce Integer (numeric ctx number)]
   (* Booleans. *)
   | "not_bool", [x] -> negated (value ctx x)
@@ -3117,7 +3118,6 @@ and application ctx exp f arguments =
         let list_empty subject =
           use "list";
           use "boolean";
-          let truth value = G.Name (if value then "True" else "False") in
           G.Case (subject, [G.List_nil_pattern, truth equality;
             G.List_cons_pattern (G.Wildcard, G.Wildcard), truth (not equality)]) in
         (match left, right with
@@ -3304,7 +3304,7 @@ and dynamic_application ctx exp f arguments =
   | ("Zeros" | "sail_zeros"), _ -> encode (G.Literal "0")
   | ("Ones" | "sail_ones"), _ ->
       use "boolean";
-      library "runtime bitvector fill" [dynamic_digits ctx exp; G.Name "True"]
+      library "runtime bitvector fill" [dynamic_digits ctx exp; truth true]
   | ("eq_bits" | "eq_any" | "eq_anything"), [a; b] ->
       infix "natural equal" G.equal (unsigned_word ctx a) (unsigned_word ctx b)
   | ("neq_bits" | "neq_any" | "neq_anything"), [a; b] ->
@@ -3495,9 +3495,11 @@ and word_comparison ctx ~equal:is_equal l r =
   | [single], _ when is_digit single && source single <> None ->
       let b = Option.get (source single) in
       (match bit_value ctx r with
-       | G.Name "True" -> finish b
-       | G.Name "False" -> finish (negated b)
-       | other -> finish (boolean_equal b other))
+       | other ->
+           (match truth_value other with
+            | Some true -> finish b
+            | Some false -> finish (negated b)
+            | None -> finish (boolean_equal b other)))
   | _ :: _ :: _, Some digits
     when List.for_all is_digit pieces && List.exists (fun p -> source p <> None) pieces ->
       let digits = String.make (max 0 (List.length pieces - String.length digits)) '0' ^ digits in
@@ -3509,7 +3511,7 @@ and word_comparison ctx ~equal:is_equal l r =
           | Some b -> if set then b else negated b
           | None -> word_equal (value ctx piece) (G.Literal (if set then "1" else "0")) in
         let tests = List.mapi test pieces in
-        let conjunction = match List.rev tests with last :: earlier -> List.fold_left (fun rest t -> both t rest) last earlier | [] -> G.Name "True" in
+        let conjunction = match List.rev tests with last :: earlier -> List.fold_left (fun rest t -> both t rest) last earlier | [] -> truth true in
         finish conjunction
   | _ -> compare (value ctx l) (value ctx r)
 
@@ -4891,7 +4893,7 @@ and condition_use id body =
 
 and conjunction ctx exps =
   match List.rev_map (value ctx) exps with
-  | [] -> G.Name "True"
+  | [] -> truth true
   | last :: earlier -> List.fold_left (fun rest t -> both t rest) last earlier
 
 (* Read each register occurrence in this test, in source order. *)
@@ -4940,8 +4942,8 @@ and after ctx bound rhs test continue =
 and boolean ctx test =
   match test with
   | Plain exps -> with_reads ctx exps (fun ctx -> pure (conjunction ctx exps))
-  | Both (l, r) -> branch ctx l (fun ctx -> boolean ctx r) (fun _ -> pure (G.Name "False"))
-  | Either (l, r) -> branch ctx l (fun _ -> pure (G.Name "True")) (fun ctx -> boolean ctx r)
+  | Both (l, r) -> branch ctx l (fun ctx -> boolean ctx r) (fun _ -> pure (truth false))
+  | Either (l, r) -> branch ctx l (fun _ -> pure (truth true)) (fun ctx -> boolean ctx r)
   | Negate inner ->
       let name = test_name ctx inner in
       G.Bind (G.Variable name, boolean ctx inner, pure (negated (G.Name name)))

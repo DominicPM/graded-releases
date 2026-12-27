@@ -34,6 +34,7 @@ and the [repository instructions](../AGENTS.md).
 | Task | Guide |
 | --- | --- |
 | Check a project on disk or investigate a theorem's assumptions | [Checking and audits](checking.md) |
+| Build your own library on the mathematics library | [Libraries](libraries.md) |
 | Explore proofs privately and apply checked changes | [MCP](mcp.md) |
 | Find out why a proof is slow | [Profiling](profiling.md) |
 | Generate OCaml or Rust from checked equations | [Code export](export.md) |

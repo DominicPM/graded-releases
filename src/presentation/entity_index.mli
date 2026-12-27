@@ -16,10 +16,15 @@ type theory = private {
     command or executable theory, so the index of a whole library holds a
     location per declaration and a row per theory. *)
 
-val create : unit -> t
+val create : ?published:(Graded.Theory_name.t -> string option) -> unit -> t
 (** An index of no theory yet. Theories are declared as each is checked;
     any domain may read the index meanwhile, and sees every theory declared
-    so far. *)
+    so far. [published] gives, for a theory whose pages another site
+    publishes, as a required library's do, that site's address, to which
+    a slash is added unless it ends in one; by default no theory is
+    published elsewhere. Such a theory is indexed so that its declarations
+    link to their pages there ({!href}), but it has no page here
+    ({!theories}). *)
 
 val commands : Graded.Theory_name.t -> Graded.Theory_document.Presentation.t ->
   (Graded.Theory_syntax.command * Graded.Theory_document.Presentation.result) list
@@ -36,7 +41,7 @@ val declare : t -> summarise:(t -> Graded.Theory_name.t -> Graded.Documentation.
     once its own declarations are located. Safe to call from several
     domains; one theory is declared at a time. *)
 
-val build : summarise:(t -> Graded.Theory_name.t -> Graded.Documentation.t -> Html.t) ->
+val build : ?published:(Graded.Theory_name.t -> string option) -> summarise:(t -> Graded.Theory_name.t -> Graded.Documentation.t -> Html.t) ->
   (Graded.Theory_name.t * Graded.Theory_document.Presentation.t) list -> t
 (** Declare each theory in the order given, every import before its
     importers. *)
@@ -85,7 +90,17 @@ val href : t -> Graded.Documentation.entity -> string option
 (** The link to a declaration, or to the top of a theory's page; for what
     an interpretation transported, the link to the interpretation; [None]
     for a declaration no indexed theory writes, such as one built into the
-    logic. *)
+    logic. The page of a theory {!published} elsewhere is beneath that
+    site's address, at the path a page has here. *)
+
+val published : t -> Graded.Theory_name.t -> string option
+(** The address, ending in a slash, of the site publishing a theory's
+    pages instead of this one, if another does. *)
+
+val elsewhere : string -> bool
+(** Whether a link {!href} gave leads to another site: only such a link's
+    page holds a slash, since a page here is named by its theory alone.
+    A popup, which reads this site's cards, is not opened from it. *)
 
 val entity : Graded.Documentation.kind -> string -> Graded.Documentation.entity option
 (** The declaration of this kind and canonical name; [None] for a name that
@@ -98,7 +113,8 @@ val type_entity : t -> string -> Graded.Documentation.entity option
     otherwise the type. *)
 
 val theories : t -> theory list
-(** The indexed theories, in name order. *)
+(** The indexed theories with pages here, in name order: those
+    {!published} elsewhere are left out. *)
 
 val theory : t -> Graded.Theory_name.t -> theory option
 (** The indexed theory of this name. *)

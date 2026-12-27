@@ -117,6 +117,41 @@ let () =
       check "the sample exercises conflicts" (!conflicts > 100);
       check "the sample exercises agreement" (!checked - !conflicts > 1000);
       check_eq "no counterexamples" ~show:(String.concat "\n    ") [] (List.rev !counterexamples));
+  run "the memo of unions agrees with the union it replaces" (fun () ->
+      (* The kernel's former path: inclusion either way, else the union. *)
+      let reference a b =
+        if Certificate.subset b a then a else if Certificate.subset a b then b else Certificate.union a b in
+      let state = random_state [| 2026; 12; 26 |] in
+      let samples = List.init 160 (fun i ->
+          let entries = random_entries state in
+          if i mod 3 = 0 then Domain.join (Domain.spawn (fun () -> build entries)) else build entries) in
+      let samples = List.filter_map Fun.id samples |> List.map fst |> Array.of_list in
+      let pick () = samples.(Random.State.int state (Array.length samples)) in
+      let disagreements = ref 0 and conflicts = ref 0 and repeats = ref 0 in
+      (* One set forces every pair to compete for four ways; 2048 is the
+         kernel's size. *)
+      List.iter (fun sets ->
+          let memo = Certificate.Memo.create ~sets in
+          let seen = Hashtbl.create 64 in
+          for round = 1 to 20_000 do
+            let a = pick () and b = pick () in
+            let key = (Certificate.digest a, Certificate.digest b) in
+            if Hashtbl.mem seen key then incr repeats else Hashtbl.add seen key ();
+            (match reference a b with
+             | exception Certificate.Conflict expected ->
+                 incr conflicts;
+                 (match Certificate.Memo.union memo a b with
+                  | _ -> incr disagreements
+                  | exception Certificate.Conflict key -> if compare_key key expected <> 0 then incr disagreements)
+             | expected ->
+                 let union = Certificate.Memo.union memo a b in
+                 let same = if expected == a || expected == b then union == expected else Certificate.equal union expected in
+                 if not same then incr disagreements);
+            if round mod 5000 = 0 then Certificate.Memo.clear memo
+          done) [ 1; 2; 2048 ];
+      check "the sample exercises conflicts" (!conflicts > 100);
+      check "the sample repeats pairs, so that the memo answers" (!repeats > 10_000);
+      check_eq "no disagreements" ~show:string_of_int 0 !disagreements);
   run "axiom dependencies are the axiom entries, by name" (fun () ->
       check "an empty certificate has no axiom names" (Certificate.axiom_dependencies Certificate.empty = []);
       let certificate = List.fold_left (fun result (key, stamp) -> Certificate.union result (Certificate.singleton key stamp))

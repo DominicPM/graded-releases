@@ -393,7 +393,7 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Refusal.Refu
       then reference.locations else List.map (fun _ -> reference.range) reference.transformations in
     List.fold_left (fun values (transformation, range) ->
         Search_control.step control;
-        let within name action = try action () with Refusal.Refused message -> reject range (name ^ ": " ^ message) in
+        let within name action = try action () with Refusal.Refused {reason = message; _} -> reject range (name ^ ": " ^ message) in
         match transformation with
         | Fact_expression.Case_names names -> within "case_names" (fun () -> List.map (Fact_value.name_cases names) values)
         | Symmetric -> within "symmetric" (fun () ->
@@ -512,3 +512,16 @@ let evaluate_values ?syntax ?scope ?(elaboration_failure = function Refusal.Refu
 let evaluate ?syntax ?scope ?elaboration_failure ?calculation ?fixed ?coherence ?stated ?unknown ~control ~resolve ~term ~simplifier expressions =
   evaluate_values ?syntax ?scope ?elaboration_failure ?calculation ?fixed ?coherence ?unknown ?stated:(Option.map (fun stated p -> Option.map Fact_value.make (stated p)) stated) ~control ~resolve:(fun reference -> Option.map (List.map Fact_value.make) (resolve reference))
     ~term ~simplifier expressions |> Fact_value.theorems
+
+let shorter_citation theory ~bound ~local ~written site (fact : Theory.fact) =
+  let as_written = Source.slice site in
+  if not (String.equal as_written (Ident.to_string written)) then None else
+  let exists key = Option.is_some (Theory.find_fact theory (Ident.of_string key)) in
+  let short = Ident.to_string (Namespace.shorten (Theory.scope theory) ~exists fact.name) in
+  if String.length short >= String.length as_written || local short then None
+  else
+    let name = Ident.of_string short in
+    match Theory.cite theory ~bound name, Theory.resolve_procedure theory name with
+    | Some (cited, _), None when Ident.to_string cited.name = Ident.to_string fact.name -> Some short
+    | (Some _ | None), _ -> None
+    | exception Refusal.Refused _ -> None

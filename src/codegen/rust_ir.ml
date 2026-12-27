@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 
@@ -10,7 +12,7 @@ module Calls = Map.Make (String)
 let rec function_type = function
   | Type_application (symbol, [a; b], _) when symbol_equal symbol Syntax.function_symbol ->
       let parameters, result = function_type b in a :: parameters, result
-  | ty -> [], ty
+  | (Type_variable _ | Type_application _) as ty -> [], ty
 let is_function ty = not (List.is_empty (fst (function_type ty)))
 
 (* A [Callable] is a shared [Rc<dyn Fn>] value; an [Opaque] callable is the
@@ -183,7 +185,7 @@ let rec uses = function
 (* These are target Boolean identities after the actual constructor polarity
    has been checked. Every form evaluates its condition once and keeps its
    branch evaluation lazy; no source name or path string selects this pass. *)
-let conditional condition yes no = match yes, no with
+let conditional condition yes no = match[@warning "-4"] yes, no with
   | Boolean true, Boolean false -> condition
   | Boolean false, Boolean true -> Negate condition
   | _, Boolean false -> Conjoin (condition, yes)
@@ -194,7 +196,7 @@ let conditional condition yes no = match yes, no with
    requires, when [a] is a local: reading it again decides nothing new, and
    [b] and [c] are still evaluated exactly when they were, in order. Only
    adjacent disjuncts are joined, so no operand moves past another. *)
-let disjoin first second = match first, second with
+let disjoin first second = match[@warning "-4"] first, second with
   | Conjoin ((Local left as shared), yes), Conjoin (Local right, no) when left.id = right.id ->
       Conjoin (shared, Disjoin (yes, no))
   | Conjoin ((Local left as shared), yes), Disjoin (Conjoin (Local right, no), rest) when left.id = right.id ->
@@ -294,7 +296,11 @@ let children = function
 (* Whether [value] passes the callback [local] on as an owned callback. *)
 let rec owns (local : local) value = match value with
   | Owned_callback candidate -> candidate.id = local.id
-  | value -> List.exists (owns local) (children value)
+  | (Local _ | Callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _
+    | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+    | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _
+    | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _
+    | Vector _) as value -> List.exists (owns local) (children value)
 
 (* [value] with [go] applied to each of its immediate subexpressions. *)
 let map_children go value = match value with
@@ -328,7 +334,7 @@ let map_children go value = match value with
 
 (* [value] with [go] applied to each subexpression evaluated whenever
    [value] is. An update writes its entry only within the bounds. *)
-let map_strict_children go value = match value with
+let map_strict_children go value = match[@warning "-4"] value with
   | Conditional (condition, yes, no) -> Conditional (go condition, yes, no)
   | Conjoin (first, second) -> Conjoin (go first, second)
   | Disjoin (first, second) -> Disjoin (go first, second)
@@ -338,7 +344,10 @@ let map_strict_children go value = match value with
       initializers = List.map (fun (bound, value) -> bound, go value) closure.initializers}
   | Vector ((Vector_set _ | Vector_modify _) as operation, array :: position :: rest) ->
       Vector (operation, go array :: go position :: rest)
-  | value -> map_children go value
+  | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+    | Decimal_string _ | Integer_literal _ | Negate _ | Equal _ | Convert _ | Normalize_unsigned _ | Word _
+    | Clone _ | Construct _ | List_cons _ | List_empty | Project _ | Observation _ | Call _ | Invoke _
+    | Invoke_value _ | Box _ | Shared_callable _ | Let _ | Vector _) as value -> map_children go value
 
 (* Every use of the local [from] becomes one of [target]. *)
 let rec rename (from : local) (target : local) value =
@@ -351,12 +360,15 @@ let rec rename (from : local) (target : local) value =
   | Invoke (callee, values) -> Invoke (local callee, List.map go values)
   | Closure closure -> Closure {closure with captures = List.map local closure.captures;
       initializers = List.map (fun (bound, value) -> bound, go value) closure.initializers; body = go closure.body}
-  | value -> map_children go value
+  | (Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+    | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke_value _
+    | Box _ | Shared_callable _ | Let _ | Match _ | Vector _) as value -> map_children go value
 
 (* The names a definition's body binds or calls, which a local the loop
    introduces must not shadow. *)
 let rec spelled value =
-  let own = match value with
+  let own = match[@warning "-4"] value with
     | Local local | Callback local | Owned_callback local | Let (local, _, _) | Invoke (local, _) -> [local.name]
     | List_cons (_, _, element, collection) -> [element.name; collection.name]
     | List_match (_, collection, _, head, tail, _) -> [collection.name; head.name; tail.name]
@@ -368,7 +380,10 @@ let rec spelled value =
     | Closure closure -> List.map (fun ((local : local), _) -> local.name) closure.parameters @
         List.map (fun ((local : local), _) -> local.name) closure.initializers
     | Call (name, _) -> [Internal_error.nth (String.split_on_char ':' name) (List.length (String.split_on_char ':' name) - 1)]
-    | _ -> [] in
+    | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+    | Construct _ | List_empty | Project _ | Observation _ | Invoke_value _ | Box _ | Shared_callable _
+    | Vector _ -> [] in
   own @ List.concat_map spelled (children value)
 
 let rec loop_uses = function
@@ -397,22 +412,29 @@ let recursion_loop (definition : definition) =
   let self = definition.destination.name and arity = List.length definition.parameters in
   let self_arguments = function
     | Call (name, arguments) when name = self && List.length arguments = arity -> Some arguments
-    | _ -> None in
+    | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+    | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+    | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+    | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+    | Closure _ | Let _ | Match _ | Vector _ -> None in
   let rec mentions value = Option.is_some (self_arguments value) || List.exists mentions (children value) in
   if definition.constant || definition.conversions <> [] || arity = 0 || not (mentions definition.body) then None else
   let parameters = List.map fst definition.parameters in
   let assignable = function
     | Parameter name -> not (List.exists (fun (callback : callable) -> callback.name = name) definition.callables)
     | Shared _ -> false
-    | _ -> true in
+    | Named _ | Tuple _ | Boxed _ | Slice _ | Callable _ | Opaque _ -> true in
   let unchanged (parameter : local) = function
     | Local local | Callback local | Owned_callback local | Borrow (Local local | Callback local) -> local.id = parameter.id
-    | _ -> false in
+    | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+    | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _
+    | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> false in
   let exception Unsupported in
   let accumulating = ref false and frame = ref None and updated = ref [] and iterated = ref [] in
   let sites = ref [] in
   let borrowed (list : local) = List.exists (fun ((parameter : local), kind) ->
-      parameter.id = list.id && match kind with Shared _ -> true | _ -> false) definition.parameters in
+      parameter.id = list.id && match kind with Shared _ -> true | Parameter _ | Named _ | Tuple _ | Boxed _ | Slice _ | Callable _ | Opaque _ -> false) definition.parameters in
   let assign (parameter : local) = if not (List.mem parameter.id !updated) then updated := parameter.id :: !updated in
   (* Whether [tail] occurs in [value] other than as a self call's
      argument in the place of the parameter [list]. *)
@@ -421,13 +443,17 @@ let recursion_loop (definition : definition) =
     let rec elsewhere value = match self_arguments value with
       | Some arguments -> List.exists Fun.id (List.mapi (fun index argument -> match argument with
           | Local local | Borrow (Local local) when local.id = tail.id -> Some index <> place
-          | argument -> elsewhere argument) arguments)
-      | None -> (match value with
+          | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as argument -> elsewhere argument) arguments)
+      | None -> (match[@warning "-4"] value with
           | Local local | Callback local | Owned_callback local -> local.id = tail.id
           | Invoke (callee, _) when callee.id = tail.id -> true
           | value -> List.exists elsewhere (children value)) in
     elsewhere value in
-  let same_callee first second = match first, second with
+  let same_callee first second = match[@warning "-4"] first, second with
     | Call (first, _), Call (second, _) -> first = second
     | Invoke (first, _), Invoke (second, _) -> first.id = second.id
     | Invoke_value (first, _), Invoke_value (second, _) -> first = second
@@ -449,7 +475,10 @@ let recursion_loop (definition : definition) =
             definition.parameters
       | Borrow (Clone _ as owned) -> durable owned
       | Borrow _ | Dereference _ -> false
-      | _ -> true in
+      | Local _ | Callback _ | Owned_callback _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _
+      | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _
+      | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _
+      | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> true in
     if List.exists mentions saved || not (List.for_all durable saved) then raise Unsupported;
     (match !frame with
      | None -> frame := Some (call, List.length saved)
@@ -485,7 +514,7 @@ let recursion_loop (definition : definition) =
             if unchanged parameter argument then []
             else if assignable kind then (assign parameter; [parameter, argument])
             else raise Unsupported) definition.parameters arguments))
-    | None -> match value with
+    | None -> match[@warning "-4"] value with
       | Let (local, bound, body) when not (mentions bound) -> Bind (local, bound, walk body)
       | Let (local, bound, call) when not !accumulating && resumed_last call ->
           let arguments = match self_arguments bound with Some arguments -> arguments | None -> raise Unsupported in
@@ -551,7 +580,7 @@ let recursion_loop (definition : definition) =
       let result = local "result" in
       let frames = Option.map (fun (call, count) ->
           let saved = List.filteri (fun index _ -> index < count) (children call) in
-          let binders = List.map (function Local saved -> local saved.name | _ -> local "frame") saved in
+          let binders = List.map (function Local saved -> local saved.name | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> local "frame") saved in
           (* A frame holds an owned clone in place of a borrow, which it
              lends when it resumes. *)
           let resumed = List.map2 (fun saved (binder : local) -> match[@warning "-4"] saved with
@@ -565,7 +594,7 @@ let recursion_loop (definition : definition) =
           fresh "pending", binders, resume) !frame in
       let shape = match body with
         | Pop (list, head, Exit final, cons) when Option.is_none !frame || not (exits cons) -> While (list, head, cons, final)
-        | body -> Forever body in
+        | (Exit _ | Next _ | Then _ | Bind _ | Branch _ | If _ | Pop _) as body -> Forever body in
       (* A closure saved at one place has a type of its own; closures saved
          at several places meet in the stack only boxed. *)
       let boxed = match !sites with

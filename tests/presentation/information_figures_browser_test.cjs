@@ -9,11 +9,12 @@ const http = require('node:http');
 const repo = path.resolve(__dirname, '../..');
 const output = temporaryDirectory('graded-information-figures-');
 fs.cpSync(path.join(repo, 'src/presentation/assets'), path.join(output, 'assets'), { recursive: true });
-for (const name of ['information/entropy', 'information/mutual-information', 'games/core']) {
+// Each figure is read from the root of the library that owns it.
+for (const [root, name] of [['src/mathematics', 'information/entropy'], ['src/mathematics', 'information/mutual-information'], ['src/libraries/economics', 'games/core']]) {
   for (const extension of ['js', 'svg']) {
     const file = `assets/diagrams/${name}.${extension}`;
     fs.mkdirSync(path.dirname(path.join(output, file)), { recursive: true });
-    fs.copyFileSync(path.join(repo, 'src/mathematics', file), path.join(output, file));
+    fs.copyFileSync(path.join(repo, root, file), path.join(output, file));
   }
 }
 const figure = (name, id) => {

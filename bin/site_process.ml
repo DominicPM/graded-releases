@@ -118,6 +118,10 @@ let run phase ~snapshot_directory =
       try Unix.kill pid signal with Unix.Unix_error (Unix.ESRCH, _, _) -> ()) !child in
   let previous = List.map (fun signal ->
       signal, Sys.signal signal (Sys.Signal_handle (fun signal -> received := Some signal; send signal))) forwarded in
+  (* A request for a report goes to the running phase, which answers it; it
+     does not end this process, and one made before the phase starts is
+     dropped rather than sent to a phase not yet ready to answer it. *)
+  let previous = (Sys.sigusr1, Sys.signal Sys.sigusr1 (Sys.Signal_handle (fun _ -> send Sys.sigusr1))) :: previous in
   Fun.protect ~finally:(fun () -> List.iter (fun (signal, behaviour) -> Sys.set_signal signal behaviour) previous)
     (fun () ->
        let pid = Unix.create_process_env program Sys.argv (environment phase snapshot_directory ~runtime_events)

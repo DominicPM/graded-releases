@@ -36,8 +36,30 @@ val no_observations : observations
 type timing = {
   seconds : float;  (** Wall-clock seconds the command took to check, from its start to its result. *)
   calls : Proof_method.timed_calls;  (** The method calls its proofs made, with the slowest three. *)
+  methods : string list;
+  (** The methods its proofs called and the engines they entered, sorted, as
+      {!Mechanism_usage.recording} names them, with those a stored theorem
+      that stood for a proof recorded of it ({!stored_proof.stored_methods}). *)
 }
 (** What checking a command cost, measured as it ran. *)
+
+type provenance =
+  | Ran  (** The command was checked here. *)
+  | Kept
+      (** The command's result is that of the previous check, relocated to
+          the current source: a command of the unchanged prefix, or one after
+          a lemma whose proof alone changed and proved what it proved before
+          ({!check}). Its warnings and timing are those of the check that
+          ran it. *)
+  | Theorem_kept
+      (** The command, a lemma, was elaborated here, and the theorem its
+          proof proved in the previous check certified the goal it
+          elaborated to ({!check}). Its warnings and timing are those of the
+          check that ran its proof. *)
+  | Installed
+      (** The command's result was read from a theory image's presentation
+          ({!read_presentation}): no check here ran it. *)
+(** Where a command's result came from. *)
 
 type result = {
   theory : Theory.t;
@@ -104,12 +126,17 @@ type result = {
       section ({!Notation_availability.hints}), and a
       [syntax.redundant_parentheses] hint for each pair of grouping
       parentheses its mathematics reads the same without, with their
-      removal as the suggested fix ({!Redundant_parentheses.hints}). *)
+      removal as the suggested fix ({!Redundant_parentheses.hints}); and an
+      import that binds an alias the theory does not use has an
+      [import.unused_alias] hint, recomputed from the whole theory's text
+      and [name.shorter] hints each time the theory is checked, a reused
+      import's included ({!Import_aliases.hints}). *)
   timing : timing option;
   (** What the command cost when it was checked here, whose ranges are
       those of the current text; [None] for a command installed from a
       theory image or a stored presentation, which no check ran. A command
-      of a reused prefix keeps the timing of the check that ran it. *)
+      whose result is reused keeps the timing of the check that ran it. *)
+  provenance : provenance;
 }
 
 type proved_obligation = {
@@ -125,6 +152,13 @@ type proved_obligation = {
   (** What the proof reported of the names it reads, once each in the order
       it reported them: those a page links, but no written fragment that
       only a hint reads.  An image's proof reports those it recorded. *)
+  proof_methods : string list;
+  (** The methods the proof called and the engines they entered, sorted, as
+      {!Mechanism_usage.recording} names them: every call, nested and failed
+      ones included. An image's proof reports those it recorded. *)
+  proof_seconds : float;
+  (** Wall-clock seconds the proof took to run; for an image's proof, those
+      it recorded. *)
   source_checked : bool;
   (** False when the theorem came from a theory image rather than the
       authored proof. *)
@@ -139,6 +173,12 @@ type stored_proof = {
   stored_occurrences : Parser.occurrence list;
   (** The occurrences the stored proof reported when it ran, as
       {!proved_obligation.proof_occurrences}. *)
+  stored_methods : string list;
+  (** The methods the stored proof called when it ran, as
+      {!proved_obligation.proof_methods}. *)
+  stored_seconds : float;
+  (** The seconds the stored proof took when it ran, as
+      {!proved_obligation.proof_seconds}. *)
 }
 (** A theorem stored for a proof obligation, with what its proof reported. *)
 
@@ -299,6 +339,15 @@ type checked = private {
   warnings : Diagnostic.t list;
   (** Those of the theory's own documentation. *)
   reused : int;
+  (** How many commands, from the first, kept the results of the previous
+      check ({!check_options.previous}). *)
+  reused_suffix : int;
+  (** How many commands after those edited kept the results of the
+      previous check, or the theorems their proofs proved there, as
+      {!check} describes. *)
+  forked : int;
+  (** How many lemmas' proofs ran ahead on other domains and were adopted
+      ({!check_options.places}). *)
   reusable : bool;
   source_checked : bool;
   (** This theory's own command proofs retain authored-source validation.
@@ -401,9 +450,14 @@ type prefix = private {
 (** Successfully checked commands before a failure. This is a query snapshot,
     not a checked document or an importable loader entry. *)
 
-type progress = { document : Theory_syntax.t; checked : int; next : Source.range option }
+type progress = { document : Theory_syntax.t; checked : int; next : Source.range option; ahead : Source.range list }
 (** The first [checked] commands of [document] are checked; the next, if
-    there is one, is being checked at [next]. *)
+    there is one, is being checked at [next]. A check forking proofs
+    ({!check_options.places}) gives in [ahead], in source order, the later
+    lemmas whose proofs are running on other domains, or have run there and
+    await the ordered check, which alone decides whether each is checked or
+    failed. A lemma whose proof ahead failed is not among them: the ordered
+    check proves it again, and only that verdict counts. *)
 
 type command_outcome =
   | Command_checked of {source_checked : bool}
@@ -412,15 +466,17 @@ type command_outcome =
 
 type command_profile = {
   now : unit -> float;
-  on_command : Source.range -> float -> command_outcome -> (string * float) list -> (string * int) list -> unit;
+  on_command : Source.range -> float -> command_outcome -> string list -> (string * float) list -> (string * int) list -> unit;
 }
 
 (** Report the elapsed monotonic time of each executed command, including
     a command that fails or is interrupted. A reused prefix runs no commands.
     [source_checked] is false if a stored certificate discharged a proof
-    obligation within the command. The last two arguments give elapsed phases
-    and event counts. The phases include preparation, proof and transport for
-    lemmas and interpretations. *)
+    obligation within the command. The string list names the methods its
+    proofs called and the engines they entered, as {!timing.methods} does;
+    it is empty for an interrupted command. The last two arguments give
+    elapsed phases and event counts. The phases include preparation, proof
+    and transport for lemmas and interpretations. *)
 
 type check_options = {
   command_profile : command_profile option;
@@ -435,6 +491,10 @@ type check_options = {
   on_progress : (progress -> unit) option;
   on_warning : (Diagnostic.t -> unit) option;
   parse_error : Diagnostic.t option;
+  places : Theory_scheduler.places option;
+  (** The places of the load checking the theory, from which {!check}
+      borrows idle places to fork proofs as described there; [None], the
+      default, checks every proof in order on the caller. *)
 }
 (** How {!check} runs and what it reports. *)
 
@@ -456,7 +516,35 @@ val check : ?options:check_options -> Theory.t -> Theory_syntax.t -> (checked, D
     and results, and a reported prefix, carry the resolved documentation.
     Reuse preserves kernel
     objects while relocating every retained origin to the new source snapshot.
-    Changed commands and their entire suffix are executed afresh. On command
+    Changed commands are executed afresh. So are the commands after them,
+    except where they read exactly what they read before. When the only change is to the
+    proof of one lemma, with the space before it, and that lemma proves a
+    theorem recorded alike to the one it proved before
+    ({!Kernel.Image.recorded_alike}: the same statement, grade and
+    declarations used), the commands after it read exactly what they read
+    before, and keep their previous results. When the commands that
+    changed, as they were and as they are, are all lemmas without
+    attributes, the names they declare may have changed meaning, and
+    nothing else has: a later lemma that writes none of those names, as a
+    name or a name's component, cites no fact by its statement between
+    quotation marks, traces no method, and neither splits [cases], which
+    may look among all the theory's facts for a decision
+    ({!Theory.support}), nor calls a proof method that is a script, reads
+    the same facts as before, and is offered the theorem it proved then,
+    which stands for its proof
+    once {!Proof_state.try_certify} accepts it for the goal the lemma's
+    statement elaborates to now, in the current signature; it keeps the
+    warnings and timing its proof had, and its observations are replayed
+    when asked for. Where a changed lemma lies in an open locale, a later
+    lemma in an open locale, whose context holds that lemma's fact, is
+    checked again. A changed lemma named under a constant or a type, as in
+    [c.spec], may be found by a name a method builds rather than one a
+    proof writes, and ends the reuse. A later lemma whose theorem is not
+    so accepted and differs from the one it proved before changes the meaning of its own
+    name too, and any other later command that may read a changed name
+    ends the reuse. A traced check keeps no later result or theorem. The
+    checked document counts the later commands kept ([reused_suffix]), and
+    each result says where it came from ({!provenance}). On command
     failure, [on_failure] observes only the successfully checked prefix, in the
     current source version. [on_progress] observes the reused prefix before
     any command is executed and then each command as it is checked, on the
@@ -468,7 +556,32 @@ val check : ?options:check_options -> Theory.t -> Theory_syntax.t -> (checked, D
     after checking its commands, the document still returns that error. It can
     never produce a successful checked document or loader entry. [observe]
     is passed to {!execute} for every command; a reused prefix keeps what it
-    had. [image] is passed to {!execute} for every executed command. *)
+    had. [image] is passed to {!execute} for every executed command.
+
+    With [places], of more than one, in a check that reuses no previous one
+    and has no [image], extension, host, parse error or trace, proofs are
+    forked: while the caller, a task of the load, checks the commands in
+    order, helpers on the load's idle places ({!Theory_scheduler.lend}),
+    never more than the load's jobs with the caller and its other theories
+    and never one a theory ready to run could have, run ahead the
+    proofs of later lemmas that cannot read the lemmas between: outside a
+    locale, past lemmas without attributes, a later lemma that writes none
+    of their names, cites no fact by its statement, traces no method and
+    neither splits [cases] nor calls a method script. Only the caller
+    elaborates statements and publishes theorems, so the checked theory,
+    the order of its facts, its interface digest, its warnings and the first
+    failure are those of the check without forking. A theorem proved ahead
+    is offered to the caller as a stored proof is, and stands for the
+    lemma's proof only once {!Proof_state.try_certify} accepts it for the
+    goal the caller has just elaborated, in the current signature; its
+    command keeps the warnings, occurrences and timing of the proof that ran,
+    with provenance {!Ran}, and charges the theory's step allowance the steps
+    it took, or runs again in order if they no longer fit. A lemma whose
+    proof ahead failed, ran out of a budget or was stopped is proved again by
+    the caller, which so reports every failure itself. Nothing is published
+    before its proof has succeeded, and the check returns only once each
+    proof it adopted has: there is no pending result. Helpers still running
+    when the check ends are stopped and their work discarded. *)
 
 val forget_caches : checked -> unit
 (** Drop the proof-search caches of the checked theory's snapshots
@@ -476,6 +589,15 @@ val forget_caches : checked -> unit
     established and the indexes its rewrites were searched by. Nothing
     checked changes; a later query in one of these snapshots rebuilds what
     it needs. *)
+
+val declared_names : Theory_syntax.command -> string list
+(** The names a command declares, read from its text without checking it:
+    a lemma's, locale's, bundle's or method's own name, an
+    interpretation's prefix, the name a definition or type writes in its
+    head, and the constructors and fields a datatype, structure or class
+    writes among its members, each by its last component. Notation,
+    attribute, include and deriving declarations, instances and the rest
+    declare none here. *)
 
 type failure = {
   command : Source.range;
@@ -540,6 +662,35 @@ val installed : ?results:result list -> Theory_syntax.t -> initial:Theory.t -> T
     the theory its imports joined: no command was elaborated here.  It has
     the [results] {!read_presentation} read, none by default, and its
     documentation is resolved again. *)
+
+type resolution
+(** How a theory's own documentation, the block above its header, resolves
+    as {!installed} resolves it with no theory linked: the documentation,
+    its warnings, and the names it looked for as theories, which a load
+    that links one of them resolves otherwise. *)
+
+val header_resolution : Theory_syntax.t -> Theory.t -> resolution option
+(** The resolution of the document's own documentation in the theory, as
+    {!installed} resolves it with no theory linked, or [None] where the
+    document has none. *)
+
+val write_resolution : Image_codec.writer -> resolution option -> unit
+(** Record a {!header_resolution} in a theory image. *)
+
+val read_resolution : Image_codec.reader -> resolution option
+(** A resolution {!write_resolution} recorded. *)
+
+val resolution_holds : linked:(string -> bool) -> resolution option -> bool
+(** Whether the resolution is what resolving the documentation again gives
+    where [linked] names the theories its links reach that the load finds,
+    as {!link_theories} resolves it: whether no name it looked for as a
+    theory is linked. *)
+
+val installed_resolved : resolution option -> Theory_syntax.t -> initial:Theory.t -> Theory.t -> checked
+(** The document of a theory installed whole from its image, as
+    {!installed} gives it without results, with its documentation and its
+    warnings as recorded, resolving nothing: for a theory installed over
+    {!Theory.export_join} of its imports, whose names it cannot resolve. *)
 
 val link_theories : exists:(Ident.t -> bool) -> checked -> checked
 (** Resolve explicit [theory@] navigation links against source theory headers,

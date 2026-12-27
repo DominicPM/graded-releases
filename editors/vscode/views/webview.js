@@ -19,9 +19,17 @@
  */
 const crypto = require('node:crypto');
 const { messages } = require('../media/protocol');
+const schema = require('../media/protocol.json');
 
 /** The scripts in media/ that every page runs, in order, before its own. */
 const sharedScripts = Object.freeze(['protocol.js', 'proof-state.js', 'terms.js']);
+
+/**
+ * The protocol's schema as a page reads it, in the element graded-protocol,
+ * from which protocol.js takes the checking states: a data block, which runs
+ * nothing, with every [<] escaped so that no text in it can close the element.
+ */
+const protocolData = `<script type="application/json" id="graded-protocol">${JSON.stringify(schema).replace(/</g, '\\u003c')}</script>`;
 
 /**
  * A message between a page and its view: its kind, and the fields that kind carries.
@@ -101,7 +109,7 @@ class View {
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; font-src ${webview.cspSource}; img-src data:; script-src 'nonce-${nonce}';">
       <link rel="stylesheet" href="${resource('common.css')}"><title>${this.page.title}</title></head>
       <body>${this.page.body}<div id="tooltip" role="tooltip" hidden></div>
-      ${[...sharedScripts, ...this.page.scripts].map(script => `<script nonce="${nonce}" src="${resource(script)}"></script>`).join('')}
+      ${protocolData}${[...sharedScripts, ...this.page.scripts].map(script => `<script nonce="${nonce}" src="${resource(script)}"></script>`).join('')}
       </body></html>`;
     this.view = view;
     view.onDidDispose(() => { if (this.view === view) this.view = undefined; });

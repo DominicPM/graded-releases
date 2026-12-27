@@ -55,7 +55,9 @@ let snake_case text =
     end in
   go 0 false;
   let text = Buffer.contents buffer in
-  if text = "" then "value" else
+  (* A name written wholly outside the alphabet, such as [∅], keeps no
+     letter or digit, and a lone separator is no identifier. *)
+  if String.for_all (Char.equal '_') text then "value" else
   match text.[0] with '0' .. '9' -> "value_" ^ text | _ -> text
 let numbered name index =
   let upper_camel = name <> "" && Char.uppercase_ascii name.[0] = name.[0] && Char.lowercase_ascii name.[0] <> name.[0]
@@ -72,8 +74,11 @@ let declaration term =
 let basename term = match fst (Syntax.strip_applications term) with
   | Constant (symbol, _) when declaration term -> Internal_error.head (List.rev (String.split_on_char '.' symbol.name))
   | Variable _ | Constant _ | Application _ | Abstraction _ -> invalid_arg "layout requires a constant declaration"
-let find bindings constant = List.find_map (fun binding ->
-    if term_equal binding.constant constant then Some binding.destination else None) bindings
+let destinations bindings =
+  let index = List.fold_left (fun index binding ->
+      if Terms.mem binding.constant index then index else Terms.add binding.constant binding.destination index)
+      Terms.empty bindings in
+  fun constant -> Terms.find_opt constant index
 let allocate ?control ~policy ~default_file ~rules constants =
   let control = Search_control.resolve control in
   let errors = ref [] in

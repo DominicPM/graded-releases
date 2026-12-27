@@ -12,22 +12,15 @@ type job
 type outcome
 (** A finished {!job}'s result, to be published by {!finish}. *)
 
-type imports = { checked : int; total : int; current : Graded.Theory_name.t list }
-(** How far a running check has loaded the theories its document imports,
-    directly or not: [checked] of [total] have checked or been taken from the
-    cache, and the [current] ones are being checked, or awaited from another
-    load checking them, earliest begun first. A status names the first three
-    and counts the rest. *)
+type imports = Checking_notification.imports = { checked : int; total : int; current : Graded.Theory_name.t list }
+(** As {!Checking_notification.imports}. *)
 
-type discovery = { read : int; found : int; latest : Graded.Theory_name.t }
-(** How far a running check has discovered the theories its document
-    imports, before it knows them all: it has read [read] of the [found]
-    theories named so far, [latest] last; see
-    {!Graded.Theory_loader.Discovering}. *)
+type discovery = Checking_notification.discovery = { read : int; found : int; latest : Graded.Theory_name.t }
+(** As {!Checking_notification.discovery}. *)
 
-type loading = Discovering of discovery | Importing of imports
-(** How far a running check has loaded its document's imports: discovering
-    them, then importing them once all are known. *)
+type loading = Checking_notification.loading = Discovering of discovery | Importing of imports
+(** How far a running check has loaded its document's imports, as
+    {!Checking_notification.loading}. *)
 
 val create : ?authority:Graded.Theory_loader.authority -> ?read:(Graded.Theory_name.t -> (Graded.Source.t, string) result) ->
   ?dependants:(poll:(unit -> unit) -> Graded.Theory_name.t -> Graded.Theory_name.t list) ->
@@ -55,7 +48,7 @@ val create : ?authority:Graded.Theory_loader.authority -> ?read:(Graded.Theory_n
     change outdates a closed theory's outcome only when the file's text is
     no longer the text the outcome was reached from. Only {!receive} leaves
     outcomes the [authority] has published since the last report to the
-    next {!refresh}, which the transport calls at its own pace. A theory
+    next {!survey}, which the transport takes at its own pace. A theory
     counts as reported only once a notification within the editor
     protocol's limits ({!Graded_wire.Limits.editor}) carries it: a report
     too large to send is split, and a theory too large to describe alone is
@@ -108,7 +101,12 @@ val deferred : t -> Graded_wire.Json.t ->
     the session but caches of its own documents' views, so it may run on
     another domain while the session goes on receiving edits, provided
     such computations run one at a time; [cancelled] says whether the
-    client has cancelled the request. [None] for every other message. *)
+    client has cancelled the request. [None] for every other message. Which
+    requests these are is {!Lsp_request.replays}. *)
+
+val cancelled : Graded_wire.Json.t -> Graded_wire.Json.t
+(** [cancelled id] is the reply to the request [id] that the client
+    cancelled before it was answered, which is then not computed at all. *)
 
 val dropped : t -> string -> t * Graded_wire.Json.t list
 (** [dropped state reason]: a message from the client could not be read, as
@@ -206,11 +204,24 @@ val finish : t -> outcome -> t * Graded_wire.Json.t list
     that resource's code instead. Never raises, except [Cancelled] or
     [Sys.Break]. *)
 
-val refresh : t -> t * Graded_wire.Json.t list
+type survey
+(** The theories whose outcomes the [authority] retains, read from a snapshot
+    of a session. *)
+
+val survey : t -> survey
+(** Read what the [authority] retains, such as imports a running check, or
+    another user of the [authority], has published, as of the given session.
+    This is the costly part of a [graded/theories] report, linear in the
+    retained theories and their imports, so a transport bounds how often it
+    calls this, and calls it off its request loop: it reads only the
+    immutable session and the [authority]'s published state, and may run on
+    any domain while the transport goes on with later sessions. *)
+
+val adopt : t -> survey -> t * Graded_wire.Json.t list
 (** A [graded/theories] notification for theories whose state changed since
-    the last one, such as imports a running check, or another user of the
-    [authority], has published. Reading the [authority]'s outcomes is the
-    costly part of a report, so a transport bounds how often it calls this. *)
+    the last one, by the survey. A survey taken before the stale theories or
+    the open documents changed, or one no newer than what the session
+    already reports, changes nothing. *)
 
 val stopping : t -> bool
 (** Whether the client has requested [shutdown] (or [exit]): the transport

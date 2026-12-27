@@ -247,6 +247,19 @@ let () =
       check_eq "ordinary diagnostics keep the same readable term" ~show:Fun.id
         (Printer.string_of_term_in (Printer.options syntax) scope small)
         (Printer.diagnostic_term_in (Printer.options syntax) scope small));
+  run "a diagnostic display of a shared term costs its graph, not its tree" (fun () ->
+      (* [x + x] nested sixty times, as the simplifier writes [2 ^ (i + 60)]:
+         sixty-one distinct nodes on the [+] spine and a tree of 2^60 leaves. *)
+      let syntax = Theory.syntax theory in
+      let scope = Namespace.open_namespace (Ident.of_string "Arithmetic.Natural.Basic") (Theory.scope theory) in
+      let leaf = Parser.parse_term ~scope syntax "(i : ℕ)" in
+      let plus = operator (operator (Parser.parse_term ~scope syntax "(i : ℕ) + i")) in
+      let rec doubled n term = if n = 0 then term else doubled (n - 1) (make_applications (plus, [term; term])) in
+      let term = make_equation (doubled 60 leaf, leaf) in
+      let shown, work = Work_budget.measured_uncharged (fun () ->
+          Printer.diagnostic_term_in (Printer.options syntax) scope term) in
+      check "the display is truncated at its bound" (String.length shown < 4200 && contains shown "[display truncated]");
+      check (Printf.sprintf "the display does %d units of work, far below the tree's size" work) (work < 1_000_000));
   run "polymorphic induction displays retain readable case expressions" (fun () ->
       let syntax = Theory.syntax theory in
       let scope = List.fold_left (fun scope name -> Namespace.open_namespace (Ident.of_string name) scope)

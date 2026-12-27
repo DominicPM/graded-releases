@@ -117,7 +117,7 @@ let resolve ?control ?(contexts = []) ?(polymorphic_datatypes = false) ?(separat
       else Private in
     let configured = List.fold_left (fun configured (spec : Profile.datatype) ->
         Search_control.step control;
-        let ty = try Parser.parse_type (Theory.syntax theory) ~scope:(Theory.scope theory) spec.source_name with Refusal.Refused message ->
+        let ty = try Parser.parse_type (Theory.syntax theory) ~scope:(Theory.scope theory) spec.source_name with Refusal.Refused {reason = message; _} ->
           fail ~primary:spec.source Problem.FunctionalType message in
         if Types.mem ty configured then fail ~primary:spec.source Problem.FunctionalLayout "datatype placement repeats the same source type instance";
         if not (List.exists (fun (datatype : Functional_ir.datatype) -> type_equal ty datatype.ty) source.datatypes) then
@@ -425,7 +425,7 @@ let resolve ?control ?(contexts = []) ?(polymorphic_datatypes = false) ?(separat
                         | Ok selector -> selector | Error problems -> raise (Refused problems) in
                       let constant = Constant_selector.constant selector in
                       let expected = Syntax.make_function_type (datatype.ty, field_type) in
-                      let constant = try instantiate (Syntax.type_match (type_of constant) expected []) constant with Refusal.Refused message ->
+                      let constant = try instantiate (Syntax.type_match (type_of constant) expected []) constant with Refusal.Refused {reason = message; _} ->
                         fail ~primary:spec.source Problem.FunctionalProjection message in
                       if not (type_equal (type_of constant) expected && Constant_selector.matches selector constant) then
                         fail ~primary:spec.source Problem.FunctionalProjection "field projection has a different actual receiver or result type";

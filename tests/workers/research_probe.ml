@@ -33,7 +33,7 @@ let () =
       while true do Unix.sleepf 0.01 done) in
   let before_install uri = if Filename.basename uri = "Faulty.grd" then raise Not_found else pause "before" in
   let after_install _ = pause "installed" and after_remove _ = pause "removed" in
-  let service = Research_service.create ~jobs:2 ~capacity:4 ~grace ~authority ~before_install ~after_install ~after_remove ~build ~root base in
+  let service = Research_service.create ~jobs:2 ~capacity:4 ~grace ~authority ~before_install ~after_install ~after_remove ~build ~workspace:(Graded_editor.Workspace.create root) base in
   let context = ref (fun (_ : J.t) -> J.Null) in
   let fragments = ref [||] and pressure_data = ref [||] in
   let wrap name call =
@@ -105,7 +105,7 @@ let () =
       if Array.length Sys.argv > 5 && Sys.argv.(5) = "--listen" then (
         let dirty = Atomic.make [] in
         let unsaved uris = List.filter (fun uri -> List.mem uri (Atomic.get dirty)) uris in
-        let socket = Research_socket.listen ~root ~build ~unsaved (fun () -> Research_service.tools ~wrap service) in
+        let socket = Research_socket.listen ~marker:(Research_service.handle_marker service) ~root ~build ~unsaved (fun peer -> Research_service.tools ~wrap ~peer service) in
         print_endline ("listening " ^ Research_endpoint.path ~root);
         (try while true do
              let line = input_line stdin in

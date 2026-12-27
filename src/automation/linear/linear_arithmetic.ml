@@ -136,7 +136,7 @@ let reached (cliffs : cliffs) reason =
    exact and perhaps far slower one could stand in: it ends the method,
    naming the command that repairs it. *)
 let require_current env export =
-  Option.iter (Replay_fault.fault ~source:"arith" "%s") (Native_providers.stale env ~exports:[export])
+  Option.iter (Replay_fault.stale ~source:"arith") (Native_providers.stale env ~exports:[export])
 
 let native_fallback ?(engine = "arith") ~cliffs env (variables, inputs) =
   let control = env.Algebra_laws.control in
@@ -451,11 +451,11 @@ and statement st c key =
         if Ring.additive c.n then raise Unavailable else if Ring.natural c.n then make_successor x else plus c x (unit ()) in
       by [ x; y ] (make_iff (less c x y, le c successor y)) []
   | Zero_le -> by [ x ] (le c zero_term x) []
-  | Zero_le_one -> by [] (le c (Ring.render c.n []) (unit ())) []
+  | Zero_le_one -> by [] (le c (Ring.render c.n Ring.zero) (unit ())) []
   | Zero_less_one ->
       (* 0 < 1, as the library states it, or where the carrier is discrete
          from 0 + 1 ≤ 1. *)
-      let zero = Ring.render c.n [] and one = unit () in
+      let zero = Ring.render c.n Ring.zero and one = unit () in
       let target = less c zero one in
       derived [] target (fun () ->
           match establish st c [] target with
@@ -495,7 +495,7 @@ and statement st c key =
       (* Positive factors have a positive product, as the library states it
          for an ordered domain. *)
       let multiply = match c.mul_f with Some f -> f | None -> raise Unavailable in
-      let zero = Ring.render c.n [] in
+      let zero = Ring.render c.n Ring.zero in
       by [ x; y ] (make_implication (less c zero x, make_implication (less c zero y,
                                                                     less c zero (make_applications (multiply, [ x; y ]))))) []
   | Mul_inverse | Inverse_zero | Fraction_eq ->
@@ -507,9 +507,9 @@ and statement st c key =
       (* The enclosing case admits only these three laws. *)
       (match[@warning "-4"] key with
        | Mul_inverse ->
-           by [ x ] (make_implication (make_negation (make_equation (x, Ring.render c.n [])), make_equation (mul x (inv x), unit ()))) []
+           by [ x ] (make_implication (make_negation (make_equation (x, Ring.render c.n Ring.zero)), make_equation (mul x (inv x), unit ()))) []
        | Inverse_zero ->
-           let zero = Ring.render c.n [] in
+           let zero = Ring.render c.n Ring.zero in
            by [] (make_equation (inv zero, zero)) []
        | _ ->
            by [ x; y ] (make_equation (make_applications (operation c.fraction_f, [ x; y ]), mul x (inv y)))
@@ -523,7 +523,7 @@ and statement st c key =
       let mul a b = make_applications (operation c.mul_f, [ a; b ]) in
       let quot a b = make_applications (operation c.div_f, [ a; b ]) in
       let rem a b = make_applications (operation c.mod_f, [ a; b ]) in
-      let zero = Ring.render c.n [] in
+      let zero = Ring.render c.n Ring.zero in
       (* The enclosing case admits only the laws of division. *)
       (match[@warning "-4"] key with
        | Div_mod -> by [ x; y ] (make_equation (plus c (mul y (quot x y)) (rem x y), x)) []
@@ -711,11 +711,11 @@ let make_carrier st ty =
   let reading () =
     match Ring.normaliser st.env st.goal ty with
     | n -> Ok n
-    | exception Refusal.Refused reason ->
+    | exception Refusal.Refused {reason; _} ->
         let said = Printf.sprintf "%s is read without its products: %s" (st.env.show_type ty) reason in
         match Ring.additive_normaliser st.env st.goal ty with
         | n -> note_lazily st said (lazy (said ^ Ring.lacking st.env st.goal ty)); Ok n
-        | exception Refusal.Refused reason -> Error reason in
+        | exception Refusal.Refused {reason; _} -> Error reason in
   match op (order ^ "le") 1, op (order ^ "less") 1, op (operations ^ "add") 1 with
   | Some le_f, Some less_f, Some add_f ->
       (match reading () with
@@ -847,14 +847,18 @@ let excluded st t =
 
 type fact = { th : thm; rel : rel; p : Ring.polynomial; q : Ring.polynomial }
 
-let positive p = List.filter (fun (t : Ring.mterm) -> Z.sign t.c > 0) p
-let negative p = List.filter_map (fun (t : Ring.mterm) -> if Z.is_negative t.c then Some { t with c = Z.neg t.c } else None) p
+(** The terms of a polynomial, in its order. *)
+let terms (p : Ring.polynomial) = (p :> Ring.mterm list)
+
+let positive p = Ring.polynomial (List.filter (fun (t : Ring.mterm) -> Z.sign t.c > 0) (terms p))
+let negative p =
+  Ring.polynomial (List.filter_map (fun (t : Ring.mterm) -> if Z.is_negative t.c then Some { t with c = Z.neg t.c } else None) (terms p))
 
 (** The constant term of a polynomial, zero where it has none. *)
-let constant_of p = List.fold_left (fun k (t : Ring.mterm) -> if List.is_empty t.m then Z.add k t.c else k) Z.zero p
+let constant_of p = List.fold_left (fun k (t : Ring.mterm) -> if List.is_empty t.m then Z.add k t.c else k) Z.zero (terms p)
 
 (** The polynomial of a constant. *)
-let constant_polynomial k : Ring.polynomial = if Z.is_zero k then [] else [ { Ring.c = k; m = [] } ]
+let constant_polynomial k = Ring.polynomial [ { Ring.c = k; m = [] } ]
 
 (** [⊢ l ⋈ r] rewritten by [⊢ l = l'] and [⊢ r = r'] to [⊢ l' ⋈ r']. *)
 let rewrite_sides th el er = equality_modus_ponens (application_congruence (apply_to_term (operator (operator (conclusion th))) el) er) th
@@ -876,7 +880,7 @@ let normalise st c rel th =
   let p = positive d and q = negative d in
   let common = Ring.difference_of pl p in
   let th =
-    if List.is_empty common then rewrite_sides th tl tr
+    if List.is_empty (terms common) then rewrite_sides th tl tr
     else
       let z = Ring.render c.n common in
       let rp = Ring.render c.n p and rq = Ring.render c.n q in
@@ -913,17 +917,17 @@ let rec scale st c k f =
     irreflexivity, and a positive constant compared with [0] by
     [evaluate]. *)
 let absurd st c f =
-  let constant p = List.for_all (fun (t : Ring.mterm) -> List.is_empty t.m) p in
-  if not (constant f.p && constant f.q) || not (List.is_empty f.q) || (f.rel = Le && List.is_empty f.p) then
+  let constant p = List.for_all (fun (t : Ring.mterm) -> List.is_empty t.m) (terms p) in
+  if not (constant f.p && constant f.q) || not (List.is_empty (terms f.q)) || (f.rel = Le && List.is_empty (terms f.p)) then
     internal "the certificate does not end in a false comparison";
-  if List.is_empty f.p then modus_ponens (not_elim (inst st c Less_irrefl [ Ring.render c.n [] ])) f.th
+  if List.is_empty (terms f.p) then modus_ponens (not_elim (inst st c Less_irrefl [ Ring.render c.n Ring.zero ])) f.th
   else if Ring.natural c.n && available st c Discrete && available st c Zero_le && available st c Le_not_less
           && (f.rel = Le || available st c Less_le) then
     (* At ℕ, [k ⋈ 0] for a positive constant [k = Suc r] gives [r < 0] by
        discreteness, which [0 ≤ r] refutes: ℕ's own order laws suffice
        where its numerals cannot be evaluated. *)
     let k = constant_of f.p in
-    let z = Ring.render c.n [] and big = Ring.render c.n f.p in
+    let z = Ring.render c.n Ring.zero and big = Ring.render c.n f.p in
     let r = Ring.render c.n (constant_polynomial (Z.sub k Z.one)) in
     let le_th = if f.rel = Le then f.th else modus_ponens (inst st c Less_le [ big; z ]) f.th in
     let suc_le = rewrite_sides le_th (sym (towards c (Ring.normalise c.n (make_successor r)) big)) (reflexive z) in
@@ -939,8 +943,8 @@ let absurd st c f =
     let one = if f.rel = Le then normalise st c Lt (inst st c Zero_less_one [])
       else normalise st c Le (inst st c Zero_le_one []) in
     let sum = add st c f (scale st c k one) in
-    if not (List.is_empty sum.p) || not (List.is_empty sum.q) || sum.rel <> Lt then internal "a positive constant is not cancelled";
-    modus_ponens (not_elim (inst st c Less_irrefl [ Ring.render c.n [] ])) sum.th
+    if not (List.is_empty (terms sum.p)) || not (List.is_empty (terms sum.q)) || sum.rel <> Lt then internal "a positive constant is not cancelled";
+    modus_ponens (not_elim (inst st c Less_irrefl [ Ring.render c.n Ring.zero ])) sum.th
   else
     (* Where neither the order laws nor evaluation refute it, the law the
        carrier lacks is what the refusal names, not evaluation's own
@@ -981,10 +985,10 @@ let tighten_by ?integral st c g f =
   let d = Ring.difference_of f.p f.q in
   let k = constant_of d in
   let quotient a = Z.quotient_exact a g in
-  if Z.compare g Z.one <= 0 || List.exists (fun (t : Ring.mterm) -> not (List.is_empty t.m) && quotient t.c = None) d then
+  if Z.compare g Z.one <= 0 || List.exists (fun (t : Ring.mterm) -> not (List.is_empty t.m) && quotient t.c = None) (terms d) then
     internal "%s does not divide the coefficients of a tightened fact" (Z.to_string g);
   let d' = Ring.sum (constant_polynomial (Z.ceil_div k g))
-      (List.filter_map (fun (t : Ring.mterm) -> if List.is_empty t.m then None else Some { t with c = Internal_error.expected "an exact quotient" (quotient t.c) }) d) in
+      (Ring.polynomial (List.filter_map (fun (t : Ring.mterm) -> if List.is_empty t.m then None else Some { t with c = Internal_error.expected "an exact quotient" (quotient t.c) }) (terms d))) in
   let p' = positive d' and q' = negative d' in
   let rp = Ring.render c.n p' and rq = Ring.render c.n q' in
   let target = le c rp rq in
@@ -1017,7 +1021,7 @@ let unknown c m =
 (** The form of a polynomial over the carrier's unknowns. *)
 let form_of c (p : Ring.polynomial) =
   Linear_form.make (List.filter_map (fun (t : Ring.mterm) ->
-      if List.is_empty t.m then None else Some (Linear_form.Variable.of_int (unknown c t.m), t.c)) p) (constant_of p)
+      if List.is_empty t.m then None else Some (Linear_form.Variable.of_int (unknown c t.m), t.c)) (terms p)) (constant_of p)
 
 (** A fact [p ⋈ q] as the constraint [q - p ≥ 0], or [> 0] when strict. *)
 let constraint_of c f : Linear_form.constraint_ = { form = form_of c (Ring.difference_of f.q f.p); strict = f.rel = Lt }
@@ -1028,14 +1032,14 @@ type input = Fact of fact | Nonnegative of int list
     ℕ each unknown is also nonnegative. *)
 let inputs_of st c facts =
   let monomials = List.sort_uniq compare
-      (List.concat_map (fun f -> List.filter_map (fun (t : Ring.mterm) -> if List.is_empty t.m then None else Some t.m) (f.p @ f.q)) facts) in
+      (List.concat_map (fun f -> List.filter_map (fun (t : Ring.mterm) -> if List.is_empty t.m then None else Some t.m) (terms f.p @ terms f.q)) facts) in
   let nonnegative = if Ring.natural c.n && available st c Zero_le then List.map (fun m -> Nonnegative m) monomials else [] in
   Array.of_list (List.map (fun f -> Fact f) facts @ nonnegative)
 
 (** The input as the fact [⊢ p ≤ q]. *)
 let input_fact st c = function
   | Fact f -> f
-  | Nonnegative m -> normalise st c Le (inst st c Zero_le [ Ring.render c.n [ { c = Z.one; m } ] ])
+  | Nonnegative m -> normalise st c Le (inst st c Zero_le [ Ring.render c.n (Ring.polynomial [ { c = Z.one; m } ]) ])
 
 let input_constraint c = function
   | Fact f -> constraint_of c f
@@ -1059,13 +1063,12 @@ let replay_refutation ?integral st c inputs ~expand (tree : Linear_certificate.r
   let monomial_of = Hashtbl.create 16 in
   Algebra_terms.Monomials.iter (fun m v -> Hashtbl.replace monomial_of v m) c.unknowns;
   let polynomial (f : Linear_form.t) =
-    List.fold_left (fun acc (v, a) ->
+    Ring.polynomial ({ Ring.c = f.constant; m = [] } :: List.map (fun (v, a) ->
         Search_control.step st.env.control;
         let monomial = match Hashtbl.find_opt monomial_of (Linear_form.Variable.to_int v) with
           | Some monomial -> monomial
           | None -> internal "a refutation uses an unknown variable" in
-        Ring.sum acc [ { Ring.c = a; m = monomial } ])
-      (constant_polynomial f.constant) f.terms in
+        { Ring.c = a; m = monomial }) f.terms) in
   let hypotheses = Hashtbl.create 16 and memo = Certificate_nodes.create 64 in
   let unit = lazy (normalise st c Le (inst st c Zero_le_one [])) in
   let rec replay (cert : Linear_certificate.cert) =
@@ -1394,10 +1397,12 @@ let numeral_inverse ?(evaluate = false) st c mul_f d =
   let mul a b = make_applications (mul_f, [ a; b ]) in
   match Ring.normalise c.n d with
   | exception Refusal.Refused _ -> None
-  | _, [ { Ring.c = k; m = [] } ] ->
+  | _, p ->
+  match (p :> Ring.mterm list) with
+  | [ { Ring.c = k; m = [] } ] ->
       (* d ≠ 0 for a nonzero numeral: the other side of the comparison
          that would make it zero is a positive constant against zero. *)
-      let zero = Ring.render c.n [] in
+      let zero = Ring.render c.n Ring.zero in
       let ordered lo hi =
         let target = less c lo hi in
         disj_cases (inst st c Split [ hi; lo ])
@@ -1458,8 +1463,8 @@ let denominator_equation ?(evaluate = false) st c mul_f m i atom n d =
   | None -> None
   | Some inverse ->
       let cancelled = cancelled_denominator st c mul_f inverse n d in
-      let rest = Ring.render c.n [ { Ring.c = Z.one; m = remove_one i m } ] in
-      let whole = mul d (Ring.render c.n [ { Ring.c = Z.one; m } ]) in
+      let rest = Ring.render c.n (Ring.polynomial [ { Ring.c = Z.one; m = remove_one i m } ]) in
+      let whole = mul d (Ring.render c.n (Ring.polynomial [ { Ring.c = Z.one; m } ])) in
       let regrouped = towards c (Ring.normalise c.n whole) (mul rest (mul d atom)) in
       Some (transitivity regrouped (apply_to_term (make_application (mul_f, rest)) cancelled))
 
@@ -1614,7 +1619,7 @@ and add_fact st br c rel th =
     fire is dropped from the reading. *)
 and expand_atoms st br c f =
   let atoms = List.filter_map (fun (t : Ring.mterm) ->
-      match t.m with [ i ] -> Some (Ring.atom_term c.n i) | _ -> None) (f.p @ f.q) in
+      match t.m with [ i ] -> Some (Ring.atom_term c.n i) | _ -> None) (terms f.p @ terms f.q) in
   List.fold_left (fun br atom ->
       if List.exists (alpha_equal atom) br.expanded || not (opaque atom) then br
       else
@@ -1654,7 +1659,7 @@ and define_quotients st br c f =
               (match Ring.atom_term c.n i with
                | Application (Application (op, n, _), d, _) as q when alpha_equal op div_f || alpha_equal op mod_f -> Some (q, n, d)
                | Variable _ | Constant _ | Application _ | Abstraction _ -> None)
-          | _ -> None) (f.p @ f.q) in
+          | _ -> None) (terms f.p @ terms f.q) in
       List.fold_left (fun br (q, n, d) ->
           if List.exists (fun (c', n', d') -> c' == c && alpha_equal n n' && alpha_equal d d') br.defined then br
           else quotient_facts st { br with defined = (c, n, d) :: br.defined } c q n d) br operands
@@ -1662,15 +1667,17 @@ and define_quotients st br c f =
 
 and quotient_facts st br c q n d =
   match Ring.normalise c.n d with
-  | exception Refusal.Refused message ->
+  | exception Refusal.Refused {reason = message; _} ->
       note st ("a divisor is not read: " ^ message);
       drop st br "its divisor is not read" q
-  | _, [ { Ring.c = k; m = [] } ] when Z.sign k <> 0 ->
+  | _, p ->
+  match (p :> Ring.mterm list) with
+  | [ { Ring.c = k; m = [] } ] when Z.sign k <> 0 ->
       (match
          (* The sign of the numeral d, 0 < d or d < 0: the other case, d ≤ 0
             or 0 ≤ d, is a nonzero constant against zero, which the order
             laws refute. *)
-         let zero = Ring.render c.n [] in
+         let zero = Ring.render c.n Ring.zero in
          let positive = Z.sign k > 0 in
          let low, high = if positive then zero, d else d, zero in
          let target = less c low high in
@@ -1688,7 +1695,7 @@ and quotient_facts st br c q n d =
        with
        | facts -> List.fold_left (add_hyp st) br facts
        | exception Unavailable -> drop st br "the laws of quotient and remainder are not had" q
-       | exception Refusal.Refused message ->
+       | exception Refusal.Refused {reason = message; _} ->
            note st ("a quotient by a numeral is not defined: " ^ message);
            drop st br "its laws do not apply" q)
   | _ -> drop st br "its divisor is not a nonzero numeral" q
@@ -1705,7 +1712,7 @@ and clear_denominators st br c f =
   match c.mul_f, c.inv_f with
   | Some mul_f, Some inv_f ->
       let monomials = List.sort_uniq compare (List.filter_map (fun (t : Ring.mterm) ->
-          if List.is_empty t.m then None else Some t.m) (f.p @ f.q)) in
+          if List.is_empty t.m then None else Some t.m) (terms f.p @ terms f.q)) in
       List.fold_left (fun br m ->
           if List.exists (fun (c', m') -> c' == c && m' = m) br.cleared then br
           else
@@ -1718,7 +1725,7 @@ and clear_denominators st br c f =
                      | Some equation -> add_hyp st br equation
                      | None -> br
                      | exception Unavailable -> br
-                     | exception Refusal.Refused message ->
+                     | exception Refusal.Refused {reason = message; _} ->
                          note st ("a numeral denominator is not scaled out: " ^ message);
                          br)) br (List.sort_uniq Int.compare m)) br monomials
   | _ -> br
@@ -1738,7 +1745,7 @@ let differences br =
                    | Application (Application (f', x, _), y, _) as s when alpha_equal f' sub_f && not (List.exists (alpha_equal s) br.split) ->
                        Some (c, s, x, y)
                    | Variable _ | Constant _ | Application _ | Abstraction _ -> None)
-              | _ -> None) (f.p @ f.q)) br.facts
+              | _ -> None) (terms f.p @ terms f.q)) br.facts
 
 let carriers_of br =
   List.fold_left (fun found (c, _) -> if List.memq c found then found else found @ [ c ]) [] br.facts
@@ -1957,11 +1964,11 @@ let sum_towards st c rel a b taken =
   let _, pa = Ring.normalise c.n a and _, pb = Ring.normalise c.n b in
   let d = Ring.difference_of pa pb in
   let pg = positive d and qg = negative d in
-  let zero = Ring.render c.n [] in
+  let zero = Ring.render c.n Ring.zero in
   let start = normalise st c Le (inst st c Le_refl [ zero ]) in
   let sum = List.fold_left (fun acc (k, f) -> add st c acc (scale st c k f)) start taken in
   let excess = Ring.difference_of (Ring.difference_of sum.p sum.q) d in
-  if List.exists (fun (t : Ring.mterm) -> not (List.is_empty t.m)) excess then fail "the sum is not the comparison";
+  if List.exists (fun (t : Ring.mterm) -> not (List.is_empty t.m)) (terms excess) then fail "the sum is not the comparison";
   let k = constant_of excess in
   if Z.is_negative k then fail "the sum exceeds the comparison";
   let sum =
@@ -1972,7 +1979,7 @@ let sum_towards st c rel a b taken =
   let th = if rel = Le && sum.rel = Lt then
       modus_ponens (inst st c Less_le [ Ring.render c.n pg; Ring.render c.n qg ]) sum.th else sum.th in
   let common = Ring.difference_of pa pg in
-  let th = if List.is_empty common then th else mono st c rel (Ring.render c.n common) th in
+  let th = if List.is_empty (terms common) then th else mono st c rel (Ring.render c.n common) th in
   let l, r = match conclusion th with Application (Application (_, l, _), r, _) -> (l, r) | Variable _ | Constant _ | Application _ | Abstraction _ -> internal "not a comparison" in
   rewrite_sides th (towards c (Ring.normalise c.n l) a) (towards c (Ring.normalise c.n r) b)
 
@@ -2174,12 +2181,16 @@ and prove_under st br hyps goal = match with_hyps st br hyps with
     chained facts, and the type variables the goal fixes. *)
 type targets = { constants : term list; tyvars : simple_type list }
 
-(** The constants of a term, each at the type it takes there. *)
-let rec term_constants acc t = match t with
-  | Constant _ -> if List.exists (alpha_equal t) acc then acc else t :: acc
-  | Application (f, x, _) -> term_constants (term_constants acc f) x
-  | Abstraction (_, body, _) -> term_constants acc body
-  | Variable _ -> acc
+(** The constants of a term, each at the type it takes there, added to
+    [acc] in the order they are first met. Each node of the term is visited
+    once, charged ({!Term_nodes.visit}), so that a shared subterm costs
+    one visit. *)
+let term_constants acc t =
+  let found = ref acc in
+  Term_nodes.visit (function
+      | Constant _ as c -> if not (List.exists (alpha_equal c) !found) then found := c :: !found
+      | Application _ | Abstraction _ | Variable _ -> ()) [t];
+  !found
 
 (** A class-generic fact chained into the proof, as [pi_positive] is stated
     for every complete ordered field and cited at ℝ, read at the carriers the
@@ -2278,6 +2289,7 @@ let quote_positive_atom st ~context atom =
       refuse_atom "the term is not a supported linear-arithmetic atom"
 
 let prepare_atoms environment ~context ~bound atoms =
+  Mechanism_usage.(note_engine Linear_arithmetic);
   Proof_trace.span Proof_trace.Phase "arith atom preparation" @@ fun () ->
   Algebra_laws.protect_callbacks environment @@ fun env ->
   try
@@ -2306,7 +2318,7 @@ let prepare_atoms environment ~context ~bound atoms =
     let actual = Internal_error.expected "a carrier for the linear problem" !carrier in
     let unknowns = ref [] in
     Algebra_terms.Monomials.iter (fun monomial index ->
-        let term = Ring.render actual.n [{Ring.c = Z.one; m = monomial}] in
+        let term = Ring.render actual.n (Ring.polynomial [{Ring.c = Z.one; m = monomial}]) in
         unknowns := (index, term) :: !unknowns) actual.unknowns;
     let unknowns = List.sort (fun (left, _) (right, _) -> Int.compare left right) !unknowns in
     Ok {environment; context = goal.ctx; bound; entries;
@@ -2315,7 +2327,7 @@ let prepare_atoms environment ~context ~bound atoms =
   with
   | Atom_preparation_refused message -> Error (Unsupported ("arith: " ^ message))
   | Unavailable -> Error (Lacking_laws "arith: the carrier lacks a law needed to quote its atoms")
-  | Refusal.Refused message ->
+  | Refusal.Refused {origin = Not_applicable | Grade_exceeded; reason = message} ->
       Error (Unsupported (if String.starts_with ~prefix:"arith: " message then message else "arith: " ^ message))
 
 let refusal_reason = function Unsupported reason | Lacking_laws reason -> reason
@@ -2330,8 +2342,7 @@ let divisibility c ~bound =
   | None -> None
   | Some mod_f ->
       let zero z = match Ring.normalise c.n z with
-        | _, [] -> true
-        | _, _ :: _ -> false
+        | _, p -> List.is_empty (terms p)
         | exception Refusal.Refused _ -> false in
       let index v vars = List.find_index (alpha_equal v) vars in
       (* The relation of a law of the shape, and the positions of [d] and
@@ -2379,8 +2390,7 @@ let divisibility_instance st test =
     to. *)
 let floor_reading st c =
   let unit c' t = match Ring.normalise c'.n t with
-    | _, [ { Ring.c = k; m = [] } ] -> Z.equal k Z.one
-    | _, _ -> false
+    | _, p -> (match terms p with [ { Ring.c = k; m = [] } ] -> Z.equal k Z.one | _ -> false)
     | exception Refusal.Refused _ -> false in
   let shape x body =
     let below, above = destruct_conjunction body in
@@ -2506,7 +2516,7 @@ let distribute_cast st c cast s =
         (fun () -> match c'.mul_f, c.mul_f with
            | Some multiply', Some multiply -> binary multiply' multiply
            | _ -> None);
-        (fun () -> constant (Ring.render c'.n []) (Ring.render c.n []));
+        (fun () -> constant (Ring.render c'.n Ring.zero) (Ring.render c.n Ring.zero));
         (fun () -> match c'.one, c.one with
            | Some one', Some one -> constant one' one
            | _ -> None);
@@ -2524,6 +2534,7 @@ let distribute_cast st c cast s =
   push s
 
 let decide_atom environment ~context ~bound atom =
+  Mechanism_usage.(note_engine Linear_arithmetic);
   Algebra_laws.protect_callbacks environment @@ fun env ->
   let goal = Tactics.mk_goal ~bound ~ctx:context atom in
   ignore (Proof_state.start env.signature goal);
@@ -2578,7 +2589,7 @@ let nonnegative environment ~context ~bound terms =
       | Some c when Ring.natural c.n ->
           (match inst st c Zero_le [ term ] with
            | th ->
-               let zero = towards c (Ring.normalise c.n zero_term) (Ring.render c.n []) in
+               let zero = towards c (Ring.normalise c.n zero_term) (Ring.render c.n Ring.zero) in
                Some (rewrite_sides th zero (reflexive term))
            | exception Unavailable -> None)
       | _ -> None) terms
@@ -2594,7 +2605,7 @@ let truncated_differences environment ~context ~bound terms =
       | Some ({ sub_f = Some sub_f; _ } as c), Application (Application (f, x, _), y, _)
         when Ring.natural c.n && alpha_equal f sub_f ->
           (match
-             let zero = towards c (Ring.normalise c.n zero_term) (Ring.render c.n []) in
+             let zero = towards c (Ring.normalise c.n zero_term) (Ring.render c.n Ring.zero) in
              let below = assumption (le c x y) and above = assumption (less c y x) in
              let vanishing = rewrite_sides (modus_ponens (inst st c Sub_le [ x; y ]) below) (reflexive term) zero in
              let restoring = modus_ponens (inst st c Sub_add [ x; y ]) (modus_ponens (inst st c Less_le [ y; x ]) above) in
@@ -2624,7 +2635,7 @@ let quotient_laws environment ~context ~bound terms =
                match law (fun () -> numeral_inverse ~evaluate:true st c mul_f d) with
                | [ Some inverse ] -> law (fun () -> cancelled_denominator st c mul_f inverse n d)
                | _ ->
-                   let zero = Ring.render c.n [] in
+                   let zero = Ring.render c.n Ring.zero in
                    let vanishing = make_equation (d, zero) in
                    let nonzero = make_negation vanishing in
                    let specified = law (fun () ->
@@ -2643,6 +2654,34 @@ let quotient_laws environment ~context ~bound terms =
                        discharge vanishing value) in
                    specified @ convention)
       | _ -> []) terms
+
+let negated_products environment ~context ~bound terms =
+  Algebra_laws.protect_callbacks environment @@ fun env ->
+  let goal = Tactics.mk_goal ~bound ~ctx:context falsity_term in
+  ignore (Proof_state.start env.signature goal);
+  let st = (prepare ~mode:Fourier env [] goal).state in
+  List.filter_map (fun term ->
+      Search_control.step env.control;
+      match carrier st (type_of term), term with
+      | Some ({ mul_f = Some mul_f; _ } as c), Application (Application (f, x, _), y, _) when alpha_equal f mul_f ->
+          (match Ring.negation c.n with
+           | None -> None
+           | Some (negate, _) ->
+               let negated t = match t with
+                 | Application (n, z, _) when alpha_equal n negate -> Some z
+                 | Variable _ | Constant _ | Application _ | Abstraction _ -> None in
+               let product a b = make_application (make_application (mul_f, a), b) in
+               let target = match negated x, negated y with
+                 | Some a, Some b -> Some (product a b)
+                 | Some a, None -> Some (make_application (negate, product a y))
+                 | None, Some b -> Some (make_application (negate, product x b))
+                 | None, None -> None in
+               Option.bind target (fun target ->
+                   match Ring.normalise c.n term, Ring.normalise c.n target with
+                   | (left, p), (right, q) when p = q -> Some (transitivity left (sym right))
+                   | _ -> None
+                   | exception (Failure _ | Kernel.Refused _ | Refusal.Refused _) -> None))
+      | _, (Variable _ | Constant _ | Application _ | Abstraction _) -> None) terms
 
 let division_laws environment ~context ~bound terms =
   Algebra_laws.protect_callbacks environment @@ fun env ->
@@ -2679,7 +2718,7 @@ let absolute_value c negate =
   let same x y = match polynomial x, polynomial y with
     | Some p, Some q -> p = q
     | _ -> false in
-  let zero t = polynomial t = Some [] in
+  let zero t = polynomial t = Some Ring.zero in
   let case rule =
     match strip_applications rule.trigger with
     | head, (_ :: _ as arguments) ->
@@ -2764,7 +2803,7 @@ let ordered_carrier environment ~context ~bound ty =
       let before = List.length st.notes in
       let fractions = match c.mul_f, c.inv_f with
         | Some mul_f, Some _ when not discrete ->
-            let two = Ring.render c.n [ { Ring.c = Z.of_int 2; m = [] } ] in
+            let two = Ring.render c.n (Ring.polynomial [ { Ring.c = Z.of_int 2; m = [] } ]) in
             let unproved () = match since before with
               | [] -> st.env.show_type ty ^ " cannot cancel the inverse of a numeral here"
               | notes -> String.concat "; " notes in
@@ -2774,7 +2813,7 @@ let ordered_carrier environment ~context ~bound ty =
              | exception Unavailable -> Some (unproved ()))
         | _ -> Some (st.env.show_type ty ^ " has no inverse here") in
       let floored = if discrete then None else floor_reading st c in
-      Ok {carrier = ty; at_most = c.le_f; less = c.less_f; add = c.add_f; zero = Ring.render c.n [];
+      Ok {carrier = ty; at_most = c.le_f; less = c.less_f; add = c.add_f; zero = Ring.render c.n Ring.zero;
           one; negate;
           absolute = (if natural then None else Option.bind negate (absolute_value c));
           subtract;
@@ -2901,8 +2940,8 @@ let cast_integral st c =
                    | None -> not_cast ())
            | _ -> not_cast ())
       | _ -> not_cast () in
-    match List.map term p with
-    | [] -> Ring.render c'.n []
+    match List.map term (terms p) with
+    | [] -> Ring.render c'.n Ring.zero
     | first :: rest -> List.fold_left (fun sum t -> make_applications (c'.add_f, [ sum; t ])) first rest in
   (* [s] and [⊢ c s = r] for a side [r]. *)
   let side r =
@@ -3040,7 +3079,7 @@ let certificate_quotation action =
       invalid_certificate ("the arithmetic preparation cannot be quoted for replay: " ^ message)
   | Unavailable ->
       invalid_certificate "the arithmetic carrier no longer supplies a law required for replay"
-  | Refusal.Refused message ->
+  | Refusal.Refused {reason = message; _} ->
       invalid_certificate ("the arithmetic preparation cannot be quoted for replay: " ^ message)
 
 let find_prepared preparation index =
@@ -3096,7 +3135,7 @@ let fold_denominators st c inputs weights =
   | Some mul_f, Some inv_f ->
       let form = function
         | Fact f -> Ring.difference_of f.q f.p
-        | Nonnegative m -> [ { Ring.c = Z.one; m } ] in
+        | Nonnegative m -> Ring.polynomial [ { Ring.c = Z.one; m } ] in
       let residual = Hashtbl.create 16 in
       let accumulate weight input =
         List.iter (fun (t : Ring.mterm) ->
@@ -3104,7 +3143,7 @@ let fold_denominators st c inputs weights =
               let a = Option.value ~default:Graded_rational.zero (Hashtbl.find_opt residual t.m) in
               Hashtbl.replace residual t.m
                 (Graded_rational.add a (Graded_rational.multiply weight (rational_of_coefficient t.c))))
-          (form input) in
+          (terms (form input)) in
       List.iter (fun (index, weight) -> accumulate weight inputs.(index)) weights;
       let denominators m = List.filter_map (fun i ->
           Option.map (fun found -> i, found) (denominator inv_f c.fraction_f (Ring.atom_term c.n i)))
@@ -3132,7 +3171,7 @@ let fold_denominators st c inputs weights =
                 let below, above = equation_bounds st c equation in
                 let below = Fact (normalise st c Le below) in
                 let e = List.fold_left (fun e (t : Ring.mterm) -> if t.m = m then rational_of_coefficient t.c else e)
-                    Graded_rational.zero (form below) in
+                    Graded_rational.zero (terms (form below)) in
                 if Graded_rational.equal e Graded_rational.zero then fold added
                 else
                   let weight = Graded_rational.negate (Graded_rational.divide a e) in
@@ -3327,7 +3366,7 @@ let difference st c f =
   let l, r = match conclusion f.th with
     | Application (Application (_, l, _), r, _) -> l, r
     | Variable _ | Constant _ | Application _ | Abstraction _ -> internal "not a comparison" in
-  let zero = Ring.render c.n [] in
+  let zero = Ring.render c.n Ring.zero in
   let d = Ring.render c.n (Ring.difference_of f.q f.p) in
   let left = towards c (Ring.normalise c.n l) (plus c l zero)
   and right = towards c (Ring.normalise c.n r) (plus c l d) in
@@ -3336,18 +3375,18 @@ let difference st c f =
 (** [⊢ t = 0] from [⊢ t = t'], where [t'] is a product with a factor
     replaced by zero, and so normalises to zero. *)
 let vanishing c replaced =
-  transitivity replaced (towards c (Ring.normalise c.n (right_side (conclusion replaced))) (Ring.render c.n []))
+  transitivity replaced (towards c (Ring.normalise c.n (right_side (conclusion replaced))) (Ring.render c.n Ring.zero))
 
 (** [⊢ 0 ≤ t] from [⊢ t = 0]. *)
 let nonnegative_of_zero st c equation =
-  let zero = Ring.render c.n [] in
+  let zero = Ring.render c.n Ring.zero in
   rewrite_sides (inst st c Le_refl [ zero ]) (reflexive zero) (sym equation)
 
 (** [⊢ 0 ≤ a ⋅ b] from [⊢ 0 ≤ a] and [⊢ 0 ≤ b], by cases on the signs of the
     factors: a factor that is not positive is zero by antisymmetry, and then
     so is the product; positive factors have a positive product. *)
 let product_nonnegative st c (a, below_a) (b, below_b) =
-  let zero = Ring.render c.n [] in
+  let zero = Ring.render c.n Ring.zero in
   let f = match c.mul_f with Some f -> f | None -> raise Unavailable in
   let zero_factor x below =
     modus_ponens (modus_ponens (inst st c Antisym [ x; zero ]) (assumption (le c x zero))) below in
@@ -3363,7 +3402,7 @@ let product_nonnegative st c (a, below_a) (b, below_b) =
 (** [⊢ 0 ≤ r ⋅ r]: for [0 ≤ r] as a product of nonnegative factors, and for
     [r < 0] as the square of the positive [-r]. *)
 let square_nonnegative st c r =
-  let zero = Ring.render c.n [] in
+  let zero = Ring.render c.n Ring.zero in
   let below = assumption (le c zero r) in
   let positive, d = difference st c (normalise st c Lt (assumption (less c r zero))) in
   let square = modus_ponens (modus_ponens (inst st c Mul_pos [ d; d ]) positive) positive in
@@ -3377,7 +3416,7 @@ let square_nonnegative st c r =
 let restate st c f l r =
   let nl = Ring.normalise c.n l and nr = Ring.normalise c.n r in
   let common = Ring.difference_of (snd nl) f.p in
-  if Ring.difference_of (snd nr) f.q <> common || List.exists (fun (t : Ring.mterm) -> Z.sign t.c < 0) common then
+  if Ring.difference_of (snd nr) f.q <> common || List.exists (fun (t : Ring.mterm) -> Z.sign t.c < 0) (terms common) then
     internal "a restated fact does not have the sides given";
   let z = Ring.render c.n common in
   let raised = mono st c f.rel z f.th in
@@ -3386,7 +3425,7 @@ let restate st c f l r =
 
 (** At ℕ, [⊢ 0 ≤ t], with zero rendered as the normaliser renders it. *)
 let natural_nonnegative st c t =
-  rewrite_sides (inst st c Zero_le [ t ]) (towards c (Ring.normalise c.n zero_term) (Ring.render c.n [])) (reflexive t)
+  rewrite_sides (inst st c Zero_le [ t ]) (towards c (Ring.normalise c.n zero_term) (Ring.render c.n Ring.zero)) (reflexive t)
 
 (** At ℕ, which has no negation, the product [0 ≤ (qᵢ - pᵢ) ⋅ (qⱼ - pⱼ)]
     of [⊢ pᵢ ≤ qᵢ] and [⊢ pⱼ ≤ qⱼ] with its negative terms moved across:
@@ -3408,7 +3447,7 @@ let natural_product st c (p_i, q_i, below_i) (p_j, q_j, below_j) =
        [qᵢ ⋅ qⱼ + pᵢ ⋅ pⱼ]. *)
     let left_written = added (multiplied (reflexive p_i) (sym restored_j)) (multiplied (sym restored_i) (reflexive p_j))
     and right_written = added (multiplied (sym restored_i) (sym restored_j)) (reflexive (multiply c p_i p_j)) in
-    let square = multiply c e_i e_j and zero = Ring.render c.n [] in
+    let square = multiply c e_i e_j and zero = Ring.render c.n Ring.zero in
     let raised = mono st c Le left (natural_nonnegative st c square) in
     let lower = towards c (Ring.normalise c.n (plus c left zero)) left in
     let written = added left_written (reflexive square) in
@@ -3478,7 +3517,7 @@ let reconstruct_products ~limits preparation ~clause facts =
   let hypothesis k =
     if k < 0 || k >= Array.length hypotheses then invalid_certificate "a product lemma names an absent hypothesis";
     hypotheses.(k) in
-  let zero = Ring.render c.n [] in
+  let zero = Ring.render c.n Ring.zero in
   let derive = function
     | Hypothesis k -> (hypothesis k).th
     | Product (i, j) when Ring.natural c.n ->
@@ -3498,7 +3537,7 @@ let reconstruct_products ~limits preparation ~clause facts =
         let fi = hypothesis i and fj = hypothesis j in
         if fi.rel <> Le || fj.rel <> Le then
           invalid_certificate "an equation multiple names a strict constraint";
-        if not (List.is_empty (Ring.sum (Ring.difference_of fi.q fi.p) (Ring.difference_of fj.q fj.p))) then
+        if not (List.is_empty (terms (Ring.sum (Ring.difference_of fi.q fi.p) (Ring.difference_of fj.q fj.p)))) then
           invalid_certificate "an equation multiple names constraints that are not opposite";
         let p = Ring.render c.n fi.p and q = Ring.render c.n fi.q in
         let equal = modus_ponens (modus_ponens (inst quoted c Antisym [ p; q ]) fi.th) fj.th in
@@ -3522,7 +3561,7 @@ let reconstruct_products ~limits preparation ~clause facts =
         let fi = hypothesis i and fj = hypothesis j in
         if fi.rel <> Le || fj.rel <> Le then
           invalid_certificate "an equation multiple names a strict constraint";
-        if not (List.is_empty (Ring.sum (Ring.difference_of fi.q fi.p) (Ring.difference_of fj.q fj.p))) then
+        if not (List.is_empty (terms (Ring.sum (Ring.difference_of fi.q fi.p) (Ring.difference_of fj.q fj.p)))) then
           invalid_certificate "an equation multiple names constraints that are not opposite";
         let below_i, di = difference quoted c fi and below_j, dj = difference quoted c fj in
         let shifted = equality_modus_ponens (sym (inst quoted c Cancel [ zero; dj; di ])) below_j in
@@ -3619,6 +3658,7 @@ let solve ?(integer = Exact_only) ~mode prepared =
   equality_modus_ponens (sym prepared.statement) th
 
 let fourier_tactic prepared (goal : Tactics.goal) =
+  Mechanism_usage.(note_engine Linear_arithmetic);
   Proof_trace.span Proof_trace.Engine "arith" ~detail:(fun () -> Trace_printing.summary goal.w) @@ fun () ->
   let prepared = Lazy.force prepared in
   let theorem = solve ~mode:Fourier prepared in
@@ -3647,6 +3687,7 @@ let arithmetic_proposal_tactic (propose : proposal) (env : environment) chained 
   Tactics.accept_as "arith" theorem goal
 
 let omega_solve ?integer prepared (goal : Tactics.goal) =
+  Mechanism_usage.(note_engine Omega_test);
   Proof_trace.span Proof_trace.Engine "omega" ~detail:(fun () -> Trace_printing.summary goal.w) @@ fun () ->
   let as_omega message =
     let prefix = "arith: " in
@@ -3654,7 +3695,7 @@ let omega_solve ?integer prepared (goal : Tactics.goal) =
                  then String.sub message (String.length prefix) (String.length message - String.length prefix) else message) in
   match solve ?integer ~mode:Omega (Lazy.force prepared) with
   | th -> Ok th
-  | exception Refusal.Refused message -> Error (`Refused (as_omega message))
+  | exception Refusal.Refused {origin = Not_applicable | Grade_exceeded; reason = message} -> Error (`Refused (as_omega message))
   | exception Solvable message -> Error (`Solvable message)
 
 let omega_prove_with ~integer env chained goal =
@@ -3678,7 +3719,7 @@ let arithmetic_method_tactic_with_policy {rationals = rational; integers = integ
   let prepared = lazy (prepare ~fallback_proposal ~cliffs ~rational ~mode:Fourier env chained goal) in
   match fourier_tactic prepared goal with
   | result -> result
-  | exception Refusal.Refused reason ->
+  | exception Refusal.Refused {origin = Not_applicable | Grade_exceeded; reason} ->
       (* The omega test decides the integers, so where it finds that the
          facts have an integer solution that is the answer; where it refuses
          otherwise, the refusal gives both reasons. Resource controls escape

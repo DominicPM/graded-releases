@@ -332,7 +332,7 @@ let declaration ?cancelled ?(fixed = []) ~found context ~scope input =
            let capture = if List.exists (fun t -> Syntax.type_member t fixed_types) (Kernel.type_variables ty)
              then Mixfix.scoped_capture value else Mixfix.constant_scheme value in
            refer term.range (Constant name); Mixfix.Captured capture
-         with Refusal.Refused message -> fail_at term.range message)
+         with Refusal.Refused {reason = message; _} -> fail_at term.range message)
     | Application ({node = Application ({node = Application ({node = Name name; _}, cons); _}, nil); _},
                    {node = Name slot; _}) when Ident.components name = ["fold"] ->
         Mixfix.Fold (expansion cons, expansion nil, Ident.to_string slot)

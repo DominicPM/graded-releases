@@ -7,8 +7,9 @@
       from problems to certificates ({!search}). It is untrusted: whatever
       it computes is only a candidate certificate, which the checker must
       accept. A [search] is expected to have a native provider, so the
-      kernel computing it is a fallback that warns; a [kernel_search] is
-      computed in the kernel by design, without a warning;
+      kernel computing it is a fallback, refused unless asked for; a
+      [kernel_search] is computed in the kernel by design, without a
+      warning;
     - term roles [option_]…, optionally, closed natural numbers: the
       defaults of the search's options, such as [option_depth] for
       [(depth n)]. The search then takes the value of each option, in the
@@ -44,15 +45,19 @@
     built. The certificates the native providers of the search propose
     ({!Native_search}) are checked first, whether or not the equations
     each was generated for are still the search's; when the checker
-    accepts none, the search is evaluated by checked computation in the
-    goal's environment. That fallback is never silent: where a provider is
-    registered, a [proof.fallback] warning ({!Proof_trace.warn}) says,
-    before the kernel starts, why no native certificate was used and that
-    regenerating the solver export and rebuilding restores it; where none
-    is, the same warning says so and names the remedies, unless the
-    registration declares a [kernel_search], whose computation in the
-    kernel is its own route. A computation that exceeds [limit] says why
-    the kernel computed the search. A provider that runs and spends its allowance fails the
+    accepts none, the search may be evaluated by checked computation in the
+    goal's environment. The registration of a [kernel_search] takes that
+    route without a word. For a [search], a search no provider serves, or
+    whose providers could not run, is refused by default, with the reason
+    and what to do: export the search, correct the provider, declare a
+    [kernel_search], or set the environment variable [GRADED_NATIVE] to
+    [fallback], so that a check cannot quietly take the kernel's far longer
+    path. With [GRADED_NATIVE=fallback] the kernel computes such a search,
+    after a [proof.fallback] warning ({!Proof_trace.warn}) that says why no
+    native certificate was used and how to restore one. [GRADED_NATIVE]
+    unset, empty or [strict] is the default; another value is refused. A
+    computation that exceeds [limit] says why the kernel computed the
+    search. A provider that runs and spends its allowance fails the
     claim with its reason, since the kernel's evaluation of the same search
     would take longer still; so does a provider generated for the search's
     current equations whose certificate the checker refuses, with what it

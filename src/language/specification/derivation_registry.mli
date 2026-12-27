@@ -135,3 +135,6 @@ val merge : state list -> state
 
 val difference : state -> state -> state
 (** What the first registers beyond the second it was built from. *)
+
+val same_names : state -> state -> bool
+(** Whether two states register derivations and results of the same names. *)

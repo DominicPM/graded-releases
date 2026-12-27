@@ -380,7 +380,7 @@ let dispatch_conversion catalog term =
     let conversion = dispatch catalog used term in
     Ok (if !used = [] then None else Some conversion)
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.NormalisationProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.NormalisationProof message]
 
 let rewrite_entry catalog ?implementation (original : Equation_bundle.entry) =
   let refuse code message = raise (Refused (Problem.make code message)) in
@@ -403,7 +403,7 @@ let rewrite_entry catalog ?implementation (original : Equation_bundle.entry) =
           original = Some original; implementation; instance_steps = List.rev !used})
         (Equation_bundle.entry catalog.signature ~constant:original.constant ~equations ~origin:original.origin)
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.NormalisationProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.NormalisationProof message]
 
 let eta_expand_alias catalog (original : Equation_bundle.entry) =
   Search_control.observe catalog.control @@ fun () ->

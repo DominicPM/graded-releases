@@ -176,6 +176,12 @@ module Make (_ : Datatype.Package) (_ : Unit_representation.S) (_ : Tuple.S) : s
       type's layer and {!Container_comprehension}, its stored equations
       checked against the host's public operations there. Auxiliary type variables are freshened before source-parameter
       substitution, and both operation compatibility proofs are checked anew.
+      The layer rebuilt, or built when the interface was registered
+      ({!register}), is kept with the environment, and answers a request
+      at the same type with the same live parameter, or with others that
+      only rename the type variables, as the layer with its variables
+      renamed: a datatype stored in a registered datatype is not
+      certified again.
       A missing entry changes nothing; a failed reconstruction rolls back. *)
 
   val register : Environment.t -> name:Ident.t -> Container_interface_spec.t -> facts:Kernel.thm list -> unit

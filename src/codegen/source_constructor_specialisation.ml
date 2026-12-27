@@ -112,7 +112,7 @@ let specialise catalog ?eta constant =
         ~equations:(List.map (fun branch -> branch.equation) branches) ~origin:original.origin in
     Ok (Some {original; eta = bridge; cases = datatype.cases; branches; entry})
   with Unsupported -> Ok None
-     | Refusal.Refused message -> Error [Problem.make Problem.ConstructorProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.ConstructorProof message]
 let validate catalog receipt =
   let* () = Source_selection.validate catalog.source receipt.original in
   let* current = specialise catalog ?eta:receipt.eta receipt.original.constant in

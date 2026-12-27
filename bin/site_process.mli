@@ -21,12 +21,16 @@ val run : phase -> snapshot_directory:string -> int
     standard input, output and error. Return the child's exit status, or for
     a child ended by a signal, say so on standard error and return 128 plus
     the signal's system number, as a shell does. A hangup, interrupt or
-    termination of this process is passed to the child, which is awaited. *)
+    termination of this process is passed to the child, which is awaited. A
+    [SIGUSR1], a request for a report, is passed to a running child, which
+    answers it, and never ends this process. *)
 
 val abandoned : unit -> bool
 (** In a phase, whether the process that started it has gone: nothing remains
     to remove the private directory or report the phase's status, so its work
-    should stop. Always [false] in the public invocation. *)
+    should stop. Always [false] in the public invocation. [graded_cli html]
+    asks at the start of each phase and at every heartbeat tick while
+    checking, which it then cancels. *)
 
 val dispatch : beside:string -> check:(string -> int) -> render:(string -> int) -> int
 (** In the public process, run a fresh checker and then, only if it succeeds,

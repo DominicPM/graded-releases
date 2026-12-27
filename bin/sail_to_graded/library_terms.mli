@@ -48,6 +48,16 @@ val is_constructor : string -> bool
 (** A pure computation of a value. *)
 val pure : Graded.term -> Graded.term
 
+(** The truth value [True] or [False], as the binding table names it; its
+    role is used. *)
+val truth : bool -> Graded.term
+
+(** Which truth value a term is, if it is one that {!truth} writes. *)
+val truth_value : Graded.term -> bool option
+
+(** The pattern of a truth value; its role is used. *)
+val truth_pattern : bool -> Graded.pattern
+
 (** The negation, conjunction and disjunction of truth values. *)
 val negated : Graded.term -> Graded.term
 

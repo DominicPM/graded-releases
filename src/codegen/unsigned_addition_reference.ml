@@ -168,7 +168,7 @@ let attempt ?control ?(world = World.intuitionistic) ?(implementations = Equatio
   with Shape message -> Error (Not_addition [problem ?primary:!origin message])
      | Not_candidate problems -> Error (Not_addition problems)
      | Refused problems -> Error (Failed problems)
-     | Refusal.Refused message -> Error (Failed [problem ?primary:!origin message])
+     | Refusal.Refused {reason = message; _} -> Error (Failed [problem ?primary:!origin message])
 
 let create ?control ?world ?implementations ?contexts theory ~entry operation =
   Result.map_error (function Not_addition problems | Failed problems -> problems)

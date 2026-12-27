@@ -37,9 +37,27 @@ let applicable index target =
         if place < place' then term :: merge left' right else term' :: merge left right' in
   merge headed index.open_results
 
+(* The type constructors and type variables a type is built of. *)
+let rec size ty = match ty with
+  | Type_variable _ -> 1
+  | Type_application (_, arguments, _) -> List.fold_left (fun total argument -> total + size argument) 1 arguments
+
+(* Whether [target] is headed by the type constructor of a type [seen]
+   further up the same path, and is larger. Only a constructor recursive at
+   larger arguments, as [Cons : α → seq (α × α) → seq α] is, leads there,
+   and following it builds ever larger types without end: a value of such
+   a type is never the shallowest, and the search does not look for one.
+   Along a path the types of each head then shrink or keep their size, and
+   with the type variables fixed and no type met twice the path is finite. *)
+let grows target seen = match target, seen with
+  | Type_application (constructor, _, _), Type_application (constructor', _, _) ->
+      symbol_equal constructor constructor' && size seen < size target
+  | (Type_variable _ | Type_application _), _ -> false
+
 (* A value of [target] whose free variables are among [variables], built
    from the candidates of [values] and, when applications are needed, the
-   functions of [functions], or [Not_found]. *)
+   functions of [functions], or [Not_found]. A target that is a class is
+   given its canonical dictionary. *)
 let search syntax ~values ~functions variables ty =
   (* Functions such as an unwrapper can grow the next type indefinitely.
      Try shallow applications first and bound their search separately from
@@ -53,6 +71,7 @@ let search syntax ~values ~functions variables ty =
     | None when type_equal target prop_type -> truth_term
     | None ->
         if List.exists (type_equal target) visiting then raise Not_found;
+        if Option.is_none (as_function_type target) && List.exists (grows target) visiting then raise Not_found;
         let visiting = target :: visiting in
         (match as_function_type target with
          | Some (domain, range) ->
@@ -91,16 +110,13 @@ let search syntax ~values ~functions variables ty =
                      (match Dictionary.resolve syntax ~scope target with
                       | Ok dictionary -> dictionary
                       | Error _ -> raise Not_found)
+                 | None when depth = 0 -> raise Not_found
                  | None ->
-                     match Dictionary.element syntax ~scope target with
-                     | Some value -> value
-                     | None when depth = 0 -> raise Not_found
-                     | None ->
-                         match try_candidates ~polymorphic:false ~application:true (depth - 1)
-                                 (List.filter (fun term -> Option.is_some (as_function_type (type_of term))) available) with
-                         | value -> value
-                         | exception Not_found ->
-                             try_candidates ~polymorphic:true ~application:true (depth - 1) (applicable functions target)) in
+                     match try_candidates ~polymorphic:false ~application:true (depth - 1)
+                             (List.filter (fun term -> Option.is_some (as_function_type (type_of term))) available) with
+                     | value -> value
+                     | exception Not_found ->
+                         try_candidates ~polymorphic:true ~application:true (depth - 1) (applicable functions target)) in
   let rec deepen = function
     | [] -> raise Not_found
     | depth :: rest ->
@@ -109,27 +125,69 @@ let search syntax ~values ~functions variables ty =
         | exception Not_found -> deepen rest in
   deepen [0; 1; 2; 4; 8; 16; 32]
 
-(* A value of [ty] whose free variables are among [variables], or
-   [Not_found]. The type's own [constructors] are tried first by
-   themselves, before every registered constructor and defined constant
-   of the signature is gathered. Their value is kept only if it is closed:
-   each variable free in a value is a premise of the inhabitance it gives,
-   and the whole search may find a value that needs fewer. *)
+(* The arguments of a function or constructor, in order. *)
+let rec arguments ty = match as_function_type ty with
+  | Some (domain, range) -> domain :: arguments range
+  | None -> []
+
+(* The namespace a kernel name is declared in: all before its last dot. *)
+let namespace name = match String.rindex_opt name '.' with
+  | Some dot -> String.sub name 0 dot
+  | None -> ""
+
+(* Whether a constant's name lies in one of [namespaces], or in a namespace
+   within one. *)
+let within namespaces name =
+  List.exists (fun space ->
+      if space = "" then not (String.contains name '.') else String.starts_with ~prefix:(space ^ ".") name) namespaces
+
+(* What a value of [ty] may be built from: the declaration's own
+   [constructors]; the constructors of each registered datatype heading
+   [ty], a type within it or the field of one of those constructors, and
+   so on, in the order first met; and the constants defined in the
+   namespace of any of those type constructors, in the order of their
+   names. Each is something the type or its fields depend on, declared
+   where a type they use is, so that the value is the same whatever other
+   theories are imported beside them. *)
+let dependencies constructors syntax ty =
+  let registry = syntax.Syntax_context.datatypes in
+  let rec visit heads found = function
+    | [] -> List.rev heads, List.rev found
+    | Type_variable _ :: rest -> visit heads found rest
+    | (Type_application (constructor, parameters, _) as ty) :: rest ->
+        let rest = rest @ parameters in
+        if List.mem constructor.name heads then visit heads found rest
+        else
+          let heads = constructor.name :: heads in
+          match Datatype_registry.declared_at registry ty with
+          | None -> visit heads found rest
+          | Some datatype ->
+              let own = List.map (fun (constructor : Datatype_registry.constructor) -> constructor.constant)
+                  datatype.constructors in
+              visit heads (List.rev_append own found) (rest @ List.concat_map (fun term -> arguments (type_of term)) own) in
+  let heads, found = visit [] [] (ty :: List.concat_map (fun term -> arguments (type_of term)) constructors) in
+  let found = List.filter (fun term -> not (List.exists (term_equal term) constructors)) found in
+  let namespaces = List.sort_uniq String.compare (List.map namespace heads) in
+  let defined = List.filter_map (fun (name, _) ->
+      if within namespaces name then Some (make_constant syntax.signature (name, [])) else None)
+      (definitions syntax.signature) in
+  constructors @ found, defined
+
+(* A value of [ty] whose free variables are among [variables], built from
+   its {!dependencies}, or [Not_found]. Each variable free in it is a
+   premise of the inhabitance it gives. The candidates whose support is
+   intuitionistic are tried alone first, so that a value of grade [I] is
+   found wherever one can be, and the others only when none is. *)
 let find constructors syntax variables ty =
-  let everything () =
-    let constructors = constructors @
-      List.concat_map (fun (_, (datatype : Datatype_registry.t)) ->
-          List.map (fun (constructor : Datatype_registry.constructor) -> constructor.constant)
-            datatype.constructors) (Datatype_registry.datatypes syntax.Syntax_context.datatypes) in
-    let defined = List.map (fun (name, _) -> make_constant syntax.signature (name, []))
-        (definitions syntax.signature) in
-    let functions, closed = List.partition (fun term -> Option.is_some (as_function_type (type_of term))) defined in
-    search syntax ~values:(index (constructors @ closed)) ~functions:(index functions) variables ty in
-  if constructors = [] then everything ()
-  else
-    match search syntax ~values:(index constructors) ~functions:(index []) variables ty with
-    | value when List.is_empty (free_variables value) -> value
-    | _ | exception Not_found -> everything ()
+  let constructors, defined = dependencies constructors syntax ty in
+  let functions, closed = List.partition (fun term -> Option.is_some (as_function_type (type_of term))) defined in
+  let attempt keep =
+    let keep = List.filter keep in
+    search syntax ~values:(index (keep constructors @ keep closed)) ~functions:(index (keep functions)) variables ty in
+  let intuitionistic term = World.leq (term_support term) World.intuitionistic in
+  match attempt intuitionistic with
+  | value -> value
+  | exception Not_found when not (List.for_all intuitionistic (constructors @ defined)) -> attempt (fun _ -> true)
 
 (* [⊢ (∃x. ⊤) ⇒ … ⇒ ∃x : ty. ⊤] from a value of [ty], with a premise for
    each of [variables] free in it. *)
@@ -141,9 +199,25 @@ let certify variables value ty =
       choose variable (assumption premise) theorem) variables theorem in
   List.fold_right (fun variable theorem -> discharge (proposition (type_of variable)) theorem) variables theorem
 
+(* Whether [ty] mentions the type constructor of one of [sorts]. *)
+let mentions sorts ty =
+  let heads = List.filter_map (fun sort -> match sort with
+      | Type_application (constructor, _, _) -> Some constructor
+      | Type_variable _ -> None) sorts in
+  let rec mentions ty = match ty with
+    | Type_variable _ -> false
+    | Type_application (constructor, arguments, _) ->
+        List.exists (symbol_equal constructor) heads || List.exists mentions arguments in
+  mentions ty
+
 let inhabitants parameters = List.mapi (fun i ty -> make_variable ("inhabitant" ^ string_of_int i, ty)) parameters
 
-let constructed syntax ~parameters constructor ty =
+(* A field mentioning one of the sorts the search cannot inhabit. *)
+exception Unfilled
+
+(* {!constructed}, where a field mentioning one of [sorts] the search cannot
+   inhabit is no premise but raises [Unfilled]. *)
+let build ~sorts syntax ~parameters constructor ty =
   let variables = inhabitants parameters in
   (* The constructor's arguments, which build a value of [ty]. *)
   let rec fields built =
@@ -156,6 +230,7 @@ let constructed syntax ~parameters constructor ty =
   let premises, values = List.fold_left_map (fun premises field ->
       match find [] syntax variables field with
       | value -> (premises, value)
+      | exception Not_found when mentions sorts field -> raise Unfilled
       | exception Not_found ->
           match List.find_opt (fun premise -> type_equal (type_of premise) field) premises with
           | Some premise -> (premises, premise)
@@ -165,16 +240,7 @@ let constructed syntax ~parameters constructor ty =
       [] (fields (type_of constructor)) in
   certify (variables @ premises) (make_applications (constructor, values)) ty
 
-(* Whether [ty] mentions the type constructor of one of [sorts]. *)
-let mentions sorts ty =
-  let heads = List.filter_map (fun sort -> match sort with
-      | Type_application (constructor, _, _) -> Some constructor
-      | Type_variable _ -> None) sorts in
-  let rec mentions ty = match ty with
-    | Type_variable _ -> false
-    | Type_application (constructor, arguments, _) ->
-        List.exists (symbol_equal constructor) heads || List.exists mentions arguments in
-  mentions ty
+let constructed syntax ~parameters constructor ty = build ~sorts:[] syntax ~parameters constructor ty
 
 let chosen ~sorts constructors =
   List.find_map (fun (constructor : Datatype_registry.constructor) ->
@@ -190,7 +256,7 @@ let registered syntax ty =
       let sorts = match datatype.group with Some group -> group.sorts | None -> [ datatype.ty ] in
       Option.map (instantiate (type_match datatype.ty ty [])) (chosen ~sorts datatype.constructors))
 
-let prove ?(constructors = []) ?chosen syntax ~parameters ty =
+let prove ?(constructors = []) ?chosen ?(sorts = []) syntax ~parameters ty =
   let variables = inhabitants parameters in
   match find constructors syntax variables ty with
   | value -> certify variables value ty
@@ -198,8 +264,19 @@ let prove ?(constructors = []) ?chosen syntax ~parameters ty =
       match (match chosen with Some _ -> chosen | None -> registered syntax ty) with
       | Some constructor -> constructed syntax ~parameters constructor ty
       | None ->
-          Refusal.refuse ("inhabitance: found no value of the declared type: the bounded search builds one from constructors, "
-                          ^ "defined constants, class instances and inhabitants of the type parameters, and assumes no "
-                          ^ "concrete type inhabited; a datatype with a constructor none of whose arguments holds a value "
-                          ^ "of its type is instead inhabited on condition that the first such constructor's fields are, "
-                          ^ "and a comprehension type may be empty")
+          (* A constructor whose arguments of the group the search fills,
+             as an empty container does a nested one, gives the type on
+             condition of its other fields alone. *)
+          let built constructor = match build ~sorts syntax ~parameters constructor ty with
+            | theorem -> Some theorem
+            | exception Unfilled -> None in
+          let own = List.filter (fun constructor -> type_equal (result (type_of constructor)) ty) constructors in
+          match if sorts = [] then None else List.find_map built own with
+          | Some theorem -> theorem
+          | None ->
+              Refusal.refuse ("inhabitance: found no value of the declared type: the bounded search builds one from constructors "
+                              ^ "and the constants defined beside the types it depends on, and inhabitants of the type "
+                              ^ "parameters, and assumes no concrete type inhabited; a datatype is instead inhabited on "
+                              ^ "condition of the fields of its first constructor holding no value of its type, or else of "
+                              ^ "the other fields of the first whose arguments of its type the search builds, and a "
+                              ^ "comprehension type may be empty")

@@ -12,7 +12,7 @@ theorem relating its executable equations to the source definition.
 
 Neither backend proves that its target program implements those equations
 or that the emitted bytes encode that program. For example, Graded has a
-[model of OCaml](../src/mathematics/Language/OCaml/OCaml.grd), but the exporter
+[model of OCaml](../src/libraries/ocaml/Language/OCaml/OCaml.grd), but the exporter
 does not verify its output against that model. The report therefore sets
 `certified`, `nativeModelChecked` and `serializedBytesChecked` to `false`.
 The manifest records assumptions about translation, the compiler, the
@@ -101,6 +101,8 @@ same output removes it. The package contains one directory per target and
 `graded-manifest.json`.
 `--events` streams a JSON record each time a symbol changes state during
 the export. `--json` writes the complete report when the export ends.
+Each names a new file: an existing one, such as the event stream an earlier
+failed run left as its record, is refused before anything is loaded.
 Progress goes to standard error unless you pass `--quiet`.
 
 By default, a single refused root blocks publication for all targets.

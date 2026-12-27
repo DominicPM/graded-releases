@@ -1,9 +1,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module J = Graded_wire.Json
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let has code problems = List.exists (fun problem -> problem.Problem.code = code) problems
 (* Every prefix of some output, the empty one and the whole included: what
    a run a timeout ends may have written of it. *)
@@ -16,13 +15,8 @@ def identity : flag → flag where
 let theory = (Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "CompilerExample" fixture).theory
 let write path text = Out_channel.with_open_bin path (fun output -> output_string output text)
 let script path text = write path ("#!/bin/sh\n" ^ text); Unix.chmod path 0o700
-let rec remove path = match (Unix.lstat path).st_kind with
-  | Unix.S_DIR -> Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path
-  | _ -> Unix.unlink path
-let temporary action =
-  let path = Filename.temp_file "graded-entrypoint-" "" in
-  Sys.remove path; Unix.mkdir path 0o700;
-  Fun.protect ~finally:(fun () -> remove path) (fun () -> action (Unix.realpath path))
+let temporary =
+  Scratch.within "graded-entrypoint-"
 let stable = {|if [ "$1" = "--version" ]; then
   printf 'rustc 1.92.0 (test)\nrelease: 1.92.0\n'
 else

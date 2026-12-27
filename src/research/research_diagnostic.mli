@@ -35,8 +35,11 @@ val location : Graded.Source.range -> Graded_wire.Json.t option
     is as {!render} gives it. *)
 
 val render : Graded.Diagnostic.t -> Graded_wire.Json.t
-(** [{code, message, location?, goals?, fixes?, related}]: the diagnostic's code;
-    its message with any expected and actual values and explanation; where
+(** [{code, message, exhausted?, location?, goals?, fixes?, related}]: the
+    diagnostic's code; its message with any expected and actual values and
+    explanation; [exhausted: true] when checking ran out of a budget before it
+    decided ({!Graded.Diagnostic.t.exhausted}), so that the failure is no
+    verdict on the text, and nothing otherwise; where
     it is, as [{argument, range}] in the agent's text or [{uri, range}] in a
     workspace file, absent when it is in neither; the remaining goals of a
     failed proof, each [{variables?, assumptions?, conclusion}], with at
@@ -51,6 +54,31 @@ val render : Graded.Diagnostic.t -> Graded_wire.Json.t
     [{start, end}] of zero-based [{line, character}] positions, characters
     counted in UTF-16 code units. *)
 
+val combined_fixes : Graded.Diagnostic.t list -> Graded_wire.Json.t list * int
+(** [combined_fixes diagnostics] is the first suggested fix of each diagnostic
+    merged into one set of edits per file or argument, as [{uri, edits}] or
+    [{argument, edits}] with each edit [{range, newText}] as {!render} gives
+    it, ordered by position, and the number of fixes left out because an edit
+    of theirs repeats or overlaps one of an earlier fix. A fix is taken whole
+    or not at all, so that each set applies in one pass to the text it names.
+    A diagnostic with no suggestion, or whose fix has an edit in neither the
+    agent's text nor a workspace file, contributes nothing. *)
+
+val place : Graded.Diagnostic.t -> string option
+(** Where the diagnostic is, as [commands:2:5] with one-based line and column,
+    and [None] when it is in neither the agent's text nor a workspace file. *)
+
 val text : Graded.Diagnostic.t -> string
 (** The diagnostic as one line of text, its place first when it has one, as
     [commands:2:5: message], with one-based line and column. *)
+
+val misreading : Graded.Diagnostic.t -> bool
+(** Whether the warning says that a name was read as a variable where a
+    constant, type or locale that no import makes visible was likely meant:
+    [term.hidden_constant], [term.locale_name] or [type.hidden_type]. *)
+
+val misreadings_first : Graded.Diagnostic.t list -> Graded.Diagnostic.t list
+(** The warnings in their order, but the {!misreading}s first: a statement
+    with a misread name is more general than
+    intended, and its proof may search long before it fails, so those
+    warnings say first why a check is slow. *)

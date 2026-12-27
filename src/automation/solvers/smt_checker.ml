@@ -7673,7 +7673,8 @@ module Logic_part_17 = struct
                           n)
                        n));
              }
-              : Graded_rational.natural Logic_part_22.SMT.BitVector.Basic.conditional_negation_wiring)
+              : Graded_rational.natural
+                Logic_part_22.SMT.BitVector.Basic.conditional_negation_wiring)
 
           (** Consecutive partial, sum and carry blocks for a full-width
               multiplier. *)
@@ -7887,7 +7888,8 @@ module Logic_part_17 = struct
                             n)
                          n));
                }
-                : Graded_rational.natural Logic_part_22.SMT.BitVector.Basic.unsigned_division_wiring)
+                : Graded_rational.natural
+                  Logic_part_22.SMT.BitVector.Basic.unsigned_division_wiring)
             in
             let add_8 = Hybrid_natural.add start (Hybrid_natural.of_small 1) in
             let add_7 = Hybrid_natural.add start (Hybrid_natural.of_small 2) in
@@ -7913,7 +7915,8 @@ module Logic_part_17 = struct
                    (Logic_part_22.SMT.BitVector.Basic.unsigned_remainder core)
                    remainder_negation_start;
              }
-              : Graded_rational.natural Logic_part_22.SMT.BitVector.Basic.signed_division_wiring)
+              : Graded_rational.natural
+                Logic_part_22.SMT.BitVector.Basic.signed_division_wiring)
 
           (** A complete unsigned divider wiring beginning at [start]. *)
           let unsigned_division_wiring_from start dividend divisor =
@@ -7985,7 +7988,8 @@ module Logic_part_17 = struct
                           n)
                        n));
              }
-              : Graded_rational.natural Logic_part_22.SMT.BitVector.Basic.unsigned_division_wiring)
+              : Graded_rational.natural
+                Logic_part_22.SMT.BitVector.Basic.unsigned_division_wiring)
 
           (** Allocate a checked fresh output block, then prepend its
               constraint. The interval and constraint are built only after the
@@ -9233,7 +9237,8 @@ module Logic_part_16 = struct
                         operand;
                       Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
                         add_2;
-                      Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
+                      Logic_part_17.SMT.BitVector.Compilation.Basic
+                      .visited_nodes =
                         Logic_part_17.SMT.BitVector.Compilation.Basic
                         .visited_nodes state;
                     }
@@ -9432,19 +9437,25 @@ module Logic_part_16 = struct
                                       .next_wire below
                                     in
                                     ({
-                                       Logic_part_17.SMT.BitVector.Compilation.Basic.wires =
-                                         operand_9;
-                                       Logic_part_17.SMT.BitVector.Compilation.Basic.pending =
-                                         operand_8;
-                                       Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
-                                         operand_7;
-                                       Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
+                                       Logic_part_17.SMT.BitVector.Compilation
+                                       .Basic
+                                       .wires = operand_9;
+                                       Logic_part_17.SMT.BitVector.Compilation
+                                       .Basic
+                                       .pending = operand_8;
+                                       Logic_part_17.SMT.BitVector.Compilation
+                                       .Basic
+                                       .next_wire = operand_7;
+                                       Logic_part_17.SMT.BitVector.Compilation
+                                       .Basic
+                                       .visited_nodes =
                                          Logic_part_17.SMT.BitVector.Compilation
                                          .Basic
                                          .visited_nodes below;
                                      }
-                                      : Logic_part_17.SMT.BitVector.Compilation.Basic.translation)
-                                  )))))
+                                      : Logic_part_17.SMT.BitVector.Compilation
+                                        .Basic
+                                        .translation) )))))
                  in
                  fun zero ->
                    Data_part_11.Maybe.Basic.bind
@@ -9984,8 +9995,7 @@ module Logic_part_16 = struct
                                    .next_wire fallback
                                  in
                                  let operand_14 =
-                                   Data_part_10.List.Basic.length
-                                     (first :: rest)
+                                   Data_part_10.List.Basic.length (first :: rest)
                                  in
                                  let operand_13 =
                                    Logic_part_17.SMT.BitVector.Compilation.Basic
@@ -13335,7 +13345,9 @@ module Algebra = struct
              strict = operand_1;
              bound = Arithmetic.Rational.Basic.negate (bound c);
            }
-            : (Graded_rational.natural, Graded_rational.rational) certificate_constraint)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              certificate_constraint)
 
         (** A weighted constraint added to another: the weighted form and bound
             added to the other's, strict when either summand is strict with a
@@ -13361,7 +13373,9 @@ module Algebra = struct
                 in
                 Arithmetic.Rational.Basic.add operand_1 (bound d));
            }
-            : (Graded_rational.natural, Graded_rational.rational) certificate_constraint)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              certificate_constraint)
 
         (** The sum of weighted constraints: the weighted sums of the forms and
             of the bounds, strict when some strict constraint has a positive
@@ -13371,7 +13385,9 @@ module Algebra = struct
           match list with
           | [] ->
               ({ form = []; strict = false; bound = Graded_rational.zero }
-                : (Graded_rational.natural, Graded_rational.rational) certificate_constraint)
+                : ( Graded_rational.natural,
+                    Graded_rational.rational )
+                  certificate_constraint)
           | product :: l ->
               let w = Stdlib.fst product in
               let c = Stdlib.snd product in
@@ -13530,7 +13546,9 @@ module Algebra = struct
                        && Arithmetic_part_1.Rational.Order.compare_less_rat
                             Graded_rational.zero w;
                    }
-                    : (Graded_rational.natural, Graded_rational.rational) product_fact))
+                    : ( Graded_rational.natural,
+                        Graded_rational.rational )
+                      product_fact))
                 (Data_part_10.List.Basic.nth hypotheses_1 k)
             else None
 
@@ -13564,7 +13582,9 @@ module Algebra = struct
                              product_1));
                    fact_strict = false;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact))
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact))
               (definition m)
 
           (** The fact {m (r + e)(p_i - b_i) = 0} of an affine multiplier
@@ -13613,7 +13633,9 @@ module Algebra = struct
                                    (Certificate_part_1.bound c)));
                            fact_strict = false;
                          }
-                          : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                          : ( Graded_rational.natural,
+                              Graded_rational.rational )
+                            product_fact)
                     else None))
 
           (** The fact {m -u (p_i - b_i)(p_j - b_j) \\le 0} of a weight
@@ -13653,7 +13675,9 @@ module Algebra = struct
                            && Arithmetic_part_1.Rational.Order.compare_less_rat
                                 Graded_rational.zero u;
                        }
-                        : (Graded_rational.natural, Graded_rational.rational) product_fact))
+                        : ( Graded_rational.natural,
+                            Graded_rational.rational )
+                          product_fact))
                     (Data_part_10.List.Basic.nth hypotheses_1 j))
             else None
 
@@ -13672,7 +13696,9 @@ module Algebra = struct
                         (Quadratic.product_quadratic_nat_rat r e r e));
                    fact_strict = false;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact)
             else None
 
           (** The sum of a list of facts, strict when one of them is. *)
@@ -13685,7 +13711,9 @@ module Algebra = struct
                      Quadratic_part_1.affine_quadratic [] Graded_rational.zero;
                    fact_strict = false;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact)
             | f :: rest ->
                 let total = sum_facts_nat_rat_rat rest in
                 let operand_1 =
@@ -13696,14 +13724,16 @@ module Algebra = struct
                    fact_form = operand_1;
                    fact_strict = fact_strict f || fact_strict total;
                  }
-                  : (Graded_rational.natural, Graded_rational.rational) product_fact)
+                  : ( Graded_rational.natural,
+                      Graded_rational.rational )
+                    product_fact)
 
           (** The facts that the weights of a certificate give from the
               constraints [hypotheses] and the definitions [definition], in the
               order of the certificate's fields: nothing when a weight gives no
               fact. *)
-          let certificate_facts_nat_rat_rat definition hypotheses_1
-              certificate =
+          let certificate_facts_nat_rat_rat definition hypotheses_1 certificate
+              =
             Data_part_6.Maybe.Lists.all_present
               (let operand_7 =
                  let operand = linear_fact_rat hypotheses_1 in
@@ -13825,7 +13855,9 @@ module Logic_part_14 = struct
             | Literal of Graded_rational.natural Data_part_10.List.Basic.list
                 (** The string literal whose characters have the given codes. *)
             | Regex of
-                Computability_part_1.FormalLanguage.Regular.Expression.Extended.Basic.regex
+                Computability_part_1.FormalLanguage.Regular.Expression.Extended
+                .Basic
+                .regex
                 (** A ground regular language, given by an extended regular
                     expression. *)
             | Concatenate
@@ -15220,7 +15252,9 @@ module Logic_part_14 = struct
             | Count of Graded_rational.integer
                 (** An integer: a position, a length, a count or a code. *)
             | Language of
-                Computability_part_1.FormalLanguage.Regular.Expression.Extended.Basic.regex
+                Computability_part_1.FormalLanguage.Regular.Expression.Extended
+                .Basic
+                .regex
                 (** A regular language, by an extended regular expression. *)
         end
       end
@@ -15571,7 +15605,8 @@ module Computability = struct
                           Basic.Concatenate (regex_2, regex_3) )
                   | Basic.Union (regex_2, regex_3) ->
                       Basic.Concatenate
-                        (Basic.Union (r, regex_1), Basic.Union (regex_2, regex_3))
+                        ( Basic.Union (r, regex_1),
+                          Basic.Union (regex_2, regex_3) )
                   | Basic.Intersect (regex_2, regex_3) ->
                       Basic.Concatenate
                         ( Basic.Union (r, regex_1),
@@ -15624,7 +15659,8 @@ module Computability = struct
                         (Basic.Complement r, Basic.Characters list)
                   | Basic.Concatenate (regex_1, regex_2) ->
                       Basic.Concatenate
-                        (Basic.Complement r, Basic.Concatenate (regex_1, regex_2))
+                        ( Basic.Complement r,
+                          Basic.Concatenate (regex_1, regex_2) )
                   | Basic.Union (regex_1, regex_2) ->
                       Basic.Concatenate
                         (Basic.Complement r, Basic.Union (regex_1, regex_2))
@@ -17069,8 +17105,8 @@ module Logic_part_12 = struct
                       Logic_part_17.SMT.BitVector.Compilation.Basic.pending = [];
                       Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
                         Hybrid_natural.add s w;
-                      Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
-                        Hybrid_natural.of_small 0;
+                      Logic_part_17.SMT.BitVector.Compilation.Basic
+                      .visited_nodes = Hybrid_natural.of_small 0;
                     }
                      : Logic_part_17.SMT.BitVector.Compilation.Basic.translation))
               else None
@@ -17402,16 +17438,17 @@ module Logic_part_12 = struct
                               (Data_part_10.List.Basic.map
                                  (entry_literal earlier) a)
                               ({
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.wires =
-                                   [];
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.pending =
-                                   [];
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
-                                   s;
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
-                                   Hybrid_natural.of_small 0;
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .wires = [];
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .pending = [];
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .next_wire = s;
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .visited_nodes = Hybrid_natural.of_small 0;
                                }
-                                : Logic_part_17.SMT.BitVector.Compilation.Basic.translation))
+                                : Logic_part_17.SMT.BitVector.Compilation.Basic
+                                  .translation))
                     | Some p ->
                         let dividend = Stdlib.fst p in
                         let argument = Stdlib.snd p in
@@ -17427,14 +17464,15 @@ module Logic_part_12 = struct
                           ({
                              Logic_part_17.SMT.BitVector.Compilation.Basic.wires =
                                [];
-                             Logic_part_17.SMT.BitVector.Compilation.Basic.pending =
-                               [];
-                             Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
-                               s;
-                             Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
-                               Hybrid_natural.of_small 0;
+                             Logic_part_17.SMT.BitVector.Compilation.Basic
+                             .pending = [];
+                             Logic_part_17.SMT.BitVector.Compilation.Basic
+                             .next_wire = s;
+                             Logic_part_17.SMT.BitVector.Compilation.Basic
+                             .visited_nodes = Hybrid_natural.of_small 0;
                            }
-                            : Logic_part_17.SMT.BitVector.Compilation.Basic.translation)
+                            : Logic_part_17.SMT.BitVector.Compilation.Basic
+                              .translation)
                   else None
               | Logic_part_16.SMT.BitVector.Theory.Blast.Certificate.Equal
                   (_, i, j, s) ->
@@ -17446,16 +17484,17 @@ module Logic_part_12 = struct
                             Logic_part_16.SMT.BitVector.Theory.Blast.Comparison
                             .equal_wire bounds left right
                               ({
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.wires =
-                                   [];
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.pending =
-                                   [];
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
-                                   s;
-                                 Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
-                                   Hybrid_natural.of_small 0;
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .wires = [];
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .pending = [];
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .next_wire = s;
+                                 Logic_part_17.SMT.BitVector.Compilation.Basic
+                                 .visited_nodes = Hybrid_natural.of_small 0;
                                }
-                                : Logic_part_17.SMT.BitVector.Compilation.Basic.translation)))
+                                : Logic_part_17.SMT.BitVector.Compilation.Basic
+                                  .translation)))
                   else None
               | Logic_part_16.SMT.BitVector.Theory.Blast.Certificate.Abstract
                   (_, f, a, s) ->
@@ -17563,19 +17602,32 @@ module Logic_part_12 = struct
                                                    .pending refined
                                               in
                                               ({
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.wires =
-                                                   operand_4;
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.pending =
-                                                   operand_3;
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .wires = operand_4;
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .pending = operand_3;
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .next_wire =
                                                    Logic_part_17.SMT.BitVector
                                                    .Compilation
                                                    .Basic
                                                    .next_wire refined;
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .visited_nodes =
                                                    Hybrid_natural.of_small 0;
                                                }
-                                                : Logic_part_17.SMT.BitVector.Compilation.Basic.translation))
+                                                : Logic_part_17.SMT.BitVector
+                                                  .Compilation
+                                                  .Basic
+                                                  .translation))
                                          else None
                                        in
                                        fun operands ->
@@ -17585,16 +17637,28 @@ module Logic_part_12 = struct
                                             .Operation
                                             .blast_operation bounds f operands
                                               ({
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.wires =
-                                                   [];
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.pending =
-                                                   [];
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.next_wire =
-                                                   s;
-                                                 Logic_part_17.SMT.BitVector.Compilation.Basic.visited_nodes =
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .wires = [];
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .pending = [];
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .next_wire = s;
+                                                 Logic_part_17.SMT.BitVector
+                                                 .Compilation
+                                                 .Basic
+                                                 .visited_nodes =
                                                    Hybrid_natural.of_small 0;
                                                }
-                                                : Logic_part_17.SMT.BitVector.Compilation.Basic.translation))
+                                                : Logic_part_17.SMT.BitVector
+                                                  .Compilation
+                                                  .Basic
+                                                  .translation))
                                            closure))
                             | Logic_part_16.SMT.BitVector.Theory.Blast
                               .Certificate
@@ -17760,19 +17824,27 @@ module Logic_part_12 = struct
                      } :
                       Logic_part_22.SMT.Linear.Terms.affine) ->
                       ({
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_scale =
-                           c;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.left_form =
-                           p;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.left_constant =
-                           a;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.right_form =
-                           q;
-                         Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.right_constant =
-                           b;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .product_scale = c;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .left_form = p;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .left_constant = a;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .right_form = q;
+                         Algebra.LinearInequalities.Sparse.Positivstellensatz
+                         .Basic
+                         .right_constant = b;
                        }
-                        : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Positivstellensatz.Basic.product_definition)
-                  ))
+                        : ( Graded_rational.natural,
+                            Graded_rational.rational )
+                          Algebra.LinearInequalities.Sparse.Positivstellensatz
+                          .Basic
+                          .product_definition)))
       end
     end
 
@@ -17818,7 +17890,10 @@ module Logic_part_12 = struct
              Algebra.LinearInequalities.Sparse.Certificate_part_1.bound =
                rational k;
            }
-            : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Certificate_part_1.certificate_constraint)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Algebra.LinearInequalities.Sparse.Certificate_part_1
+              .certificate_constraint)
 
         (** The hypothesis of the upper branch of a split on [p] at [k]:
             {m -p \\le -(k + 1)}, that is, {m k + 1 \\le p}. *)
@@ -17839,7 +17914,10 @@ module Logic_part_12 = struct
                Arithmetic.Rational.Basic.negate
                  (Arithmetic.Rational.Basic.add (rational k) Graded_rational.one);
            }
-            : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Certificate_part_1.certificate_constraint)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Algebra.LinearInequalities.Sparse.Certificate_part_1
+              .certificate_constraint)
 
         (** Check a branch tree against the hypotheses of its root, given which
             variables take integer values: every split is on a form of such
@@ -20311,7 +20389,8 @@ module Logic_part_12 = struct
               'a Data_part_10.List.Basic.list
               * Graded_rational.natural Data_part_11.Maybe.Basic.maybe
                 Data_part_10.List.Basic.list
-              * Logic_part_16.SMT.BitVector.Theory.Blast.Certificate.blast_certificate
+              * Logic_part_16.SMT.BitVector.Theory.Blast.Certificate
+                .blast_certificate
               * leaf Logic_part_20.Propositional.CNF.Proof.LRAT.step
                 Data_part_10.List.Basic.list
               (** [Refutation nodes atoms blast proof] adds [nodes] to the table
@@ -20397,7 +20476,10 @@ module Logic_part_12 = struct
              Algebra.LinearInequalities.Sparse.Certificate_part_1.bound =
                Arithmetic.Rational.Basic.subtract d c;
            }
-            : (Graded_rational.natural, Graded_rational.rational) Algebra.LinearInequalities.Sparse.Certificate_part_1.certificate_constraint)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Algebra.LinearInequalities.Sparse.Certificate_part_1
+              .certificate_constraint)
 
         (** The sum of two affine forms. *)
         let plus_affine affine affine_1 =
@@ -25292,9 +25374,9 @@ module Logic_part_12 = struct
           then
             let xs = Terms.Table.arguments_of terms_1 t in
             match
-              (let operand = pair_equation terms_1 in
-               Data_part_6.Maybe.Lists.traverse operand
-                 (Data_part_10.List.OrderedPairs.ordered_pairs xs))
+              let operand = pair_equation terms_1 in
+              Data_part_6.Maybe.Lists.traverse operand
+                (Data_part_10.List.OrderedPairs.ordered_pairs xs)
             with
             | None -> []
             | Some es ->
@@ -25508,8 +25590,8 @@ module Logic_part_12 = struct
             and its arguments replaced by their images. *)
         let exchange_image t b a c v n =
           match
-            (let operand = Data_part_4.Vector.Basic.get v in
-             Data_part_6.Maybe.Lists.traverse operand (Terms.Table.arguments n))
+            let operand = Data_part_4.Vector.Basic.get v in
+            Data_part_6.Maybe.Lists.traverse operand (Terms.Table.arguments n)
           with
           | None -> None
           | Some ys ->
@@ -27466,8 +27548,8 @@ module Logic_part_8 = struct
                                             Logic_part_12.SMT.Terms.Operator
                                             .Quantifier
                                               k;
-                                          Logic_part_12.SMT.Terms.Table.arguments =
-                                            [];
+                                          Logic_part_12.SMT.Terms.Table
+                                          .arguments = [];
                                           Logic_part_12.SMT.Terms.Table.sort =
                                             Logic_part_19.SMT.Terms.Sort.Boolean;
                                         }
@@ -30402,8 +30484,7 @@ module Logic_part_8 = struct
                         if
                           Logic_part_12.SMT.Strings.Theory.Nodes
                           .is_concatenation t x
-                          && Stdlib.List.for_all (is_string_node t)
-                               (p_1 :: rest)
+                          && Stdlib.List.for_all (is_string_node t) (p_1 :: rest)
                         then
                           Some
                             (let argument =
@@ -31810,7 +31891,10 @@ module Logic_part_8 = struct
                   Logic_part_22.Congruence.Basic.arguments =
                     Logic_part_12.SMT.Terms.Table.arguments_of t k;
                 }
-                 : (Logic_part_12.SMT.Terms.Operator.operator, Logic_part_19.SMT.Terms.Sort.sort) Prelude.Product.product Logic_part_22.Congruence.Basic.node))
+                 : ( Logic_part_12.SMT.Terms.Operator.operator,
+                     Logic_part_19.SMT.Terms.Sort.sort )
+                   Prelude.Product.product
+                   Logic_part_22.Congruence.Basic.node))
           else None
 
         (** The disequation of a hypothesis: a denied equality atom separates
@@ -32307,16 +32391,17 @@ module Logic_part_7 = struct
                           Data_part_11.Maybe.Basic.map
                             (fun field ->
                               ({
-                                 Logic_part_19.SMT.Nonlinear.Monomials.product_node =
-                                   t;
-                                 Logic_part_19.SMT.Nonlinear.Monomials.factor_scale =
-                                   c;
-                                 Logic_part_19.SMT.Nonlinear.Monomials.left_factor =
-                                   u;
-                                 Logic_part_19.SMT.Nonlinear.Monomials.right_factor =
-                                   field;
+                                 Logic_part_19.SMT.Nonlinear.Monomials
+                                 .product_node = t;
+                                 Logic_part_19.SMT.Nonlinear.Monomials
+                                 .factor_scale = c;
+                                 Logic_part_19.SMT.Nonlinear.Monomials
+                                 .left_factor = u;
+                                 Logic_part_19.SMT.Nonlinear.Monomials
+                                 .right_factor = field;
                                }
-                                : Logic_part_19.SMT.Nonlinear.Monomials.product_monomial))
+                                : Logic_part_19.SMT.Nonlinear.Monomials
+                                  .product_monomial))
                             (forms y))
                   | z :: more ->
                       Data_part_11.Maybe.Basic.bind
@@ -32335,16 +32420,17 @@ module Logic_part_7 = struct
                               Data_part_11.Maybe.Basic.map
                                 (fun field ->
                                   ({
-                                     Logic_part_19.SMT.Nonlinear.Monomials.product_node =
-                                       t;
-                                     Logic_part_19.SMT.Nonlinear.Monomials.factor_scale =
-                                       c;
-                                     Logic_part_19.SMT.Nonlinear.Monomials.left_factor =
-                                       u;
-                                     Logic_part_19.SMT.Nonlinear.Monomials.right_factor =
-                                       field;
+                                     Logic_part_19.SMT.Nonlinear.Monomials
+                                     .product_node = t;
+                                     Logic_part_19.SMT.Nonlinear.Monomials
+                                     .factor_scale = c;
+                                     Logic_part_19.SMT.Nonlinear.Monomials
+                                     .left_factor = u;
+                                     Logic_part_19.SMT.Nonlinear.Monomials
+                                     .right_factor = field;
                                    }
-                                    : Logic_part_19.SMT.Nonlinear.Monomials.product_monomial))
+                                    : Logic_part_19.SMT.Nonlinear.Monomials
+                                      .product_monomial))
                                 (forms p)))))
 
         (** The product of the constant factors and the non-constant arguments
@@ -33930,10 +34016,10 @@ module Logic_part_5 = struct
                 names. *)
             let blast_valid k c l =
               match
-                (let operand_1 = link_vector k in
-                 let operand = blasted_telescope k in
-                 Logic_part_12.SMT.BitVector.Theory.Blast.Telescope.leaf_clause
-                   operand_1 operand (gate_vector k) l)
+                let operand_1 = link_vector k in
+                let operand = blasted_telescope k in
+                Logic_part_12.SMT.BitVector.Theory.Blast.Telescope.leaf_clause
+                  operand_1 operand (gate_vector k) l
               with
               | None -> false
               | Some d -> (
@@ -34097,8 +34183,8 @@ module Logic_part_4 = struct
                                             Logic_part_12.SMT.Terms.Operator
                                             .Quantifier
                                               k;
-                                          Logic_part_12.SMT.Terms.Table.arguments =
-                                            [];
+                                          Logic_part_12.SMT.Terms.Table
+                                          .arguments = [];
                                           Logic_part_12.SMT.Terms.Table.sort =
                                             Logic_part_19.SMT.Terms.Sort.Boolean;
                                         }
@@ -34164,8 +34250,8 @@ module Logic_part_4 = struct
                                             Logic_part_12.SMT.Terms.Operator
                                             .Quantifier
                                               k;
-                                          Logic_part_12.SMT.Terms.Table.arguments =
-                                            [];
+                                          Logic_part_12.SMT.Terms.Table
+                                          .arguments = [];
                                           Logic_part_12.SMT.Terms.Table.sort =
                                             Logic_part_19.SMT.Terms.Sort.Boolean;
                                         }
@@ -34359,14 +34445,14 @@ module Logic_part_3 = struct
           Logic_part_8.SMT.Terms.Congruence.anchored t
           &&
           match
-            (let operand =
-               Logic_part_8.SMT.Terms.Congruence.congruence_nodes t
-             in
-             conclusion_product_operator_sort operand
-               (Data_part_10.List.Basic.map
-                  (Logic_part_8.SMT.Terms.Congruence.hypothesis_equation t)
-                  hypotheses_1)
-               steps)
+            let operand =
+              Logic_part_8.SMT.Terms.Congruence.congruence_nodes t
+            in
+            conclusion_product_operator_sort operand
+              (Data_part_10.List.Basic.map
+                 (Logic_part_8.SMT.Terms.Congruence.hypothesis_equation t)
+                 hypotheses_1)
+              steps
           with
           | None -> false
           | Some e ->

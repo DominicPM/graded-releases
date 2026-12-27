@@ -46,7 +46,7 @@ let visible ~kind ~project ~name ~admit control world ?context theory =
          (List.map (fun entry -> Ident.to_string (name entry)) candidates))
   | [entry] ->
       (try admit ~control ~bound:world (Theory.signature theory) entry
-       with Refusal.Refused message -> refuse Problem.RecursionModel message);
+       with Refusal.Refused {reason = message; _} -> refuse Problem.RecursionModel message);
       entry
 let model = visible ~kind:"recursion" ~project:Native_recursion_package.project
     ~name:(fun (entry : Native_recursion_package.entry) -> entry.name)
@@ -1340,10 +1340,18 @@ let branches control ss ~computation ~inputs:input_types ~analysis =
            test's branches instead, each hoisted over every other branch. A
            value of an input's type is split so only where no induction
            hypothesis speaks of it, as for a list within an element of the
-           input list: no call state then holds it. *)
+           input list: no call state then holds it. A structural hypothesis
+           is universal; a functional induction hypothesis is the
+           conjunction of the universal soundness direction and the reached
+           value, so each conjunct is examined. Splitting an accumulator
+           that such a hypothesis holds in a call state at a constructor,
+           as [f (x # xs) ys] holds [ys], would unfold that call's step
+           again in each branch, exposing a test on a fresh tail without
+           end. *)
         let hypothesised variable = List.exists (fun (_, theorem) ->
-            let statement = conclusion theorem in
-            is_forall statement && List.exists (alpha_equal variable) (free_variables statement)) simplified.asl in
+            List.exists (fun statement -> is_forall statement
+                                          && List.exists (alpha_equal variable) (free_variables statement))
+              (strip_conjunctions (conclusion theorem))) simplified.asl in
         let first = match first_test ~computation ~analysis simplified.w with
           | Some variable when is_variable variable
                                && List.exists (alpha_equal variable) (free_variables simplified.w)
@@ -1520,7 +1528,7 @@ let certify ?control ?(world = World.intuitionistic) ?context ?syntax ?(contexts
         totality; correctness; correspondence = code.correspondence; functional_induction = prepared.functional_induction;
         group = [code.source]; helpers = prepared.helpers}
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.RecursionProof message]
 
 let validate ?control ?(world = World.intuitionistic) ?context ?syntax ?(contexts = []) ?(helpers = empty_helper_index) ~equations theory code receipt =
   let control = Search_control.resolve control in
@@ -1546,7 +1554,7 @@ let validate ?control ?(world = World.intuitionistic) ?context ?syntax ?(context
     verify prepared.exact receipt.correctness; verify prepared.total receipt.totality;
     Ok receipt
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.RecursionProof message]
 
 (* {1 Functions that call one another}
 
@@ -1928,7 +1936,7 @@ let certify_group ?control ?(world = World.intuitionistic) ?syntax theory member
         members joint.claims in
     Ok receipts
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.RecursionProof message]
 
 let validate_group ?control ?(world = World.intuitionistic) ?syntax theory members receipts =
   let control = Search_control.resolve control in
@@ -1955,7 +1963,7 @@ let validate_group ?control ?(world = World.intuitionistic) ?syntax theory membe
       (List.combine members joint.claims) receipts;
     Ok ()
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.RecursionProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.RecursionProof message]
 
 (* {1 Partial functions} *)
 
@@ -2011,7 +2019,7 @@ let partial ?control ?(world = World.intuitionistic) theory function_constant =
       "unfold does not unfold the convergence of the function";
     Ok {function_constant; fixpoint; step; converges; graph; definition; step_definition; convergence; unfold}
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.RecursionPartial message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.RecursionPartial message]
 
 (* {1 Guarded corecursion}
 

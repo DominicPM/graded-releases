@@ -28,6 +28,48 @@ type t = {
    parameter ({!Make.registered}). *)
 type Environment.reconstruction += Registered_layer of { value_type : simple_type; parameter : simple_type; layer : t }
 
+(* The layer at other names of its type variables, [substitution] sending
+   each to a variable: every operation and law at the renamed types. *)
+let rec rename substitution (layer : t) : t =
+  let term = instantiate substitution and theorem = instantiate_type_variables substitution in
+  {container=Container.instantiate substitution layer.container;
+   mapping=Container_map.instantiate substitution layer.mapping;
+   map_equations=List.map theorem layer.map_equations;unfold_rules=List.map theorem layer.unfold_rules;
+   rules=List.map theorem layer.rules;observation_rules=List.map theorem layer.observation_rules;
+   lifting=term layer.lifting;preserves=theorem layer.preserves;components=List.map (rename substitution) layer.components;
+   constructors=List.map term layer.constructors;every=term layer.every;every_law=theorem layer.every_law;
+   member=term layer.member;member_law=theorem layer.member_law;every_rules=List.map theorem layer.every_rules;
+   relation=Deferred.defer (fun () -> Result.map (fun (relation,law) -> term relation,theorem law) (Deferred.force layer.relation))}
+
+(* The type variables a layer mentions, in the types of its operations and
+   in its laws. *)
+let rec layer_type_variables (layer : t) =
+  let c = layer.container.presentation in
+  let terms = [c.shape;c.contents;c.enabled;layer.mapping.constant;layer.lifting;layer.every;layer.member] @ layer.constructors in
+  let theorems = [layer.container.admissibility;layer.container.representation;layer.mapping.computation;layer.preserves;
+                  layer.every_law;layer.member_law] @ layer.map_equations @ layer.unfold_rules @ layer.rules
+                 @ layer.observation_rules @ layer.every_rules in
+  List.concat [[c.parameter;c.value_type;c.shape_type;c.position_type;layer.mapping.target_parameter];
+               List.concat_map term_type_variables (terms @ List.map conclusion theorems);
+               List.concat_map layer_type_variables layer.components]
+
+(* The renaming of the type variables of [layer], a layer of [known] at the
+   parameter [live], that makes it a layer of [value_type] at [parameter]:
+   each variable of [known] goes to a distinct variable that the layer
+   mentions only if the renaming moves it too. *)
+let renaming ~known ~live ~value_type ~parameter (layer : t) =
+  match type_match_opt known value_type [] with
+  | None -> None
+  | Some substitution ->
+      let images = List.map fst substitution in
+      let domain = List.map (fun (_,(variable : type_variable)) -> (variable :> simple_type)) substitution in
+      let mentioned = lazy (layer_type_variables layer) in
+      if List.for_all is_type_variable images
+         && List.length (List.sort_uniq type_compare images) = List.length images
+         && type_equal (substitute_types substitution live) parameter
+         && List.for_all (fun image -> type_member image domain || not (type_member image (Lazy.force mentioned))) images
+      then Some substitution else None
+
 type aggregate = {
   container : Container.t;
   mapping : Container_map.t;
@@ -513,7 +555,7 @@ let public_map (layer : t) =
   let equations = layer.unfold_rules @ layer.map_equations in
   let unfold = then_conversion (Rewrite.rewrite_conversion (equations @ List.filter_map unapplied equations))
       (then_conversion beta_normalise_conversion Matching.binder_eta_conversion) in
-  let unfolded = try unfold applied with Refusal.Refused _ -> reflexive applied in
+  let unfolded = try unfold applied with Refusal.Refused {origin = Not_applicable; _} -> reflexive applied in
   let map = eta_reduce (make_abstractions ([f;value],right_side (conclusion unfolded))) in
   let left = make_applications (map,[f;value]) in
   map,generalise_list [f;value] (transitivity (beta_normalise_conversion left) (sym unfolded))
@@ -756,7 +798,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
           | None -> Error "its relation lift is not a constant"
           | Some (name,_) ->
               match make_constant_at_type (signature ()) (name,relation_type) with
-              | exception Refusal.Refused message ->
+              | exception Refusal.Refused {reason = message; _} ->
                   Error ("its relation lift " ^ name ^ " does not relate values at two element types: " ^ message)
               | relation ->
                   (* A lift whose equations do not settle the equivalence
@@ -773,12 +815,12 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
                       (match Container_compatibility.relation datatype container.presentation ~constant:relation
                                ~equations:related_equations ~same ~different ~fields with
                        | law -> Ok (relation,law)
-                       | exception Refusal.Refused message -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message))
+                       | exception Refusal.Refused {reason = message; _} -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message))
                   | Structural (prepared,_) ->
                       match Container_recursive_datatype.relation_equivalence prepared ~constant:relation
                               ~equations:related_equations with
                       | law -> Ok (relation,law)
-                      | exception Refusal.Refused message -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message) in
+                      | exception Refusal.Refused {reason = message; _} -> Error ("its relation lift " ^ name ^ " is not proved exact: " ^ message) in
         from_interface (signature ()) ~datatype ~container ~mapping ~lifting ~preserves ~exact
           ~map_equations ~related_equations ~public_membership:(member,member_law,every,every_member),
         (related_equations,member_equations,every_equations,related_monotone))
@@ -811,8 +853,8 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
     let signature () = Environment.signature environment in
     let host_type = snd (destruct_function_type (type_of subtype.Subtype.rep)) in
     let shown ty = Printer.string_of_type (Printer.options (Environment.syntax environment)) ty in
-    let host = try create environment ~name:(generated "host") ~parameter host_type with Refusal.Refused message ->
-      Refusal.refuse ("container: the comprehension " ^ shown value_type ^ " is of " ^ shown host_type
+    let host = try create environment ~name:(generated "host") ~parameter host_type with Refusal.Refused {origin; reason = message} ->
+      Refusal.refuse_as origin ("container: the comprehension " ^ shown value_type ^ " is of " ^ shown host_type
                 ^ ", which has no certified container: " ^ message) in
     let map,map_law = public_map host in
     let retarget = [target,to_type_variable host.mapping.target_parameter] in
@@ -887,7 +929,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         | [equation] -> law equation
         | _ -> invalid_arg "container: a comprehension's interface records one equation for each operation" in
       let stored statement theorem =
-        try Conversion_proof.by_normal statement theorem with Refusal.Refused _ ->
+        try Conversion_proof.by_normal statement theorem with Refusal.Refused {origin = Not_applicable; _} ->
           Refusal.refuse "container: the comprehension's registered operations no longer agree with its host type's" in
       let laws (statements : term operations) =
         {map=stored statements.map (single entry.map_equations);
@@ -909,6 +951,16 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
               when type_equal known value_type && type_equal live parameter -> Some layer
             | _ -> None) with
         | Some _ as layer -> layer
+        | None ->
+        (* A layer already rebuilt under other names of the type variables
+           is the same layer at these. *)
+        match Environment.reconstructed environment (function
+            | Registered_layer {value_type = known; parameter = live; layer} ->
+                Option.map (fun substitution -> rename substitution layer) (renaming ~known ~live ~value_type ~parameter layer)
+            | _ -> None) with
+        | Some layer ->
+            Environment.record_reconstruction environment (Registered_layer {value_type; parameter; layer});
+            Some layer
         | None ->
             (* The interface is reconstructed with those of its fields'
                types that its own theory saw, whether or not they are
@@ -965,7 +1017,8 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
       let ss = Simp.addsimps Simp.basic_ss (facts @ Tuple.rewrites @ [Tuple.Product.pair_eta]) in
       let prove role statement =
         try Tactics.prove ~bound statement Tactics.(repeat gen_tac >> Reasoner.auto ~ss [] >> Reasoner.force ~ss [])
-        with Refusal.Refused _ -> Refusal.refuse ("container: the facts given do not show that the " ^ role ^ " satisfies " ^ show statement) in
+        with Refusal.Refused {origin = Not_applicable | Grade_exceeded as origin; _} ->
+          Refusal.refuse_as origin ("container: the facts given do not show that the " ^ role ^ " satisfies " ^ show statement) in
       (* The invariance proved, at the type variables of this statement. *)
       let given statement =
         let quantified theorem = match strip_forall theorem with
@@ -1053,6 +1106,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) (Tuple : Tuple
         ~every_equations:(equations spec.every) ~monotone:[] in
     let layer,(related_equations,member_equations,every_equations,related_monotone) =
       reconstruct ~create environment ~name ~parameter value_type entry in
+    Environment.record_reconstruction environment (Registered_layer {value_type; parameter; layer});
     (* The optional operations at the target parameter of the layer's map,
        which the interface records. *)
     let retarget kind = Option.map (fun (operation : Container_interface_registry.operation) ->

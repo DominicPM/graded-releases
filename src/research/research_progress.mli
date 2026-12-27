@@ -34,9 +34,12 @@ val json : t -> Graded_wire.Json.t
     way, each as [{theory, state, seconds, quietSeconds}] where [state] is
     ["queued"] (with [for], what it waits for), ["checking"] (with
     [commands], the commands checked, [line], counted from zero, and
-    [command], the first line of the command now being checked, and any
-    [warning]), ["surveying"] (with [commands], the commands surveyed after
-    its first failure, and [line] and [command] as for checking) or
+    [command], the first line of the command now being checked, and
+    [warnings], what its check has warned about so far, at most five, those
+    saying a name was misread first ({!Research_diagnostic.misreadings_first})),
+    ["surveying"] (with [commands], the commands surveyed after its first
+    failure, and [line], [command] and [warnings] as for checking, the
+    warnings kept from before the failure) or
     ["awaiting"] (with [for] and [holder], the request whose check is
     awaited); [seconds] is how long the theory has been in that state and
     [quietSeconds] how long since it last reported anything: while a theory
@@ -50,5 +53,6 @@ val json : t -> Graded_wire.Json.t
     describes a wait for the theory lock as [{for, holder}]. *)
 
 val text : t -> string option
-(** The same in a sentence for a progress notification, or [None] before
-    anything has been recorded. *)
+(** The same in a sentence for a progress notification, with the first
+    warning of a theory under way, a misread name before anything else, or
+    [None] before anything has been recorded. *)

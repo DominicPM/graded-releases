@@ -55,12 +55,12 @@ type occurrence_kind = Variable of {implicit : bool; resembles : string option; 
       ({!Mixfix.template_constants}), so that a display might write more of
       the term with it: [a ≠ b] for [¬(a = b)]. A checker of commands reads
       these and keeps none with what it checked. *)
-  | Qualified of string * written
-  (** A constant, named, written with a qualified name, at the name's text,
-      so that a shorter spelling the scope resolves to the same constant
-      might write it: [pair] for [Sets.ZFC.Pairs.pair] where the namespace
-      is open. A checker of commands reads these and keeps none with what
-      it checked. *)
+  | Qualified of string * qualified
+  (** A constant or a theory fact, named, written with a qualified name, at
+      the name's text, so that a shorter spelling the scope resolves to the
+      same constant or fact might write it: [pair] for
+      [Sets.ZFC.Pairs.pair] where the namespace is open. A checker of
+      commands reads these and keeps none with what it checked. *)
   | Parentheses of (delimited:(removed:Source.range list -> bool) -> budget:int -> Parentheses.redundant list * int)
   (** A fragment, at its text, of the reading chosen, written with grouping
       parentheses: given how many readings it may spend, those of them that
@@ -71,6 +71,17 @@ type occurrence_kind = Variable of {implicit : bool; resembles : string option; 
       as it did with the parentheses [removed]; the reading's own syntax
       decides the rest. A checker of commands reads these and keeps none
       with what it checked. *)
+
+and qualified =
+  | Constant_name of written
+      (** A constant, as the term it is read as in its place. *)
+  | Fact_name of (unit -> string option)
+      (** A fact cited by a proof, in a method's arguments or a fact
+          expression, which {!Fact} also records: asked, the shortest
+          spelling, shorter than the name as written, that the citation
+          resolves to the same fact at the same grade, and that names no
+          fact local to the proof there, which would take its place; [None]
+          where no spelling is. *)
 
 and written = {
   elaborated : term option Lazy.t;
@@ -91,7 +102,11 @@ and written = {
           the text in its place and everything else as written, in the
           same scope and syntax, and this is the term elaborated there,
           once for each time the reading elaborates it, with the
-          dictionaries it settled. Empty where the source so rewritten
+          dictionaries it settled. A type the reading leaves open there is
+          named apart from the type variables of the term, of the variables
+          in scope and of the context, so that text leaving open a type the
+          source fixed, as a binder written without its ascription may, is
+          never the same term. Empty where the source so rewritten
           does not read, ambiguously or otherwise, or settles no
           dictionary for one of those terms, and for a term read
           by a reader that cannot read its source again. *)

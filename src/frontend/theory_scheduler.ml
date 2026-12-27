@@ -40,8 +40,10 @@ type 'a state = Waiting | Running | Skipped | Finished of ('a, exn * Printexc.ra
    its place, up to [Domain_budget.theory_workers] in all.  Work beyond the
    running workers waits in the queue.  While memory is pressured, live
    data near a budget or near exhausting the host, or a footprint at its
-   backstop, no new task starts beside a running one ({!Pool.admitting}); a
-   footprint below the backstop never holds work back.
+   backstop, no new task starts beside a running one; a footprint below the
+   backstop never holds work back.  A footprint at its backstop that
+   retains the free space of a passed peak drains the pool and compacts
+   ({!Admission_policy}, {!Pool.decide_locked}).
 
    The queue puts the work some operation awaits, as a research request
    awaits its load, before speculative work nobody awaits yet.  Within each
@@ -53,10 +55,35 @@ type 'a state = Waiting | Running | Skipped | Finished of ('a, exn * Printexc.ra
    theories they lie beneath, a chain to its own roots; compared across
    loads, such chains would let a whole-library load, whose chains run the
    depth of the library, hold every core while a small load's root waits
-   behind its entire backlog.  Taking turns, a load's queued work waits for
-   at most one task of each other load of its class.  Work is promoted,
+   behind its entire backlog.  Taking turns, a load's next task waits for
+   at most one turn of each other load of its class.  Work is promoted,
    keeping its load's turn and its order, once an operation starts
    awaiting its load ({!await}).
+
+   Turns bound how long a load waits for its next task, not how long each
+   of its tasks waits: a load with a backlog queued gets one task a round,
+   so its last waited as many rounds as it had tasks, while each load that
+   arrived meanwhile was served within one.  Under memory pressure, one
+   task at a time, a backlog's tail waited behind every newcomer for
+   longer than a request's limit.  So a check also ages: each time a task
+   queued after it in its class is taken first, it is overtaken once, and
+   a check overtaken as many times as the pool now admits tasks at once
+   is due.  The oldest due check of the first class with checks queued is
+   taken before any turn ({!Pool.front}).  A task overtakes a check only
+   when no check of that class queued before it is due, so that the check
+   had been overtaken fewer times than the pool admits: no check is ever
+   overtaken by more tasks
+   queued after it than the pool's [limit], and none more than once while
+   memory pressure admits one task.  The wait of every queued check is
+   thus bounded by the work queued before it and that many tasks after.
+
+   Awaited work keeps its precedence over speculative work, which no aging
+   overrides: speculative work delays nobody by waiting, and any operation
+   that comes to wait for it promotes it ({!await}), with the arrival and
+   the overtakings it had, so that among the awaited its bound holds from
+   when it was queued.  Helpers age neither: their caller does all their
+   work itself, never waits for one to start, and withdraws those still
+   queued when it returns, so a helper's wait delays nothing.
 
    While memory pressure restrains admission to one task, helpers go last
    rather than first: the one task admitted is that of the front load among
@@ -110,12 +137,14 @@ let linger_poll_seconds = 0.0001
    looks whether the pressure has receded.  No event announces that: a
    collection finds live data lower without a task ending.  Each look first
    relieves the pressure as {!Runtime_memory.reclaim} may, which confirms by
-   a rate-limited full collection an estimate that counts garbage. *)
+   a rate-limited full collection an estimate that counts garbage, and is a
+   look of a drain ({!Admission_policy.decide}). *)
 let admission_poll_seconds = 0.25
 
 module Pool = struct
   (* A load's queued task: higher priority first, then earlier arrival. When
-     it was queued orders nothing; it says how long it has waited. *)
+     it was queued orders nothing; it says how long it has waited. Arrivals
+     are unique across every load, so that they order all queued work. *)
   type key = {priority : int; arrival : int; queued_at : float}
 
   module Order = Map.Make (struct
@@ -149,10 +178,14 @@ module Pool = struct
     mutable leased : bool;
   }
 
+  (* A queued task, and how many tasks queued after it in its class have
+     been taken before it. *)
+  type entry = {task : task; mutable overtaken : int}
+
   (* The work one load, or one {!assist}, has queued, and while it has any,
      its place in the rotation, which a promotion or a turn changes. Its
      submitter withdraws a task by its key, which nothing changes. *)
-  type lane = {demand : demand; helping : bool; mutable queue : task Order.t; mutable place : place}
+  type lane = {demand : demand; helping : bool; mutable queue : entry Order.t; mutable place : place}
 
   let lane ~helping demand = {demand; helping; queue = Order.empty; place = {speculative = true; helping; turn = 0}}
 
@@ -165,30 +198,44 @@ module Pool = struct
   let queued () = !count
   let limit = min Domain_budget.cores Domain_budget.theory_workers
 
-  (* The most workers that may run tasks once another is taken: [limit],
-     or one while memory is pressured ({!Runtime_memory.pressured}).
-     A task holds what it checks until it finishes, so under that pressure
-     no new task starts beside one running, while one always may, so that
-     work never stops. A footprint below its backstop is no such
-     pressure: beyond live data it is free space kept mapped until a
-     compaction, which running less frees none of, so a server would check
-     on one core until the next compaction, minutes after its live data
-     fell. A task resuming after a blocking wait is under way already and
-     resumes within [limit]. *)
-  let admitting () = if Runtime_memory.pressured () then 1 else limit
-
-  (* The task a worker takes next: the most urgent of the load at the front,
-     or, while admission is [restrained], of the front load other than the
-     helpers, if one has work queued. *)
-  let front ~restrained =
-    let chosen =
-      if not restrained then Rotation.min_binding_opt !rotation
-      else match Seq.find (fun (_, lane) -> not lane.helping) (Rotation.to_seq !rotation) with
-        | Some _ as check -> check
-        | None -> Rotation.min_binding_opt !rotation in
-    match chosen with
+  (* The oldest check of the first class with checks queued that tasks
+     queued after it have overtaken [due] times, if any. *)
+  let overdue ~due =
+    match Seq.find (fun (_, lane) -> not lane.helping) (Rotation.to_seq !rotation) with
     | None -> None
-    | Some (_, lane) -> let key, task = Order.min_binding lane.queue in Some (lane, key, task)
+    | Some (first, _) ->
+        Rotation.fold (fun place lane oldest ->
+            if lane.helping || place.speculative <> first.speculative then oldest
+            else Order.fold (fun key entry oldest ->
+                if entry.overtaken < due then oldest
+                else match oldest with
+                  | Some (_, (earliest : key), _) when earliest.arrival < key.arrival -> oldest
+                  | Some _ | None -> Some (lane, key, entry)) lane.queue oldest) !rotation None
+
+  (* The task a worker takes next, while the pool admits [admitting] tasks
+     at once: the oldest check due ({!overdue}), or else the most urgent of
+     the load at the front, or, while admission is restrained, of the front
+     load other than the helpers, if one has work queued. *)
+  let front ~admitting =
+    match overdue ~due:admitting with
+    | Some _ as due -> due
+    | None ->
+        let chosen =
+          if admitting >= limit then Rotation.min_binding_opt !rotation
+          else match Seq.find (fun (_, lane) -> not lane.helping) (Rotation.to_seq !rotation) with
+            | Some _ as check -> check
+            | None -> Rotation.min_binding_opt !rotation in
+        match chosen with
+        | None -> None
+        | Some (_, lane) -> let key, entry = Order.min_binding lane.queue in Some (lane, key, entry)
+
+  (* [taken], of [lane], has started: every task queued before it in its
+     class is overtaken once. The caller holds the lock. *)
+  let overtake lane (taken : key) =
+    Rotation.iter (fun place other ->
+        if place.speculative = lane.place.speculative then
+          Order.iter (fun key entry -> if key.arrival < taken.arrival then entry.overtaken <- entry.overtaken + 1)
+            other.queue) !rotation
 
   (* The rotation once [lane] has [queue] and [place]: a lane with work
      joins or keeps the place, one without leaves. Computing it changes
@@ -221,26 +268,65 @@ module Pool = struct
   let resuming = ref 0
   let spawned = ref 0
 
+  (* The pool's admission phase, changed under the lock. *)
+  let phase = ref Admission_policy.Open
+
+  (* The most workers that may run tasks once another is taken: [limit],
+     or one while memory is pressured ({!Runtime_memory.pressured}), or none
+     while the pool drains to compact a retained footprint
+     ({!Admission_policy}). A task holds what it checks until it finishes,
+     so under that pressure no new task starts beside one running. A
+     footprint below its backstop is no such pressure: beyond live data it
+     is free space kept mapped until a compaction, which running less frees
+     none of. One at its backstop that retains a passed peak would hold one
+     task at a time for good, since with one always running no domain is
+     idle for a compaction: the pool drains instead, then compacts. A task
+     resuming after a blocking wait is under way already and resumes within
+     [limit]. The caller holds the lock; with [~poll:false] the decision
+     only enters or leaves a drain. *)
+  let decide_locked ~poll =
+    let readings = {Admission_policy.restrained = Runtime_memory.pressured (); retaining = Runtime_memory.retaining ();
+                    rested = Runtime_memory.drain_rested (); requested = Runtime_memory.drain_requested ();
+                    compactions = Runtime_memory.compactions (); running = !running; resuming = !resuming;
+                    queued = !count; computing = Runtime_memory.computing_domains (); limit} in
+    let decision = Admission_policy.decide !phase readings ~poll in
+    phase := decision.phase;
+    decision
+
+  let admitting_locked () = (decide_locked ~poll:false).admitting
+
+  let draining_locked () = match !phase with Admission_policy.Draining _ -> true | Open -> false
+
   (* Whether the calling domain is a worker running a task, and that task. *)
   let worker = Domain.DLS.new_key (fun () -> ref false)
   let serving : task option ref Domain.DLS.key = Domain.DLS.new_key (fun () -> ref None)
 
   (* The task to take now, if one may start. The caller holds the lock. *)
   let next_locked () =
-    let admitting = admitting () in
-    if !running >= admitting || !resuming > 0 then None else front ~restrained:(admitting < limit)
+    let admitting = admitting_locked () in
+    if !running >= admitting || !resuming > 0 then None else front ~admitting
 
   (* Whether queued work waits only because memory pressure admits fewer
      tasks than run, which nothing announces the end of. The caller holds
      the lock. *)
   let held_back () = !count > 0 && !resuming = 0 && !running < limit
 
-  (* Release the lock for a pause, so that a worker held back looks again,
-     never collecting under the lock. *)
+  (* A look of a worker held back: release the lock for a pause, so that it
+     looks again, never collecting under the lock. A drain given up begins
+     its rest under the lock, before another decision could begin the drain
+     again; a drain's compaction runs outside it, and wakes every worker
+     held back once it has run. *)
   let pause_locked () =
+    let decision = decide_locked ~poll:true in
+    if decision.action = Admission_policy.Give_up then Runtime_memory.abandon_drain ();
     Mutex.unlock lock;
-    match Runtime_memory.relieve (); Runtime_memory.reclaim (); Unix.sleepf admission_poll_seconds with
-    | () -> Mutex.lock lock
+    let look () =
+      Runtime_memory.relieve ();
+      match decision.action with
+      | Admission_policy.Compact when Runtime_memory.compact_drained () -> true
+      | Compact | Give_up | Wait -> Runtime_memory.reclaim (); Unix.sleepf admission_poll_seconds; false in
+    match look () with
+    | compacted -> Mutex.lock lock; if compacted then Condition.broadcast ready
     | exception error -> Mutex.lock lock; raise error
 
   let report_callback_failure error =
@@ -268,16 +354,16 @@ module Pool = struct
     let wait_locked () =
       free_locked ();
       incr resting;
-      (match while !count = 0 || !running >= admitting () || !resuming > 0 do
+      (match while !count = 0 || !running >= admitting_locked () || !resuming > 0 do
            if held_back () then pause_locked () else Condition.wait ready lock done with
        | () -> decr resting
        | exception error -> decr resting; raise error);
-      Option.iter (fun (_, _, task) -> task.hook Handoff.Before_restore) (next_locked ()) in
+      Option.iter (fun (_, _, entry) -> entry.task.hook Handoff.Before_restore) (next_locked ()) in
     let wait () = Domain_budget.idle (fun () -> Mutex.protect lock wait_locked) in
     let take_locked () =
       match next_locked () with
       | None -> free_locked (); None
-      | Some (lane, key, task) ->
+      | Some (lane, key, {task; _}) ->
       (* The load whose task is taken goes to the back of the rotation. *)
       let queue = Order.remove key lane.queue and turn = !turns + 1 and result = Some task in
       let place = {lane.place with turn} in
@@ -291,6 +377,7 @@ module Pool = struct
         | exception error -> dequeue (); task.abort error; raise error in
       task.leased <- leased;
       dequeue ();
+      overtake lane key;
       if !started then (started := false; decr starting);
       if !waiting then (waiting := false; decr idle);
       incr running;
@@ -326,7 +413,7 @@ module Pool = struct
       Domain.DLS.set loads_demand !taken;
       match (if task.leased then (
           task.hook Handoff.Before_run;
-          task.run ())) with
+          Runtime_memory.working task.run)) with
       | () -> finish task
       | exception error ->
           (match task.fail error with
@@ -357,7 +444,7 @@ module Pool = struct
     let stranded = if !idle + !starting + !running = 0 then (
         let lanes = !rotation in
         let stranded = Rotation.fold (fun _ lane stranded ->
-            Order.fold (fun _ task stranded -> task :: stranded) lane.queue stranded) lanes [] in
+            Order.fold (fun _ entry stranded -> entry.task :: stranded) lane.queue stranded) lanes [] in
         Rotation.iter (fun _ lane -> lane.queue <- Order.empty) lanes;
         rotation := Rotation.empty; count := 0;
         List.rev stranded)
@@ -409,7 +496,7 @@ module Pool = struct
         if queued () >= Domain_budget.theory_workers * (Domain_budget.operations + 2) then
           Search_control.exceeded "the shared theory queue reached its bounded capacity";
         let ticket = {priority; arrival = !arrivals + 1; queued_at = Unix.gettimeofday ()} in
-        let queue = Order.add ticket task lane.queue in
+        let queue = Order.add ticket {task; overtaken = 0} lane.queue in
         (* A lane without work joins the back of the rotation, its class read
            under the lock, which a promotion takes after its demand is
            awaited: the work is queued awaited, or promoted. *)
@@ -458,7 +545,7 @@ module Pool = struct
 
   let blocking wait =
     let counted = Domain.DLS.get worker in
-    if not !counted then wait ()
+    if not !counted then Runtime_memory.parked wait
     else (
       let resume_locked () =
         decr blocked;
@@ -488,7 +575,7 @@ module Pool = struct
             starter) in
         Option.iter (fun (task : task) -> task.block true; announced := true) task;
         Option.iter (fun starter -> ignore (spawn_worker starter)) spawn;
-        wait () in
+        Runtime_memory.parked wait in
       Control_exception.cleanup_first ~finally:restore run)
 
   let usage () = Mutex.protect lock (fun () ->
@@ -497,7 +584,7 @@ module Pool = struct
       let earliest = Rotation.fold (fun _ lane earliest ->
           Order.fold (fun key _ earliest -> Float.min key.queued_at earliest) lane.queue earliest) !rotation Float.infinity in
       let waited = if Float.is_finite earliest then Float.max 0. (Unix.gettimeofday () -. earliest) else 0. in
-      !running, !blocked, !resuming, queued (), awaited, !spawned, waited)
+      !running, !blocked, !resuming, queued (), awaited, !spawned, waited, admitting_locked (), draining_locked ())
   let resting () = Mutex.protect lock (fun () -> !resting)
 end
 
@@ -554,22 +641,107 @@ let assist ~jobs ~control work =
     | Some (error, backtrace) -> Printexc.raise_with_backtrace error backtrace
     | None -> ())
 
+(* A load's places, shared by the theories it checks and the helpers its
+   theories borrow places for. [occupied] counts the load's tasks running
+   and not in a {!blocking} wait, [lent] the places helpers hold, and
+   [waiting] whether a theory of the load is ready to run with no place:
+   while one is, no place is lent, and helpers give theirs back. *)
+type places = {
+  limit : int;
+  places_lock : Mutex.t;
+  mutable occupied : int;
+  mutable lent : int;
+  mutable waiting : bool;
+  mutable wake : unit -> unit;  (* Tells the load a place has been given back. *)
+}
+
+let places ~jobs =
+  if jobs < 1 then invalid_arg "theory checking jobs must be positive";
+  {limit = min jobs Domain_budget.theory_workers; places_lock = Mutex.create (); occupied = 0; lent = 0; waiting = false;
+   wake = ignore}
+
+let capacity places = places.limit
+
+let with_places places action = Mutex.protect places.places_lock (fun () -> action places)
+
+let idle places = with_places places (fun places ->
+    if places.waiting then 0 else max 0 (places.limit - places.occupied - places.lent))
+
+let borrow places = with_places places (fun places ->
+    if not places.waiting && places.occupied + places.lent < places.limit then (places.lent <- places.lent + 1; true)
+    else false)
+
+let give_back places =
+  with_places places (fun places -> places.lent <- places.lent - 1);
+  places.wake ()
+
+let wanted places = with_places places (fun places -> not places.waiting)
+
+let lend places ~control ~helper action =
+  let lane = Pool.lane ~helping:true (current ()) in
+  let lock = Mutex.create () and settled = Condition.create () in
+  let stopped = Atomic.make false and failure = Atomic.make None in
+  let pending = ref 0 and in_flight = ref 0 and queued = ref [] in
+  let local = Search_control.worker control ~cancelled:(fun () -> Atomic.get stopped) ~trace:None in
+  let wanted () = wanted places in
+  let submit () =
+    let leased = ref false and counted = ref true in
+    (* A helper leaves the count of those pending once it starts, or is
+       withdrawn or refused before. *)
+    let uncount () = if !counted then (counted := false; decr pending) in
+    let settle () = Mutex.protect lock (fun () ->
+        uncount ();
+        if !leased then (leased := false; decr in_flight; Atomic.decr assisting; Condition.broadcast settled)) in
+    let start () = Mutex.protect lock (fun () ->
+        uncount ();
+        if !leased then true
+        else if Atomic.get stopped then false
+        else (incr in_flight; Atomic.incr assisting; leased := true; true)) in
+    let fail error =
+      if not (Control_exception.is_control error) then
+        ignore (Atomic.compare_and_set failure None (Some (error, Printexc.get_raw_backtrace ()))) in
+    (* A helper that finds no idle place has nothing to do. *)
+    let run () =
+      if borrow places then
+        Control_exception.cleanup_first ~finally:(fun () -> give_back places) (fun () -> helper ~wanted local) in
+    let task = {Pool.run; start; finish = settle; fail; abort = (fun _ -> settle ()); block = ignore; hook = ignore;
+                leased = false} in
+    Mutex.protect lock (fun () -> incr pending);
+    match Pool.submit ~lane ~priority:0 ~register:(fun ticket -> queued := ticket :: !queued) task with
+    | _ -> ()
+    | exception error -> Mutex.protect lock uncount; raise error in
+  let recruit () =
+    if not (Atomic.get stopped) then (
+      let wanted = idle places - Mutex.protect lock (fun () -> !pending) in
+      (* A helper the pool cannot take leaves its work to the others. *)
+      try for _ = 1 to wanted do submit () done with
+      | Search_control.Resource_limit _ -> ()
+      | error when not (Control_exception.is_control error) -> ()) in
+  let close () =
+    Atomic.set stopped true;
+    Fun.protect ~finally:(fun () -> Mutex.protect lock (fun () -> while !in_flight > 0 do Condition.wait settled lock done))
+      (fun () -> Pool.withdraw lane !queued) in
+  let outcome = Control_exception.cleanup_first ~finally:close (fun () -> action ~recruit) in
+  match Atomic.get failure with
+  | Some (error, backtrace) -> Printexc.raise_with_backtrace error backtrace
+  | None -> outcome
+
 module For_test = struct
   include Handoff
   let resting = Pool.resting
 end
 
 type usage = { running : int; assisting : int; blocked : int; resuming : int; queued : int; awaited : int; workers : int; limit : int; admitting : int;
-               oldest_queued_seconds : float }
+               draining : bool; oldest_queued_seconds : float }
 
 (* A helper is counted assisting from its start to its settlement, inside
    the pool's count of the workers running, which is read apart: the two
    are reconciled so that neither count is ever negative. *)
 let usage () =
-  let running, blocked, resuming, queued, awaited, workers, oldest_queued_seconds = Pool.usage () in
+  let running, blocked, resuming, queued, awaited, workers, oldest_queued_seconds, admitting, draining = Pool.usage () in
   let assisting = min running (Atomic.get assisting) in
-  {running = running - assisting; assisting; blocked; resuming; queued; awaited; workers; limit = Pool.limit; admitting = Pool.admitting ();
-   oldest_queued_seconds}
+  {running = running - assisting; assisting; blocked; resuming; queued; awaited; workers; limit = Pool.limit; admitting;
+   draining; oldest_queued_seconds}
 
 let close_pipe reader writer =
   match Unix.close reader with
@@ -585,9 +757,8 @@ let with_pipe action =
       let backtrace = Printexc.get_raw_backtrace () in
       Printexc.raise_with_backtrace error backtrace
 
-let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependencies ~prepare ~successful ~complete ~publish =
-  if jobs < 1 then invalid_arg "theory checking jobs must be positive";
-  let jobs = min jobs Domain_budget.theory_workers in
+let run_with_steps ~(places : places) ~steps ~ready ~priority ~independent ~control ~dependencies ~prepare ~successful ~complete ~publish =
+  let jobs = places.limit in
   let count = Array.length dependencies in
   Array.iteri (fun index deps ->
       if List.exists (fun dep -> dep < 0 || dep >= index) deps then
@@ -619,7 +790,9 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
           | None ->
               let work = prepare !next in
               let local = Search_control.worker (budget !next) ~cancelled:(fun () -> Search_control.poll control; false) ~trace in
-              work local in
+              let occupy count = with_places places (fun places -> places.occupied <- count) in
+              occupy 1;
+              Control_exception.cleanup_first ~finally:(fun () -> occupy 0) (fun () -> work local) in
         succeeded.(!next) <- successful result;
         continuing := succeeded.(!next) || independent;
         if succeeded.(!next) then complete !next result;
@@ -671,9 +844,10 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
     let lane = Pool.lane ~helping:false (current ()) and queued = ref [] in
     (* This load's tasks in a {!blocking} wait. They count against neither
        the cores nor this load's jobs meanwhile. *)
-    let blocked = Atomic.make 0 in
     let block waiting =
-      if waiting then (Atomic.incr blocked; notify ()) else Atomic.decr blocked in
+      with_places places (fun places -> places.occupied <- places.occupied + if waiting then -1 else 1);
+      if waiting then notify () in
+    places.wake <- notify;
     let submit ~priority ~fail ~terminal run =
       let leased = ref false in
       let settle_locked () = if !leased then (
@@ -698,6 +872,7 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
     let wait_for_tasks () = Mutex.protect lock await_settled in
     let close () =
       Atomic.set stopped true;
+      with_places places (fun places -> places.waiting <- false; places.wake <- ignore);
       (match Pool.withdraw lane !queued with
        | () -> queued := []; wait_for_tasks ()
        | exception error -> queued := []; wait_for_tasks (); raise error) in
@@ -782,13 +957,15 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
            whose tasks await other loads' checks still keeps its jobs busy.
            Those waiting are still bounded by the pool's workers, which keeps
            every load within its share of the shared queue. *)
-        let free () = !active - Atomic.get blocked < jobs && !active < Domain_budget.theory_workers in
+        let free () = !active < Domain_budget.theory_workers
+                      && with_places places (fun places -> places.occupied + places.lent < jobs) in
         let launch index =
           let work = prepare index in
           let local = Search_control.worker (budget index) ~cancelled:(cancelled index)
               ~trace:(Option.map (fun _ -> emit index) trace) in
           states.(index) <- Running;
           incr active;
+          with_places places (fun places -> places.occupied <- places.occupied + 1);
           let outgoing = ref memory_failure in
           let enqueue () =
             hook For_test.Before_complete;
@@ -840,7 +1017,10 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
                 else ended in
               List.sort_uniq Int.compare ended) in
           List.iter (fun index -> match states.(index), Atomic.get replies.(index) with
-              | Running, Some outcome -> decr active; finished index outcome
+              | Running, Some outcome ->
+                  decr active;
+                  with_places places (fun places -> places.occupied <- places.occupied - 1);
+                  finished index outcome
               | (Waiting | Running | Skipped | Finished _ | Published), None | (Waiting | Skipped | Finished _ | Published), Some _ -> ()) ended;
           (* Probe each dependency-ready result once, even while this load's
              cold tasks occupy its places. Warm chains need no pool work.
@@ -864,7 +1044,10 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
             let (_, index) as entry = Ranked.min_elt !cold in
             cold := Ranked.remove entry !cold;
             if index <= Atomic.get cutoff then launch index
-          done in
+          done;
+          (* A theory ready with no place takes back the places lent. *)
+          let waiting = not (Ranked.is_empty !cold) in
+          with_places places (fun places -> places.waiting <- waiting) in
         let announce index result =
           deliver (); Search_control.poll control;
           announced.(index) <- true;
@@ -906,7 +1089,10 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
             | Waiting | Running -> advancing := false
           done;
           if !active > 0 && Ranked.is_empty !probing && !next < count && !next <= Atomic.get cutoff then
-            (try ignore (Unix.select [wake_read] [] [] 0.01) with Unix.Unix_error (Unix.EINTR, _, _) -> ())
+            (* The wait for this load's tasks is parked: a drained pool's
+               compaction waits for no coordinator. *)
+            (try ignore (Runtime_memory.parked (fun () -> Unix.select [wake_read] [] [] 0.01))
+             with Unix.Unix_error (Unix.EINTR, _, _) -> ())
         done;
         deliver ();
         Search_control.poll control) with
@@ -917,5 +1103,6 @@ let run_with_steps ~steps ~ready ~priority ~independent ~jobs ~control ~dependen
         Printexc.raise_with_backtrace error backtrace))
 
 let run ~ready ~priority ~independent ~jobs ~control ~dependencies ~prepare ~successful ~complete ~publish =
-  run_with_steps ~steps:(fun _ -> Search_control.default.max_steps) ~ready ~priority ~independent ~jobs
+  if jobs < 1 then invalid_arg "theory checking jobs must be positive";
+  run_with_steps ~places:(places ~jobs) ~steps:(fun _ -> Search_control.default.max_steps) ~ready ~priority ~independent
     ~control ~dependencies ~prepare ~successful ~complete ~publish

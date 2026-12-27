@@ -55,6 +55,12 @@ module Presentation : sig
       what a scope keeps alive, so a scope that will print only some facts
       need not hold the rest. *)
 
+  val with_facts_of : t -> t -> t
+  (** [with_facts_of scope other] is [scope] holding the facts of [other]
+      too, those of [scope] where both hold a name. Both must be scopes of
+      one theory, narrowed by {!only_facts}: everything but the facts is
+      taken from [scope]. *)
+
   val name : t -> Theory_name.t
   val signature : t -> Kernel.Signature.t
   val syntax : t -> Syntax_context.t
@@ -218,6 +224,13 @@ val document : t -> Documentation.entity -> Documentation.t -> t
 val documentation : t -> Documentation.entity -> Documentation.t option
 (** A fact an interpretation transported shares its source's documentation. *)
 
+val hidden_documentation : t -> Documentation.entity -> Documentation.t option
+(** The documentation of a class, type or constant by the nearest {!hidden}
+    theory that documents it: one reached only through a private import
+    still resolves, and its documentation is its declaring theory's. The
+    theories are found by the entity's name, not by reading each. [None]
+    for any other kind. *)
+
 val transported : t -> Documentation.entity -> bool
 (** A fact in an interpretation's namespace, which it transported. *)
 
@@ -349,20 +362,39 @@ val computation : t -> simplifier:Simp.simpset -> Algebra_laws.environment -> Co
 
 val hidden : t -> (Theory_name.t * t) list
 (** The theories of the loaded ancestry whose own declarations no import
-    makes visible here, nearest first, each with those declarations. A
-    diagnostic reads them to name the import that something needs. *)
+    makes visible here, nearest first, each with those declarations as an
+    importer keeps them in its ancestry: their facts, journal, rules,
+    notation, documentation and definition views, but not their locales'
+    facts and registrations, proof methods, bundles, instance reductions or
+    command keywords, which only an import join reads. A diagnostic reads
+    them to name the import that something needs. *)
 
 val support : t -> Environment.snapshot * Kernel.thm Seq.t
 (** What a structural method such as [cases] may consult for its own side
     conditions: the theory's {!environment} joined with the simplification
     and reasoning rules and the class instances of the {!hidden} theories,
     and the theorems of every fact of the loaded ancestry that can be
-    derived, the theory's own first; a hidden fact is derived only when the
-    sequence reaches it, so a search that stops early derives no more.
+    derived, the theory's own first, by name, then the hidden theories' in
+    the order of the theories' names and each theory's facts by name,
+    however the imports reach them; each fact, the theory's own as well as a
+    hidden theory's, is derived only when the sequence reaches it, so a
+    search that stops early, or never reads the sequence, derives no more.
     Only the method's
     internal support widens: a name the user writes still resolves under
     the imports alone, and automation the user invokes sees only what they
     make visible. *)
+
+val support_concluding : t -> Environment.snapshot * (Kernel.term -> Kernel.thm Seq.t)
+(** {!support}'s environment, and for a closed term [d] the theorems of its
+    sequence whose conclusion, beneath its quantifiers and premises, applies
+    a term that is [d] up to bound names, as [⊢ ∀x. p x ⇒ d u] does: the
+    same theorems in the same order, found by an index of each theory's
+    facts by the constant leading that term rather than by reading every
+    theorem. The visible facts are derived and indexed all together when
+    the sequence is first read, and a hidden theory's when the sequence
+    first reaches that theory, so a search that never reads it derives
+    none; each index is kept for the next search, a hidden theory's built
+    uncharged. *)
 
 val hidden_facts : t -> Ident.t -> (Ident.t * Theory_name.t) list
 (** Facts of {!hidden} theories that a name could mean, with the theory
@@ -457,8 +489,11 @@ val hidden_constant_note : ?locales:bool -> t -> string -> string
     {!locale_name_hint}, unless [locales] is false (default true), as where
     the text is a locale's declaration, reopening or interpretation, which
     name locales where they are meant, and failing that of
-    {!hidden_constant_hint}, for its words that resolve to no constant here,
-    beginning ["; "]; empty when there are none. *)
+    {!hidden_constant_hint}, for its words that resolve to no constant here;
+    and, for a word that resolves to the selector of a named field of a
+    datatype or structure, a clause saying that it is that function and
+    not a variable, which a [fixes] declaration would make it. Each begins
+    ["; "]; empty when there are none. *)
 
 val notation_note : ?found:string -> ?near:string -> t -> string -> string
 (** For source text that failed to elaborate or to parse, a clause naming a
@@ -592,7 +627,9 @@ val import : ?control:Search_control.t -> ?workspace:workspace ->
     ancestors coalesce; independently declared same-spelling symbols conflict.
     A theory reached more than once must be one check of it: each check
     declares its symbols afresh, so two checks of one theory, as when its
-    source changed between them, are rejected by name.
+    source changed between them, are rejected by name: where an import
+    reaches several theories so, the least of their names, whatever the
+    order of the imports.
     Facts, classes, locales, bundles, definition views and interpretations
     agree when they are equivalent in the sense of {!publish_values}.
     Sublocale interpretations joined from different theories must not form a
@@ -620,6 +657,17 @@ val import : ?control:Search_control.t -> ?workspace:workspace ->
     {!notation_note}) tell the author that a theory was never imported,
     although nothing loaded it. It
     defaults to the base's, and a base built by {!create} knows none. *)
+
+val for_importers : t -> t
+(** What {!import} and {!join} read of a checked theory, and nothing else:
+    its name, scope, interpretations, locale specifications and ancestry,
+    and what it exports with their join, computed now from the whole theory
+    and kept with the view. Importing the view joins exactly what importing
+    the theory would. The environment is the theory's own, as its exports
+    have it; its facts, documentation and the other tables its imports
+    joined are gone, so that a loader keeping a theory only for its
+    importers keeps a fraction of it. The view is no context to check or
+    elaborate in. *)
 
 val join : ?control:Search_control.t -> t -> t list -> t
 (** Join further checked imports into a theory in progress, as {!import} joins
@@ -734,6 +782,16 @@ val locale_labels : t -> string list
     proof binds, shadows one, as it would a theory's fact: the locale's
     fact or assumption is still cited by its statement, [‹p›], and the
     exported fact by its qualified name. *)
+
+val copy_note : t -> Ident.t -> fact -> (string * Ident.t) option
+(** In an open locale, for a citation written as the name that resolved to
+    [fact], a fact an ancestor locale declares, which keeps that locale's
+    assumptions as premises: a clause naming the open locale's own copy of
+    it, whose assumptions the context discharges, with the shortest spelling
+    that cites the copy, its label or one of {!label_aliases}. A method that
+    fails with the generic fact names the copy ([Proof_method]). [None]
+    outside a locale, for a fact of the open locale, and for a fact of which
+    the locale holds no copy. *)
 
 val interpret : ?origin:Source.range -> t -> prefix:Ident.t -> source:Ident.t ->
   arguments:Kernel.term list -> goal:Tactics.goal -> Kernel.thm -> t
@@ -919,3 +977,42 @@ val read_image : Image_codec.reader -> t -> t
     signature makes the image's declarations; the environment replays the
     logged registrations, computing each described procedure again from
     what its description names. *)
+
+val export_join : ?workspace:workspace -> name:Theory_name.t -> t -> t list -> t
+(** [export_join ~name base theories] is what {!export_view} gives of the
+    join {!import} makes of [theories] over [base], made without joining
+    their facts and registrations or transporting anything: what stays
+    whole of the snapshots, the classes and quotients, the interpretations,
+    the sublocale edges, the locales with their specifications alone, what
+    each theory exports and the ancestry. A theory's image read over it
+    gives the theory's own declarations, as over {!export_view} of its
+    join, without the imports' facts having been joined. *)
+
+val view_alike : t -> t -> (unit, string) result
+(** Whether an {!export_join} holds what {!export_view} of the
+    corresponding join holds, compared by name and in order, theorems
+    structurally, or else what differs. *)
+
+val join_alike : t -> t -> (unit, string) result
+(** Whether two joins of the same imports hold alike what {!Environment.difference}
+    keeps whole, registrations, facts, definitions, proof methods, bundles,
+    classes, quotients, interpretations, sublocale edges, locales with
+    their templates, documentation, imports and ancestry, each by name and
+    in order, or else what differs: {!import} over theories whose own
+    declarations were read over an {!export_join} against {!import} over
+    the theories installed. *)
+
+val export_view : t -> t
+(** What a theory's own declarations are read over, in place of the
+    theory its imports joined, to read its image without its imports: the
+    join with none of its facts, registrations, bundles, proof methods,
+    instance reductions, documentation or keywords, and its locales with
+    their specifications alone, keeping what {!Environment.difference}
+    keeps whole, the classes, the quotients, the interpretations and the
+    sublocale edges. *)
+
+val exported_alike : t -> view:t -> t -> (unit, string) result
+(** [exported_alike theory ~view rebuilt] is whether [rebuilt], the
+    theory's image read over [view] ({!export_view} of the join it was
+    checked from), declares what the theory declares itself ({!own}), alike
+    and in the same order, or else names what differs. *)

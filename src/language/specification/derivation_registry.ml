@@ -162,5 +162,11 @@ let merge states =
   List.fold_left record (List.fold_left register empty registrations) results
 
 let difference left right =
+  if left == right then {registrations = Names.empty; results = Names.empty} else
   { registrations = Names.filter (fun name _ -> not (Names.mem name right.registrations)) left.registrations;
     results = Names.filter (fun name _ -> not (Names.mem name right.results)) left.results }
+
+let same_names left right =
+  let keys table = List.map fst (Names.bindings table) in
+  List.equal String.equal (keys left.registrations) (keys right.registrations)
+  && List.equal String.equal (keys left.results) (keys right.results)

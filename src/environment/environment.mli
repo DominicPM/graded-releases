@@ -357,6 +357,20 @@ val difference : snapshot -> snapshot -> snapshot
     and a class is the type of its dictionaries. Joining the result with
     {!merge} gives an importer exactly those registrations. *)
 
+val same_registrations : snapshot -> snapshot -> bool
+(** Whether two snapshots register what {!difference} keeps alike: the same
+    notation, instances, abbreviations, derivations and automation rules, in
+    the same order, theorems compared structurally ({!Syntax.compare_thm}),
+    terms up to alpha-equivalence and procedures by name. What
+    {!difference} keeps whole is not compared. *)
+
+val whole_difference : snapshot -> snapshot -> string option
+(** What two snapshots hold differently of what {!difference} keeps whole,
+    if anything: their declarations, datatypes, codata, views, classes,
+    type aliases and defaults, each by name, how many executable entries,
+    and the class dictionary types and operations of the simplifier and the
+    reasoner, by name. *)
+
 val register : ?unusable:unusable_rules -> t -> Attribute.t list -> Kernel.thm list -> unit
 (** Register an already checked bundle for automation or calculations. A
     registration refused by any of the tables it enters changes none of

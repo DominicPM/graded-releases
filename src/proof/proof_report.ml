@@ -42,6 +42,12 @@ let distinction_between theory dictionaries ~fixed left right =
     else match left, right with
       | Kernel.Application (f, x, _), Kernel.Application (g, y, _) when not (dictionary left && dictionary right) ->
           (match part f g with Some _ as found -> found | None -> part x y)
+      (* Bodies under binders of one type are compared at one bound
+         variable, so that a dictionary inside a quantified statement is
+         named rather than the whole abstraction. *)
+      | Kernel.Abstraction (v, body, _), Kernel.Abstraction (w, body', _)
+        when Kernel.type_equal v.var_ty w.var_ty ->
+          part body (Kernel.substitute [Kernel.var_term v, w] body')
       | (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _), (Kernel.Variable _ | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _) -> Some (left, right) in
   let rec spelled term =
     match Syntax.strip_applications term with
@@ -300,6 +306,27 @@ let hidden_rules theory (current : Tactics.goal list) =
             ^ (if List.length found > 5 then Printf.sprintf " and %d more" (List.length found - 5) else "")
             ^ "; import those the proof needs directly" ]
 
+(** A goal asking for a witness of a variable that its statement never
+    mentions, [∃x. ⊤]. It is left by applying a fact that fixes a variable
+    occurring in neither its assumptions nor its conclusion: nothing
+    determines the variable, and as a type may be empty the fact holds of it
+    only given a witness. The note names the variable, since the goal alone
+    does not say where it came from. *)
+let unconstrained_witnesses theory (current : Tactics.goal list) =
+  let options = Printer.options (Theory.syntax theory) in
+  List.concat (List.mapi (fun index (goal : Tactics.goal) ->
+      let variables, body = Syntax.strip_exists goal.w in
+      let free = Kernel.free_variables body in
+      match List.filter (fun variable -> not (List.exists (Kernel.alpha_equal variable) free)) variables with
+      | [] -> []
+      | unused ->
+          let shown variable = Printer.diagnostic_term_in {options with fixed = goal.ctx} (Theory.scope theory) variable in
+          [ Printf.sprintf "goal %d asks for a witness of %s, which its statement does not mention: a fact that fixes \
+                            a variable occurring in neither its assumptions nor its conclusion holds of it only given a \
+                            witness, since a type may be empty; instantiate the fact with [where] or [of], or give the \
+                            witness"
+              (index + 1) (String.concat ", " (List.map shown unused)) ]) current)
+
 (** A goal whose two sides display alike but are not one term leaves the
     author nothing to see, so the note says where they part. *)
 let alike_sides theory (current : Tactics.goal list) =
@@ -419,7 +446,7 @@ let attach theory current (diagnostic : Diagnostic.t) =
     let displayed = List.filteri (fun index _ -> index < 16) current in
     let notes = List.map (fun note -> Diagnostic.Explanation note)
         (instances theory displayed @ alike_sides theory displayed @ alike_assumptions theory displayed
-         @ hidden_rules theory displayed @ locale_note theory displayed) in
+         @ hidden_rules theory displayed @ unconstrained_witnesses theory displayed @ locale_note theory displayed) in
     let rendered = goals ~bytes:32768 theory displayed in
     let omitted = List.length current - List.length rendered in
     let notes = if omitted = 0 then notes else notes @ [Diagnostic.Explanation

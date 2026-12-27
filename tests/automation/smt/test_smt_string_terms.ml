@@ -170,5 +170,5 @@ let () =
       check "an interface without the coding role is refused memberships"
         (match interface ~roles:(List.remove_assoc "coding" string_roles) () with
          | _ -> false
-         | exception Refusal.Refused message -> contains message "memberships need the coding role"));
+         | exception Refusal.Refused {reason = message; _} -> contains message "memberships need the coding role"));
   finish ()

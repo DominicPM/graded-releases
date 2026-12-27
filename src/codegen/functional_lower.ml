@@ -323,7 +323,7 @@ let recover_cases control world syntax mappings resolve emit theory recovered =
         let proof = try Tactics.prove ~bound guarded
             (Tactics.then_ (Tactics.then_ (Tactics.repeat Tactics.disch_tac) (Simp.assumptions_full_simp_tactic ss []))
                (Simp.simp_tactic oriented []))
-          with Refusal.Refused message -> refuse [Problem.make Problem.CaseCorrespondence
+          with Refusal.Refused {reason = message; _} -> refuse [Problem.make Problem.CaseCorrespondence
               ("source clause " ^ string_of_int (clause + 1) ^ ", recovered case path: " ^ message)] in
         List.fold_left Logic.modus_ponens proof path in
     (* Each recovered leaf is proved to relate a result exactly when it is
@@ -416,7 +416,7 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
     let syntax = {syntax with Syntax_context.signature = signature} in
     emit Compiling_patterns;
     let compiled = try Match_tree.compile_match syntax ~control ~prefix:(List.length presentation.context) presentation
-      with Refusal.Refused message -> refuse Problem.Presentation message in
+      with Refusal.Refused {reason = message; _} -> refuse Problem.Presentation message in
     emit Recovering;
     let actual term = substitute [source, to_variable compiled.function_] term in
     let result = Extraction_proof.apart (Extraction_proof.tree_variables compiled) "result" compiled.result in
@@ -472,7 +472,7 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
        rather than binding it to a variable: splitting any other column
        cannot bring an application of the source to an equation, and would
        only multiply the leaf proofs. *)
-    let distinguished =
+    let distinguished, depth =
       let fixed = List.length (snd (strip_applications source)) in
       let rec left_sides term =
         Search_control.step control;
@@ -484,10 +484,19 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
           | None, None -> Option.to_list (Option.map fst (as_equation term)) in
       let patterns = List.concat_map (fun theorem -> left_sides (conclusion theorem)) equations
         |> List.map (fun left -> List.filteri (fun index _ -> index >= fixed) (snd (strip_applications left))) in
+      (* The deepest constructor pattern of any equation: a column exposed
+         below that depth binds a variable in every equation. *)
+      let rec nesting argument =
+        Search_control.step control;
+        if is_variable argument then 0
+        else 1 + List.fold_left (fun deepest child -> max deepest (nesting child)) 0
+                   (snd (strip_applications argument)) in
       List.filteri (fun index _ -> List.exists (fun arguments ->
           match List.nth_opt arguments index with
           | Some argument -> not (is_variable argument)
-          | None -> false) patterns) compiled.columns in
+          | None -> false) patterns) compiled.columns,
+      List.fold_left (fun deepest arguments -> List.fold_left (fun deepest argument ->
+          max deepest (nesting argument)) deepest arguments) 0 patterns in
     let target = make_equation (result, make_applications (source, compiled.columns)) in
     let prove tree expression ss clause_of =
       let available = splits [] tree in
@@ -505,34 +514,44 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
              leaf, while the selected equations, made disjoint, split it:
              the leaf is then proved for each constructor of that column,
              whose fields are named apart from the path, which may already
-             have split another column of the same type. *)
+             have split another column of the same type. A nested pattern,
+             as [Suc (Suc (Suc i))] is, makes the disjoint equations split
+             those fields in turn, down to the deepest pattern: each column
+             carries the depth at which it was exposed. *)
           let rec settle path columns =
             let guarded = List.fold_right (fun theorem result -> make_implication (conclusion theorem, result)) path statement in
             match Tactics.prove ~bound guarded
                     (Tactics.then_ (Tactics.then_ (Tactics.repeat Tactics.disch_tac) (Simp.assumptions_full_simp_tactic ss []))
                        (Simp.simp_tactic oriented [])) with
             | proof -> List.fold_left Logic.modus_ponens proof path
-            | exception Refusal.Refused message ->
+            | exception Refusal.Refused {reason = message; _} ->
                 let unsplit column = not (List.exists (fun theorem -> term_equal (left_side (conclusion theorem)) column) path) in
-                let split_on = List.find_map (fun column ->
+                let split_on = List.find_map (fun (column, level) ->
                     if not (unsplit column) then None else
-                    Option.map (fun split -> column, split) (List.find_opt (fun (split : Match_tree.split) ->
+                    Option.map (fun split -> column, level, split) (List.find_opt (fun (split : Match_tree.split) ->
                         type_equal (type_of split.scrutinee) (type_of column)) available)) columns in
                 match split_on with
                 | None -> refuse Problem.FunctionalCorrespondence
                     (symbol.name ^ ", source clause " ^ string_of_int (clause + 1)
                      ^ ", decision leaf " ^ string_of_int (leaf + 1) ^ ": " ^ message)
-                | Some (column, split) ->
+                | Some (column, level, split) ->
                     Search_control.step control;
-                    let remaining = List.filter (fun other -> not (term_equal other column)) columns in
+                    let remaining = List.filter (fun (other, _) -> not (term_equal other column)) columns in
                     let avoid = free_variables guarded in
                     let branch (branch : Match_tree.branch) =
                       let fields = List.fold_left (fun renamed field -> renamed @ [variant (renamed @ avoid) field]) [] branch.fields in
                       {branch with fields; subtree = Match_tree.Leaf leaf} in
+                    (* The fields the case exposes, the right side of its
+                       equation [column = C x₁ … xₙ], one level deeper. *)
+                    let exposed cases = if level >= depth then [] else
+                        List.concat_map (fun theorem ->
+                            if not (term_equal (left_side (conclusion theorem)) column) then [] else
+                            List.map (fun field -> field, level + 1)
+                              (snd (strip_applications (right_side (conclusion theorem))))) cases in
                     Extraction_proof.cases_with_equations
                       (Split {split with scrutinee = column; branches = List.map branch split.branches})
-                      statement (fun _ cases -> settle (path @ cases) remaining) in
-          settle path distinguished) [] tree expression
+                      statement (fun _ cases -> settle (path @ cases) (remaining @ exposed cases)) in
+          settle path (List.map (fun column -> column, 1) distinguished)) [] tree expression
         |> Logic.generalise_list (compiled.columns @ [result]) in
     let correspondence, expanded = try
         prove tree body ss (fun leaf -> compiled.leaves.(leaf).equation), None
@@ -583,7 +602,7 @@ let compile ?control ?(world = World.intuitionistic) ?syntax ?original_selection
     Ok result
   with Refused problem -> Error [problem]
      | Event_failure (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace
-     | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.FunctionalProof message]
 
 let refine ?control ?(world = World.intuitionistic) ?syntax ?(equations = []) theory recovered proposal =
   let control = Search_control.resolve control in
@@ -628,14 +647,14 @@ let refine ?control ?(world = World.intuitionistic) ?syntax ?(equations = []) th
         let guarded = List.fold_right (fun theorem result -> make_implication (conclusion theorem, result)) path statement in
         let proof = try Tactics.prove ~bound guarded
             (Tactics.then_ (Tactics.repeat Tactics.disch_tac) (Simp.assumptions_full_simp_tactic ss []))
-          with Refusal.Refused message -> refuse Problem.FunctionalCorrespondence
+          with Refusal.Refused {reason = message; _} -> refuse Problem.FunctionalCorrespondence
               (Extraction_proof.constructor_name recovered.source ^ ", source clause " ^ string_of_int (clause + 1) ^ ": " ^ message) in
         List.fold_left Logic.modus_ponens proof path)
       |> Logic.generalise_list recovered.parameters in
     evidence theorem;
     Ok theorem
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.FunctionalProof message]
 
 let materialize ?control ?(world = World.intuitionistic) ?syntax theory recovered =
   let control = Search_control.resolve control in
@@ -672,7 +691,7 @@ let materialize ?control ?(world = World.intuitionistic) ?syntax theory recovere
     let proposal = term recovered.body in
     Result.map (fun theorem -> proposal, theorem) (refine ~control ~world ~syntax ~equations:(List.map snd (Symbols.bindings !equations)) theory recovered proposal)
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.FunctionalProof message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.FunctionalProof message]
 
 (* A specification by quotient lifting, recovered without a presentation: one
    single-branch split on each projected parameter, binding its
@@ -755,4 +774,4 @@ let lift ?control ?(world = World.intuitionistic) theory (lift : Source_quotient
         body; correspondence; equations = [lift.law]; datatype_evidence = cases; distinctness = []; case_evidence = [];
         self_reference = false; nodes = !nodes}
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.QuotientLift message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.QuotientLift message]

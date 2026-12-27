@@ -373,7 +373,7 @@ let fields ~names ~selectors ~updates =
                 invalid_arg "Datatype_registry.fields: a selector or update must be a constant") (selectors @ updates);
   { names; selectors; updates }
 
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 
 type subterm = {
   relation : term;

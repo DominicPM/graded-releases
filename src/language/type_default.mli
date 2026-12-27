@@ -17,6 +17,9 @@ val empty : t
 
 val is_empty : t -> bool
 
+val constants : t -> string list
+(** The constants given defaults, in name order. *)
+
 val find : t -> string -> default list
 (** The defaults of a constant, by canonical name, in declaration order; the
     empty list for a constant that declares none. *)

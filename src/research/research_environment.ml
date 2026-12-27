@@ -13,6 +13,7 @@ type combinations = {lock : Mutex.t; mutable recent : combination list}
 type t = {
   root : string;
   workspace : Workspace.t;
+  libraries : Library.t option;
   base : Theory.t;
   backend : Theory_document.backend option;
   jobs : int;
@@ -39,9 +40,8 @@ let commit_source_limit () =
         | Some _ | None -> invalid_arg "GRADED_COMMIT_SOURCE_LIMIT_MB must be an integer from 64 to 96" in
   mib * 1024 * 1024
 
-let create ~jobs ?authority ?backend ~before_install ?(after_install = ignore) ?(after_remove = ignore) ~build ~root base =
-  let workspace = Workspace.create root in
-  {root; workspace; base; backend; jobs; build; commit_source_limit = commit_source_limit ();
+let create ~jobs ?authority ?backend ?libraries ~before_install ?(after_install = ignore) ?(after_remove = ignore) ~build ~workspace base =
+  {root = Workspace.root workspace; workspace; libraries; base; backend; jobs; build; commit_source_limit = commit_source_limit ();
    authority = (match authority with Some authority -> authority
        | None -> Theory_loader.authority ~source_exists:(Workspace.readable workspace) base);
    state_lock = Mutex.create (); renderings = Proof_tools.renderings ();
@@ -256,6 +256,8 @@ let theory_of_uri environment uri =
   | name -> name
   | exception Invalid_argument reason -> Tool_failure.invalid_argument reason
 
+let index_roots environment = Research_dependants.workspace_roots environment.workspace
+
 let editor_version environment source =
   List.find_map (fun (_, buffer, checked) ->
       if Source.uri checked = Source.uri source then Some (Source.version buffer) else None)
@@ -289,7 +291,7 @@ let load_through environment (read, sources) names =
   let checked = Theory_loader.shared_check ~jobs:environment.jobs ~concurrent_reads:true ?control:(active_control ())
       ?on_steps:(count_theory_steps ()) ~on_activity:(Domain.DLS.get activity_sink)
       ?on_profile:(Domain.DLS.get profile_sink) ~requester
-      ?backend:environment.backend ~proposals:[] environment.authority ~read imported |> unwrap in
+      ?backend:environment.backend ~root_results:false ~proposals:[] environment.authority ~read imported |> unwrap in
   let theories = List.map (fun name ->
       if Theory_name.to_string name = base_name then environment.base else
         match List.find (fun (checked, _) -> Theory_name.components checked = Theory_name.components name) checked with

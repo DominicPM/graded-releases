@@ -1,7 +1,8 @@
 #!/bin/bash
 # Run through toolchain.sh exec. Translate the full pinned RISC-V project
 # for each upstream configuration, or for the configuration names given.
-# With --check, compare the regenerated theories with the published ones.
+# With --check, compare the regenerated theories with the published ones,
+# beneath the library root RISCV_LIBRARY, by default src/libraries/riscv.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -35,8 +36,9 @@ theory_prefix() {
   fi
 }
 
+library=${RISCV_LIBRARY:-$root/src/libraries/riscv}
 library_directory() {
-  printf '%s/src/mathematics/%s\n' "$root" "$(printf '%s' "$1" | tr . /)"
+  printf '%s/%s\n' "$library" "$(printf '%s' "$1" | tr . /)"
 }
 
 for config in "$@"; do

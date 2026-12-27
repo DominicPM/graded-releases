@@ -28,12 +28,7 @@ let () =
   let crate = Sys.argv.(1) in
   let manifest = Filename.concat crate "Cargo.toml" in
   let cargo = Native_compiler.cargo () and rustc = Native_compiler.rust () in
-  let target = Filename.temp_file "graded-rust-runtime-" "" in
-  Sys.remove target; Unix.mkdir target 0o700;
-  let rec remove path = match (Unix.lstat path).Unix.st_kind with
-    | Unix.S_DIR -> Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path
-    | _ -> Sys.remove path in
-  Fun.protect ~finally:(fun () -> remove target) (fun () ->
+  Scratch.within "graded-rust-runtime-" (fun target ->
       (* The clients are compiled by this same compiler. *)
       Unix.putenv "RUSTC" rustc;
       (* Downloads only what the lock file names and the cache lacks. *)

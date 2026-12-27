@@ -13,7 +13,7 @@ module J = Graded_wire.Json
 
 let base = Foundation.create (Bootstrap.create ())
 let environment = Research_environment.create ~jobs:4 ~before_install:ignore ~build:"test"
-    ~root:"../src/mathematics" base
+    ~workspace:(Graded_editor.Workspace.create "../src/mathematics") base
 
 (* The [let] binding is [Function.Basic]'s own notation, and the tuple
    pattern its bound position accepts is the prelude's [Prelude.Product]
@@ -105,17 +105,24 @@ let () =
         let images = Theory_image.create ~secret ~directory () in
         Fun.protect ~finally:(fun () -> Theory_image.close images) (fun () ->
             let authority = Theory_loader.authority ~verifier:(Theory_image.verifier images) base in
-            let environment = Research_environment.create ~jobs:1 ~authority ~before_install:ignore ~build:"test" ~root base in
-            ignore (Research_branches.open_context environment ~theory:"Upper" ());
+            let environment = Research_environment.create ~jobs:1 ~authority ~before_install:ignore ~build:"test" ~workspace:(Graded_editor.Workspace.create root) base in
+            let upper = Research_branches.open_context environment ~theory:"Upper" () in
             Theory_image.drain images;
-            action images environment) in
-      with_environment (fun _ _ -> ());
-      with_environment (fun images environment ->
+            action images environment upper) in
+      with_environment (fun _ _ _ -> ());
+      with_environment (fun images environment upper ->
           check "the import was actually installed from its whole image" ((Theory_image.usage images).installed = 1);
           let read, _ = Research_environment.captured_read environment in
-          let _, entry = Theory_loader.shared_load ~jobs:1 environment.authority ~read (Theory_name.of_string "Owned") |> success in
-          check "the warm import has no lexical command results"
-            (Option.fold ~none:false ~some:(fun (checked : Theory_document.checked) -> checked.results = []) entry.checked);
+          let load name = snd (Theory_loader.shared_load ~jobs:1 environment.authority ~read (Theory_name.of_string name) |> success) in
+          let warm_upper = load "Upper" in
+          let entry = load "Owned" in
+          let later theory = List.hd (Theory.fact theory (Ident.of_string "Owned.later.def")).theorems in
+          (* Asked about its commands, the import is checked again from its
+             source; importers observe no change, so it keeps the theory and
+             identity they hold, and they stay warm. *)
+          check "a source check of the import keeps the nominal theory its importers hold"
+            (Kernel.Signature.admits (Theory.signature upper.theory) (later entry.theory)
+             && (load "Upper").identity == warm_upper.identity);
           let uri = "file://" ^ path in
           let version, captured, branch = Research_branches.capture_live environment ~version:0 ~uri ~line:3 ~character:0 () in
           check "a closed file is at version 0, whether or not it is asked for" (version = 0);
@@ -123,11 +130,11 @@ let () =
             (Theory.signature captured.theory == Theory.signature entry.theory && branch = None);
           check "EOF retains the theory's declarations"
             ((Theory.fact captured.theory (Ident.of_string "Owned.later.def")).theorems <> []);
-          let refused = match Research_branches.capture_live environment ~uri ~line:1 ~character:0 () with
-            | _ -> false
-            | exception Tool_failure.Failed failure ->
-                failure.code = Source_context_unavailable && String.ends_with ~suffix:uri failure.error in
-          check "an interior capture never substitutes the final or initial scope" refused;
+          let _, interior, _ = Research_branches.capture_live environment ~uri ~line:2 ~character:0 () in
+          let declares name = match Theory.fact interior.theory (Ident.of_string name) with
+            | fact -> fact.theorems <> [] | exception Refusal.Refused _ -> false in
+          check "an interior capture is of the scope at its position, not the final one"
+            (declares "Owned.beacon.def" && not (declares "Owned.later.def"));
           let mismatched = match Research_branches.capture_live environment ~version:1 ~uri ~line:3 ~character:0 () with
             | _ -> false
             | exception Tool_failure.Failed failure -> failure.code = Source_version in

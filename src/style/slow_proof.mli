@@ -47,6 +47,9 @@ type command = {
   range : Source.range;
   seconds : float;  (** Zero for a command no check here ran. *)
   calls : Proof_method.timed_calls;
+  methods : string list;
+  (** The methods its proofs called and the engines they entered, as
+      {!Theory_document.timing.methods} names them. *)
 }
 (** One command of a checked theory, with what checking it cost. *)
 
@@ -84,6 +87,7 @@ type declaration = {
   share : float;  (** Of the theory's total, between zero and one. *)
   severity : severity;
   advice : advice;
+  methods : string list;  (** As its command's {!command.methods}. *)
 }
 
 type section = { title : string; first_line : int; last_line : int; seconds : float }
@@ -116,7 +120,8 @@ val of_prefix : ?limits:limits -> Theory_document.prefix -> report
 
 val declaration_message : report -> declaration -> string
 (** The message of a declaration's hint: its seconds and share of the
-    theory's total, where the time went, and what to do. *)
+    theory's total, the methods its proofs called and the engines they
+    entered, where the time went, and what to do. *)
 
 val theory_message : limits -> report -> theory -> string
 (** The message of a theory's hint: its total, why it is slow, and the

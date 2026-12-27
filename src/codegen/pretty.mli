@@ -21,7 +21,10 @@ val overhang : string -> t
 (** Unbreakable text that may run past the margin when it ends its line, as
     ocamlformat lets the closing parenthesis of a tuple on one line: a group
     that ends a line with it fits without its room, though anything after it
-    on the line needs that room too. It is printed and measured like
+    on the line needs that room too. It must begin within the margin, so of
+    two overhangs ending a line only the last may run past it, as
+    ocamlformat lets a tuple's parenthesis overrun the margin by a column
+    but not after a nested tuple's. It is printed and measured like
     [text]. *)
 
 val closer : string -> t
@@ -99,8 +102,9 @@ val narrow : int -> t -> t
 
 val slack : int -> t -> t
 (** The document printed on one line when it fits there with this many
-    columns past the margin, and otherwise laid out as it would be without:
-    its own groups, once it breaks, have no slack. An enclosing group
+    columns past the margin, a {!choose} within it then placed with that
+    margin, and otherwise laid out as it would be without: its own groups,
+    once it breaks, have no slack. An enclosing group
     measures it without the slack. ocamlformat so lets a call leading the
     first item of a broken tuple end a column past the margin. *)
 

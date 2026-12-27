@@ -13,8 +13,14 @@ type level = I | Kp | W | D | Sm | C | C_bpi
 (** The choice coordinate: no restricted choice, countable, or dependent. *)
 type choice = Plain | Cc | Dc
 
-(** A named world: a point of the rectangle, or unrestricted choice at the top. *)
-type t = Below of level * choice | Ch
+(** A named world, as a set of bits on which entailment is inclusion and
+    the least upper bound is union.  A point of the rectangle sets, in bits
+    2 to 7, as many low bits as its logical coordinate's position in its
+    chain, and in bits 0 and 1 as many as its choice coordinate's; [Ch] sets
+    bit 8 and every other.  The type is private, so every world is one of
+    the twenty-two that {!make}, {!of_index} and the named worlds below
+    return. *)
+type t = private int
 
 (** All twenty-two worlds, row by row, with [Ch] last: each row is one
     logical coordinate, in the chain's order, with its choice coordinates in
@@ -22,6 +28,20 @@ type t = Below of level * choice | Ch
     [a] is not [b], [a] comes before [b], so a world's position in the list
     ranks it consistently with entailment, the least first. *)
 val all : t list
+
+(** The world at a point of the rectangle below [Ch]. *)
+val make : level -> choice -> t
+
+(** The coordinates of a world below [Ch], or [None] for [Ch]. *)
+val coordinates : t -> (level * choice) option
+
+(** A world's position in {!all}, from 0 to 21: the stable number by which
+    fingerprints and theory images record a grade. *)
+val index : t -> int
+
+(** The world at a position in {!all}, or [None] for an integer that is no
+    world's position. *)
+val of_index : int -> t option
 
 (** Whether two worlds are the same. *)
 val equal : t -> t -> bool
@@ -34,9 +54,7 @@ val compare : t -> t -> int
 (** Entailment order: every principle of the first world is available in the second. *)
 val leq : t -> t -> bool
 
-(** Least upper bound: coordinatewise maximum below [Ch].  It returns an
-    argument itself when that argument is the bound, so that worlds recorded
-    in syntax stay shared. *)
+(** Least upper bound: coordinatewise maximum below [Ch]. *)
 val join : t -> t -> t
 
 (** [I], the constructive base. *)

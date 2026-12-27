@@ -15,6 +15,11 @@ val replay : t -> Kernel.thm list -> t
 
 val delete : t -> Kernel.thm list -> t
 val difference : t -> t -> t
+
+val same : t -> t -> bool
+(** Whether two databases hold the same rules in the same order, compared
+    structurally. *)
+
 val merge : t list -> t
 (** Preserve declaration order across imports and keep distinct assumptions and grades. *)
 

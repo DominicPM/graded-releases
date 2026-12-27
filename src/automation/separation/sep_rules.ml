@@ -73,4 +73,4 @@ let merge databases =
       List.fold_left (fun merged rule -> if List.exists (same rule) merged then merged else rule :: merged)
         merged (rules database)) [] databases
 
-let difference left right = List.filter (fun rule -> not (List.exists (same rule) right)) left
+let difference left right = if left == right then [] else List.filter (fun rule -> not (List.exists (same rule) right)) left

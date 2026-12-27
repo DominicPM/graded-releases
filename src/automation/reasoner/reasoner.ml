@@ -68,9 +68,10 @@ let rec split_at n l =
   else match l with x :: xs -> let a, b = split_at (n - 1) xs in (x :: a, b) | [] -> invalid_arg "split_at"
 
 (** Offer a tactic as a step.  An ordinary failure — a rule that does not
-    match, or one the goal's bound refuses — means it does not apply. *)
+    match, or one the goal's bound refuses — means it does not apply; a
+    procedure's fault passes on. *)
 let attempt (t : tactic) (g : goal) : goalstate option =
-  match t g with state -> Some state | exception Refusal.Refused _ -> None
+  match t g with state -> Some state | exception Refusal.Refused {origin = Kernel_condition | Grade_exceeded | Not_applicable; _} -> None
 
 (** {2 Witnesses by unification}
 
@@ -641,14 +642,14 @@ let ( <||> ) (t1 : tactic) (t2 : tactic) : tactic =
  fun g ->
   match t1 g with
   | state -> state
-  | exception Refusal.Refused first -> (
+  | exception (Refusal.Refused {origin = first; _} as refusal) -> (
       match t2 g with
       | state -> state
-      | exception Refusal.Refused second when is_grade_refusal first && not (is_grade_refusal second) -> Refusal.refuse first)
+      | exception Refusal.Refused {origin = Kernel_condition | Not_applicable | Fault; _} when first = Grade_exceeded -> raise refusal)
 
-(** Name a refusal for grade under the user's [name] for the tactic that
+(** Restate a refusal for grade under the user's [name] for the tactic that
     reports it. *)
-let refusal_under name message = name ^ ": " ^ message
+let refusal_under name reason = Refusal.refuse_as Grade_exceeded (name ^ ": " ^ reason)
 
 (** A tactic that must make progress, failing under the user's [name] for
     it where it leaves the goal as it was or gives up.  A refusal for grade
@@ -657,12 +658,13 @@ let progress name (t : tactic) : tactic =
  fun g ->
   match changed t g with
   | state -> state
-  | exception Refusal.Refused message when is_grade_refusal message -> Refusal.refuse (refusal_under name message)
+  | exception Refusal.Refused {origin = Grade_exceeded; reason} -> refusal_under name reason
   | exception Refusal.Refused _ -> Refusal.refuse (name ^ ": no step applies")
   | exception Gave_up why -> Refusal.refuse (name ^ ": " ^ why)
 
 let safe ?rs ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "safe" @@ fun g ->
+  Mechanism_usage.(note_engine Reasoner);
   validate limits 0;
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -671,6 +673,7 @@ let safe ?rs ?(limits = default_limits) ?control ths : tactic =
 
 let clarify ?rs ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "clarify" @@ fun g ->
+  Mechanism_usage.(note_engine Reasoner);
   validate limits 0;
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -703,6 +706,7 @@ let simplify_safe name control limits ~split rs ss =
 
 let clarsimp ?rs ?ss ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "clarsimp" @@ fun g ->
+  Mechanism_usage.(note_engine Reasoner);
   validate limits 0;
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -745,18 +749,19 @@ let remembered (t : tactic) : tactic =
   fun g ->
     match Goals.find_opt g !table with
     | Some (Ok state) -> state
-    | Some (Error message) -> Refusal.refuse message
+    | Some (Error (origin, reason)) -> Refusal.refuse_as origin reason
     | None -> (
         match t g with
         | state ->
             table := Goals.add g (Ok state) !table;
             state
-        | exception Refusal.Refused message ->
-            table := Goals.add g (Error message) !table;
-            Refusal.refuse message)
+        | exception (Refusal.Refused {origin; reason} as refusal) ->
+            table := Goals.add g (Error (origin, reason)) !table;
+            raise refusal)
 
 let fast ?rs ?(depth = 8) ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "fast" @@ fun g ->
+  Mechanism_usage.(note_engine Reasoner);
   validate limits depth;
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -765,6 +770,7 @@ let fast ?rs ?(depth = 8) ?(limits = default_limits) ?control ths : tactic =
 
 let best ?rs ?(depth = 8) ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "best" @@ fun g ->
+  Mechanism_usage.(note_engine Reasoner);
   validate limits depth;
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -863,6 +869,7 @@ let linear arith : tactic =
 
 let force ?rs ?ss ?arith ?(depth = 8) ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "force" @@ fun g ->
+  Mechanism_usage.(note_engine Reasoner);
   validate limits depth;
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -899,10 +906,11 @@ let force ?rs ?ss ?arith ?(depth = 8) ?(limits = default_limits) ?control ths : 
       (solved (try_ (clarsimp ?rs ?ss ~control ~limits ths) >> searches)) in
   match passes g with
   | state -> state
-  | exception Refusal.Refused message when is_grade_refusal message -> Refusal.refuse (refusal_under "force" message)
+  | exception Refusal.Refused {origin = Grade_exceeded; reason} -> refusal_under "force" reason
 
 let auto ?rs ?ss ?arith ?(depth = 3) ?(limits = default_limits) ?control ths : tactic =
  traced Proof_trace.Engine "auto" @@ fun g ->
+  Mechanism_usage.(note_engine Reasoner);
   validate limits depth;
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->

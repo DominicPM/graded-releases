@@ -16,6 +16,7 @@ type state =
   | Applied of { base : Source.t; key : string }
 
 type removal = Source_present | Source_removed | Source_removal_synced
+type destination = Destination_pending | Destination_unsynced of Research_commit.staged | Destination_installed
 
 type importer_guard = { roots : Theory_name.t list; importers : string list }
 
@@ -28,11 +29,16 @@ type verdict = {
   diagnostic : Diagnostic.t option;
   warnings : Diagnostic.t list;
   hints : Diagnostic.t list;
+  preexisting : Diagnostic.t list;
   slow : J.t list;
   joined : joined option;
 }
 
+type kind = Theory_file | Manifest | Relocation
+
 type edit = {
+  kind : kind;
+  libraries : Library.t option;
   existed : bool;
   after : string;
   text_file : (string * string) option;
@@ -40,8 +46,7 @@ type edit = {
   deletes : bool;
   publication : publication;
   mutable verdict : verdict;
-  mutable destination_installed : bool;
-  mutable destination_sync : Research_commit.staged option;
+  mutable destination : destination;
   mutable removal : removal;
   mutable state : state;
   applications : int Atomic.t;
@@ -50,13 +55,33 @@ type edit = {
 let base edit = match edit.state with Prepared {base} | Refused {base; _} | Applied {base; _} -> base
 let applied_key edit = match edit.state with Applied {key; _} -> Some key | Prepared _ | Refused _ -> None
 let applied edit = Option.is_some (applied_key edit)
+let installed edit = match edit.destination with
+  | Destination_pending -> false
+  | Destination_unsynced _ | Destination_installed -> true
 
 let obj fields = J.Object fields
 let str text = J.String text
 let strings texts = J.Array (List.map str texts)
 let refuse code message = Tool_failure.fail code message
 
-type content = Text of string | Text_file of string | Replacements of (string * string) list | Delete of string
+let commit_failure refusal =
+  let code : Tool_failure.Code.t = match refusal with
+    | Research_commit.Empty_old _ -> Argument_invalid
+    | Missing_old _ | Ambiguous_old _ -> Commit_replacement
+    | Replacement_too_large -> Commit_source_limit
+    | New_embedded_ml | Unverified_embedded_ml -> Commit_embedded_ml
+    | Destination_changed -> Commit_destination_changed
+    | Source_changed -> Commit_source_changed
+    | Key_conflict -> Commit_key_conflict
+    | Record_too_large -> Commit_record_too_large in
+  Tool_failure.make code (Research_commit.describe refusal)
+
+let committing action =
+  try action () with Research_commit.Refused refusal ->
+    let backtrace = Printexc.get_raw_backtrace () in
+    Printexc.raise_with_backtrace (Tool_failure.Failed (commit_failure refusal)) backtrace
+
+type content = Text of string | Text_file of string | Replacements of (string * string) list | Delete of string | Relocate
 type move_from = { uri : string; base_digest : string }
 type file = {
   uri : string;
@@ -78,7 +103,9 @@ let move_from = {
 }
 let move_from_field = Schemas.field "moveFrom"
     ~description:"Existing source to remove after installing this destination, with its required content digest; \
-                  replacements then apply to this source's text"
+                  replacements then apply to this source's text. Given alone, without text, textFile or replacements, \
+                  it moves the theory unchanged, keeping its name, to the root of the library that owns it once the \
+                  batch's manifests apply"
     (obj ["type", str "object";
           "properties", obj ["uri", obj ["type", str "string"; "description", str "Source file URI"];
                              "baseDigest", obj ["type", str "string";
@@ -130,7 +157,10 @@ let decode_file value =
        | None, Some path, None, None -> Text_file path
        | None, None, Some replacements, None -> Replacements replacements
        | None, None, None, Some digest -> Delete digest
-       | _ -> Tool_failure.invalid_argument "a file edit takes exactly one of text, textFile, replacements or delete")}
+       | None, None, None, None when Option.is_some (Schemas.optional move_from_field value) -> Relocate
+       | _ -> Tool_failure.invalid_argument
+                "a file edit takes exactly one of text, textFile, replacements or delete, or moveFrom alone to move a \
+                 theory unchanged to another library")}
 
 (* A proposed text named by path, as a large generated theory is, so that it
    need not travel inline in the call. It is read only beneath the system's
@@ -196,8 +226,24 @@ let refuse_unsaved uris =
   refuse Commit_unsaved ("the destination has unsaved changes in the editor: " ^
     String.concat ", " uris ^ "; save or revert them, then prepare a fresh edit")
 
-let writable environment name =
+(* With libraries, a session edits only the theories of the libraries it
+   writes; those of the others are read-only. A destination is judged by the
+   libraries the batch proposes, when its manifests change them. *)
+let writable ?workspace (environment : Environment.t) name =
+  let workspace = Option.value workspace ~default:environment.workspace in
+  Result.iter_error (refuse Commit_read_only) (Workspace.writable workspace name);
   Option.iter (fun uri -> refuse_unsaved [uri]) (unsaved_buffer_uri environment name)
+
+(* The theory a file URI names in a workspace, as {!Environment.theory_of_uri}
+   names it in the environment's. *)
+let theory_in workspace uri = match Workspace.name_of_uri workspace uri with
+  | name -> name
+  | exception Invalid_argument reason -> Tool_failure.invalid_argument reason
+
+(* Whether a URI names a library's manifest rather than a theory. *)
+let manifest_uri uri = match Workspace.path_of_uri uri with
+  | path -> Filename.basename path = Library.manifest_file
+  | exception Invalid_argument _ -> false
 
 (* A service sees only the buffers of the editor it is attached to, if any,
    so it asks the editors it cannot see which of the destinations hold
@@ -247,13 +293,16 @@ let propose_deletion (environment : Environment.t) read_disk (file : file) expec
 
 (* A proposed file: its destination's text, whether it existed, the new
    text, and the new text as a source. *)
-let propose (environment : Environment.t) read_disk file =
-  let name = Environment.theory_of_uri environment file.uri in
-  writable environment name;
+let propose ?(destinations : Workspace.t option) (environment : Environment.t) read_disk file =
+  let destinations = Option.value destinations ~default:environment.workspace in
+  let name = theory_in destinations file.uri in
+  writable ~workspace:destinations environment name;
   let relocation = Option.map (fun (move : move_from) ->
       let source_name = Environment.theory_of_uri environment move.uri in
       if Theory_name.components source_name = Theory_name.components name then
-        Tool_failure.invalid_argument "moveFrom source and destination must differ";
+        Tool_failure.invalid_argument
+          "moveFrom source and destination must differ, unless the move gives no new text: a theory moved to another \
+           library keeps its name and text, and is edited in another batch";
       writable environment source_name;
       refuse_link move.uri;
       let source = match read_disk source_name with
@@ -295,16 +344,84 @@ let propose (environment : Environment.t) read_disk file =
     | Replacements [], Some _ ->
         Tool_failure.invalid_argument "a move with replacements needs at least one, since the moved theory's header must name its \
                      destination"
-    | Replacements replacements, Some (_, source) -> Research_commit.apply_replacements (Source.text source) replacements
+    | Replacements replacements, Some (_, source) ->
+        committing (fun () -> Research_commit.apply_replacements (Source.text source) replacements)
     | Replacements replacements, None ->
         if not existed then Tool_failure.invalid_argument "replacements need an existing file; create a new file with text";
-        Research_commit.apply_replacements (Source.text before) replacements
-    | Delete _, _ -> Tool_failure.invalid_argument "a deletion is proposed as one" in
+        committing (fun () -> Research_commit.apply_replacements (Source.text before) replacements)
+    | (Delete _ | Relocate), _ -> Tool_failure.invalid_argument "a deletion or relocation is proposed as one" in
   if String.length after > Document_engine.default_limits.max_document_bytes then
     refuse Commit_source_limit "the proposed theory exceeds the 8 MiB source limit";
   let proposed = try Source.make ~uri:(Source.uri before) ~version:(Source.version before + 1) after
-    with Refusal.Refused reason -> refuse Commit_source_encoding ("the proposed theory is not valid text: " ^ reason) in
+    with Refusal.Refused {reason; _} -> refuse Commit_source_encoding ("the proposed theory is not valid text: " ^ reason) in
   name, (before, existed, after, proposed, relocation)
+
+(* A theory moved, with its name and text, from the root of the library that
+   owns it now to the root of the library that owns it once the batch's
+   manifests apply: its name, its destination's URI and its digest-checked
+   source. Nothing of its check changes, so it is not checked again. *)
+let propose_relocation ~destinations (environment : Environment.t) read_disk (file : file) =
+  let move = match file.move_from with
+    | Some move -> move
+    | None -> Tool_failure.invalid_argument "a relocation names its source with moveFrom" in
+  if Option.is_some file.version || Option.is_some file.base_digest then
+    Tool_failure.invalid_argument "a relocation takes only uri and moveFrom: its destination does not exist yet";
+  let name = theory_in destinations file.uri in
+  let source_name = Environment.theory_of_uri environment move.uri in
+  if Theory_name.components source_name <> Theory_name.components name then
+    Tool_failure.invalid_argument (Printf.sprintf
+      "a move without new text keeps its theory's name, but %s names %s and %s names %s; give the moved theory's text \
+       or replacements naming its destination" move.uri (Theory_name.to_string source_name) file.uri
+      (Theory_name.to_string name));
+  let path = Workspace.path_of_uri file.uri in
+  (* The file a theory's name gives beneath its owner's root, now and once
+     the manifests apply: the same file when its owner stays. *)
+  if Workspace.path destinations name = Workspace.path environment.workspace name then
+    Tool_failure.invalid_argument (Printf.sprintf
+      "%s moves %s onto its own file: a theory moves unchanged only to the root of another library, which owns it \
+       once the batch's manifests apply" file.uri (Theory_name.to_string name));
+  writable ~workspace:destinations environment name;
+  writable environment source_name;
+  refuse_link move.uri;
+  if Sys.file_exists path then
+    destination_changed (Printf.sprintf "%s already exists; a theory moves to another library only where no file is" file.uri);
+  let source = match read_disk source_name with
+    | Ok source -> source
+    | Error message -> refuse Source_unavailable message in
+  let digest = Workspace.digest (Source.text source) in
+  if digest <> move.base_digest then
+    destination_changed (Printf.sprintf "%s has changed since its moveFrom base %s: its content digest is now %s"
+                           move.uri move.base_digest digest);
+  name, file.uri, source
+
+(* A library's manifest: its URI, its root, its text before the edit if it
+   existed, and its new text. The libraries it makes are checked together
+   with the other manifests of the batch. *)
+let propose_manifest (environment : Environment.t) (file : file) =
+  if Option.is_none environment.libraries then
+    Tool_failure.invalid_argument (Printf.sprintf
+      "%s is a library's manifest, which only a session over libraries changes: this session's root holds no %s"
+      file.uri Library.manifest_file);
+  if Option.is_some file.move_from then Tool_failure.invalid_argument "a library's manifest is not moved";
+  let path = Workspace.path_of_uri file.uri in
+  let before = match Workspace.read_path path with
+    | Ok source -> Some source
+    | Error message -> if Sys.file_exists path then refuse Source_unavailable message else None in
+  (match file.base_digest, before with
+   | Some expected, None -> destination_changed (Printf.sprintf "%s does not exist, so it is not the base %s" file.uri expected)
+   | Some expected, Some source when expected <> Workspace.digest (Source.text source) ->
+       destination_changed (Printf.sprintf "%s has changed since its base %s: its content digest is now %s"
+                              file.uri expected (Workspace.digest (Source.text source)))
+   | _ -> ());
+  let after = match file.content, before with
+    | Text text, _ -> text
+    | Text_file path, _ -> read_text_file environment path
+    | Replacements replacements, Some source ->
+        committing (fun () -> Research_commit.apply_replacements (Source.text source) replacements)
+    | Replacements _, None -> Tool_failure.invalid_argument "replacements need an existing file; create a new file with text"
+    | Delete _, _ -> Tool_failure.invalid_argument "a library's manifest is not deleted by an edit"
+    | Relocate, _ -> Tool_failure.invalid_argument "a library's manifest is not moved" in
+  file.uri, Filename.dirname path, before, after
 
 let poll () = Option.iter Search_control.poll (Environment.active_control ())
 
@@ -424,36 +541,67 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
         (Printf.sprintf "the batch's original and proposed sources exceed %d MiB; prepare smaller batches"
            (environment.commit_source_limit / (1024 * 1024)));
     bytes := !bytes + size in
+  (* The batch's manifests propose the libraries in which its destinations
+     are named and its moves are judged, before any theory is read. *)
+  let manifests = List.filter_map (fun file ->
+      if manifest_uri file.uri then (poll (); Some (propose_manifest environment file)) else None) files in
+  List.iter (fun (_, _, before, after) ->
+      Option.iter (fun source -> account (String.length (Source.text source))) before;
+      account (String.length after)) manifests;
+  let proposed_libraries = match manifests, environment.libraries with
+    | [], _ | _, None -> None
+    | _, Some libraries ->
+        match Library.propose libraries (List.map (fun (_, root, _, after) -> root, after) manifests) with
+        | Ok proposed -> Some proposed
+        | Error message -> refuse Commit_structure ("the batch's manifests do not make a consistent set of libraries: " ^ message) in
+  let destinations = Option.map Library.workspace proposed_libraries in
+  (* A theory moved unchanged to another library carries a digest, not text:
+     it does not count against the batch's source allowance. *)
   let entries = List.map (fun file ->
       poll ();
-      match file.content with
+      if manifest_uri file.uri then `Manifest (List.find (fun (uri, _, _, _) -> uri = file.uri) manifests)
+      else match file.content with
       | Delete digest ->
           let name, source = propose_deletion environment read_disk file digest in
           account (String.length (Source.text source));
-          Either.Right (name, source)
+          `Deletion (name, source)
+      | Relocate ->
+          `Relocation (propose_relocation ~destinations:(Option.value destinations ~default:environment.workspace)
+                         environment read_disk file)
       | Text _ | Text_file _ | Replacements _ ->
-          let ((_, (before, _, after, _, move)) as proposal) = propose environment read_disk file in
+          let ((_, (before, _, after, _, move)) as proposal) = propose ?destinations environment read_disk file in
           account (String.length (Source.text before));
           account (String.length after);
           Option.iter (fun (_, source) -> account (String.length (Source.text source))) move;
-          Either.Left proposal) files in
-  let proposals = List.filter_map Either.find_left entries and deletions = List.filter_map Either.find_right entries in
+          `Proposal proposal) files in
+  let manifest_uris = List.map (fun (uri, _, _, _) -> uri) manifests in
+  if List.length manifest_uris <> List.length (List.sort_uniq String.compare manifest_uris) then
+    Tool_failure.invalid_argument "a batch cannot edit one library's manifest twice";
+  let proposals = List.filter_map (function
+      | `Proposal proposal -> Some proposal | `Deletion _ | `Relocation _ | `Manifest _ -> None) entries
+  and deletions = List.filter_map (function
+      | `Deletion deletion -> Some deletion | `Proposal _ | `Relocation _ | `Manifest _ -> None) entries
+  and relocations = List.filter_map (function
+      | `Relocation relocation -> Some relocation | `Proposal _ | `Deletion _ | `Manifest _ -> None) entries in
   (* Embedded OCaml is compared before anything is checked. A changed tail that
      does not parse hides its commands; the syntax failure explaining it is
      reported once the proposal has been checked, which never lets it through. *)
   let unverified = List.filter_map (fun (name, (before, _, _, proposed, relocation)) ->
-      match Research_commit.no_new_ml (Option.fold ~none:before ~some:snd relocation) proposed with
+      match committing (fun () -> Research_commit.no_new_ml (Option.fold ~none:before ~some:snd relocation) proposed) with
       | Research_commit.Verified -> None
       | Research_commit.Unverified -> Some name) proposals in
   let touched = List.concat_map (fun (name, (before, _, _, _, relocation)) ->
       (Theory_name.to_string name, Source.uri before) ::
       Option.fold ~none:[] ~some:(fun (source_name, source) ->
         [Theory_name.to_string source_name, Source.uri source]) relocation) proposals
-    @ List.map (fun (name, source) -> Theory_name.to_string name, Source.uri source) deletions in
-  editor_writable ~applying:false environment (List.map snd touched);
+    @ List.map (fun (name, source) -> Theory_name.to_string name, Source.uri source) deletions
+    @ List.map (fun (name, _, source) -> Theory_name.to_string name, Source.uri source) relocations in
+  editor_writable ~applying:false environment (List.map snd touched @ List.map (fun (_, uri, _) -> uri) relocations);
   let touched_names = List.map fst touched in
   if List.length touched_names <> List.length (List.sort_uniq String.compare touched_names) then
     Tool_failure.invalid_argument "a batch cannot edit or move the same theory twice, or chain moves";
+  let touched_set = Hashtbl.create (List.length touched_names) in
+  List.iter (fun name -> Hashtbl.replace touched_set name ()) touched_names;
   let removed = List.filter_map (fun (_, (_, _, _, _, relocation)) ->
       Option.map (fun (name, _) -> Theory_name.to_string name) relocation) proposals
     @ List.map (fun (name, _) -> Theory_name.to_string name) deletions in
@@ -473,11 +621,32 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
   let roots = List.map fst proposals in
   let removed_roots = List.filter_map (fun (_, (_, _, _, _, relocation)) -> Option.map fst relocation) proposals
     @ List.map fst deletions in
-  let touched_name name = List.mem (Theory_name.to_string name) touched_names in
+  let touched_name name = Hashtbl.mem touched_set (Theory_name.to_string name) in
   let root = Unix.realpath environment.root in
   let parsed = List.map (fun (name, (_, _, _, proposed, _)) -> name, Theory_syntax.parse proposed) proposals in
-  check_structure ~root ~touched:touched_names ~removed parsed;
-  check_style ~root proposals;
+  (* A relocated theory's header is unchanged, but its library, and so what
+     it may import and which directory owner exports it, is not. *)
+  let relocated_headers = List.map (fun (name, _, source) -> name, Theory_syntax.parse source) relocations in
+  let libraries = Option.map (fun current -> current, Option.value proposed_libraries ~default:current) environment.libraries in
+  (* The index of every theory the session reads, by library root, which
+     finds the importers of what the batch changes, removes or moves. *)
+  let index_roots () = Environment.index_roots environment in
+  let library_index = ref None in
+  let index_now () = match !library_index with
+    | Some index -> index
+    | None ->
+        let index = Research_dependants.index ~poll environment.dependants ~roots:(index_roots ()) in
+        library_index := Some index; index in
+  Option.iter (fun (current, proposed) ->
+      if relocations <> [] || Option.is_some proposed_libraries then
+        check_libraries ~current ~proposed ~index:(index_now ())
+          ~changed:(List.filter_map (fun (_, root, _, after) ->
+              Result.to_option (Library.parse_manifest ~path:(Filename.concat root Library.manifest_file) after)
+              |> Option.map (fun (manifest : Library.manifest) -> manifest.name)) manifests)
+          ~relocated:(List.map (fun (name, _, _) -> name) relocations) ~removed:removed_roots
+          ~headers:(parsed @ relocated_headers)) libraries;
+  check_structure ?libraries ~workspace:environment.workspace ~touched:touched_names ~removed (parsed @ relocated_headers);
+  check_style ~workspace:environment.workspace proposals;
   (* An edited theory that only imports, such as a directory's owner, is
      joined over the imports at hand like an importer that only imports,
      rather than checked by loading every theory it imports: what is in the
@@ -492,8 +661,7 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
   let checked_roots = List.filter (fun name -> not (umbrella name)) roots in
   (* A removed theory's importers would no longer load, so each must change
      with it, whether or not the importers are checked. One scan serves both. *)
-  let index = if dependants || removed_roots <> [] then Some (Research_dependants.index ~poll environment.dependants ~root)
-    else None in
+  let index = if dependants || removed_roots <> [] then Some (index_now ()) else None in
   Option.iter (fun index ->
       ensure_no_stranded_importers index ~removed:removed_roots ~touched:touched_names;
       ensure_no_stranded_links index ~removed:removed_roots ~touched:touched_names) index;
@@ -541,8 +709,8 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
     | Some (_, ((Theory_loader.Joined _ | Join_failed _ | Join_blocked _), _)) | None -> None in
   let documentation name proposed =
     let warnings = documentation_warnings name proposed (outcome name) in
-    match joined_edit name with
-    | Some (_ :: _, ({checked = Some checked; _} : Theory_loader.entry)) -> partial_documentation checked warnings
+    match Option.map (fun (prefix, entry) -> prefix, Theory_loader.checked entry) (joined_edit name) with
+    | Some (_ :: _, Some checked) -> partial_documentation checked warnings
     | Some _ | None -> warnings, [] in
   (* The importers joined, reported with the other importers. *)
   let joined = List.filter (fun (name, _) -> not (touched_name name)) joined in
@@ -564,7 +732,7 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
     if surveyed <> [] || blocked <> [] then raise (errors surveyed blocked));
   List.iter (fun name -> match outcome name with
       | Error (diagnostic, _) -> raise (Diagnostic.Rejected diagnostic)
-      | Ok _ -> Research_commit.unverified_failure ()) unverified;
+      | Ok _ -> raise (Tool_failure.Failed (commit_failure Unverified_embedded_ml))) unverified;
   (match List.concat_map (fun (name, (_, _, _, proposed, _)) -> fst (documentation name proposed)) proposals with
    | [] -> ()
    | warnings -> raise (documentation_failure warnings));
@@ -592,13 +760,13 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
     verdict_observations environment ~root ~captured
       ~proposed:(List.map (fun (name, (_, _, _, proposed, _)) -> Theory_name.to_string name, proposed) proposals)
       (roots @ importers @ joins)
-    |> List.filter (fun (key, _) -> not (List.mem key touched_names))
+    |> List.filter (fun (key, _) -> not (Hashtbl.mem touched_set key))
     |> List.sort (fun (left, _) (right, _) -> String.compare left right) |> List.map snd in
   (* Every break is collected before the edit is refused. *)
   let broken = ref [] in
   let broke name diagnostic reason = broken := (name, diagnostic, reason) :: !broken in
   let edits = List.map2 (fun (file : file) -> function
-      | Either.Left (name, (before, existed, after, proposed, move_from)) ->
+      | `Proposal (name, (before, existed, after, proposed, move_from)) ->
           let complete, diagnostic = match outcome name with
             | Ok _ -> true, None
             | Error (diagnostic, Some prefix) when later name (before, existed, after, proposed, move_from) ->
@@ -607,28 +775,53 @@ let prepare ?(publication = Standalone) ?(every_error = false) (environment : En
             | Error (diagnostic, _) -> raise (Diagnostic.Rejected diagnostic) in
           let text_file = match file.content with
             | Text_file path -> Some (path, Workspace.digest after)
-            | Text _ | Replacements _ | Delete _ -> None in
+            | Text _ | Replacements _ | Delete _ | Relocate -> None in
           (* Every other warning, such as one about a statement's grade,
              leaves the edit appliable and is reported with it, as the
              library's validation will report it. *)
           let original = match move_from with
             | Some (_, source) -> Source.text source
             | None -> if existed then Source.text before else "" in
-          let slow, slow_hints = slow_advice name proposed (outcome name) in
-          let hints = slow_hints @ hints proposed (outcome name) @ style_advice ~original proposed in
+          let stage stage compute = receipt_stage ~stage proposed compute in
+          let slow, slow_hints = stage "slow-checking advice" (fun () -> slow_advice name proposed (outcome name)) in
+          let hints = slow_hints @ stage "hints" (fun () -> hints proposed (outcome name))
+                      @ stage "style advice" (fun () -> style_advice ~original proposed) in
+          let preexisting = stage "hint scope" (fun () -> preexisting_hints ~original proposed hints) in
           let warnings = List.filter (fun warning -> not (Documentation.analysed warning)) (file_warnings proposed (outcome name)) in
           let joined = Option.map (fun (unjoined, _) ->
               {unjoined; unchecked_references = snd (documentation name proposed)}) (joined_edit name) in
-          {existed; after; text_file; move_from; deletes = false; publication;
-           verdict = {dependencies; importer_guard; complete; diagnostic; warnings; hints; slow; joined};
-           destination_installed = false; destination_sync = None; removal = Source_present;
+          {kind = Theory_file; existed; after; text_file; move_from; deletes = false; publication; libraries = proposed_libraries;
+           verdict = {dependencies; importer_guard; complete; diagnostic; warnings; hints; preexisting; slow; joined};
+           destination = Destination_pending; removal = Source_present;
            state = Prepared {base = before}; applications = Atomic.make 0}
-      | Either.Right (_, source) ->
-          {existed = true; after = ""; text_file = None; move_from = None; deletes = true; publication;
-           verdict = {dependencies; importer_guard; complete = false; diagnostic = None; warnings = []; hints = [];
+      | `Deletion (_, source) ->
+          {kind = Theory_file; existed = true; after = ""; text_file = None; move_from = None; deletes = true; publication;
+           libraries = proposed_libraries;
+           verdict = {dependencies; importer_guard; complete = false; diagnostic = None; warnings = []; hints = []; preexisting = [];
                       slow = []; joined = None};
-           destination_installed = false; destination_sync = None; removal = Source_present;
-           state = Prepared {base = source}; applications = Atomic.make 0}) files entries in
+           destination = Destination_pending; removal = Source_present;
+           state = Prepared {base = source}; applications = Atomic.make 0}
+      | `Relocation (name, uri, source) ->
+          (* Its new text is its source's own, shared rather than copied. A
+             relocated theory is not checked: its name and text, and so its
+             check and its image, are those it has now. *)
+          {kind = Relocation; existed = false; after = Source.text source; text_file = None; move_from = Some (name, source);
+           deletes = false; publication; libraries = proposed_libraries;
+           verdict = {dependencies; importer_guard; complete = true; diagnostic = None; warnings = []; hints = []; preexisting = [];
+                      slow = []; joined = None};
+           destination = Destination_pending; removal = Source_present;
+           state = Prepared {base = Source.make ~uri ~version:0 ""}; applications = Atomic.make 0}
+      | `Manifest (uri, _, before, after) ->
+          {kind = Manifest; existed = Option.is_some before; after;
+           text_file = (match file.content with
+               | Text_file path -> Some (path, Workspace.digest after)
+               | Text _ | Replacements _ | Delete _ | Relocate -> None);
+           move_from = None; deletes = false; publication; libraries = proposed_libraries;
+           verdict = {dependencies; importer_guard; complete = true; diagnostic = None; warnings = []; hints = []; preexisting = [];
+                      slow = []; joined = None};
+           destination = Destination_pending; removal = Source_present;
+           state = Prepared {base = Option.value before ~default:(Source.make ~uri ~version:0 "")};
+           applications = Atomic.make 0}) files entries in
   let documentation_broken name =
     match List.find_opt (same name) previous with
     | Some (_, earlier) ->
@@ -692,7 +885,7 @@ let refresh ?every_error (environment : Environment.t) ~dependants edits =
      outside it, so that a refresh never waits for an application's I/O. *)
   let files = List.map (fun edit ->
       let before, state, started = Mutex.protect environment.state_lock (fun () ->
-          base edit, edit.state, edit.destination_installed || edit.removal <> Source_present) in
+          base edit, edit.state, installed edit || edit.removal <> Source_present) in
       (match state with
        | Applied _ -> refuse Commit_applied "this token was applied; prepare a fresh edit against the file as it is now"
        | Prepared _ | Refused _ when started ->
@@ -706,10 +899,11 @@ let refresh ?every_error (environment : Environment.t) ~dependants edits =
           destination_changed (Printf.sprintf "%s did not exist when the edit was prepared, but now does"
                                  (Source.uri before));
         Option.iter (text_file_unchanged environment) edit.text_file;
+        let move_from = Option.map (fun (_, source) -> {uri = Source.uri source; base_digest = digest source}) edit.move_from in
         {uri = Source.uri before; version = None;
          base_digest = (if edit.existed then Some (digest before) else None);
-         move_from = Option.map (fun (_, source) -> {uri = Source.uri source; base_digest = digest source}) edit.move_from;
-         content = Text edit.after})) edits in
+         move_from;
+         content = (match edit.kind with Relocation -> Relocate | Theory_file | Manifest -> Text edit.after)})) edits in
   let refreshed, report = prepare ~publication ?every_error environment ~dependants files in
   (* A destination that existed is named by its base digest, so preparing
      refuses it once it is absent. One that did not exist is named by no
@@ -741,15 +935,45 @@ let hints_fields ~offset ~limit hints =
   let page = List.filteri (fun index _ -> index >= offset && index - offset < limit) hints in
   ["hints", J.Array (List.map Research_diagnostic.render page);
    "hintCounts", hint_counts hints;
-   "hintsTruncated", J.Bool (List.length hints > List.length page)]
+   "hintsTruncated", J.Bool (offset + List.length page < List.length hints)]
 
-let hint_page (environment : Environment.t) token ~offset edit =
-  let uri, hints = Mutex.protect environment.state_lock (fun () ->
+module Hint_scope = struct
+  type t = Changed | All
+end
+
+(* A receipt's hints: in the changed scope, those on lines the edit carried
+   over unchanged are left out of the list and counted by code instead, so
+   that a small edit to a file with much earlier advice reports what it
+   did. Every hint is still counted, and still paged by the hints action. *)
+let receipt_hints ~scope ~limit verdict =
+  let listed = match scope with
+    | Hint_scope.All -> verdict.hints
+    | Changed -> List.filter (fun hint -> not (List.memq hint verdict.preexisting)) verdict.hints in
+  let page = List.filteri (fun index _ -> index < limit) listed in
+  ["hints", J.Array (List.map Research_diagnostic.render page);
+   "hintCounts", hint_counts verdict.hints;
+   "preexistingHintCounts", hint_counts verdict.preexisting;
+   "hintsTruncated", J.Bool (List.length page < List.length verdict.hints)]
+
+(* A page of an edit's hints. Given a code, the page is of that code's hints,
+   and every one of them, not only the page's, has its first suggested fix
+   merged into one set of edits, so that all the fixes of one kind can be
+   applied from one reply. *)
+let hint_page (environment : Environment.t) token ~offset ~limit ?code edit =
+  let uri, all = Mutex.protect environment.state_lock (fun () ->
       Source.uri (base edit), edit.verdict.hints) in
+  let hints = match code with
+    | None -> all
+    | Some code -> List.filter (fun (hint : Diagnostic.t) -> Diagnostic.code_name hint.code = code) all in
   let total = List.length hints in
-  let next = if offset < total && total - offset > listed_hints then J.integer (offset + listed_hints) else J.Null in
+  let next = if offset < total && total - offset > limit then J.integer (offset + limit) else J.Null in
+  let fixes = match code with
+    | None -> []
+    | Some _ ->
+        let files, skipped = Research_diagnostic.combined_fixes hints in
+        ["fixEdits", J.Array files; "fixesSkipped", J.integer skipped] in
   obj (["token", str token; "uri", str uri; "nextHintOffset", next]
-       @ hints_fields ~offset ~limit:listed_hints hints)
+       @ hints_fields ~offset ~limit hints @ fixes)
 
 let move_json (edit : edit) = match edit.move_from with
   | None -> J.Null
@@ -768,16 +992,20 @@ let joined_json (edit : edit) = match edit.verdict.joined with
       obj ["status", str "imports only"; "unjoinedImports", strings (List.map Theory_name.to_string unjoined);
            "uncheckedReferences", strings unchecked_references]
 
-let prepared_receipt ?(hint_limit = listed_hints) token edit =
+let kind_word = function Theory_file -> "theory" | Manifest -> "manifest" | Relocation -> "relocation"
+
+let prepared_receipt ?(hint_scope = Hint_scope.Changed) ?(hint_limit = listed_hints) token edit =
   let before = base edit in
-  obj (["token", str token; "uri", str (Source.uri before); "version", J.integer (Source.version before);
+  obj (["token", str token; "kind", str (kind_word edit.kind); "uri", str (Source.uri before);
+        "version", J.integer (Source.version before);
        "baseDigest", (if edit.existed then str (Workspace.digest (Source.text before)) else J.Null);
        "moveFrom", move_json edit; "textFile", text_file_json edit; "delete", J.Bool edit.deletes;
        "beforeBytes", J.integer (String.length (Source.text before)); "afterBytes", J.integer (String.length edit.after);
        "importable", J.Bool edit.verdict.complete; "diagnostic", diagnostic_json edit; "joined", joined_json edit;
-       "warnings", J.Array (List.map Research_diagnostic.render edit.verdict.warnings); "slow", J.Array edit.verdict.slow;
+       "warnings", J.Array (List.map Research_diagnostic.render (Research_diagnostic.misreadings_first edit.verdict.warnings));
+       "slow", J.Array edit.verdict.slow;
        "status", str "prepared"]
-       @ hints_fields ~offset:0 ~limit:hint_limit edit.verdict.hints)
+       @ receipt_hints ~scope:hint_scope ~limit:hint_limit edit.verdict)
 
 module Status = struct
   type t = Partial | Prepared | Applied | Refused
@@ -791,24 +1019,24 @@ end
 
 let edit_status edit =
   match edit.state with
-  | Prepared _ when (edit.destination_installed && Option.is_some edit.move_from)
+  | Prepared _ when (installed edit && Option.is_some edit.move_from)
                     || (edit.deletes && edit.removal <> Source_present) -> Status.Partial
   | Prepared _ -> Status.Prepared
   | Applied _ -> Status.Applied
   | Refused _ -> Status.Refused
 
-let status ?(hint_limit = listed_hints) token edit =
-  obj (["token", str token;
+let status ?(hint_scope = Hint_scope.Changed) ?(hint_limit = listed_hints) token edit =
+  obj (["token", str token; "kind", str (kind_word edit.kind);
        "status", str (Status.word (edit_status edit));
        "message", (match edit.state with Refused {reason; _} -> str reason | Prepared _ | Applied _ -> J.Null);
        "uri", str (Source.uri (base edit)); "importable", J.Bool edit.verdict.complete;
        "moveFrom", move_json edit; "delete", J.Bool edit.deletes; "sourceRemoved", J.Bool (edit.removal <> Source_present);
        "diagnostic", diagnostic_json edit; "saved", J.Bool (applied edit); "slow", J.Array edit.verdict.slow]
-       @ hints_fields ~offset:0 ~limit:hint_limit edit.verdict.hints)
+       @ receipt_hints ~scope:hint_scope ~limit:hint_limit edit.verdict)
 
-let status_with_source ?hint_limit (environment : Environment.t) token ~include_source edit =
+let status_with_source ?hint_scope ?hint_limit (environment : Environment.t) token ~include_source edit =
   Mutex.protect environment.state_lock (fun () ->
-      let receipt = status ?hint_limit token edit in
+      let receipt = status ?hint_scope ?hint_limit token edit in
       if include_source then obj (J.as_object receipt @ ["before", str (Source.text (base edit)); "after", str edit.after])
       else receipt)
 

@@ -230,8 +230,8 @@ let add_rules strict trace make place rs ths =
               (show (conclusion th));
           if String.equal r.rule_key "" && Option.is_some trace then report trace "  it has no head symbol, so it is tried on every goal";
           place rs r
-      | exception Refusal.Refused why ->
-          if strict then Refusal.refuse ("rule registration: " ^ why);
+      | exception Refusal.Refused {origin; reason = why} ->
+          if strict then Refusal.refuse_as origin ("rule registration: " ^ why);
           if Option.is_some trace then report trace "ignoring %s: %s" (show (conclusion th)) why;
           rs)
     rs ths
@@ -528,6 +528,22 @@ let at_witnesses loose (tyi, ws) instance =
     the statement with only its first [n] universals matched. *)
 type reading = Consequent | Premises of int | Binders of int
 
+(** The refusal of a rule whose conclusion [pat] does not match the goal
+    [w]. A goal that equates functions meeting a conclusion that equates
+    values of another type is told so, with the method that reduces such an
+    equation to pointwise equality: function extensionality is the [ext]
+    method, not a fact that a rule can name. *)
+let unmatched what pat w =
+  let base = what ^ ": the theorem's conclusion does not match the goal" in
+  let equated term = Option.map (fun (left, _) -> type_of left) (as_equation term) in
+  match equated w, equated pat with
+  | Some goal_type, Some conclusion_type
+    when Option.is_some (as_function_type goal_type) && Option.is_none (as_function_type conclusion_type)
+         && (match conclusion_type with Type_variable _ -> false | Type_application _ -> true) ->
+      Refusal.refuse (base ^ ": the goal equates functions but the theorem equates values of another type; \
+                             the ext method reduces an equation between functions to pointwise equality")
+  | _ -> Refusal.refuse base
+
 let apply_intro_as ?(what = "rule") ?(dictionaries = no_dictionaries) ?(instantiate = true) ?(step = ignore) reading r : tactic =
  fun g ->
   let avoid = goal_frees g in
@@ -545,7 +561,7 @@ let apply_intro_as ?(what = "rule") ?(dictionaries = no_dictionaries) ?(instanti
   let tmi, tyi =
     match match_with ~dictionaries r protected pat g.w with
     | Some s -> s
-    | None -> Refusal.refuse (what ^ ": the theorem's conclusion does not match the goal")
+    | None -> unmatched what pat g.w
   in
   let instance = instantiate_substitution (tmi, tyi) sth in
   let instance = canonical_instance dictionaries (beta_rule instance) in
@@ -1186,12 +1202,20 @@ let lem_split =
   Simp.mk_split cases
 
 let beyond left right =
+  if left == right then {sets = Keys.empty; heads = []} else
   let sets = Keys.filter_map (fun key rules ->
       let rest = match Keys.find_opt key right.sets with Some known -> Bucket.diff rules known | None -> rules in
       if Bucket.is_empty rest then None else Some rest) left.sets in
   { sets; heads = List.filter (fun key -> Keys.mem key sets) left.heads }
 
 let joined left right = Keys.union (fun _ a b -> Some (Bucket.union a b)) left right
+
+let same_registrations left right =
+  let same = List.equal (fun a b -> Syntax.compare_thm a b = 0) in
+  same (intro_rules left) (intro_rules right) && same (elim_rules left) (elim_rules right)
+  && same (split_rules left) (split_rules right) && same (rules left) (rules right)
+  && same (Dictionary_matching.dictionary_equations left.rs_dictionaries)
+    (Dictionary_matching.dictionary_equations right.rs_dictionaries)
 
 let difference left right = {
   rs_intros = beyond left.rs_intros right.rs_intros;
@@ -1200,12 +1224,36 @@ let difference left right = {
   rs_dictionaries = difference_dictionaries left.rs_dictionaries right.rs_dictionaries;
 }
 
-let merge rulesets =
+(* The join of [rulesets]. With [previous], [(before, joined)] where
+   [joined] is the join of [before] with the same rule sets after the
+   first, a part the first shares physically with [before] is [joined]'s,
+   which is what joining it again would give. *)
+let join ?previous rulesets =
   let every part =
-    let sets = List.fold_left (fun sets rs -> joined sets (part rs).sets) Keys.empty rulesets in
-    { sets; heads = List.map fst (Keys.bindings sets) } in {
+    match previous, rulesets with
+    | Some (before, joined), first :: _ when part first == part before -> part joined
+    | _ ->
+        let sets = List.fold_left (fun sets rs -> joined sets (part rs).sets) Keys.empty rulesets in
+        { sets; heads = List.map fst (Keys.bindings sets) } in {
   rs_intros = every (fun rs -> rs.rs_intros);
   rs_elims = every (fun rs -> rs.rs_elims);
   rs_splits = every (fun rs -> rs.rs_splits);
   rs_dictionaries = merge_dictionaries (List.map (fun rs -> rs.rs_dictionaries) rulesets);
 }
+
+let merge rulesets = join rulesets
+
+let rejoin ~before ~joined ruleset other =
+  if ruleset == before then joined else join ~previous:(before, joined) [ruleset; other]
+
+let disagreement left right =
+  let same_buckets left right =
+    List.equal String.equal left.heads right.heads
+    && List.equal (fun (key, set) (key', set') -> String.equal key key' && List.equal ( == ) (Bucket.elements set) (Bucket.elements set'))
+         (Keys.bindings left.sets) (Keys.bindings right.sets) in
+  List.find_map (fun (part, same) -> if same then None else Some part) [
+    "introduction rules", same_buckets left.rs_intros right.rs_intros;
+    "elimination rules", same_buckets left.rs_elims right.rs_elims;
+    "split rules", same_buckets left.rs_splits right.rs_splits;
+    "dictionaries", same_dictionaries left.rs_dictionaries right.rs_dictionaries;
+  ]

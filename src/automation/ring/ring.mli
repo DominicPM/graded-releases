@@ -55,8 +55,9 @@
     everything, is brought to the front.  Where the type has no such
     multiplication at all, as an additive commutative group or monoid, a
     polynomial is a linear combination of atoms, a multiple being written
-    as that many copies of its atom, and a product, a unit, a numeral or a
-    power is an atom; natural scaling [n • x] is unfolded as [n] copies.
+    by natural scaling at a numeral of ℕ where ℕ's arithmetic is had, and
+    as that many copies of its atom where it is not, and a product, a unit,
+    a numeral or a power is an atom.
 
     A carrier of finite characteristic is read modulo its characteristic.
     Where a law [m • 1 = 0] holds at the carrier, among the laws registered
@@ -112,7 +113,20 @@ val ring_tactic : Algebra_laws.environment -> Tactics.tactic
 type mterm = { c : Big_integer.t; m : int list }
 (** A term of a polynomial: its coefficient, of any size, and its monomial. *)
 
-type polynomial = mterm list
+type polynomial = private mterm list
+(** A polynomial: its nonzero terms, each monomial's atoms sorted, in
+    increasing order of monomial, by degree and then lexicographically.  A
+    polynomial is read with [(p :> mterm list)] and made only by the
+    functions below, so that {!render} meets no zero coefficient and no term
+    out of place. *)
+
+val polynomial : mterm list -> polynomial
+(** The polynomial of a list of terms in any order, with each monomial's
+    atoms in any order: the terms of one monomial are added, and a term
+    whose coefficient is zero is dropped. *)
+
+val zero : polynomial
+(** The polynomial of no terms, rendered as the type's zero. *)
 
 type normaliser
 (** The goal type's operations and laws with a table of the atoms met so
@@ -127,9 +141,11 @@ val normaliser : Algebra_laws.environment -> Tactics.goal -> Kernel.simple_type 
 val additive_normaliser : Algebra_laws.environment -> Tactics.goal -> Kernel.simple_type -> normaliser
 (** The normaliser of a type read as an additive commutative monoid alone,
     whatever more it has: its products, units, numerals and powers are atoms,
-    a positive multiple of an atom is that many copies of it, and [n • x] is
-    unfolded into copies of [x] where the count is a natural number built
-    from [Suc], [Zero] and addition.  Negation and subtraction are understood
+    a multiple [c ≥ 2] of an atom is [c • x] for the numeral [c] of ℕ where
+    ℕ's numerals, their addition and the laws of natural scaling are had
+    here, and that many copies of the atom where they are not, and [n • x]
+    is read where the count is a natural number built from [Suc], [Zero],
+    addition and numerals.  Negation and subtraction are understood
     as {!normaliser} understands them.  Fails when the type has no additive
     commutative monoid structure here. *)
 
@@ -154,6 +170,14 @@ val lacking_negation : Algebra_laws.environment -> Tactics.goal -> Kernel.simple
 
 val normalise : normaliser -> Kernel.term -> Kernel.thm * polynomial
 (** [⊢ t = p] with [p] the rendering of [t]'s polynomial. *)
+
+val identity_by_assumptions :
+  Algebra_laws.environment -> Tactics.goal -> normaliser -> Kernel.term -> Kernel.term -> Kernel.thm option
+(** [⊢ a = b] when the two sides normalise to one polynomial, the goal's
+    equational assumptions being used as rewrites, as {!ring_tactic} uses
+    them, when they do not already agree. The proof depends on the
+    assumptions it used, which are facts of the goal. [None] when the sides
+    still differ. *)
 
 val render : normaliser -> polynomial -> Kernel.term
 (** The canonical term of a polynomial, which {!normalise} maps to itself.

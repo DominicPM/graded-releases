@@ -42,4 +42,5 @@ let () =
         (match Atomic_file.write (Filename.concat directory "absent/report") "x" with
          | () -> false
          | exception (Sys_error _ | Unix.Unix_error _) -> true);
-      check "nothing was created" (entries directory = []))
+      check "nothing was created" (entries directory = []));
+  finish ()

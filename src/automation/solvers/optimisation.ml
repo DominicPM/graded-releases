@@ -2874,7 +2874,9 @@ module Algebra_part_2 = struct
                 in
                 Arithmetic.Rational.Basic.add operand_1 (bound d));
            }
-            : (Graded_rational.natural, Graded_rational.rational) certificate_constraint)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              certificate_constraint)
 
         (** Whether an assignment satisfies a constraint, decided by comparing
             the form's value with the bound. *)
@@ -2894,7 +2896,9 @@ module Algebra_part_2 = struct
           match list with
           | [] ->
               ({ form = []; strict = false; bound = Graded_rational.zero }
-                : (Graded_rational.natural, Graded_rational.rational) certificate_constraint)
+                : ( Graded_rational.natural,
+                    Graded_rational.rational )
+                  certificate_constraint)
           | product :: l ->
               let w = Stdlib.fst product in
               let c = Stdlib.snd product in
@@ -5936,8 +5940,7 @@ module Optimisation_part_6 = struct
           tighten_upper i
             (Explanation.Window (low, n))
             x operand
-            (Positive (Optimisation_part_8.Constraint.Search.latest_atom b)
-            :: c)
+            (Positive (Optimisation_part_8.Constraint.Search.latest_atom b) :: c)
             raised_1
         else raised_1
 
@@ -6849,7 +6852,8 @@ module Optimisation_part_5 = struct
                        Optimisation_part_14.Linear.Simplex.source = k;
                        Optimisation_part_14.Linear.Simplex.rate = e;
                      }
-                      : Graded_rational.rational Optimisation_part_14.Linear.Simplex.limit)
+                      : Graded_rational.rational
+                        Optimisation_part_14.Linear.Simplex.limit)
                 in
                 if
                   Arithmetic.Rational.Order.compare_less_rat
@@ -7522,7 +7526,8 @@ module Optimisation_part_5 = struct
         | Cuts of
             ( Graded_rational.natural,
               'a )
-            Algebra_part_2.LinearInequalities.Sparse.Certificate.certificate_constraint
+            Algebra_part_2.LinearInequalities.Sparse.Certificate
+            .certificate_constraint
             * 'a node
             * 'a node
             (** A cut, its justification and the node with the cut added. *)
@@ -8052,8 +8057,7 @@ module Optimisation_part_5 = struct
                     (let operand_1 = dist u s in
                      Hybrid_natural.add operand_1 (dist e v))
                 then
-                  Some
-                    (e :: Data_part_5.List.Basic.append back (s :: v :: rest))
+                  Some (e :: Data_part_5.List.Basic.append back (s :: v :: rest))
                 else reversal_nat dist finish_1 u s (e :: back) (v :: rest))
 
       (** The ways to divide a list in two, from the empty front to the empty
@@ -8260,14 +8264,14 @@ module Optimisation_part_5 = struct
             Persistent_array.set visited (Hybrid_natural.slot c) true
           in
           match
-            (let operand =
-               Prelude.Product.uncurry (fun d _ ->
-                   Arithmetic.Natural.Decision.compare_less_nat
-                     (Hybrid_natural.of_small 0)
-                     d
-                   && Data_part_7.Boolean.Basic.negate (marked seen d))
-             in
-             Data_part_5.List.Basic.find operand (bucket adjacent c))
+            let operand =
+              Prelude.Product.uncurry (fun d _ ->
+                  Arithmetic.Natural.Decision.compare_less_nat
+                    (Hybrid_natural.of_small 0)
+                    d
+                  && Data_part_7.Boolean.Basic.negate (marked seen d))
+            in
+            Data_part_5.List.Basic.find operand (bucket adjacent c)
           with
           | None -> (Data_part_5.List.Basic.reverse (c :: route_1), seen)
           | Some p ->
@@ -8509,7 +8513,10 @@ module Optimisation_part_3 = struct
            Algebra_part_2.LinearInequalities.Sparse.Certificate.strict = false;
            Algebra_part_2.LinearInequalities.Sparse.Certificate.bound = b;
          }
-          : ('a, 'b) Algebra_part_2.LinearInequalities.Sparse.Certificate.certificate_constraint)
+          : ( 'a,
+              'b )
+            Algebra_part_2.LinearInequalities.Sparse.Certificate
+            .certificate_constraint)
 
       (** The constraint {m \\llbracket p\\rrbracket(x)\\ge b}, stored as
           {m \\llbracket -p\\rrbracket(x)\\le -b}. *)
@@ -8526,7 +8533,10 @@ module Optimisation_part_3 = struct
            Algebra_part_2.LinearInequalities.Sparse.Certificate.bound =
              Arithmetic.Rational.Basic.negate b;
          }
-          : (Graded_rational.natural, Graded_rational.rational) Algebra_part_2.LinearInequalities.Sparse.Certificate.certificate_constraint)
+          : ( Graded_rational.natural,
+              Graded_rational.rational )
+            Algebra_part_2.LinearInequalities.Sparse.Certificate
+            .certificate_constraint)
 
       (** The constraints, each a linear form bounded above. *)
       let constraints programme =
@@ -8663,7 +8673,8 @@ module Optimisation_part_3 = struct
                          Arithmetic.Rational.Basic.subtract Graded_rational.one
                            (x j);
                      }
-                      : Graded_rational.rational Optimisation_part_11.Integer.BranchBound.item)
+                      : Graded_rational.rational
+                        Optimisation_part_11.Integer.BranchBound.item)
                   else
                     ({
                        Optimisation_part_11.Integer.BranchBound.variable = j;
@@ -8672,7 +8683,8 @@ module Optimisation_part_3 = struct
                        Optimisation_part_11.Integer.BranchBound.weight = a;
                        Optimisation_part_11.Integer.BranchBound.worth = x j;
                      }
-                      : Graded_rational.rational Optimisation_part_11.Integer.BranchBound.item))
+                      : Graded_rational.rational
+                        Optimisation_part_11.Integer.BranchBound.item))
                  :: []
                else []))
 
@@ -8893,8 +8905,8 @@ module Data_part_1 = struct
           structure. *)
       let size_at uf r =
         match
-          (let array = sizes uf in
-           Persistent_array.get array (Hybrid_natural.slot r))
+          let array = sizes uf in
+          Persistent_array.get array (Hybrid_natural.slot r)
         with
         | None -> Hybrid_natural.of_small 0
         | Some s -> s
@@ -8968,7 +8980,8 @@ module Optimisation_part_2 = struct
         | Cut of
             ( 'a,
               'b )
-            Algebra_part_2.LinearInequalities.Sparse.Certificate.certificate_constraint
+            Algebra_part_2.LinearInequalities.Sparse.Certificate
+            .certificate_constraint
             * ('a, 'b) tree
             * ('a, 'b) tree
             (** A cut [c]: a subtree refuting the integral feasible assignments
@@ -9269,41 +9282,41 @@ module Optimisation_part_1 = struct
       let one_tree n dist multiplier =
         let tree =
           match
-            (let operand_1 =
-               Data_part_5.List.Enumeration.interval_list
-                 (Hybrid_natural.of_small 1)
-                 n
-             in
-             Combinatorics.Graph.Algorithms.Kruskal.Table.kruskal_table
-               (fun e f ->
-                 let operand =
-                   let case_argument_1 = e in
-                   let case_field_2, _ = case_argument_1 in
-                   case_field_2
-                 in
-                 Hybrid_natural.less_equal operand
-                   (let case_argument = f in
-                    let case_field, _ = case_argument in
-                    case_field))
-               (fun u v -> Hybrid_natural.equal u v)
-               Prelude.Product.snd operand_1
-               (Optimisation_part_7.Routing.Bounds.tree_edges n dist multiplier))
+            let operand_1 =
+              Data_part_5.List.Enumeration.interval_list
+                (Hybrid_natural.of_small 1)
+                n
+            in
+            Combinatorics.Graph.Algorithms.Kruskal.Table.kruskal_table
+              (fun e f ->
+                let operand =
+                  let case_argument_1 = e in
+                  let case_field_2, _ = case_argument_1 in
+                  case_field_2
+                in
+                Hybrid_natural.less_equal operand
+                  (let case_argument = f in
+                   let case_field, _ = case_argument in
+                   case_field))
+              (fun u v -> Hybrid_natural.equal u v)
+              Prelude.Product.snd operand_1
+              (Optimisation_part_7.Routing.Bounds.tree_edges n dist multiplier)
           with
           | None -> []
           | Some edges_1 -> edges_1
         in
         let legs =
           match
-            (let operand_2 =
-               Optimisation_part_10.Routing.Model.closer_nat
-                 (Optimisation_part_7.Routing.Bounds.penalised_leg dist
-                    multiplier)
-                 (Hybrid_natural.of_small 0)
-             in
-             Data_part_5.List.Extremum.extract_minimum operand_2
-               (Data_part_5.List.Enumeration.interval_list
-                  (Hybrid_natural.of_small 1)
-                  n))
+            let operand_2 =
+              Optimisation_part_10.Routing.Model.closer_nat
+                (Optimisation_part_7.Routing.Bounds.penalised_leg dist
+                   multiplier)
+                (Hybrid_natural.of_small 0)
+            in
+            Data_part_5.List.Extremum.extract_minimum operand_2
+              (Data_part_5.List.Enumeration.interval_list
+                 (Hybrid_natural.of_small 1)
+                 n)
           with
           | None -> []
           | Some p ->
@@ -9495,7 +9508,9 @@ module Optimisation = struct
                     (weighted_bounds_rat y (Model.constraints l))));
            Basic.goal = Basic.opposite (Model.direction l);
          }
-          : (Graded_rational.rational Data_part_5.List.Basic.list, Graded_rational.rational) Basic.problem)
+          : ( Graded_rational.rational Data_part_5.List.Basic.list,
+              Graded_rational.rational )
+            Basic.problem)
     end
 
     module Certificate = struct
@@ -10491,10 +10506,10 @@ module Optimisation = struct
           labelled path from the source to the sink, if there is one. *)
       let augment eq_l ordered_comm_ring_a decidable_order_a n s t g =
         match
-          (let operand = Data_part_5.List.Basic.length (Basic.vertices n) in
-           trace eq_l operand s
-             (reach eq_l ordered_comm_ring_a decidable_order_a n s g)
-             t)
+          let operand = Data_part_5.List.Basic.length (Basic.vertices n) in
+          trace eq_l operand s
+            (reach eq_l ordered_comm_ring_a decidable_order_a n s g)
+            t
         with
         | [] -> g
         | p :: rest ->
@@ -11195,8 +11210,8 @@ module Optimisation = struct
           else
             let k = Hybrid_natural.predecessor nat in
             match
-              (let operand = Data_part_5.List.Basic.length (Basic.vertices n) in
-               MaxFlow.trace_nat operand s (MaxFlow.reach_nat_int_int n s g) t)
+              let operand = Data_part_5.List.Basic.length (Basic.vertices n) in
+              MaxFlow.trace_nat operand s (MaxFlow.reach_nat_int_int n s g) t
             with
             | [] -> g
             | _ :: _ ->
@@ -12084,7 +12099,8 @@ module Optimisation = struct
                integer_test_rat round a
                && (Data.List.Deduplicate.contains_nat j i
                   || Arithmetic.Rational.Order.compare a Graded_rational.zero
-                     && Arithmetic.Rational.Order.compare Graded_rational.zero a)))
+                     && Arithmetic.Rational.Order.compare Graded_rational.zero a
+                  )))
           p
     end
 
@@ -12260,7 +12276,9 @@ module Optimisation = struct
                Algebra_part_2.LinearInequalities.Sparse.Certificate.form c;
              Linear.Model.direction = Maximise;
            }
-            : (Graded_rational.natural, Graded_rational.rational) Linear.Model.model_programme)
+            : ( Graded_rational.natural,
+                Graded_rational.rational )
+              Linear.Model.model_programme)
         in
         let s, argument = Linear.Simplex.resolve_rat fuel_1 m k t in
         match s with
@@ -12868,8 +12886,8 @@ module Optimisation = struct
               match dominated_rat s f b with
               | None -> (
                   match
-                    (let operand = covered b in
-                     assess_rat floor fuel_1 i l operand (warm_start b) f)
+                    let operand = covered b in
+                    assess_rat floor fuel_1 i l operand (warm_start b) f
                   with
                   | Leaf (leaf, g) ->
                       best_first_rat floor fuel_1 i s nat_1 rest
@@ -13017,11 +13035,10 @@ module Optimisation = struct
                 let reason = Stdlib.fst argument in
                 let u = Stdlib.snd argument in
                 match
-                  (let operand = Model.constrain l c in
-                   sharpen_rat rounds_1 operand
-                     (Data_part_5.List.Basic.length
-                        (Linear.Model.constraints l))
-                     u)
+                  let operand = Model.constrain l c in
+                  sharpen_rat rounds_1 operand
+                    (Data_part_5.List.Basic.length (Linear.Model.constraints l))
+                    u
                 with
                 | None -> None
                 | Some p_1 ->
@@ -14394,7 +14411,9 @@ module Optimisation = struct
                  Arithmetic.Rational.Basic.of_nat_rat (cheaper dist e_4));
            Linear.Model.direction = Minimise;
          }
-          : (Graded_rational.natural, Graded_rational.rational) Linear.Model.model_programme)
+          : ( Graded_rational.natural,
+              Graded_rational.rational )
+            Linear.Model.model_programme)
     end
 
     module LocalSearch = struct
@@ -15237,21 +15256,21 @@ module Optimisation = struct
                 (Integer.Model.below_rat (cost_form n dist) bound_1)
             in
             match
-              (let operand_3 = fuel l in
-               let operand_2 =
-                 Data_part_5.List.Basic.map Capacity.slot (Capacity.edges n)
-               in
-               Integer.BranchBound.explore_rat
-                 (fun operand_1 -> Graded_rational.Unlimited.floor operand_1)
-                 operand_3 operand_2 nodes_1
-                 (Linear.Model.with_cost [] l)
-                 k t
-                 ({
-                    Integer.BranchBound.incumbent = None;
-                    Integer.BranchBound.open_values = [];
-                    Integer.BranchBound.integral_cost = false;
-                  }
-                   : Graded_rational.rational Integer.BranchBound.frontier))
+              let operand_3 = fuel l in
+              let operand_2 =
+                Data_part_5.List.Basic.map Capacity.slot (Capacity.edges n)
+              in
+              Integer.BranchBound.explore_rat
+                (fun operand_1 -> Graded_rational.Unlimited.floor operand_1)
+                operand_3 operand_2 nodes_1
+                (Linear.Model.with_cost [] l)
+                k t
+                ({
+                   Integer.BranchBound.incumbent = None;
+                   Integer.BranchBound.open_values = [];
+                   Integer.BranchBound.integral_cost = false;
+                 }
+                  : Graded_rational.rational Integer.BranchBound.frontier)
             with
             | None -> Inconclusive
             | Some p -> (
@@ -15305,13 +15324,13 @@ module Optimisation = struct
         let cuts, component = value_1 in
         let k, t = component in
         match
-          (let operand_1 = restarts effort in
-           let operand = nodes effort in
-           branch_cut operand_1 operand n dist demand_1 capacity_1 cuts
-             (Arithmetic.Integer.Basic.subtract
-                (Arithmetic.Integer.Basic.of_nat_int v)
-                Graded_rational.one_integer)
-             k t)
+          let operand_1 = restarts effort in
+          let operand = nodes effort in
+          branch_cut operand_1 operand n dist demand_1 capacity_1 cuts
+            (Arithmetic.Integer.Basic.subtract
+               (Arithmetic.Integer.Basic.of_nat_int v)
+               Graded_rational.one_integer)
+            k t
         with
         | Exclusion (found, refuting) ->
             let routes =
@@ -15319,12 +15338,12 @@ module Optimisation = struct
               then heuristic
               else
                 match
-                  (let operand_3 = restarts effort in
-                   let operand_2 = nodes effort in
-                   branch_cut operand_3 operand_2 n dist demand_1 capacity_1
-                     found
-                     (Arithmetic.Integer.Basic.of_nat_int v)
-                     k t)
+                  let operand_3 = restarts effort in
+                  let operand_2 = nodes effort in
+                  branch_cut operand_3 operand_2 n dist demand_1 capacity_1
+                    found
+                    (Arithmetic.Integer.Basic.of_nat_int v)
+                    k t
                 with
                 | Exclusion (_, _) -> heuristic
                 | Integral (_, x) -> routes_of n x

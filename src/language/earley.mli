@@ -80,7 +80,12 @@ val parse : ?allowance:Parse_allowance.t -> ?cancelled:(unit -> bool) -> ?unlist
     construct that opened with a literal and wants only its closing one, as
     [\[a; b] does, the innermost such construct is reported unclosed at its
     opening, with the closings it could take. All tokens must belong to the
-    supplied source range, in source order. Every state, node and edge built
+    supplied source range, in source order, and there must be fewer than
+    2{^30} of them; otherwise [Invalid_argument] is raised. A token written
+    against a symbol is read as bound to the item before it only in the
+    readings that take that symbol to end an operand, each reading on its
+    own, as the bracket after the middle bar of [|x |\[a, b\]| |] is read
+    unbound in the reading where the bar opens. Every state, node and edge built
     spends an item of [allowance], by default that of an input of as many
     tokens ({!Parse_allowance.for_tokens}); an input that needs more is
     refused at the text read so far with [parse.resource], as an exhausted

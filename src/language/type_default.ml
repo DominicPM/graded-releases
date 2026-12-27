@@ -2,7 +2,7 @@
 
 (** Defaults for the type variables of declared constants. *)
 
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 
 type default = { variable : string; value : Kernel.simple_type }
 
@@ -11,6 +11,8 @@ type t = default list Names.t
 let empty = Names.empty
 
 let is_empty = Names.is_empty
+
+let constants table = List.map fst (Names.bindings table)
 
 let find table name = Option.value ~default:[] (Names.find_opt name table)
 

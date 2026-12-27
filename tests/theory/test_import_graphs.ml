@@ -249,7 +249,7 @@ let graph random size =
          Hashtbl.replace built index theory
        with
        | () -> ()
-       | exception (Failure message | Refusal.Refused message) -> failwith (message ^ " in " ^ where));
+       | exception (Failure message | Refusal.Refused {reason = message; _}) -> failwith (message ^ " in " ^ where));
       nodes @ [node]) [] (List.init size Fun.id) in
   ignore (nodes : node list)
 

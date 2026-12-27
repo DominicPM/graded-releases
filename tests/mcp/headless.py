@@ -86,8 +86,14 @@ class HeadlessTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         replies = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(replies), 2)
-        self.assertTrue(all(reply["error"]["code"] == -32001 for reply in replies), replies)
-        self.assertTrue(all("No standalone service was created" in reply["error"]["message"] for reply in replies))
+        # Initialization is refused as a protocol error, and the tool call as a
+        # failed tool result, both with the stable code of a tool's failure.
+        initialized, called = replies
+        self.assertEqual(initialized["error"]["code"], -32001, initialized)
+        self.assertTrue(called["result"]["isError"], called)
+        for failure in (initialized["error"]["data"], called["result"]["structuredContent"]):
+            self.assertEqual((failure["code"], failure["retryable"]), ("research.unavailable", True))
+            self.assertIn("No standalone service was created", failure["error"])
         return result
 
     def test_required_absence_and_wrong_root_never_create_local_authorities(self):
@@ -294,12 +300,15 @@ class HeadlessTests(unittest.TestCase):
         daemon.close(kill=True)
         reply = client.send_request("tools/call", {"name": "graded_status", "arguments": {}})
         failed = client.next(lambda message: message.get("id") == reply)
-        self.assertIn(failed["error"]["code"], (-32001, -32603))
-        self.assertNotIn("continues in a standalone service", failed["error"]["message"])
+        failure = failed["result"]["structuredContent"]
+        self.assertIn(failure["code"], ("research.unavailable", "research.authority_lost"))
+        self.assertNotIn("continues in a standalone service", failure["error"])
         restarted = self.daemon()
         self.assertEqual(client.call("graded_status")["processId"], restarted.process.pid)
-        self.assertEqual(client.failure("graded_formulate", context=context,
-                                       declaration="lemma stale: shows p ⇒ p")["code"], "handle.unknown")
+        # The killed authority's handles are refused as lost, by name.
+        stale = client.failure("graded_formulate", context=context, declaration="lemma stale: shows p ⇒ p")
+        self.assertEqual(stale["code"], "handle.lost")
+        self.assertIn(context, stale["error"])
 
 
 if __name__ == "__main__":

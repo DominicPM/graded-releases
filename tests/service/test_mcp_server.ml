@@ -52,6 +52,7 @@ let tools = [
   tool "unexpected" (fun _ -> raise Not_found);
   tool "misuse" (fun _ -> invalid_arg "an injected misuse");
   tool "refuse" (fun _ -> Refusal.refuse "an injected refusal");
+  tool "fault" (fun _ -> Refusal.refuse_as Refusal.Fault "arith: an injected fault");
   tool "cancel" (fun _ -> raise Control_exception.Cancelled);
   tool "exhaust" (fun _ -> Control_exception.exceeded "an injected limit");
   tool "overflow" (fun _ -> raise Stack_overflow);
@@ -81,15 +82,15 @@ let result = function
   | Some response -> failwith ("expected a tool result: " ^ encode response)
   | None -> failwith "expected a response"
 
-let failure = Object ["code", String "internal.exception"; "error", String "internal invariant violated: an injected fault"]
+let failure = Object ["code", String "internal.exception"; "outcome", String "defect"; "error", String "internal invariant violated: an injected fault"]
 
-let budget = Object ["code", String "request.resource_limit"; "error", String "an injected limit"]
+let budget = Object ["code", String "request.resource_limit"; "outcome", String "exhausted"; "error", String "an injected limit"]
 
-let stack = Object ["code", String "resource.stack_exhausted";
+let stack = Object ["code", String "resource.stack_exhausted"; "outcome", String "exhausted";
                     "error", String "the stack was exhausted: the input is nested too deeply"]
 
 (* Running out of memory fails the one call, which may be retried. *)
-let memory = Object ["code", String "resource.memory_exhausted";
+let memory = Object ["code", String "resource.memory_exhausted"; "outcome", String "exhausted";
                      "error", String "the process could not allocate the memory this work needed, \
                                       as when other work holds most of it";
                      "retryable", Bool true]
@@ -224,7 +225,7 @@ let () =
                  ensure "setup failure prevented later responses on the connection"
                    (member "isError" (result (Some (response id))) = Bool false);
                  await "the reused request ID stayed owned" (fun () -> Mcp_server.idle connection))
-               [Out_of_memory; Stack_overflow; Control_exception.Cancelled; Refusal.Refused "setup fault"];
+               [Out_of_memory; Stack_overflow; Control_exception.Cancelled; Refusal.Refused {origin = Refusal.Not_applicable; reason = "setup fault"}];
              let fill () =
                for index = 1 to Domain_budget.call_workers do
                  Mcp_server.handle connection (encode (call (100 + index) "occupy"))
@@ -364,12 +365,15 @@ let () =
       check_eq "its text is the same value" ~show:encode failure
         (Graded_wire.Json.parse (as_string (member "text" (List.hd (as_array (member "content" violated))))));
       check_eq "any other unexpected exception is internal too" ~show:encode
-        (Object ["code", String "internal.exception"; "error", String "Not_found"])
+        (Object ["code", String "internal.exception"; "outcome", String "defect"; "error", String "Not_found"])
         (member "structuredContent" (result (Mcp_server.receive state (call 2 "unexpected"))));
       check_eq "a misused function is a fault, not an invalid argument" ~show:Fun.id "internal.exception"
         (as_string (member "code" (member "structuredContent" (result (Mcp_server.receive state (call 5 "misuse"))))));
-      check_eq "a refusal is not internal" ~show:encode (Object ["code", String "operation.failed"; "error", String "an injected refusal"])
+      check_eq "a refusal is not internal" ~show:encode (Object ["code", String "operation.failed"; "outcome", String "failed"; "error", String "an injected refusal"])
         (member "structuredContent" (result (Mcp_server.receive state (call 3 "refuse"))));
+      check_eq "a procedure's fault is internal" ~show:encode
+        (Object ["code", String "internal.exception"; "outcome", String "defect"; "error", String "arith: an injected fault"])
+        (member "structuredContent" (result (Mcp_server.receive state (call 6 "fault"))));
       check "the session keeps serving" (Mcp_server.receive state (Object [
           "jsonrpc", String "2.0"; "id", integer 4; "method", String "ping"]) <> None);
       check "a request of another protocol is an invalid request"
@@ -399,6 +403,34 @@ let () =
       check "from 2025-06-18 every tool declares its output schema"
         (List.for_all (fun tool -> member_opt "outputSchema" tool <> None) listed);
       check "from 2025-06-18 a result carries structured content" (member_opt "structuredContent" refused <> None));
+
+  run "every failure code reads back from its one spelling" (fun () ->
+      let module Code = Tool_failure.Code in
+      let spellings = List.map Code.to_string Code.all in
+      check "no two codes share a spelling" (List.length (List.sort_uniq compare spellings) = List.length spellings);
+      check "each spelling reads back as its code" (List.for_all (fun code -> Code.of_string (Code.to_string code) = code) Code.all);
+      check "any other text is a diagnostic's code" (Code.of_string "proof.failed" = Code.Diagnostic "proof.failed"));
+  run "initialization and logging requests follow the protocol" (fun () ->
+      let code answer = match answer with
+        | Some answer -> member_opt "code" (member "error" answer)
+        | None -> None in
+      let initialize params = Mcp_server.receive (Mcp_server.create ~load ~version:"test" tools)
+          (Object ["jsonrpc", String "2.0"; "id", integer 1; "method", String "initialize"; "params", Object params]) in
+      check "initialize without a protocol version is refused as invalid parameters"
+        (code (initialize ["capabilities", Object []]) = Some (integer (-32602))
+         && code (initialize ["protocolVersion", integer 2025]) = Some (integer (-32602)));
+      check "a version that needs JSON-RPC batches is answered with the latest instead"
+        (member "protocolVersion" (result (initialize ["protocolVersion", String "2025-03-26"])) = String "2025-11-25");
+      let state = ready () in
+      let set_level id level = Mcp_server.receive state
+          (Object ["jsonrpc", String "2.0"; "id", integer id; "method", String "logging/setLevel";
+                   "params", Object ["level", level]]) in
+      check "the advertised logging capability accepts a level" (result (set_level 2 (String "error")) = Object []);
+      check "an unknown level is refused as invalid parameters"
+        (code (set_level 3 (String "loud")) = Some (integer (-32602)) && code (set_level 4 Null) = Some (integer (-32602)));
+      check "a level admits the messages at least as severe"
+        (Mcp_server.logs ~level:"warning" "error" && Mcp_server.logs ~level:"warning" "warning"
+         && not (Mcp_server.logs ~level:"error" "warning")));
 
   run "an unknown method is answered as not found" (fun () ->
       check_eq "the reply names the method under -32601" ~show:(fun reply -> Option.fold ~none:"none" ~some:encode reply)

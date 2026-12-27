@@ -74,15 +74,32 @@ let close ?(dictionaries = Dictionary_matching.no_dictionaries) ~control theorem
           | bridged -> bridged, goal.w
           | exception Refusal.Refused _ -> instance, result in
       if not (Kernel.alpha_equal result goal.w) then Refusal.refuse "exported result does not match the claim";
+      (* An introduced premise of the obligation may reach a dictionary
+         along another route than the exported assumption, as the
+         conclusion may; it discharges the assumption as the coherence
+         laws and instance equations show. *)
+      let available p =
+        match List.find_opt (fun (_, fact) -> Kernel.alpha_equal (Kernel.conclusion fact) p) goal.asl with
+        | Some (_, fact) -> Some fact
+        | None when not (Dictionary_matching.has_classes dictionaries) -> None
+        | None -> List.find_map (fun (_, fact) ->
+            try Some (Rewrite.dictionaries_bridge dictionaries p fact) with Refusal.Refused _ -> None) goal.asl in
       let th = List.fold_left (fun th p ->
-          let fact = List.find_opt (fun (_, fact) -> Kernel.alpha_equal (Kernel.conclusion fact) p) goal.asl in
-          match fact with
-          | Some (_, fact) -> Logic.modus_ponens th fact
+          match available p with
+          | Some fact -> Logic.modus_ponens th fact
           | None when Kernel.alpha_equal p Syntax.truth_term -> Logic.modus_ponens th Logic.truth
           | None -> Refusal.refuse "an exported assumption has no matching premise in the enclosing claim") instance premises in
       Tactics.accept_tac th goal in
+    (* A result that differs from the whole obligation only in its
+       dictionaries' routes concludes it as it stands. Decomposing instead
+       would meet a premise under a binder apart from the conclusion, where
+       neither alone shows the two to be one. *)
+    let bridged () =
+      if depth > 0 || not (Dictionary_matching.has_classes dictionaries) then Refusal.refuse "no dictionary bridge"
+      else Tactics.accept_tac (Rewrite.dictionaries_bridge dictionaries goal.w theorem) goal in
     try Tactics.accept_tac theorem goal with Refusal.Refused _ ->
     try direct () with Refusal.Refused _ ->
+    try bridged () with Refusal.Refused _ ->
     match (Syntax.as_forall goal.w) with
     | Some _ -> Tactics.then_ Tactics.gen_tac (solve (depth + 1)) goal
     | None ->

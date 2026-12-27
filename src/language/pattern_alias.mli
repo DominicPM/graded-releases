@@ -17,6 +17,11 @@ val add : Kernel.signature -> entry -> t -> t
 val find : string -> t -> entry option
 val mem : string -> t -> bool
 val bindings : t -> (string * entry) list
+
+val equal : entry -> entry -> bool
+(** Whether two entries bind the same parameters to the same pattern, terms
+    compared up to alpha-equivalence. *)
+
 val merge : t list -> t
 (** Join tables, raising {!Context_merge.Conflict} where two give one name
     different patterns. *)

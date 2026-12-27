@@ -17,6 +17,10 @@ let configured = match Sys.getenv_opt variable with
       | Some items when items >= 1 -> Ok items
       | Some _ | None -> Error (Printf.sprintf "%s must be a positive integer, not %S" variable text)
 
+let setting = match configured with
+  | Ok items -> string_of_int items
+  | Error reason -> reason
+
 let of_items items =
   if items < 1 then invalid_arg "Parse_allowance.of_items: no items";
   {items; left = items}

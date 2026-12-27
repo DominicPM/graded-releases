@@ -833,7 +833,7 @@ let public_related prepared (nesting : Datatype_registry.nesting) =
   let c = prepared.presentation in
   match nesting.relation with
   | Ok lift -> lift,instantiate [c.value_type,to_type_variable nesting.hole;c.value_type,to_type_variable nesting.target] lift.related
-  | Error reason -> invalid_arg ("recursive container: a nested argument's container has no public relation lift: " ^ reason)
+  | Error reason -> Refusal.refuse ("recursive container: a nested argument's container has no public relation lift: " ^ reason)
 
 (* [⊢ ∀u u' R. every P u ⇒ related (relator R) u u' ⇒ map shape u = map
    shape u' ∧ (∀i rest x y. (∃t. contents u i t ∧ contents t rest x) ⇒
@@ -1036,10 +1036,10 @@ let relation_equivalence prepared ~constant ~equations =
   let other_type,_ = destruct_function_type rest in
   let target = match as_function_type relation_type with
     | Some (domain,range) when type_equal domain c.parameter -> fst (destruct_function_type range)
-    | _ -> invalid_arg "recursive container: a relation lift must relate the live parameter" in
+    | _ -> Refusal.refuse "recursive container: a relation lift must relate the live parameter" in
   if not (type_equal value_type c.value_type
           && type_equal other_type (substitute_types [target,to_type_variable c.parameter] c.value_type)) then
-    invalid_arg "recursive container: a relation lift must relate the datatype to its instance at the relation's target";
+    Refusal.refuse "recursive container: a relation lift must relate the datatype to its instance at the relation's target";
   let left = make_variable ("left",c.value_type) and right = make_variable ("right",other_type) in
   let relation = make_variable ("R",relation_type) in
   let goal = make_iterated_forall ([left;relation;right],make_equation (
@@ -1201,7 +1201,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
             Some (generated ("into_" ^ string_of_int i ^ "_" ^ string_of_int j),nesting.container.presentation.position_type)
         | Field _ | Rec -> None) constructor.arguments) erasure.source.constructors in
     let intos = List.concat_map (List.filter_map Fun.id) into_names in
-    if names = [] && intos = [] && withins = [] then invalid_arg "recursive container: no live or recursive field has a position";
+    if names = [] && intos = [] && withins = [] then Refusal.refuse "recursive container: no live or recursive field has a position";
     (* Without a live or recursive field, the one slot is never enabled. *)
     let slot_constructors = if names = [] then [generated "slot"] else names in
     let slot_type = Internal_error.head (D.define_types environment
@@ -1417,7 +1417,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
   (* Structural induction on shapes, as {!Container_constructor.inductive_existence}
      does, with a nested argument's value realised by {!nested_existence}
      from the induction hypothesis over the shapes it stores. *)
-  let nested_inductive_existence prepared constructors nested =
+  let nested_inductive_existence prepared ~separating constructors nested =
     let c = prepared.presentation and positions = prepared.positions and shapes = prepared.erasure.target in
     let shape = make_variable ("shape",c.shape_type) and value = make_variable ("value",c.value_type) in
     let graph = make_variable ("graph",make_function_type (c.position_type,make_function_type (c.parameter,prop_type))) in
@@ -1425,7 +1425,6 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
       make_equation (make_application (c.contents,value),graph)) in
     let goal = make_iterated_forall ([shape;graph],make_implication (Container.admissible c shape graph,make_exists (value,property))) in
     let predicate = let shape,body = destruct_forall goal in make_abstraction (shape,body) in
-    let separating = separating prepared in
     let realisations = List.map (fun laws -> laws,lazy (nested_existence prepared laws ~separating predicate)) nested in
     let fields = List.map (fun laws -> laws,lazy (contained_existence laws)) (all_contained prepared) in
     let children = child_admissibility prepared in
@@ -1509,21 +1508,21 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
     Tactics.prove ~bound goal Tactics.(Datatype.induction_tactic shapes >> repeat conj_tac >>
       repeat (gen_tac <|> disch_then strip_assume_tac) >> finish)
 
-  let existence_with prepared constructors =
+  let existence_with prepared ~separating constructors =
     match nested_laws prepared,all_contained prepared with
     | [],[] -> Container_constructor.inductive_existence prepared.presentation ~shapes:prepared.erasure.target
                  ~constructors ~children:(child_admissibility prepared)
-    | nested,_ -> nested_inductive_existence prepared constructors nested
+    | nested,_ -> nested_inductive_existence prepared ~separating constructors nested
 
-  let existence prepared = existence_with prepared (constructor_existence prepared)
+  let existence prepared = existence_with prepared ~separating:(separating prepared) (constructor_existence prepared)
 
   let certify signature prepared =
     let admissibility = admissibility prepared in
     let graph_equality = Container.realisation_from_inclusion prepared.presentation admissibility in
     let constructors = constructor_realisation_with prepared graph_equality in
     let constructors = constructor_existence_with prepared constructors in
-    let existence = existence_with prepared constructors in
     let separating = separating prepared in
+    let existence = existence_with prepared ~separating constructors in
     let representation = Container.representation_from_existence prepared.presentation ~existence ~separating in
     Container.certify signature prepared.obligations admissibility representation
 
@@ -1537,7 +1536,7 @@ module Make (D : Datatype.Package) (Unit : Unit_representation.S) = struct
        the hole, and the values stored at the target. *)
     let nested_related (nesting : Datatype_registry.nesting) = match nesting.relation with
       | Ok lift -> instantiate [predicate_type,to_type_variable nesting.hole;c.value_type,to_type_variable nesting.target] lift.related
-      | Error reason -> invalid_arg ("recursive container: a nested argument's container has no public relation lift: " ^ reason) in
+      | Error reason -> Refusal.refuse ("recursive container: a nested argument's container has no public relation lift: " ^ reason) in
     let make_case i arguments recursive_results =
       let constructor = Internal_error.nth prepared.erasure.source.constructors i in
       let recursive_results = ref recursive_results in

@@ -110,7 +110,16 @@ let advice ({operations; theories; _} as load) =
            (plural theories.queued "more check waits" "more checks wait")]
       else [] in
     let memory =
-      if memory_held load then
+      if memory_held load && theories.draining then
+        let under_way = theories.running + theories.assisting in
+        let until = if under_way = 0 then "no request is computing"
+          else Printf.sprintf "the %s" (plural under_way "check under way finishes" "checks under way finish") in
+        [Printf.sprintf "%s while the server drains to compact its heap, the longest for %d s: its footprint retains \
+                         the free space of a passed peak, so no check starts until %s and the heap is compacted, which \
+                         stops the server for a few seconds per GiB. This is not a stall: wait rather than repeat calls."
+           (plural theories.queued "check waits" "checks wait") (int_of_float (Float.ceil theories.oldest_queued_seconds))
+           until]
+      else if memory_held load then
         (* The pressure is read again, and may have receded since. *)
         let reason = match Graded.Runtime_memory.restraint () with
           | Some restraint -> " (" ^ Graded.Runtime_memory.describe_restraint restraint ^ ")"
@@ -178,7 +187,7 @@ let to_json ({operations; theories; _} as load) =
       "activeOperations", J.integer operations.active; "operationCapacity", J.integer operations.capacity;
       "queuedOperations", J.integer operations.queued; "connectionCapacity", J.integer operations.share;
       "theoriesChecking", J.integer theories.running; "theoriesDiscovering", J.integer theories.assisting;
-      "theoriesQueued", J.integer theories.queued;
+      "theoriesQueued", J.integer theories.queued; "theoriesDraining", J.Bool theories.draining;
       "oldestQueuedSeconds", J.integer (int_of_float (Float.ceil theories.oldest_queued_seconds));
       "cores", J.integer theories.limit; "waitingOperations", J.integer (List.length operations.waits);
       "abandonedOperations", J.integer operations.abandoned; "busyDomains", J.integer (busy load);
@@ -193,4 +202,4 @@ let output_schema =
       @ List.map (fun name -> name, typed "integer")
         ["activeOperations"; "operationCapacity"; "queuedOperations"; "connectionCapacity"; "theoriesChecking";
          "theoriesDiscovering"; "theoriesQueued"; "oldestQueuedSeconds"; "cores"; "waitingOperations"; "abandonedOperations"; "busyDomains"; "estimatedWaitSeconds"]
-      @ ["advice", J.Object ["type", J.String "array"; "items", typed "string"]])]
+      @ ["theoriesDraining", typed "boolean"; "advice", J.Object ["type", J.String "array"; "items", typed "string"]])]

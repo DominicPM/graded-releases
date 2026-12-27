@@ -342,17 +342,12 @@ val explain_finalisation_failure : finalisation_failure -> string
 (** Validate a reconstructed theorem against the original goal. *)
 val finalise : goal -> thm -> thm
 
-(** [admit_grade what g gr] fails, under [what], unless [gr] is within the
-    goal's bound, saying that the grade exceeds it. *)
+(** [admit_grade what g gr] refuses, under [what] and with origin
+    {!Refusal.Grade_exceeded}, unless [gr] is within the goal's bound: a step
+    was found, but what it rests on is beyond the bound. A search that tries
+    several engines in turn reports such a refusal, which says the goal is
+    provable at a greater grade, ahead of a later engine's plain failure. *)
 val admit_grade : string -> goal -> World.t -> unit
-
-(** Whether a failure message is a refusal for grade, worded as
-    {!admit_grade} words one: a step was found, but what it rests on is
-    beyond the goal's bound.  A search that tries several engines in turn
-    uses this to report such a refusal, which says the goal is provable at a
-    greater grade, ahead of a later engine's plain failure. Scanning the
-    message charges the active work budget. *)
-val is_grade_refusal : string -> bool
 
 (** A theorem's grade joined with the support of its conclusion, hypotheses
     and context: the least bound under which a goal may use it.  Instantiating

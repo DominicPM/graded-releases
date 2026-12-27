@@ -86,9 +86,9 @@ let render_world (world : World.t) =
     | C -> "Classical"
     | C_bpi -> "ClassicalBpi" in
   let choice = function World.Plain -> "NoChoice" | Cc -> "CountableChoice" | Dc -> "DependentChoice" in
-  match world with
-  | World.Ch -> "FullChoice"
-  | Below (l, c) -> Printf.sprintf "(Below %s %s)" (level l) (choice c)
+  match World.coordinates world with
+  | None -> "FullChoice"
+  | Some (l, c) -> Printf.sprintf "(Below %s %s)" (level l) (choice c)
 
 let signature = Kernel.Signature.initial
 let type_names = initial.type_names

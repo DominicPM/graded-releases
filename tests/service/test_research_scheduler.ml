@@ -37,7 +37,7 @@ let await description predicate =
 (* The terminal result of a job's work, as its status reports it. *)
 let of_outcome action = match action () with
   | () -> Ok J.Null
-  | exception Tool_failure.Failed failure -> Error (Tool_failure.to_json failure)
+  | exception Tool_failure.Failed failure -> Error failure
 
 let field name status = J.member_opt name status
 
@@ -50,13 +50,18 @@ let finished job =
   Research_scheduler.join_job job;
   Research_scheduler.job_status "test" job
 
+(* The connections whose operations the cases run, in the order they were made. *)
+let owner_one = Research_owner.fresh ()
+let owner_two = Research_owner.fresh ()
+let owner_three = Research_owner.fresh ()
+
 let refused_for_capacity name action =
   match action () with
   | _ -> check (name ^ " is refused") false
   | exception exn -> check_eq name ~show:Tool_failure.Code.to_string Capacity (code_of exn)
 
 let run_operation scheduler ?(seconds = 600) ?(cancelled = fun () -> false) ?(discard = ignore) ?indeterminate work =
-  Research_scheduler.run scheduler ?indeterminate ~owner:1 ~tool:"probe" ~steps:1 ~seconds ~cancelled ~discard work
+  Research_scheduler.run scheduler ?indeterminate ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds ~cancelled ~discard work
 
 let descriptors () =
   let path = if Sys.file_exists "/proc/self/fd" then "/proc/self/fd" else "/dev/fd" in
@@ -133,13 +138,13 @@ let () =
               | _ -> () in
             let on_stop () =
               incr wake_count;
-              ignore (R.status scheduler ~owner:1);
+              ignore (R.status scheduler ~owner:owner_one);
               if phase = "stop" then raise fault in
             let heartbeat ~admitted:_ ~counted:_ =
-              ignore (R.status scheduler ~owner:1);
+              ignore (R.status scheduler ~owner:owner_one);
               if phase = "heartbeat" then raise fault in
             R.For_test.with_checkpoint checkpoint (fun () ->
-                R.run ~on_stop ~heartbeat scheduler ~owner:1 ~tool:"parent failure" ~steps:3 ~seconds:600
+                R.run ~on_stop ~heartbeat scheduler ~owner:owner_one ~tool:"parent failure" ~steps:3 ~seconds:600
                   ~cancelled:(fun () -> phase = "stop" && Atomic.get entered) ~discard:ignore
                   (fun attempt ->
                     kept := Some attempt;
@@ -150,7 +155,7 @@ let () =
           Fun.protect ~finally:(fun () -> open_gate held) (fun () ->
               check "parent faults preserve the exact original control or foreign exception"
                 (match exercise () with () -> false | exception error -> error == fault);
-              let load = R.load scheduler ~owner:1 in
+              let load = R.load scheduler ~owner:owner_one in
               check "a detached live child is counted even with zero active or queued work"
                 (load.active = 0 && load.queued = 0 && load.abandoned = 1 && load.own_abandoned = 1);
               check "stop flags are set before the failed parent returns"
@@ -158,7 +163,7 @@ let () =
               check "a wake callback is attempted once, unlocked, even if it fails" (!wake_count = 1);
               check "a still-running child legitimately owns its source" (Weak.check weak index);
               open_gate held;
-              await "abandoned child finalization" (fun () -> (R.load scheduler ~owner:1).abandoned = 0);
+              await "abandoned child finalization" (fun () -> (R.load scheduler ~owner:owner_one).abandoned = 0);
               await "abandoned source collection" (fun () -> Gc.full_major (); not (Weak.check weak index));
               check "finished abandoned work releases descriptors and capacity"
                 (descriptors () = before && run_operation scheduler (fun _ -> 42) = 42))
@@ -180,16 +185,16 @@ let () =
            with Out_of_memory -> true) in
       Fun.protect ~finally:(fun () -> open_gate held) (fun () ->
           for index = 0 to Graded.Domain_budget.abandoned - 1 do start index done;
-          let load = R.load scheduler ~owner:1 in
+          let load = R.load scheduler ~owner:owner_one in
           check "all detached live children count against the normal tolerance"
             (load.active = 0 && load.abandoned = Graded.Domain_budget.abandoned);
           let rejected = try ignore (run_operation scheduler (fun _ -> ())); false
             with Tool_failure.Failed failure -> failure.code = Research_unavailable in
           check "the next request is refused before starting another child" rejected;
           open_gate held;
-          await "every detached worker ending" (fun () -> (R.load scheduler ~owner:1).abandoned = 0);
+          await "every detached worker ending" (fun () -> (R.load scheduler ~owner:owner_one).abandoned = 0);
           check "worker completion restores the full quota without negative counts"
-            (run_operation scheduler (fun _ -> 42) = 42 && (R.load scheduler ~owner:1).abandoned = 0);
+            (run_operation scheduler (fun _ -> 42) = 42 && (R.load scheduler ~owner:owner_one).abandoned = 0);
           check "quota failures close every pipe when children have ended" (descriptors () = before)));
 
   run "failed admission or retirement cannot strand an unrelated queued caller" (fun () ->
@@ -205,22 +210,22 @@ let () =
                 ~cancelled:(fun () -> false) ~discard:ignore action in
             try (if check then R.For_test.with_checkpoint checkpoint execute else execute ()); Ok ()
             with error -> Error error in
-          let first = Graded.Domain_budget.spawn (fun () -> run 1 ~check:(phase = R.For_test.Retired)
+          let first = Graded.Domain_budget.spawn (fun () -> run owner_one ~check:(phase = R.For_test.Retired)
               (fun _ -> Atomic.set entered true; pass held)) in
           await "the first operation" (fun () -> Atomic.get entered);
-          let second = Graded.Domain_budget.spawn (fun () -> run 2 ~check:(phase = R.For_test.Before_admission) (fun _ -> ())) in
-          await "a queued caller" (fun () -> (R.load scheduler ~owner:2).queued = 1);
-          let third = Graded.Domain_budget.spawn (fun () -> run 3 (fun _ -> ())) in
-          await "two queued callers" (fun () -> (R.load scheduler ~owner:3).queued = 2);
+          let second = Graded.Domain_budget.spawn (fun () -> run owner_two ~check:(phase = R.For_test.Before_admission) (fun _ -> ())) in
+          await "a queued caller" (fun () -> (R.load scheduler ~owner:owner_two).queued = 1);
+          let third = Graded.Domain_budget.spawn (fun () -> run owner_three (fun _ -> ())) in
+          await "two queued callers" (fun () -> (R.load scheduler ~owner:owner_three).queued = 2);
           open_gate held;
           let a = Domain.join first and b = Domain.join second and c = Domain.join third in
           let exact = function Error error -> error == fault | Ok () -> false in
           check "the injection reaches only its owning caller"
             (Atomic.get injected && (if phase = R.For_test.Retired then exact a && b = Ok () else a = Ok () && exact b)
              && c = Ok ());
-          let load = R.load scheduler ~owner:3 in
+          let load = R.load scheduler ~owner:owner_three in
           check "queued callers recover without a new submission to wake admission"
-            (load.active = 0 && load.queued = 0 && List.assoc "reservedSteps" (R.status scheduler ~owner:3) = J.integer 0))
+            (load.active = 0 && load.queued = 0 && List.assoc "reservedSteps" (R.status scheduler ~owner:owner_three) = J.integer 0))
         [R.For_test.Before_admission; Retired]);
 
   let scheduler = Research_scheduler.create ~grace:1. ~capacity:2 () in
@@ -228,7 +233,7 @@ let () =
       Research_scheduler.release_domains ();
       with_domains_exhausted (fun () ->
           refused_for_capacity "an operation" (fun () ->
-              Research_scheduler.run scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:600
+              Research_scheduler.run scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:600
                 ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> ()));
           refused_for_capacity "a job" (fun () -> Research_scheduler.start_job scheduler (fun _ -> Ok J.Null)));
       check_eq "a refused operation leaves no pooled domain behind" ~show:string_of_int 0
@@ -247,7 +252,7 @@ let () =
       Graded.Domain_budget.For_test.with_startup count (fun () ->
           for index = 1 to 5 do
             let job = R.start_job scheduler (fun job ->
-                Ok (J.integer (R.run ~job scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:600
+                Ok (J.integer (R.run ~job scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:600
                                  ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> index)))) in
             check "each job completes with its operation's value" (field "result" (finished job) = Some (J.integer index))
           done);
@@ -297,7 +302,7 @@ let () =
         ((R.For_test.attempt_domains ()).retired = before.retired + 1);
       open_gate held;
       await "the abandoned work ends" (fun () ->
-          (R.load scheduler ~owner:1).abandoned = 0 && (R.For_test.attempt_domains ()).retired = before.retired);
+          (R.load scheduler ~owner:owner_one).abandoned = 0 && (R.For_test.attempt_domains ()).retired = before.retired);
       R.release_domains ();
       check "every attempt domain has ended" ((R.For_test.attempt_domains ()).members = 0));
   run "a job refused for capacity is not counted" (fun () ->
@@ -333,7 +338,7 @@ let () =
           let propagated = try
               ignore (Research_scheduler.start_job scheduler ~admit:(fun job -> admitted := Some job)
                   ~before_start_commit:(fun () ->
-                    ignore (Research_scheduler.status scheduler ~owner:1);
+                    ignore (Research_scheduler.status scheduler ~owner:owner_one);
                     raise exn)
                   (fun _ -> Atomic.set ran true; Ok J.Null)); false
             with caught -> caught == exn in
@@ -383,7 +388,7 @@ let () =
       let observed = Atomic.make false and owned = ref None in
       let job = Research_scheduler.start_job scheduler ~admit:(fun job -> owned := Some job)
           ~retain:(fun _ ->
-            ignore (Research_scheduler.status scheduler ~owner:1);
+            ignore (Research_scheduler.status scheduler ~owner:owner_one);
             if not (Research_scheduler.job_running (Option.get !owned)) then failwith "published before retention";
             Atomic.set observed true)
           (fun _ -> Ok (J.Object [])) in
@@ -392,6 +397,13 @@ let () =
       check "retention precedes terminal publication without a lock cycle" (finished && Atomic.get observed);
       if finished then Research_scheduler.join_job job);
 
+  run "a job's failure is its cancellation exactly when its code says so" (fun () ->
+      let scheduler = Research_scheduler.create ~grace:1. ~capacity:1 () in
+      let ended code = finished (Research_scheduler.start_job scheduler (fun _ -> Error (Tool_failure.make code "ended"))) in
+      let status code = J.member_opt "status" (ended code) in
+      check "a cancelled failure is the job's cancellation" (status Research_cancelled = Some (J.String "cancelled"));
+      check "any other failure fails it"
+        (status Research_aborted = Some (J.String "failed") && status Internal_exception = Some (J.String "failed")));
   run "refused terminal storage never retains the full payload" (fun () ->
       List.iter (fun (exn, expected) ->
           let scheduler = Research_scheduler.create ~grace:1. ~capacity:1 () in
@@ -412,7 +424,7 @@ let () =
         [Tool_failure.Failed (Tool_failure.make Handle_memory_limit "full"), "handle.memory_limit";
          Out_of_memory, "resource.memory_exhausted";
          Graded.Search_control.Cancelled, "research.cancelled";
-         Graded.Refusal.Refused "a refused retention", "operation.failed";
+         Graded.Refusal.Refused {origin = Graded.Refusal.Not_applicable; reason = "a refused retention"}, "operation.failed";
          Failure "foreign callback fault", "internal.exception"]);
 
   run "a completed payload cannot exceed its owner's existing reservations" (fun () ->
@@ -511,9 +523,9 @@ let () =
       open_gate held;
       await "the late worker closed its wake pipe and discarded its result"
         (fun () -> Atomic.get discarded = 2);
-      await "the completed worker retiring" (fun () -> (Research_scheduler.load scheduler ~owner:1).abandoned = 0);
+      await "the completed worker retiring" (fun () -> (Research_scheduler.load scheduler ~owner:owner_one).abandoned = 0);
       check_eq "the completed worker is no longer abandoned" ~show:string_of_int 0
-        (Research_scheduler.load scheduler ~owner:1).abandoned);
+        (Research_scheduler.load scheduler ~owner:owner_one).abandoned);
   run "an operation with effects of its own is abandoned with an indeterminate outcome" (fun () ->
       (* An application writing files may have written, or still write,
          when it is abandoned: its failure must not claim that what it
@@ -528,7 +540,7 @@ let () =
            check "the failure does not claim its products are discarded"
              (not (contains failure.error "discarded")));
       open_gate held;
-      await "the abandoned worker retiring" (fun () -> (Research_scheduler.load scheduler ~owner:1).abandoned = 0));
+      await "the abandoned worker retiring" (fun () -> (Research_scheduler.load scheduler ~owner:owner_one).abandoned = 0));
   run "a lone connection runs every operation, and half while another is attached or waits" (fun () ->
       let scheduler = Research_scheduler.create ~grace:1. ~capacity:4 () in
       let submit owner gate count = List.init count (fun _ -> Domain.spawn (fun () ->
@@ -536,23 +548,23 @@ let () =
             ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> pass gate))) in
       let field owner key = List.assoc key (Research_scheduler.status scheduler ~owner) in
       let counts expected_active expected_queued () =
-        field 1 "activeOperations" = J.integer expected_active && field 1 "queuedOperations" = J.integer expected_queued in
+        field owner_one "activeOperations" = J.integer expected_active && field owner_one "queuedOperations" = J.integer expected_queued in
       let first = gate () and other = gate () and later = gate () in
-      let alone = submit 1 first 4 in
+      let alone = submit owner_one first 4 in
       await "four operations of a lone connection running" (counts 4 0);
-      check "a lone connection may run every operation" (field 1 "connectionCapacity" = J.integer 4);
-      Research_scheduler.attach scheduler 3;
-      check "an idle attached connection halves the share" (field 1 "connectionCapacity" = J.integer 2);
-      Research_scheduler.detach scheduler 3;
-      check "and its departure restores it" (field 1 "connectionCapacity" = J.integer 4);
-      let competing = submit 2 other 1 in
+      check "a lone connection may run every operation" (field owner_one "connectionCapacity" = J.integer 4);
+      Research_scheduler.attach scheduler owner_three;
+      check "an idle attached connection halves the share" (field owner_one "connectionCapacity" = J.integer 2);
+      Research_scheduler.detach scheduler owner_three;
+      check "and its departure restores it" (field owner_one "connectionCapacity" = J.integer 4);
+      let competing = submit owner_two other 1 in
       await "the other connection's operation queued" (counts 4 1);
       check "each connection may run half while another's wait"
-        (field 1 "connectionCapacity" = J.integer 2 && field 2 "connectionCapacity" = J.integer 2);
+        (field owner_one "connectionCapacity" = J.integer 2 && field owner_two "connectionCapacity" = J.integer 2);
       open_gate first;
       List.iter Domain.join alone;
       await "the other connection's operation admitted" (counts 1 0);
-      let again = submit 1 later 3 in
+      let again = submit owner_one later 3 in
       (* Two run beside the other's, though a slot is free; the third waits. *)
       await "the lone connection's share running and one waiting" (counts 3 1);
       open_gate other;
@@ -561,15 +573,31 @@ let () =
       open_gate later;
       List.iter Domain.join again;
       check "every operation ended" (counts 0 0 ()));
+  run "an attached connection idle for two minutes no longer halves another's share" (fun () ->
+      let now = ref 0. in
+      let scheduler = Research_scheduler.create ~clock:(fun () -> !now) ~grace:1. ~capacity:4 () in
+      let share owner = List.assoc "connectionCapacity" (Research_scheduler.status scheduler ~owner) in
+      Research_scheduler.attach scheduler owner_two;
+      check "a connection that has just attached competes" (share owner_one = J.integer 2);
+      now := 119.;
+      check "and still does just under two minutes later" (share owner_one = J.integer 2);
+      now := 120.;
+      check "but not once it has been idle for two minutes" (share owner_one = J.integer 4);
+      Research_scheduler.run scheduler ~owner:owner_two ~tool:"probe" ~steps:1 ~seconds:5
+        ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> now := 200.);
+      check "an operation that ended makes it compete again" (share owner_one = J.integer 2);
+      now := 320.;
+      check "until it has been idle for two minutes since" (share owner_one = J.integer 4);
+      Research_scheduler.detach scheduler owner_two);
   run "a call that would wait beyond its limit is refused at once, and a job waits its turn" (fun () ->
       (* On a clock that stands still, a running operation has run no time
          at all, so every estimate below is exact however loaded the
          machine. *)
       let scheduler = Research_scheduler.create ~clock:(fun () -> 0.) ~grace:1. ~capacity:1 () in
       let operation ?job ?(cancelled = fun () -> false) ~tool ~seconds gate =
-        Research_scheduler.run ?job scheduler ~owner:1 ~tool ~steps:1 ~seconds ~cancelled ~discard:ignore
+        Research_scheduler.run ?job scheduler ~owner:owner_one ~tool ~steps:1 ~seconds ~cancelled ~discard:ignore
           (fun _ -> pass gate) in
-      let load () = Research_scheduler.load scheduler ~owner:1 in
+      let load () = Research_scheduler.load scheduler ~owner:owner_one in
       let refusal action = match action () with
         | () -> None
         | exception Tool_failure.Failed failure when failure.code = Capacity_saturated && failure.retryable ->
@@ -633,15 +661,15 @@ let () =
       let scheduler = Research_scheduler.create ~clock:(fun () -> Atomic.get now) ~grace:1. ~capacity:1 () in
       let held = gate () and entered = Atomic.make false in
       let blocker = Domain.spawn (fun () ->
-          Research_scheduler.run scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:600 ~cancelled:(fun () -> false)
+          Research_scheduler.run scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:600 ~cancelled:(fun () -> false)
             ~discard:ignore (fun _ -> Atomic.set entered true; pass held)) in
       await "the place taken" (fun () -> Atomic.get entered);
       let job = Research_scheduler.start_job scheduler (fun job ->
-          match Research_scheduler.run ~job scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:600
+          match Research_scheduler.run ~job scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:600
                   ~cancelled:(fun () -> false) ~discard:ignore (fun attempt -> Research_scheduler.stopping attempt) with
           | stopping -> Ok (J.String (if stopping then "told to stop at once" else "ran"))
-          | exception Tool_failure.Failed failure -> Error (Tool_failure.to_json failure)) in
-      await "the job queued" (fun () -> (Research_scheduler.load scheduler ~owner:1).queued = 1);
+          | exception Tool_failure.Failed failure -> Error failure) in
+      await "the job queued" (fun () -> (Research_scheduler.load scheduler ~owner:owner_one).queued = 1);
       let status = Research_scheduler.job_status "test" job in
       check "a queued job's poll says so, and has no admission yet"
         (field "status" status = Some (J.String "running") && field "state" status = Some (J.String "queued")
@@ -650,7 +678,7 @@ let () =
         (J.Object ["activity", J.String "queued"; "for", J.String "an operation place"]) (J.member "progress" status);
       (* The job waits longer than its limit for a place. *)
       Atomic.set now 1000.;
-      check "a job is not timed out while it waits its turn" ((Research_scheduler.load scheduler ~owner:1).queued = 1);
+      check "a job is not timed out while it waits its turn" ((Research_scheduler.load scheduler ~owner:owner_one).queued = 1);
       check_eq "its poll counts the wait" ~show:(fun value -> J.encode value) (J.integer 1000)
         (Option.value ~default:J.Null (field "queuedSeconds" (Research_scheduler.job_status "test" job)));
       open_gate held;
@@ -664,7 +692,7 @@ let () =
       let scheduler = Research_scheduler.create ~grace:600. ~capacity:1 () in
       let seen = ref J.Null in
       let job = Research_scheduler.start_job scheduler (fun job ->
-          of_outcome (fun () -> Research_scheduler.run ~job scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:0
+          of_outcome (fun () -> Research_scheduler.run ~job scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:0
                         ~cancelled:(fun () -> false) ~discard:ignore (fun attempt ->
                             await "the stop" (fun () -> Research_scheduler.stopping attempt);
                             seen := Research_scheduler.job_status "test" job))) in
@@ -684,7 +712,7 @@ let () =
       let scheduler = Research_scheduler.create ~grace:0. ~capacity:1 () in
       let runaway = gate () and seen = ref [] and ended = Atomic.make false in
       let job = Research_scheduler.start_job scheduler (fun job ->
-          of_outcome (fun () -> Research_scheduler.run ~job scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:0
+          of_outcome (fun () -> Research_scheduler.run ~job scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:0
                         ~cancelled:(fun () -> false)
                         ~discard:(fun _ -> if !seen = [] then seen := [Research_scheduler.job_status "test" job])
                         (fun _ -> pass runaway; Atomic.set ended true))) in
@@ -706,56 +734,56 @@ let () =
   run "a connection at its share waits for its own operations" (fun () ->
       let scheduler = Research_scheduler.create ~grace:1. ~capacity:4 () in
       Research_scheduler.observe scheduler ~tool:"slow" ~seconds:1_000.;
-      Research_scheduler.attach scheduler 2;
+      Research_scheduler.attach scheduler owner_two;
       let held = gate () in
       let slow = List.init 2 (fun _ -> Domain.spawn (fun () ->
-          Research_scheduler.run scheduler ~owner:1 ~tool:"slow" ~steps:1 ~seconds:5_000
+          Research_scheduler.run scheduler ~owner:owner_one ~tool:"slow" ~steps:1 ~seconds:5_000
             ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> pass held))) in
       let load owner = Research_scheduler.load scheduler ~owner in
-      await "the connection's share running" (fun () -> (load 1).active = 2);
+      await "the connection's share running" (fun () -> (load owner_one).active = 2);
       check "two places are free, but not for the connection at its share"
-        ((load 1).share = 2 && (load 1).estimated_wait > 900. && (load 2).estimated_wait = 0.);
-      (match Research_scheduler.run scheduler ~owner:1 ~tool:"graded_inspect" ~steps:1 ~seconds:300
+        ((load owner_one).share = 2 && (load owner_one).estimated_wait > 900. && (load owner_two).estimated_wait = 0.);
+      (match Research_scheduler.run scheduler ~owner:owner_one ~tool:"graded_inspect" ~steps:1 ~seconds:300
                ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> ()) with
        | () -> check "a call that would wait for its own operations beyond its limit is refused" false
        | exception Tool_failure.Failed failure ->
            check_eq "it is refused as saturated" ~show:Tool_failure.Code.to_string Capacity_saturated failure.code);
       check_eq "another connection's call is admitted at once" ~show:string_of_int 7
-        (Research_scheduler.run scheduler ~owner:2 ~tool:"graded_inspect" ~steps:1 ~seconds:5
+        (Research_scheduler.run scheduler ~owner:owner_two ~tool:"graded_inspect" ~steps:1 ~seconds:5
            ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> 7));
       open_gate held;
       List.iter Domain.join slow;
-      Research_scheduler.detach scheduler 2);
+      Research_scheduler.detach scheduler owner_two);
 
   run "abandoned operations hold their places until they end" (fun () ->
       let scheduler = Research_scheduler.create ~grace:0. ~capacity:2 () in
       let runaway = gate () and held = gate () and entered = Atomic.make false in
-      (match Research_scheduler.run scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:0 ~cancelled:(fun () -> false)
+      (match Research_scheduler.run scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:0 ~cancelled:(fun () -> false)
                ~discard:ignore (fun _ -> pass runaway) with
        | () -> check "an operation ignoring its stop is abandoned" false
        | exception Tool_failure.Failed failure -> check_eq "it times out" ~show:Tool_failure.Code.to_string Research_timeout failure.code);
       let load owner = Research_scheduler.load scheduler ~owner in
       check "the abandoned operation is no longer active, but still runs"
-        ((load 1).active = 0 && (load 1).abandoned = 1);
+        ((load owner_one).active = 0 && (load owner_one).abandoned = 1);
       let running = Domain.spawn (fun () ->
-          Research_scheduler.run scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:600 ~cancelled:(fun () -> false)
+          Research_scheduler.run scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:600 ~cancelled:(fun () -> false)
             ~discard:ignore (fun _ -> Atomic.set entered true; pass held)) in
       await "a second operation takes the other place" (fun () -> Atomic.get entered);
       let admitted = Atomic.make false in
       let queued = Research_scheduler.start_job scheduler (fun job ->
-          of_outcome (fun () -> Research_scheduler.run ~job scheduler ~owner:2 ~tool:"probe" ~steps:1 ~seconds:600
+          of_outcome (fun () -> Research_scheduler.run ~job scheduler ~owner:owner_two ~tool:"probe" ~steps:1 ~seconds:600
                         ~cancelled:(fun () -> false) ~discard:ignore (fun _ -> Atomic.set admitted true))) in
-      await "another connection's job queued" (fun () -> (load 2).queued = 1);
-      let pressure = Research_load.pressure {operations = load 2; theories = Graded.Theory_scheduler.usage ()} in
+      await "another connection's job queued" (fun () -> (load owner_two).queued = 1);
+      let pressure = Research_load.pressure {operations = load owner_two; theories = Graded.Theory_scheduler.usage ()} in
       check "one operation running and one abandoned fill both places"
-        ((load 2).active = 1 && not (Atomic.get admitted) && pressure <> Research_load.Low
+        ((load owner_two).active = 1 && not (Atomic.get admitted) && pressure <> Research_load.Low
          && pressure <> Research_load.Moderate);
       open_gate runaway;
       await "the place freed by the abandoned operation's end admits the job" (fun () -> Atomic.get admitted);
       check "the job completes" (field "status" (finished queued) = Some (J.String "completed"));
       open_gate held;
       Domain.join running;
-      check "every place is free again" ((load 1).active = 0 && (load 1).abandoned = 0 && (load 1).queued = 0));
+      check "every place is free again" ((load owner_one).active = 0 && (load owner_one).abandoned = 0 && (load owner_one).queued = 0));
 
   run "tool durations persist across schedulers" (fun () ->
       let path = Filename.temp_file "research-durations" ".json" in
@@ -764,12 +792,12 @@ let () =
           Research_scheduler.observe first ~tool:"graded_commit" ~seconds:42.;
           let second = Research_scheduler.create ~history:path ~grace:1. ~capacity:1 () in
           check "a new scheduler starts from the durations its predecessor recorded"
-            (J.member "graded_commit" (List.assoc "typicalSeconds" (Research_scheduler.status second ~owner:1))
+            (J.member "graded_commit" (List.assoc "typicalSeconds" (Research_scheduler.status second ~owner:owner_one))
              = J.integer 42);
           Out_channel.with_open_bin path (fun channel -> output_string channel "{not json");
           let third = Research_scheduler.create ~history:path ~grace:1. ~capacity:1 () in
           check "a malformed history is ignored"
-            (List.assoc "typicalSeconds" (Research_scheduler.status third ~owner:1) = J.Object [])));
+            (List.assoc "typicalSeconds" (Research_scheduler.status third ~owner:owner_one) = J.Object [])));
 
   run "stopping jobs joins every one, whatever another's join raises" (fun () ->
       let scheduler = Research_scheduler.create ~grace:1. ~capacity:1 () in
@@ -791,7 +819,7 @@ let () =
       let operations = {Research_scheduler.capacity = 8; active = 0; queued = 0; share = 8; own_running = 0; own_queued = 0;
                         own_abandoned = 0; abandoned = 0; waits = []; estimated_wait = 0.} in
       let theories = {Graded.Theory_scheduler.running = 0; assisting = 0; blocked = 0; resuming = 0; queued = 0; awaited = 0; workers = 0; limit = 10; admitting = 10;
-                      oldest_queued_seconds = 0.} in
+                      draining = false; oldest_queued_seconds = 0.} in
       let pressure operations theories = Research_load.pressure {operations; theories} in
       check "an idle server is lightly loaded, and gives no advice"
         (pressure operations theories = Low && Research_load.advice {operations; theories} = []);
@@ -849,7 +877,7 @@ let () =
       let operations = {Research_scheduler.capacity = 8; active = 0; queued = 0; share = 8; own_running = 0; own_queued = 0;
                         own_abandoned = 0; abandoned = 0; waits = []; estimated_wait = 0.} in
       let theories = {Graded.Theory_scheduler.running = 0; assisting = 0; blocked = 0; resuming = 0; queued = 0; awaited = 0; workers = 0; limit = 10; admitting = 10;
-                      oldest_queued_seconds = 0.} in
+                      draining = false; oldest_queued_seconds = 0.} in
       let load operations theories = {Research_load.operations; theories} in
       let pressure operations theories = Research_load.pressure (load operations theories) in
       check "an abandoned operation still running is at least moderate"
@@ -888,7 +916,7 @@ let () =
                         own_abandoned = 0; abandoned = 0; waits = []; estimated_wait = 0.} in
       let workers = Graded.Domain_budget.theory_workers in
       let theories = {Graded.Theory_scheduler.running = 1; assisting = 0; blocked = 0; resuming = 0; queued = 12; awaited = 12;
-                      workers; limit = 10; admitting = 10; oldest_queued_seconds = 0.} in
+                      workers; limit = 10; admitting = 10; draining = false; oldest_queued_seconds = 0.} in
       let advice theories = Research_load.advice {operations; theories} in
       let says fragment theories = List.exists (fun sentence -> contains sentence fragment) (advice theories) in
       let held = {theories with admitting = 1; oldest_queued_seconds = 41.5} in
@@ -906,6 +934,15 @@ let () =
            check "the advice gives the live data a full collection confirmed, and the threshold it passed"
              (says "while memory is pressured (live data of" held
               && says "as a full collection confirmed, implies a footprint of" held && says "beyond 70%" held));
+      let drained = {held with admitting = 0; draining = true} in
+      check "checks held back by a drain say the server drains to compact, and that it is no stall"
+        (Research_load.pressure {operations; theories = drained} = High
+         && says "12 checks wait while the server drains to compact its heap, the longest for 42 s" drained
+         && says "until the 1 check under way finishes and the heap is compacted" drained
+         && says "This is not a stall" drained && not (says "while memory is pressured" drained)
+         && J.member_opt "theoriesDraining" (Research_load.to_json {operations; theories = drained}) = Some (J.Bool true));
+      check "once the checks under way have finished, the drain waits for requests computing"
+        (says "until no request is computing" {drained with running = 0});
       check "idle workers are not taken, whatever the number spawned" (not (says "workers are taken" theories));
       let taken = {theories with blocked = workers - 2; resuming = 1} in
       check "workers all running or waiting for other checks are taken, and the advice counts those waiting"
@@ -915,7 +952,7 @@ let () =
          && not (says "memory budget" taken)));
   run "a timeout names the wait that took longest, and what it still waits for" (fun () ->
       let scheduler = Research_scheduler.create ~grace:1. ~capacity:1 () in
-      let timeout work = match Research_scheduler.run scheduler ~owner:1 ~tool:"probe" ~steps:1 ~seconds:1
+      let timeout work = match Research_scheduler.run scheduler ~owner:owner_one ~tool:"probe" ~steps:1 ~seconds:1
                                    ~cancelled:(fun () -> false) ~discard:ignore (fun attempt ->
                                        work attempt;
                                        await "the limit" (fun () -> Research_scheduler.stopping attempt);
@@ -926,10 +963,10 @@ let () =
          processor that has ended: the last wait begun is not what the
          operation spent its time on. *)
       let message = timeout (fun attempt ->
-          Research_scheduler.waiting_for attempt ~key:"A" "the editor's check of A";
+          Research_scheduler.waiting_for attempt ~key:"A" Research_scheduler.Work "the editor's check of A";
           Unix.sleepf 0.3;
           Research_scheduler.stopped_waiting attempt ~key:"A";
-          Research_scheduler.waiting_for attempt ~key:"B" "a free processor to check B";
+          Research_scheduler.waiting_for attempt ~key:"B" Research_scheduler.Processor "a free processor to check B";
           Research_scheduler.stopped_waiting attempt ~key:"B") in
       check ("the message names the longest wait: " ^ message) (contains message "for the editor's check of A");
       check ("and does not blame the processor: " ^ message)
@@ -937,19 +974,42 @@ let () =
       (* Waits under way when the limit passes are named, however many. *)
       let message = timeout (fun attempt ->
           List.iter (fun name ->
-              Research_scheduler.waiting_for attempt ~key:name ("a free processor to check " ^ name))
+              Research_scheduler.waiting_for attempt ~key:name Research_scheduler.Processor ("a free processor to check " ^ name))
             ["C"; "D"; "E"; "F"]) in
       check ("the waits under way are named: " ^ message)
         (contains message "now waiting for" && contains message "and 1 more");
       (* Overlapping waits block the operation once, not twice. *)
       let message = timeout (fun attempt ->
-          Research_scheduler.waiting_for attempt ~key:"G" "the editor's check of G";
-          Research_scheduler.waiting_for attempt ~key:"H" "the editor's check of H";
+          Research_scheduler.waiting_for attempt ~key:"G" Research_scheduler.Work "the editor's check of G";
+          Research_scheduler.waiting_for attempt ~key:"H" Research_scheduler.Work "the editor's check of H";
           Unix.sleepf 0.2;
           Research_scheduler.stopped_waiting attempt ~key:"G";
           Research_scheduler.stopped_waiting attempt ~key:"H") in
       check ("two waits at once are one blocked interval: " ^ message)
-        (contains message "s blocked on other work" && not (contains message "0.4 s blocked")));
+        (contains message "s blocked on other work" && not (contains message "0.4 s blocked"));
+      (* An operation whose theories only queued for a processor is told
+         so, with the theory that queued longest, and not that other work
+         blocked it. *)
+      let message = timeout (fun attempt ->
+          Research_scheduler.waiting_for attempt ~key:"P" Research_scheduler.Processor "a free processor to check P";
+          Unix.sleepf 0.1;
+          Research_scheduler.waiting_for attempt ~key:"Q" Research_scheduler.Processor "a free processor to check Q";
+          Unix.sleepf 0.2;
+          Research_scheduler.stopped_waiting attempt ~key:"Q") in
+      check ("the time queued is named apart, with the theory that waited longest: " ^ message)
+        (contains message "s with checks queued for a processor, the longest wait"
+         && contains message "for a free processor to check P;"
+         && contains message "now waiting for a free processor to check P"
+         && not (contains message "blocked on other work"));
+      (* Queued and blocked at once, each kind is told with its own longest wait. *)
+      let message = timeout (fun attempt ->
+          Research_scheduler.waiting_for attempt ~key:"R" Research_scheduler.Processor "a free processor to check R";
+          Research_scheduler.waiting_for attempt ~key:"" Research_scheduler.Work "the theory lock, held by another";
+          Unix.sleepf 0.2;
+          Research_scheduler.stopped_waiting attempt ~key:"") in
+      check ("each kind of wait is told apart: " ^ message)
+        (contains message "for a free processor to check R" && contains message "s blocked on other work, the longest wait"
+         && contains message "for the theory lock, held by another"));
   run "waiting for a job ends with it, its cancellation or its time, and keeps no descriptor" (fun () ->
       let scheduler = Research_scheduler.create ~grace:1. ~capacity:1 () in
       let held = gate () in
@@ -975,12 +1035,12 @@ let () =
               (* A report that consults the scheduler, as a large one may
                  take its time. *)
               Research_scheduler.set_progress attempt (fun () ->
-                  J.integer (Research_scheduler.load scheduler ~owner:1).active);
-              Research_scheduler.waiting_for attempt ~key:"A" "the editor's check of A";
+                  J.integer (Research_scheduler.load scheduler ~owner:owner_one).active);
+              Research_scheduler.waiting_for attempt ~key:"A" Research_scheduler.Work "the editor's check of A";
               open_gate reported;
               pass done_)) in
       pass reported;
-      let status = J.Object (Research_scheduler.status scheduler ~owner:1) in
+      let status = J.Object (Research_scheduler.status scheduler ~owner:owner_one) in
       open_gate done_;
       Domain.join operation;
       match J.member "operations" status with
@@ -1064,4 +1124,49 @@ let () =
             = Some (J.String "the editor's snapshot"));
       Research_progress.record progress (Acquired 1.);
       check_eq "and ends when the lock is acquired" ~show:Fun.id "checked" (Option.get (activity ())));
+  run "progress reports what a check warned about, a misread name first, while the theory is checked" (fun () ->
+      let name = Graded.Theory_name.of_string in
+      let text = "theory Slow where\nlemma hard: shows distinct xs\n  by blast\n" in
+      let source = Graded.Source.make ~uri:"file:///Slow.grd" ~version:0 text in
+      let lemma = Graded.Source.range source 18 (String.length text) in
+      let at word = let start = Option.get (Graded.Text.find text word) in
+        Graded.Source.range source start (start + String.length word) in
+      let fallback = Graded.Diagnostic.warning ~code:Proof_fallback ~phase:Proof (at "blast") "a slower route was taken" in
+      let misread = Graded.Diagnostic.warning ~code:Term_hidden_constant ~phase:Elaboration (at "distinct")
+          "“distinct” is bound as a variable here; Data.List.Distinct declares a constant “distinct”: import it to use the constant" in
+      let progress = Research_progress.create () in
+      List.iter (Research_progress.record progress)
+        [Checking (name "Slow"); Commands (name "Slow", 1, Some lemma); Warned (name "Slow", fallback);
+         Warned (name "Slow", misread); Warned (name "Slow", misread)];
+      let codes () =
+        let slow = List.find (fun theory -> J.member_opt "theory" theory = Some (J.String "Slow"))
+            (J.as_array (Option.get (J.member_opt "theories" (Research_progress.json progress)))) in
+        Option.value ~default:"" (Option.map J.as_string (J.member_opt "state" slow)),
+        (match J.member_opt "warnings" slow with
+         | Some warnings -> List.map (fun warning -> J.as_string (J.member "code" warning)) (J.as_array warnings)
+         | None -> []) in
+      check_eq "each warning once, the misread name first" ~show:(fun (state, codes) -> state ^ ": " ^ String.concat ", " codes)
+        ("checking", ["term.hidden_constant"; "proof.fallback"]) (codes ());
+      check "the sentence gives the misread name"
+        (match Research_progress.text progress with
+         | Some text -> contains text "Slow warned:" && contains text "“distinct” is bound as a variable here"
+         | None -> false);
+      (* A theory whose check failed is surveyed past its failures, its
+         proofs still searching: what it warned about stays reported. *)
+      Research_progress.record progress (Surveying (name "Slow", 1, Some lemma));
+      check_eq "the warnings stay while the theory is surveyed" ~show:(fun (state, codes) -> state ^ ": " ^ String.concat ", " codes)
+        ("surveying", ["term.hidden_constant"; "proof.fallback"]) (codes ());
+      Research_progress.record progress (Warned (name "Slow", fallback));
+      check_eq "and a later warning leaves it surveyed" ~show:(fun (state, codes) -> state ^ ": " ^ String.concat ", " codes)
+        ("surveying", ["term.hidden_constant"; "proof.fallback"]) (codes ());
+      (* A misread name found after many other warnings is still reported. *)
+      let other index = Graded.Diagnostic.warning ~code:Proof_fallback ~phase:Proof (at "blast")
+          (Printf.sprintf "a slower route was taken, %d" index) in
+      let late = Graded.Diagnostic.warning ~code:Term_hidden_constant ~phase:Elaboration (at "xs")
+          "“xs” is bound as a variable here" in
+      List.iter (Research_progress.record progress)
+        (List.init 6 (fun index -> Graded.Theory_loader.Warned (name "Slow", other index)) @ [Warned (name "Slow", late)]);
+      check_eq "a late misread name displaces another kind of warning" ~show:(fun (_, codes) -> String.concat ", " codes)
+        ("surveying", ["term.hidden_constant"; "term.hidden_constant"; "proof.fallback"; "proof.fallback"; "proof.fallback"])
+        (codes ()));
   finish ()

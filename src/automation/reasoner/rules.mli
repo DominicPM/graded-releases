@@ -315,6 +315,22 @@ val lem_split : thm
 val merge : ruleset list -> ruleset
 (** The rules of every ruleset, joined head by head. *)
 
+(** [rejoin ~before ~joined ruleset other], where [joined] is
+    [merge [before; other]], is [merge [ruleset; other]], made from
+    [joined] by joining again only the parts [ruleset] does not share
+    physically with [before]: a theory's successive rule sets, each joined
+    with one other, differ in a few parts, often only their dictionaries. *)
+val rejoin : before:ruleset -> joined:ruleset -> ruleset -> ruleset -> ruleset
+
+(** The first part at which two rule sets differ, or [None]: their rules
+    by head, physically and in order, and their dictionaries. A validation
+    compares a join made in two ways with it. *)
+val disagreement : ruleset -> ruleset -> string option
+
 (** The rules and dictionary registrations of the first ruleset absent from
     the second, which it extends. *)
 val difference : ruleset -> ruleset -> ruleset
+
+val same_registrations : ruleset -> ruleset -> bool
+(** Whether two rulesets hold the same rules of each kind and dictionary
+    equations, in the same order, compared structurally. *)

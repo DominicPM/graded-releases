@@ -1,0 +1,383 @@
+/// Compression and decompression of residues modulo $q$ (FIPS 203, Section 4.2.1).
+///
+/// A residue modulo $q = 3329$, given by its representative below $q$, is
+/// compressed to $d$ bits by [`compress`], $x \mapsto \lceil (2^d/q)\,x \rfloor \bmod 2^d$,
+/// and expanded again by [`decompress`], $y \mapsto \lceil (q/2^d)\,y \rfloor$. The
+/// rounding $\lceil\cdot\rfloor$ is to the nearest integer with ties upward
+/// ([`rounded_quotient`]), computed exactly with natural-number division, as the
+/// standard requires, never with floating point. For `d < 12`:
+///
+/// * decompression followed by compression is the identity on $d$-bit values
+///   ([`compress_decompress`]);
+/// * compression followed by decompression moves a residue by at most
+///   $\lceil q/2^{d+1} \rfloor$ ([`compress_error`]), measured by the centred
+///   absolute value of the difference modulo $q$ ([`centred_distance`]).
+///
+/// For $d = 1$ the compression bit is one exactly on the residues from $833$ to
+/// $2496$ ([`compress_one`]), and the bit decompresses to $0$ and $1665$
+/// ([`decompress_one`]). Consequently a message bit survives any additive noise
+/// of centred absolute value at most $831$ ([`message_roundtrip`]); this is the
+/// deterministic fact behind decryption of K-PKE.
+///
+/// The residues here are plain natural numbers; their identification with the
+/// elements of the ring of integers modulo $q$ is left to the theories that use
+/// them. All results are intuitionistic.
+theory Cryptography.MLKEM.Compress where
+
+open import Algebra.Numeral
+open import Algebra.Repetition
+open import Algebra.Semiring
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Extremum
+open import Arithmetic.Natural.Subtraction
+open import Cryptography.MLKEM.Parameters
+
+section Rounded division
+
+/// Rounding division $\lceil a/b \rfloor$: the nearest integer to $a/b$, with
+/// ties rounded upward, as $\lfloor (2a + b)/2b \rfloor$.
+def rounded_quotient : ℕ → ℕ → ℕ where
+  rounded_quotient a b = (2 ⋅ a + b) div (2 ⋅ b)
+
+/// The rounded quotient of `a` by a positive `b` is `r` exactly when
+/// $2br \le 2a + b < 2b(r + 1)$, that is, when $a/b$ lies in $[r - 1/2, r + 1/2)$.
+lemma rounded_quotient_eq_iff:
+  assumes b ≠ 0
+    shows rounded_quotient a b = r ⇔ 2 ⋅ b ⋅ r ≤ 2 ⋅ a + b ∧ 2 ⋅ a + b < 2 ⋅ b ⋅ (r + 1)
+proof -
+  have positive: 2 ⋅ b ≠ 0
+    using assms
+    by simp
+  show ?thesis
+    using div_eq_iff[OF positive, of (2 ⋅ a + b) r]
+    by (simp only: rounded_quotient.def; auto)
+qed
+
+/// The two bounds of [`rounded_quotient_eq_iff`] at the rounded quotient itself.
+lemma rounded_quotient_bounds:
+  assumes b ≠ 0
+    shows 2 ⋅ b ⋅ rounded_quotient a b ≤ 2 ⋅ a + b
+      ∧ 2 ⋅ a + b < 2 ⋅ b ⋅ rounded_quotient a b + 2 ⋅ b
+proof -
+  have bounds: 2 ⋅ b ⋅ rounded_quotient a b ≤ 2 ⋅ a + b
+      ∧ 2 ⋅ a + b < 2 ⋅ b ⋅ (rounded_quotient a b + 1)
+    using rounded_quotient_eq_iff[OF assms, of a (rounded_quotient a b)]
+    by simp
+  have expand: 2 ⋅ b ⋅ (rounded_quotient a b + 1) = 2 ⋅ b ⋅ rounded_quotient a b + 2 ⋅ b
+    by ring
+  show ?thesis
+    using bounds
+    by (simp only: expand)
+qed
+
+section Centred absolute value
+
+/// The centred absolute value of a residue modulo $q$: the distance from zero of
+/// the class of `a` on the cycle of residues, between $0$ and $\lfloor q/2 \rfloor$.
+def centred_norm : ℕ → ℕ where
+  centred_norm a = minimum (a mod coefficient_modulus) (coefficient_modulus - a mod coefficient_modulus)
+
+/// The distance between the classes of `x` and `y` modulo $q$, the centred
+/// absolute value of their difference.
+def centred_distance : ℕ → ℕ → ℕ where
+  centred_distance x y = centred_norm (x + (coefficient_modulus - y mod coefficient_modulus))
+
+/// The centred absolute value is at most `t` exactly when the residue or its
+/// negative is.
+lemma centred_norm_le_iff:
+  fixes a t
+  shows centred_norm a ≤ t ⇔ a mod coefficient_modulus ≤ t
+    ∨ coefficient_modulus - a mod coefficient_modulus ≤ t
+proof -
+  have left: centred_norm a ≤ a mod coefficient_modulus
+    by (simp only: centred_norm.def; rule minimum_le_left)
+  have right: centred_norm a ≤ coefficient_modulus - a mod coefficient_modulus
+    by (simp only: centred_norm.def; rule minimum_le_right)
+  have cases: centred_norm a = a mod coefficient_modulus
+    ∨ centred_norm a = coefficient_modulus - a mod coefficient_modulus
+  proof (cases a mod coefficient_modulus ≤ coefficient_modulus - a mod coefficient_modulus)
+    case True
+    then show ?thesis
+      by (simp only: centred_norm.def minimum_eq_left)
+  next
+    case False
+    have swap: coefficient_modulus - a mod coefficient_modulus ≤ a mod coefficient_modulus
+      using False
+      by omega
+    show ?thesis
+      by (simp only: centred_norm.def minimum_eq_right[OF swap]; auto)
+  qed
+  show ?thesis
+    using left right cases
+    by omega
+qed
+
+section Compression
+
+/// Compression to `d` bits of the residue `x` below $q$:
+/// $\lceil (2^d/q)\,x \rfloor \bmod 2^d$.
+def compress : ℕ → ℕ → ℕ where
+  compress d x = rounded_quotient (2 ^ d ⋅ x) coefficient_modulus mod 2 ^ d
+
+/// Decompression of the `d`-bit value `y`: $\lceil (q/2^d)\,y \rfloor$.
+def decompress : ℕ → ℕ → ℕ where
+  decompress d y = rounded_quotient (coefficient_modulus ⋅ y) (2 ^ d)
+
+/// The largest distance a residue moves when compressed to `d` bits and
+/// decompressed: $\lceil q/2^{d+1} \rfloor$.
+def compression_error : ℕ → ℕ where
+  compression_error d = rounded_quotient coefficient_modulus (2 ^ (d + 1))
+
+/// The error bounds of the parameter sets: $832$ for one bit, $104$ and $52$ for
+/// the $4$ and $5$ bits of $d_v$, and $2$ and $1$ for the $10$ and $11$ bits of $d_u$.
+lemma compression_error_values:
+  shows compression_error 1 = 832 ∧ compression_error 4 = 104 ∧ compression_error 5 = 52
+    ∧ compression_error 10 = 2 ∧ compression_error 11 = 1
+by (simp only: compression_error.def rounded_quotient.def coefficient_modulus.def; evaluate)
+
+/// Powers of two below $2^{12}$ are positive and at most $2048$, below the
+/// modulus.
+lemma power_two_bound:
+  assumes d < 12
+    shows 0 < (2 : ℕ) ^ d ∧ (2 : ℕ) ^ d ≤ 2048
+proof -
+  have small: d ≤ 11
+    using assms
+    by omega
+  have two: (2 : ℕ) ≠ Zero
+    by simp
+  have bound: (2 : ℕ) ^ d ≤ 2 ^ 11
+    by (rule power_le_power[OF two small])
+  have eleven: (2 : ℕ) ^ 11 = 2048
+    by evaluate
+  have positive: (2 : ℕ) ^ d ≠ Zero
+    by simp
+  show ?thesis
+    using bound eleven positive
+    by omega
+qed
+
+/// Decompression then compression is the identity on $d$-bit values, for
+/// `d < 12`: rounding $(q/2^d)\,y$ to an integer moves it by at most one half,
+/// which is less than half of the $q/2^d$ spacing of the compressed values.
+lemma compress_decompress:
+  assumes small: d < 12
+      and bound: y < 2 ^ d
+    shows compress d (decompress d y) = y
+proof -
+  have power: 0 < (2 : ℕ) ^ d ∧ (2 : ℕ) ^ d ≤ 2048
+    by (rule power_two_bound[OF small])
+  have positive: (2 : ℕ) ^ d ≠ 0
+    using power
+    by omega
+  have dec: 2 ⋅ 2 ^ d ⋅ decompress d y ≤ 2 ⋅ (3329 ⋅ y) + 2 ^ d
+      ∧ 2 ⋅ (3329 ⋅ y) + 2 ^ d < 2 ⋅ 2 ^ d ⋅ decompress d y + 2 ⋅ 2 ^ d
+    by (simp only: decompress.def coefficient_modulus.def; rule rounded_quotient_bounds[OF positive])
+  have nonzero: (3329 : ℕ) ≠ 0
+    by simp
+  have inside: 2 ⋅ 3329 ⋅ y ≤ 2 ⋅ (2 ^ d ⋅ decompress d y) + 3329
+      ∧ 2 ⋅ (2 ^ d ⋅ decompress d y) + 3329 < 2 ⋅ 3329 ⋅ (y + 1)
+    using dec power
+    by omega
+  have exact: rounded_quotient (2 ^ d ⋅ decompress d y) 3329 = y
+    using inside rounded_quotient_eq_iff[OF nonzero, of (2 ^ d ⋅ decompress d y) y]
+    by iprover
+  show compress d (decompress d y) = y
+    using exact mod_less[OF bound]
+    by (simp only: compress.def coefficient_modulus.def)
+qed
+
+/// Compression then decompression moves a residue below $q$ by at most
+/// $\lceil q/2^{d+1} \rfloor$, for `d < 12`, measured on the cycle of residues.
+///
+/// The compressed value `z` rounds $2^d x/q$ to an integer, so $|q z - 2^d x|$ is
+/// at most $q/2$, and decompression rounds $q z/2^d$ with a further error of at
+/// most one half. When `z` reaches $2^d$ it wraps to zero, which is the same
+/// residue as $q$.
+lemma compress_error:
+  assumes small: d < 12
+      and bound: x < coefficient_modulus
+    shows centred_distance (decompress d (compress d x)) x ≤ compression_error d
+proof -
+  have xbound: x < 3329
+    using bound
+    by (simp only: coefficient_modulus.def)
+  have power: 0 < (2 : ℕ) ^ d ∧ (2 : ℕ) ^ d ≤ 2048
+    by (rule power_two_bound[OF small])
+  have positive: (2 : ℕ) ^ d ≠ 0
+    using power
+    by omega
+  have nonzero: (3329 : ℕ) ≠ 0
+    by simp
+  have double: (2 : ℕ) ^ (d + 1) = 2 ⋅ 2 ^ d
+    by ring
+  have width: (2 : ℕ) ^ (d + 1) ≠ 0
+    using positive double
+    by omega
+  let ?B = rounded_quotient 3329 (2 ^ (d + 1))
+  let ?z = rounded_quotient (2 ^ d ⋅ x) 3329
+  have half_bound: 2 ⋅ (2 ⋅ 2 ^ d) ⋅ ?B ≤ 2 ⋅ 3329 + 2 ⋅ 2 ^ d
+      ∧ 2 ⋅ 3329 + 2 ⋅ 2 ^ d < 2 ⋅ (2 ⋅ 2 ^ d) ⋅ ?B + 2 ⋅ (2 ⋅ 2 ^ d)
+    using rounded_quotient_bounds[OF width, of 3329]
+    by (simp only: double)
+  have at_least: ?B ≤ 2 ^ d ⋅ ?B
+  proof -
+    have ?B ≤ ?B ⋅ 2 ^ d
+      by (rule le_mul_right; simp)
+    then show ?thesis
+      by (simp only: mul_comm)
+  qed
+  have xle: x ≤ 3328
+    using xbound
+    by omega
+  have scaled: 2 ^ d ⋅ x ≤ 2 ^ d ⋅ 3328
+    by (rule mul_le_mono_left[OF xle])
+  have zbounds: 2 ⋅ 3329 ⋅ ?z ≤ 2 ⋅ (2 ^ d ⋅ x) + 3329
+      ∧ 2 ⋅ (2 ^ d ⋅ x) + 3329 < 2 ⋅ 3329 ⋅ ?z + 2 ⋅ 3329
+    by (rule rounded_quotient_bounds[OF nonzero])
+  have top: ?z ≤ 2 ^ d
+    using zbounds scaled power
+    by omega
+  have target: centred_norm (decompress d (compress d x) + (3329 - x)) ≤ ?B
+  proof (cases ?z < 2 ^ d)
+    case True
+    have compressed: compress d x = ?z
+      by (simp only: compress.def coefficient_modulus.def mod_less[OF True])
+    let ?y = decompress d ?z
+    have ybounds: 2 ⋅ 2 ^ d ⋅ ?y ≤ 2 ⋅ (3329 ⋅ ?z) + 2 ^ d
+        ∧ 2 ⋅ (3329 ⋅ ?z) + 2 ^ d < 2 ⋅ 2 ^ d ⋅ ?y + 2 ⋅ 2 ^ d
+      by (simp only: decompress.def coefficient_modulus.def;
+        rule rounded_quotient_bounds[OF positive])
+    have over: ?y ≤ x + ?B
+    proof (cases x + ?B + 1 ≤ ?y)
+      case True
+      then have product: 2 ^ d ⋅ (x + ?B + 1) ≤ 2 ^ d ⋅ ?y
+        by (rule mul_le_mono_left)
+      have expand: 2 ^ d ⋅ (x + ?B + 1) = 2 ^ d ⋅ x + 2 ^ d ⋅ ?B + 2 ^ d
+        by ring
+      show ?thesis
+        using product expand zbounds ybounds half_bound power
+        by omega
+    next
+      case False
+      then show ?thesis
+        by omega
+    qed
+    have under: x ≤ ?y + ?B
+    proof (cases ?y + ?B + 1 ≤ x)
+      case True
+      then have product: 2 ^ d ⋅ (?y + ?B + 1) ≤ 2 ^ d ⋅ x
+        by (rule mul_le_mono_left)
+      have expand: 2 ^ d ⋅ (?y + ?B + 1) = 2 ^ d ⋅ ?y + 2 ^ d ⋅ ?B + 2 ^ d
+        by ring
+      show ?thesis
+        using product expand zbounds ybounds half_bound power
+        by omega
+    next
+      case False
+      then show ?thesis
+        by omega
+    qed
+    show ?thesis
+      using over under at_least half_bound power xbound
+      by (simp only: compressed centred_norm_le_iff coefficient_modulus.def; omega)
+  next
+    case False
+    have equal: ?z = 2 ^ d
+      using top False
+      by omega
+    have compressed: compress d x = 0
+      by (simp only: compress.def coefficient_modulus.def equal mod_self; simp)
+    have cond: 2 ⋅ 2 ^ d ⋅ (0 : ℕ) ≤ 2 ⋅ (3329 ⋅ (0 : ℕ)) + 2 ^ d
+        ∧ 2 ⋅ (3329 ⋅ (0 : ℕ)) + 2 ^ d < 2 ⋅ 2 ^ d ⋅ ((0 : ℕ) + 1)
+      using power
+      by omega
+    have zero: decompress d 0 = 0
+      using cond rounded_quotient_eq_iff[OF positive, of (3329 ⋅ (0 : ℕ)) (0 : ℕ)]
+      by (simp only: decompress.def coefficient_modulus.def; iprover)
+    let ?k = 3329 - x
+    have complement: x + ?k = 3329
+      using xbound
+      by omega
+    have ksplit: 2 ^ d ⋅ x + 2 ^ d ⋅ ?k = 2 ^ d ⋅ 3329
+      using complement
+      by (simp only: mul_add[symmetric]; auto)
+    have near: ?k ≤ ?B
+    proof (cases ?B + 1 ≤ ?k)
+      case True
+      then have product: 2 ^ d ⋅ (?B + 1) ≤ 2 ^ d ⋅ ?k
+        by (rule mul_le_mono_left)
+      have expand: 2 ^ d ⋅ (?B + 1) = 2 ^ d ⋅ ?B + 2 ^ d
+        by ring
+      show ?thesis
+        using product expand zbounds equal ksplit half_bound power
+        by omega
+    next
+      case False
+      then show ?thesis
+        by omega
+    qed
+    show ?thesis
+      using compressed zero complement near at_least half_bound power
+      by (simp only: compressed zero centred_norm_le_iff coefficient_modulus.def; omega)
+  qed
+  show ?thesis
+    using target
+    by (simp only: centred_distance.def compression_error.def coefficient_modulus.def
+      mod_less[OF xbound])
+qed
+
+/// The one-bit compression of a residue below $q$ is one exactly on the middle
+/// half of the residues, from $833$ to $2496$ inclusive.
+lemma compress_one:
+  assumes x < coefficient_modulus
+    shows compress 1 x = 1 ⇔ 833 ≤ x ∧ x ≤ 2496
+proof -
+  have one: (2 : ℕ) ^ 1 = 2
+    by evaluate
+  show ?thesis
+    using assms coefficient_modulus.def
+    by (simp only: compress.def rounded_quotient.def one coefficient_modulus.def; omega)
+qed
+
+/// The bits decompress to the residues $0$ and $1665 = \lceil q/2 \rfloor$.
+lemma decompress_one:
+  shows decompress 1 0 = 0 ∧ decompress 1 1 = 1665
+by (simp only: decompress.def rounded_quotient.def coefficient_modulus.def; evaluate)
+
+/// A message bit survives additive noise of centred absolute value at most $831$:
+/// decompressing the bit, adding the noise and compressing again recovers the bit.
+lemma message_roundtrip:
+  assumes b < 2
+      and centred_norm e ≤ 831
+    shows compress 1 ((decompress 1 b + e) mod coefficient_modulus) = b
+proof -
+  have near: e mod 3329 ≤ 831 ∨ 3329 - e mod 3329 ≤ 831
+    using assms_2 centred_norm_le_iff[of e 831]
+    by (simp only: coefficient_modulus.def; iprover)
+  have one: (2 : ℕ) ^ 1 = 2
+    by evaluate
+  have zero_case: compress 1 ((decompress 1 0 + e) mod 3329) = 0
+    using near decompress_one
+    by (simp only: compress.def rounded_quotient.def one coefficient_modulus.def; omega)
+  have one_case: compress 1 ((decompress 1 1 + e) mod 3329) = 1
+    using near decompress_one
+    by (simp only: compress.def rounded_quotient.def one coefficient_modulus.def; omega)
+  show ?thesis
+  proof (cases b = 0)
+    case True
+    then show ?thesis
+      by (simp only: True zero_case coefficient_modulus.def)
+  next
+    case False
+    have b = 1
+      using assms_1 False
+      by omega
+    then show ?thesis
+      by (simp only: one_case coefficient_modulus.def)
+  qed
+qed

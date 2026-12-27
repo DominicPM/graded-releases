@@ -17,7 +17,7 @@ let () =
         (Evaluation.natural_machine_term_opt numerals 0 = None);
       check "the required API reports ordinary unavailable evidence rather than a private exception"
         (match Evaluation.natural_machine_term numerals 0 with
-         | _ -> false | exception Refusal.Refused message -> contains message "unavailable");
+         | _ -> false | exception Refusal.Refused {reason = message; _} -> contains message "unavailable");
       invalid_with "invalid negative requests remain API errors"
         "Evaluation.natural_machine_term: negative value"
         (fun () -> Evaluation.natural_machine_term_opt numerals (-1)));
@@ -79,6 +79,63 @@ using lower
 by (simp only: endpoint origin fraction.def Field.inverse_one multiplicative_monoid.right_one; arith)
 |} in
       match Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Scaled" text with
-      | _ -> ()
+      | entry ->
+          check "the bound is proved, closed and at grade I"
+            (List.exists closed_constructive (Theory.fact entry.theory (Ident.of_string "Scaled.scaled")).theorems)
       | exception Failure message -> check ("the bound is proved: " ^ message) false);
+  run "an evaluation stopped by a nested allowance leaves nothing that changes a later answer" (fun () ->
+      (* The procedures of closed arithmetic keep one state across their
+         calls, and a search nested in a method, as auto's intuitionistic
+         one, runs on an allowance of its own whose exhaustion its caller
+         recovers from. Wherever the allowance runs out, while the state is
+         being made, while a carrier's laws are read or while a term is
+         evaluated, the procedure then gives what it gives uninterrupted. *)
+      let text = {|theory Stopped where
+import Arithmetic.Natural.Addition
+import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+|} in
+      let entry = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Stopped" text in
+      let theory = (Option.get (Theory_loader.checked entry)).theory in
+      let term = Parser.parse_term (Theory.syntax theory) ~scope:(Theory.scope theory)
+          "(((123456789 ⋅ 987654321 + 55555) ⋅ 31415926 + 2718281828) ⋅ (161803398 + 314159265) : ℕ)" in
+      (* No rule unfolds the value the procedure gives, as a theory's
+         numeral equations might. *)
+      let simpset = Simp.empty_ss in
+      let procedure () =
+        let control = Search_control.start Search_control.default in
+        Evaluation.literal_arithmetic (Theory.algebra theory ~control ~show:(fun _ -> "term")) simpset in
+      let value th = Syntax.right_side (Kernel.conclusion th) in
+      let expected = value (procedure () term) in
+      let rec stop steps =
+        let procedure = procedure () in
+        match Search_control.detached ~steps (fun () -> procedure term) with
+        | Some th -> check "the uninterrupted value" (Kernel.alpha_equal (value th) expected); steps
+        | None ->
+            (match procedure term with
+             | th -> check (Printf.sprintf "the value after a stop at %d steps" steps) (Kernel.alpha_equal (value th) expected)
+             | exception (Simp.Not_applicable | Search_control.Resource_limit _ as failure) ->
+                 check (Printf.sprintf "the value after a stop at %d steps: %s" steps (Printexc.to_string failure)) false);
+            if steps < 10_000 then stop (steps + 1) else steps in
+      check "some allowance runs out before the evaluation ends" (stop 1 > 1));
+  run "a law relating arguments of two types does not make its head a test" (fun () ->
+      let text = {|theory Membership where
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.Nat.Equality
+open import Order.Linear
+|} in
+      let theory = (snd (Library_fixture.load_with (Foundation.create (Bootstrap.create ())) "Membership" text)).theory in
+      let control = Search_control.start Search_control.default in
+      let algebra = Theory.algebra theory ~control ~show:(fun _ -> "term") in
+      let numerals = Option.get (Evaluation.numerals ~atoms:(Theory.simplifier theory ~control) algebra
+          (Tactics.mk_goal ~bound:World.intuitionistic Syntax.truth_term)) in
+      let parse = Parser.parse_term (Theory.syntax theory) ~scope:(Theory.scope theory) in
+      check "a comparison of two naturals is an operation on numerals"
+        (Evaluation.numeral_operation numerals (parse "(2 : ℕ) <? 3"));
+      check "a search of a list of naturals is not, though its laws reflect membership"
+        (not (Evaluation.numeral_operation numerals (parse "contains (2 : ℕ) [1; 2; 3]"))));
   finish ()

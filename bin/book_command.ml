@@ -1,6 +1,6 @@
 (** Standalone documentation-book command; see the interface. *)
-let synopsis = "graded_cli book --root DIRECTORY --output DIRECTORY [--asset-root DIRECTORY] \
-                [--repository-root DIRECTORY --repository-url URL [--repository-directory-url URL]]"
+let synopsis = "graded_cli book --root DIRECTORY --output DIRECTORY [--publication-output DIRECTORY] [--asset-root DIRECTORY] \
+                [--repository-root DIRECTORY --repository-url URL [--repository-directory-url URL] [--repository-anchor-style graded|github]]"
 
 let run () =
   let output = ref None and publication_output = ref None and asset_root = ref None and repository_root = ref None

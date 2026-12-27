@@ -33,6 +33,17 @@ type 'a t
 val build : (path * 'a) list -> 'a t
 (** The net of the given patterns, which keeps their order. *)
 
+val prepend : 'a t -> path -> 'a -> 'a t
+(** The net with one more pattern, ordered before all the others: the net
+    {!build} gives of the longer list.  The given net is unchanged, and
+    shares all but the nodes on the new path. *)
+
+val remove : 'a t -> path -> ('a -> bool) -> 'a t
+(** The net without the patterns at [path] whose values the predicate
+    accepts, the others keeping their order: the net {!build} gives of the
+    list without them, when those are all the patterns of that path it
+    accepts.  The given net is unchanged. *)
+
 val candidates : wild:(Kernel.term -> bool) -> 'a t -> Kernel.term -> 'a list
 (** The values of the patterns that might match the term, in the order
     the patterns were given.  [wild t] says that the subterm [t] of the

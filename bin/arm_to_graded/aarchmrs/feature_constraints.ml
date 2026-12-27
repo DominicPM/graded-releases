@@ -44,25 +44,36 @@ let implication left right = match left, right with
   | e, Constant false -> negation e
   | _ -> Implies (left, right)
 
-(* Whether an expression holds whatever the features it mentions are. *)
-let valid e =
-  let rec features found = function
-    | Feature name -> if List.mem name found then found else name :: found
-    | Constant _ -> found
-    | Not e -> features found e
-    | And (l, r) | Or (l, r) | Implies (l, r) | Equivalent (l, r) -> features (features found l) r in
-  let rec holds chosen = function
-    | Feature name -> List.mem name chosen
-    | Constant value -> value
-    | Not e -> not (holds chosen e)
-    | And (l, r) -> holds chosen l && holds chosen r
-    | Or (l, r) -> holds chosen l || holds chosen r
-    | Implies (l, r) -> not (holds chosen l) || holds chosen r
-    | Equivalent (l, r) -> holds chosen l = holds chosen r in
-  let rec every chosen = function
-    | [] -> holds chosen e
-    | name :: rest -> every chosen rest && every (name :: chosen) rest in
-  every [] (features [] e)
+let equivalence left right = match left, right with
+  | Constant true, e | e, Constant true -> e
+  | Constant false, e | e, Constant false -> negation e
+  | _ -> Equivalent (left, right)
+
+(* An expression with a feature fixed, folded by the connectives above, so
+   that an expression without features becomes a constant. *)
+let rec assign name value = function
+  | Feature other when String.equal other name -> Constant value
+  | (Feature _ | Constant _) as e -> e
+  | Not e -> negation (assign name value e)
+  | And (l, r) -> conjunction (assign name value l) (assign name value r)
+  | Or (l, r) -> disjunction (assign name value l) (assign name value r)
+  | Implies (l, r) -> implication (assign name value l) (assign name value r)
+  | Equivalent (l, r) -> equivalence (assign name value l) (assign name value r)
+
+let rec some_feature = function
+  | Feature name -> Some name
+  | Constant _ -> None
+  | Not e -> some_feature e
+  | And (l, r) | Or (l, r) | Implies (l, r) | Equivalent (l, r) ->
+      (match some_feature l with Some _ as found -> found | None -> some_feature r)
+
+(* Whether an expression holds whatever the features it mentions are. Each
+   feature in turn is fixed both ways, and a branch ends as soon as folding
+   decides it, rather than after trying every assignment of every feature. *)
+let rec valid e =
+  match some_feature e with
+  | None -> assign "" false e = Constant true (* no feature to fix: this only folds *)
+  | Some name -> valid (assign name true e) && valid (assign name false e)
 
 (* Validate the whole tree, retaining feature expressions when possible and
    distinguishing actual implementation fields from malformed features. A

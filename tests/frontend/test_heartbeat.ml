@@ -36,7 +36,8 @@ let () =
         ~request:(fun _ -> Mutex.protect held (fun () -> Atomic.set answered true))
         (fun () ->
            Mutex.protect held (fun () -> deliver Sys.sigusr1);
-           await "the request answered once the lock is free" (fun () -> Atomic.get answered)));
+           await "the request answered once the lock is free" (fun () -> Atomic.get answered));
+      check "the request was answered under the lock it waited for" (Atomic.get answered));
   run "a failing action still restores the handler" (fun () ->
       let heartbeat = Heartbeat.start () in
       let before = Sys.signal Sys.sigusr1 Sys.Signal_ignore in
@@ -45,4 +46,20 @@ let () =
            | () -> check "the failure is raised" false
            | exception Failure message -> check_eq "the failure is raised" ~show:Fun.id "inside" message);
           check "the request handler is the earlier one" (Sys.signal Sys.sigusr1 Sys.Signal_ignore = Sys.Signal_ignore)));
+  run "an interrupt during a watch is raised in the action, never in the heartbeat" (fun () ->
+      (* Which domain runs a handler depends on which thread the signal
+         reaches, so the request is made often enough to show a leak. *)
+      Sys.catch_break true;
+      Fun.protect ~finally:(fun () -> Sys.catch_break false) (fun () ->
+          let heartbeat = Heartbeat.start () in
+          for _ = 1 to 20 do
+            let interrupted = Heartbeat.watch heartbeat ~tick:0.2 ~quiet:ignore ~request:ignore (fun () ->
+                try
+                  deliver Sys.sigint;
+                  let deadline = patient_deadline () in
+                  while not (Deadline.expired deadline) do Unix.sleepf 0.001 done;
+                  false
+                with Sys.Break -> true) in
+            check "the action was interrupted, and the watch ended normally" interrupted
+          done));
   finish ()

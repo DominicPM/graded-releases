@@ -12,8 +12,10 @@ type occurrence_kind = Variable of {implicit : bool; resembles : string option; 
   | Application of string * written
   | Lambda of written
   | Notated of Mixfix.t * written
-  | Qualified of string * written
+  | Qualified of string * qualified
   | Parentheses of (delimited:(removed:Source.range list -> bool) -> budget:int -> Parentheses.redundant list * int)
+
+and qualified = Constant_name of written | Fact_name of (unit -> string option)
 
 and written = {
   elaborated : term option Lazy.t;

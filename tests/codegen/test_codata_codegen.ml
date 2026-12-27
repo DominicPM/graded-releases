@@ -5,19 +5,11 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 900.)
-        ~description:"codata codegen" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "CodataCodegen" {|theory CodataCodegen where
 
+import Arithmetic.Natural.Subtraction
 import Data.List.Basic as List
 import Data.List.Container
 import Data.Maybe.Basic as Maybe
@@ -161,6 +153,20 @@ cofun copy : exchange α ρ → exchange α ρ where
 /// An exchange that asks forever.
 cofun ask_forever : α → exchange α ρ where
   move_of (ask_forever x) = Ask (λreply. ask_forever x)
+
+/// A sequence with the number of values its prefix holds.
+data counted α = Counted ℕ (sequence α)
+
+/// The counted sequence without its first value, if any.
+fun drop_counted : counted α → counted α where
+  drop_counted (Counted n Stop) = Counted n Stop |
+  drop_counted (Counted n (Next x more)) = Counted (n - 1) more
+
+/// Keep one value of the sequence for each two of the list; once either
+/// runs short, skip one value and keep the rest.
+cofun pair_up : sequence α → List.list β → sequence α where
+  pair_up (Next x more) (List.Cons y (List.Cons z others)) = Next x (pair_up more others) |
+  pair_up s l = rest s
 |}
 let theory = loaded.theory
 let contexts = List.map snd loaded.dependencies
@@ -177,10 +183,6 @@ let generate profile roots =
   | _ -> failwith (String.concat "\n" (List.map Problem.text generated.problems))
 let source candidate =
   (List.find (fun (artifact : Native.artifact) -> artifact.role = Source) candidate.Native.artifacts).contents
-let contains text part =
-  let rec loop index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || loop (index + 1)) in
-  loop 0
 
 let declared name =
   List.find_map (fun (entry : Code_registry.entry) ->
@@ -235,7 +237,7 @@ let () =
      map to each reply. *)
   run "a stored continuation may call the construction" (fun () ->
       let roots = ["play"; "copy"; "ask_forever"; "move_of"] in
-      Native_client.ocaml ~client:{|let rec after n : (int, int) prompt = if n = 0 then Done 7 else Query (fun _ -> after (n - 1))
+      succeeds "the OCaml client's assertions hold" (fun () -> Native_client.ocaml ~client:{|let rec after n : (int, int) prompt = if n = 0 then Done 7 else Query (fun _ -> after (n - 1))
 let rec settle e replies = match move_of e with Answer x -> (x, replies) | Ask next -> settle (next replies) (replies + 1)
 let () =
   assert (settle (play (after 3)) 0 = (7, 3));
@@ -243,8 +245,8 @@ let () =
   (match move_of (ask_forever 5) with
    | Ask next -> (match move_of (next 1) with Ask _ -> () | Answer _ -> assert false)
    | Answer _ -> assert false)
-|} (generate Compatibility.ocaml.id roots);
-      Native_client.rust ~client:{|fn after(n: u64) -> Prompt<u64, u64> {
+|} (generate Compatibility.ocaml.id roots));
+      succeeds "the Rust client's assertions hold" (fun () -> Native_client.rust ~client:{|fn after(n: u64) -> Prompt<u64, u64> {
     if n == 0 { Prompt::Done(7) } else { Prompt::Query(Rc::new(move |_: u64| after(n - 1))) }
 }
 fn settle(e: Exchange<u64, u64>, replies: u64) -> (u64, u64) {
@@ -261,7 +263,7 @@ fn main() {
         Move::Answer(_) => panic!(),
     }
 }
-|} (generate Compatibility.rust.id roots));
+|} (generate Compatibility.rust.id roots)));
   run "OCaml presents codata as a lazy layer of its observations" (fun () ->
       let candidate = generate Compatibility.ocaml.id ["second"; "child_label"; "prepend"; "graft"; "map"; "everywhere"; "head"; "child";
                                                  "mirror"; "left_label"; "first_or"; "rest"; "Next"; "Stop"; "transform";
@@ -400,4 +402,50 @@ fn main() {
     assert!(matches!(sprout(shrub, false), Maybe::Nothing));
 }
 |} candidate);
+  (* A code equation may take a codata value apart by its view's
+     constructors, as [drop_counted] does inside a datatype's: the
+     equations are selected, and the view's case combinator analyses the
+     value. A clause overlapping a later one with a nested pattern in
+     another column, as [pair_up]'s does, is proved leaf by leaf from the
+     disjoint equations, splitting each field they split in turn. *)
+  run "equations take codata apart by view constructors, beside nested patterns" (fun () ->
+      let roots = ["drop_counted"; "pair_up"; "Next"; "Stop"; "first_or"; "rest"] in
+      succeeds "the OCaml client's assertions hold" (fun () -> Native_client.ocaml ~client:{|let rec take n s = match first_or 0 s with
+  | x when n > 0 && x > 0 -> x :: take (n - 1) (rest s)
+  | _ -> []
+let s = next 1 (next 2 (next 3 (next 4 (next 5 stop))))
+let () =
+  (match drop_counted (Counted (Suc (Suc Zero), s)) with
+   | Counted (n, more) -> assert (n = Suc Zero && take 9 more = [2; 3; 4; 5]));
+  (match drop_counted (Counted (Suc Zero, stop)) with
+   | Counted (n, more) -> assert (n = Suc Zero && take 9 more = []));
+  assert (take 9 (pair_up s (Cons ('a', Cons ('b', Cons ('c', Nil))))) = [1; 3; 4; 5]);
+  assert (take 9 (pair_up s (Cons ('a', Cons ('b', Cons ('c', Cons ('d', Nil)))))) = [1; 2; 4; 5]);
+  assert (take 9 (pair_up s Nil) = [2; 3; 4; 5]);
+  assert (take 9 (pair_up stop (Cons ('a', Cons ('b', Nil)))) = [])
+|} (generate Compatibility.ocaml.id roots));
+      succeeds "the Rust client's assertions hold" (fun () -> Native_client.rust ~client:{|fn take(n: usize, s: Sequence<u64>) -> Vec<u64> {
+    if n == 0 { return vec![]; }
+    match s.view.clone() {
+        Layer::Stop => vec![],
+        Layer::Next(x, more) => { let mut rest = take(n - 1, more); rest.insert(0, x); rest }
+    }
+}
+fn list(values: &[char]) -> List<char> {
+    values.iter().rev().fold(List::Nil, |tail, &x| List::Cons(x, link::Link::new(tail)))
+}
+fn main() {
+    let s = next(1u64, next(2, next(3, next(4, next(5, stop())))));
+    let two = Nat::Suc(link::Link::new(Nat::Suc(link::Link::new(Nat::Zero))));
+    let Counted(n, more) = drop_counted(Counted(two, s.clone()));
+    assert!(matches!(n, Nat::Suc(ref m) if matches!(**m, Nat::Zero)));
+    assert_eq!(take(9, more), vec![2, 3, 4, 5]);
+    let Counted(_, more) = drop_counted(Counted(Nat::Zero, stop::<u64>()));
+    assert_eq!(take(9, more), Vec::<u64>::new());
+    assert_eq!(take(9, pair_up(s.clone(), list(&['a', 'b', 'c']))), vec![1, 3, 4, 5]);
+    assert_eq!(take(9, pair_up(s.clone(), list(&['a', 'b', 'c', 'd']))), vec![1, 2, 4, 5]);
+    assert_eq!(take(9, pair_up(s, list(&[]))), vec![2, 3, 4, 5]);
+    assert_eq!(take(9, pair_up(stop::<u64>(), list(&['a', 'b']))), Vec::<u64>::new());
+}
+|} (generate Compatibility.rust.id roots)));
   finish ()

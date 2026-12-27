@@ -44,11 +44,13 @@ let () =
 (* A domain whose local state grows while a scope is installed replaces its
    array: the scope's entry is then no longer its own, and the step finds the
    scope through [Domain.DLS] and publishes a fresh entry. Counting continues
-   without loss or double charging. *)
+   without loss or double charging. Flambda takes the primitive to read no
+   mutable state, so it may move a read to its only use: the array before
+   the growth is held opaquely, where it is read. *)
 let () =
   let (), charged = counting (fun () ->
       for _ = 1 to 100 do Solver_control.step () done;
-      let before = Solver_control.domain_state () in
+      let before = Sys.opaque_identity (Solver_control.domain_state ()) in
       let keys = List.init 200 (fun _ -> Domain.DLS.new_key (fun () -> ref 0)) in
       List.iter (fun key -> incr (Domain.DLS.get key)) keys;
       assert (Solver_control.domain_state () != before);

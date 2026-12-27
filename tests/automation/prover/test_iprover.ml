@@ -571,10 +571,6 @@ lemma approximation:
           prove ~bound:World.intuitionistic (prop "(∀x:α. P x ⇒ (A x ∧ B x)) ⇒ ∀x. Q x ⇒ (A x ∧ B x)")
             (Iprover.iprover ~depth:0 [])));
   run "a search that spends its budget says how far it went" (fun () ->
-      let contains text part =
-        let n = String.length part in
-        let rec at i = i + n <= String.length text && (String.sub text i n = part || at (i + 1)) in
-        at 0 in
       (* The fact of the memo test, with a goal nothing proves. *)
       let unprovable = "(∀(u:α) c r o k f t b w s p. Rep u c r o k f t b w s ⇒ In p c ⇒ Bel u p w ⇒ \
           (∃x y. In x c ∧ In y c ∧ ((∃i j. In i c ∧ In j c ∧ Bel u i r ∧ Bel u j o ∧ Pair u c i j x) ∧ (y = f ∨ y = t) ∧ Pair u c x y p))) \
@@ -594,7 +590,7 @@ lemma approximation:
        let goal =
          "∀(P:α → prop) (R:α → α → α → prop) (G:α → prop) a b c. (∀x y z. P x ⇒ P y ⇒ P z ⇒ R x y z ⇒ G x) ⇒ " ^ facts ^ " ⇒ G a" in
        match prove ~bound:World.intuitionistic (prop goal) (Iprover.iprover ~depth:3 []) with
-       | exception Refusal.Refused message ->
+       | exception Refusal.Refused {reason = message; _} ->
            check "a long search without a proof says how far it went and what to try"
              (contains message "iprover: no proof found after iprover used" && contains message "smaller depth")
        | _ -> check "the goal is not proved" false);

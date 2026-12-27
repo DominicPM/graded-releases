@@ -104,3 +104,6 @@ val register : state -> entry -> state
 val find : state -> value_type:Kernel.simple_type -> parameter:Kernel.simple_type -> entry option
 val merge : state list -> state
 val difference : state -> state -> state
+
+val same_entries : state -> state -> bool
+(** Whether two states hold the same interfaces, by key and alike. *)

@@ -395,9 +395,6 @@ let () =
   run "only the generated code takes a linear entry without testing it again" (fun () ->
       let interface = Ocaml_array.interface Ocaml_array.Linear
       and implementation = Ocaml_array.implementation ~reads:true Ocaml_array.Linear in
-      let contains text part =
-        let rec at index = index + String.length part <= String.length text
-          && (String.sub text index (String.length part) = part || at (index + 1)) in at 0 in
       check "the implementation provides the tested read" (contains implementation "val within"
           && contains implementation "Array.unsafe_get entries.slots index");
       check "the interface provides neither half of it"

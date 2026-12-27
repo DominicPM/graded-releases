@@ -2,22 +2,13 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 open Kernel
 open Syntax
 module U = Unsigned_addition_reference
 module N = Unsigned_addition_native
 module R = Native_mapping_registry
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 120.)
-        ~description:"source-backed unsigned native addition" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "UnsignedNative" ({|theory UnsignedNative where
 import Arithmetic.Natural.Addition
 import Arithmetic.Natural.Basic

@@ -36,6 +36,7 @@ val write :
   ?draw:(string -> (string, Tikz.failure) result) ->
   ?on_page:(unit -> unit) ->
   ?accept:(report -> bool) ->
+  ?sources:string list ->
   root:string ->
   output:string ->
   Documentation_snapshot.Reader.t ->
@@ -48,7 +49,8 @@ val write :
     rows only once every page is written, so that what it holds while
     rendering does not grow with the search rows, nor with the pages beyond
     their paths and anchors.
-    [root] is recaptured before rendering and immediately before publication;
-    its source inventory and documentation inputs must match the fingerprints
-    recorded by the checker. [on_page] runs after each page is written, on
+    The source inventory beneath [sources], by default [root] alone, and the
+    documentation inputs of [root] are recaptured before rendering and
+    immediately before publication, and must match the fingerprints recorded
+    by the checker: [sources] are the roots of the libraries the site spans. [on_page] runs after each page is written, on
     whichever domain wrote it. *)

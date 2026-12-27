@@ -145,7 +145,7 @@ let component_admissibility (prepared : prepared) =
   List.mapi (fun i (constructor : Datatype.constructor) ->
     let shapes = List.mapi (fun j -> function
       | Datatype.Field ty -> make_variable ("shape_" ^ string_of_int j,ty)
-      | Datatype.Nested _ -> invalid_arg "container: a nested datatype is not a container"
+      | Datatype.Nested _ -> Internal_error.violated "a recursive polynomial's shape has a nested argument"
       | Rec -> make_variable ("shape_" ^ string_of_int j,c.shape_type)) constructor.arguments in
     let graph = make_variable ("graph",make_function_type (c.position_type,make_function_type (c.parameter,prop_type))) in
     let condition = Container.admissible c (make_applications (constructor.constant,shapes)) graph in
@@ -320,10 +320,10 @@ module Make (D : Datatype.Package) = struct
     let cases = List.mapi (fun i (constructor : Datatype.constructor) ->
       let arguments = List.mapi (fun j -> function
         | Datatype.Field ty -> make_variable ("argument_" ^ string_of_int j,ty)
-        | Datatype.Nested _ -> invalid_arg "container: a nested datatype is not a container"
+        | Datatype.Nested _ -> Internal_error.violated "a recursive polynomial's shape has a nested argument"
         | Rec -> make_variable ("child_" ^ string_of_int j,c.value_type)) constructor.arguments in
       let results = List.filter_map (fun (j,kind) -> match kind with
-        | Datatype.Nested _ -> invalid_arg "container: a nested datatype is not a container"
+        | Datatype.Nested _ -> Internal_error.violated "a recursive polynomial's shape has a nested argument"
         | Datatype.Rec -> Some (make_variable ("related_" ^ string_of_int j,result_type)) | Field _ -> None)
           (List.mapi (fun j kind -> j,kind) constructor.arguments) in
       let others = List.mapi (fun j argument -> make_variable ("other_" ^ string_of_int j,type_of argument)) arguments in
@@ -380,10 +380,10 @@ module Make (D : Datatype.Package) = struct
     let cases = List.mapi (fun i (constructor : Datatype.constructor) ->
       let arguments = List.mapi (fun j -> function
         | Datatype.Field ty -> make_variable ("argument_" ^ string_of_int j,ty)
-        | Datatype.Nested _ -> invalid_arg "container: a nested datatype is not a container"
+        | Datatype.Nested _ -> Internal_error.violated "a recursive polynomial's shape has a nested argument"
         | Rec -> make_variable ("child_" ^ string_of_int j,source.ty)) constructor.arguments in
       let recursive_results = List.filter_map (fun (j,argument) -> match argument with
-        | Datatype.Nested _ -> invalid_arg "container: a nested datatype is not a container"
+        | Datatype.Nested _ -> Internal_error.violated "a recursive polynomial's shape has a nested argument"
         | Datatype.Rec -> Some (make_variable ("shape_" ^ string_of_int j,datatype.ty))
         | Field _ -> None) (List.mapi (fun j argument -> j,argument) constructor.arguments) in
       let remaining = ref recursive_results in
@@ -425,10 +425,10 @@ module Make (D : Datatype.Package) = struct
       let cases = List.mapi (fun i (constructor : Datatype.constructor) ->
         let arguments = List.mapi (fun j -> function
           | Datatype.Field ty -> make_variable ("argument_" ^ string_of_int j,ty)
-          | Datatype.Nested _ -> invalid_arg "container: a nested datatype is not a container"
+          | Datatype.Nested _ -> Internal_error.violated "a recursive polynomial's shape has a nested argument"
           | Rec -> make_variable ("child_" ^ string_of_int j,datatype.ty)) constructor.arguments in
         let results = List.filter_map (fun (j,argument) -> match argument with
-          | Datatype.Nested _ -> invalid_arg "container: a nested datatype is not a container"
+          | Datatype.Nested _ -> Internal_error.violated "a recursive polynomial's shape has a nested argument"
           | Datatype.Rec -> Some (make_variable ("result_" ^ string_of_int j,result_type))
           | Field _ -> None) (List.mapi (fun j argument -> j,argument) constructor.arguments) in
         let remaining = ref results in

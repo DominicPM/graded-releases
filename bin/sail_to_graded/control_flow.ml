@@ -289,8 +289,8 @@ let rec constructor_comparisons term =
       if op.G.symbol = G.equal.G.symbol || op.G.symbol = G.unequal.G.symbol then
         (match Simplify.constructor_tests (G.Infix (G.equal, l, r)) with
          | Some tests ->
-             let yes, no = if op.G.symbol = G.equal.G.symbol then G.Name "True", G.Name "False"
-               else G.Name "False", G.Name "True" in
+             let equal = op.G.symbol = G.equal.G.symbol in
+             let yes, no = truth equal, truth (not equal) in
              Simplify.constructor_case tests yes no
          | None -> G.Infix (op, l, r))
       else G.Infix (op, l, r)

@@ -14,9 +14,13 @@ let lower program types forms eliminations unsigned_operations =
   let natural_path = Rust_program.natural_path and natural_literal = Rust_program.natural_literal in
   let unsigned_storage = Rust_program.unsigned_storage program in
   let external_path = Rust_program.external_path in
-  let {Rust_program.values; constants; clone_requirements; static_requirements; callable_requirements; lent_parameters;
-       callable_results; parameter_types; opaque_results; settled; unsettled_uses; unsigned_identities; equated; _} =
+  let {Rust_program.values; constants; clone_requirements; static_requirements; callable_requirements; shared_parameters;
+       lent_parameters; callable_results; parameter_types; opaque_results; settled; unsettled_uses; unsigned_identities; equated; _} =
     Rust_program.tables program in
+  (* Whether a definition receives its function parameter at this index
+     as a shared callable value, which its callers pass as any other value. *)
+  let shared_parameter constant index =
+    List.mem index (Option.value ~default:[] (Terms.find_opt constant !shared_parameters)) in
   let valid = Rust_program.valid in
   let datatype_layout = datatype_layout context in
   let codata = codata context in
@@ -469,7 +473,8 @@ let lower program types forms eliminations unsigned_operations =
       | Some (arity, _) -> arity
       | None -> List.length expected in
     List.mapi (fun index argument ->
-        if index < arity && is_function (Internal_error.nth expected index) then callback_argument state constant index argument
+        if index < arity && is_function (Internal_error.nth expected index) && not (shared_parameter constant index)
+        then callback_argument state constant index argument
         else expression state argument) arguments
   (* A call of a placed helper at its translated arguments, at least as
      many as it takes before returning any callable. *)
@@ -658,47 +663,59 @@ let lower program types forms eliminations unsigned_operations =
     let mode index = Option.bind (Terms.find_opt constant !callable_requirements) (List.assoc_opt index) in
     let supplied_values = List.mapi (fun index (argument : Functional_ir.expression) ->
         let argument_type = Internal_error.nth expected index in
-        let callback = is_function argument_type && match Functional_ir.local argument, Functional_ir.global argument with
+        let callback = is_function argument_type && not (shared_parameter constant index)
+                       && match Functional_ir.local argument, Functional_ir.global argument with
           | Some binding, _ -> Locals.mem binding.id callable_names
           | None, Some callback -> named_callback callback && Option.is_some (mode index)
           | None, None -> false in
-        if callback then callback_argument state constant index argument else begin
+        if callback then callback_argument state constant index argument else
           let value = expression state argument in
-          let local = fresh_local state argument_type in
-          bound := (local, value) :: !bound;
-          if is_function argument_type then begin
-            let declared = Option.value ~default:argument_type
-                (Option.bind (Terms.find_opt constant !parameter_types) (fun types -> List.nth_opt types index)) in
-            let adapted, adapter = declared_adapter state declared argument_type in
-            match mode index, callback_lending constant index with
-            (* A callable value given where the helper lends some of
-               its callback's arguments is called by a closure taking
-               those arguments by reference, copying them where the
-               callable consumes them. *)
-            | Some (Once | Repeated | Borrowed as mode), (_ :: _ as lent) when not adapted ->
-                let parameters = List.map (fresh_local state) (fst (function_type argument_type)) in
-                reference_parameters := List.filteri (fun position _ -> List.mem position lent) parameters @
-                                        !reference_parameters;
-                let closure = Closure {parameters = List.mapi (fun position (parameter : local) ->
-                    parameter, if List.mem position lent then Shared (ty parameter.ty) else ty parameter.ty) parameters;
-                    captures = [local]; repeatable = mode <> Once; escaping = false; result = None; initializers = [];
-                    body = Invoke (local, List.map (fun parameter -> Local parameter) parameters)} in
-                if mode = Borrowed then Borrow closure else closure
-            | _, _ :: _ ->
-                refuse Problem.FunctionalHigherOrder
-                  "a Rust callback receiving arguments by reference is given only as an abstraction, a callback parameter or a callable value"
-            | (Some Once | Some Repeated), [] when not adapted -> Borrow (Dereference (Local local))
-            | Some Borrowed, [] when not adapted -> Borrow (Borrow (Dereference (Local local)))
-            (* An owned callback, such as the step a fold stores in
-               the closures it builds, is an owned adapter calling the
-               shared callable evaluated once outside the closure. *)
-            | Some (Escaping _), [] -> adapter local
-            | Some (Once | Repeated | Borrowed), [] -> refuse Problem.FunctionalHigherOrder
-                "returned partial helpers borrow callbacks only at their declared shape"
-            | None, [] -> refuse Problem.FunctionalHigherOrder "returned partial helpers have no callback representation"
-          end
-          else Local local
-        end) arguments in
+          let callable = is_function argument_type && not (shared_parameter constant index) in
+          let declared = Option.value ~default:argument_type
+              (Option.bind (Terms.find_opt constant !parameter_types) (fun types -> List.nth_opt types index)) in
+          let adapted, adapter = if callable then declared_adapter state declared argument_type
+            else false, (fun local -> Local local) in
+          (* A closure capturing nothing, such as a constructor's, is
+             given in place to every call the closure makes: it costs
+             nothing to build, and shared it would be borrowed through
+             its [Rc] where it could be copied. *)
+          match[@warning "-4"] value, mode index, callback_lending constant index with
+          | Shared_callable (Closure ({captures = []; initializers = []; _} as closure)), Some (Once | Repeated), []
+            when callable && not adapted -> Closure {closure with escaping = false}
+          | Shared_callable (Closure ({captures = []; initializers = []; _} as closure)), Some Borrowed, []
+            when callable && not adapted -> Borrow (Closure {closure with escaping = false})
+          | _ ->
+            let local = fresh_local state argument_type in
+            bound := (local, value) :: !bound;
+            if callable then begin
+              match mode index, callback_lending constant index with
+              (* A callable value given where the helper lends some of
+                 its callback's arguments is called by a closure taking
+                 those arguments by reference, copying them where the
+                 callable consumes them. *)
+              | Some (Once | Repeated | Borrowed as mode), (_ :: _ as lent) when not adapted ->
+                  let parameters = List.map (fresh_local state) (fst (function_type argument_type)) in
+                  reference_parameters := List.filteri (fun position _ -> List.mem position lent) parameters @
+                                          !reference_parameters;
+                  let closure = Closure {parameters = List.mapi (fun position (parameter : local) ->
+                      parameter, if List.mem position lent then Shared (ty parameter.ty) else ty parameter.ty) parameters;
+                      captures = [local]; repeatable = mode <> Once; escaping = false; result = None; initializers = [];
+                      body = Invoke (local, List.map (fun parameter -> Local parameter) parameters)} in
+                  if mode = Borrowed then Borrow closure else closure
+              | _, _ :: _ ->
+                  refuse Problem.FunctionalHigherOrder
+                    "a Rust callback receiving arguments by reference is given only as an abstraction, a callback parameter or a callable value"
+              | (Some Once | Some Repeated), [] when not adapted -> Borrow (Dereference (Local local))
+              | Some Borrowed, [] when not adapted -> Borrow (Borrow (Dereference (Local local)))
+              (* An owned callback, such as the step a fold stores in
+                 the closures it builds, is an owned adapter calling the
+                 shared callable evaluated once outside the closure. *)
+              | Some (Escaping _), [] -> adapter local
+              | Some (Once | Repeated | Borrowed), [] -> refuse Problem.FunctionalHigherOrder
+                  "returned partial helpers borrow callbacks only at their declared shape"
+              | None, [] -> refuse Problem.FunctionalHigherOrder "returned partial helpers have no callback representation"
+            end
+            else Local local) arguments in
     let destination = match Terms.find_opt constant !values with
       | Some destination -> destination
       | None -> refuse Problem.FunctionalDependency "partial helper has no placed definition" in
@@ -890,6 +907,14 @@ let lower program types forms eliminations unsigned_operations =
       if lent = [] then value else wrapped value in
     (* A shared reference to an owned callback, closure or function. *)
     let borrowed value = if mode = Borrowed then Borrow value else value in
+    (* The owned adapter that stores a shared callable [local] of the
+       instance type as the callee's parameter declares it: a fold's
+       [α → β] at a function [β] takes one argument and returns the stored
+       callable of the rest, where the instance takes them all at once. *)
+    let stored (local : local) =
+      let declared = Option.value ~default:local.ty
+          (Option.bind (Terms.find_opt callee !parameter_types) (fun types -> List.nth_opt types index)) in
+      snd (declared_adapter state declared local.ty) local in
     (* A constructor, bare or given some of its fields, lowers to the
        closure building its value, after the supplied fields are bound;
        as a callback that closure is passed itself. *)
@@ -901,7 +926,63 @@ let lower program types forms eliminations unsigned_operations =
       | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
       | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Closure _
       | Match _ | Vector _) as other -> other in
+    (* A local callable passed on. *)
+    let passed_on (local : local) =
+        (* A callback parameter passed on receives its arguments as
+           the first callee it reaches passes them; a local callable
+           takes them by value. *)
+        let taken =
+          if Locals.mem local.id callable_names && not (term_equal callee code.source) then
+            match Hashtbl.find_opt fixed local.id with
+            | Some positions -> positions
+            | None -> Hashtbl.replace fixed local.id lent; Hashtbl.replace lending local.id lent; lent
+          else if Locals.mem local.id callable_names then lent
+          else [] in
+        (* Given to a callee that lends different arguments, it is
+           called by a closure taking the arguments as the callee
+           passes them: one the callable takes by reference is lent
+           to it, and one only the callee lends is copied where the
+           callable consumes it. *)
+        if taken <> lent then begin
+          if Option.is_some escaping then
+            refuse Problem.FunctionalHigherOrder
+              "a Rust stored callback is passed on to a callee receiving different arguments by reference";
+          let parameters = List.map (fresh_local state) (fst (function_type local.ty)) in
+          reference_parameters := List.filteri (fun position _ -> List.mem position lent) parameters @
+                                  !reference_parameters;
+          if Locals.mem local.id callable_names && not (shared_callback state local) && repeated then
+            forced_repeated := Locals.add local.id true !forced_repeated;
+          borrowed (Closure {parameters = List.mapi (fun position (parameter : local) ->
+              parameter, if List.mem position lent then Shared (ty parameter.ty) else ty parameter.ty) parameters;
+              captures = [local]; repeatable = repeated; escaping = false; result = None; initializers = [];
+              body = Invoke (local, List.map (fun parameter -> Local parameter) parameters)})
+        end else
+        (match escaping with
+         (* A local shared callable, such as a closure's argument, is
+            passed through an owned adapter calling it. *)
+         | Some _ when not (Locals.mem local.id callable_names) -> stored local
+         | Some clone ->
+             if shared_callback state local then
+               refuse Problem.FunctionalHigherOrder "Rust escaping callbacks require an owned callback parameter";
+             escaping_callbacks := Locals.add local.id () !escaping_callbacks;
+             forced_repeated := Locals.add local.id true !forced_repeated;
+             if clone then clone_callbacks := Locals.add local.id () !clone_callbacks;
+             Owned_callback local
+         | None ->
+             if not (Locals.mem local.id callable_names) then
+               borrowed (Borrow (Dereference (Local local)))
+             else if shared_callback state local then Callback local else begin
+               if repeated then forced_repeated := Locals.add local.id true !forced_repeated;
+               borrowed (Callback local)
+             end) in
+    (* The callback parameter at this position, which a self call passes
+       on in place of an erased predicate: erased values are all alike. *)
+    let forwarded = if not (term_equal callee code.source) then None else
+        match List.nth_opt state.Rust_definition.signature.parameters index with
+        | Some (parameter : local) when Locals.mem parameter.id callable_names -> Some parameter
+        | Some _ | None -> None in
     match value.node with
+    | Erased _ when Option.is_some forwarded -> passed_on (Internal_error.expected "forwarded" forwarded)
     | Erased _ ->
         let parameters = List.map (fresh_local state) (fst (function_type (Functional_ir.present_carriers carrier value.ty))) in
         let closure = Closure {parameters = List.mapi (fun position (local : local) ->
@@ -941,63 +1022,7 @@ let lower program types forms eliminations unsigned_operations =
          | (Unsigned_addition | Unsigned_encode | Unsigned_decode | Natural _ | Enumeration_equality
            | Boolean_connective _ | List_scan _ | Option_alternative), _ ->
              refuse Problem.FunctionalHigherOrder "this operation has no native callback representation")
-    | Local binding ->
-        let local = bind state binding in
-        (* A callback parameter passed on receives its arguments as
-           the first callee it reaches passes them; a local callable
-           takes them by value. *)
-        let taken =
-          if Locals.mem local.id callable_names && not (term_equal callee code.source) then
-            match Hashtbl.find_opt fixed local.id with
-            | Some positions -> positions
-            | None -> Hashtbl.replace fixed local.id lent; Hashtbl.replace lending local.id lent; lent
-          else if Locals.mem local.id callable_names then lent
-          else [] in
-        (* Given to a callee that lends different arguments, it is
-           called by a closure taking the arguments as the callee
-           passes them: one the callable takes by reference is lent
-           to it, and one only the callee lends is copied where the
-           callable consumes it. *)
-        if taken <> lent then begin
-          if Option.is_some escaping then
-            refuse Problem.FunctionalHigherOrder
-              "a Rust stored callback is passed on to a callee receiving different arguments by reference";
-          let parameters = List.map (fresh_local state) (fst (function_type local.ty)) in
-          reference_parameters := List.filteri (fun position _ -> List.mem position lent) parameters @
-                                  !reference_parameters;
-          if Locals.mem local.id callable_names && not (shared_callback state local) && repeated then
-            forced_repeated := Locals.add local.id true !forced_repeated;
-          borrowed (Closure {parameters = List.mapi (fun position (parameter : local) ->
-              parameter, if List.mem position lent then Shared (ty parameter.ty) else ty parameter.ty) parameters;
-              captures = [local]; repeatable = repeated; escaping = false; result = None; initializers = [];
-              body = Invoke (local, List.map (fun parameter -> Local parameter) parameters)})
-        end else
-        (match escaping with
-         (* A local shared callable, such as a closure's argument, is
-            passed through an owned adapter calling it. *)
-         | Some _ when not (Locals.mem local.id callable_names) ->
-             let expected, result = function_type local.ty in
-             if List.exists mapped_boundary (result :: expected) then
-               refuse Problem.FunctionalHigherOrder "Rust escaping callbacks require unmapped boundaries";
-             let parameters = List.map (fresh_local state) expected in
-             List.iter (fun name -> static_variables := Names.add name !static_variables) (variables local.ty);
-             Closure {parameters = List.map (fun item -> item, ty item.ty) parameters; captures = [local];
-               repeatable = true; escaping = true; result = None; initializers = [];
-               body = Invoke (local, List.map (fun item -> Local item) parameters)}
-         | Some clone ->
-             if shared_callback state local then
-               refuse Problem.FunctionalHigherOrder "Rust escaping callbacks require an owned callback parameter";
-             escaping_callbacks := Locals.add local.id () !escaping_callbacks;
-             forced_repeated := Locals.add local.id true !forced_repeated;
-             if clone then clone_callbacks := Locals.add local.id () !clone_callbacks;
-             Owned_callback local
-         | None ->
-             if not (Locals.mem local.id callable_names) then
-               borrowed (Borrow (Dereference (Local local)))
-             else if shared_callback state local then Callback local else begin
-               if repeated then forced_repeated := Locals.add local.id true !forced_repeated;
-               borrowed (Callback local)
-             end)
+    | Local binding -> passed_on (bind state binding)
     (* A constructor passed as a callback is the closure applying it. *)
     | Global constant when Terms.mem constant constructors ->
         wrapped (borrowed (constructor_closure (expression state value)))
@@ -1033,16 +1058,9 @@ let lower program types forms eliminations unsigned_operations =
            Rc itself does not implement the Fn trait. A function
            argument, such as a node's family of children, reaches it
            as a shared callable and is passed on as one. *)
-        let expected, result = function_type value.ty in
-        if List.exists mapped_boundary (result :: expected) then
-          refuse Problem.FunctionalHigherOrder "Rust escaping callbacks require unmapped boundaries";
         let callback = expression state value in
         let local = fresh_local state value.ty in
-        let parameters = List.map (fresh_local state) expected in
-        List.iter (fun name -> static_variables := Names.add name !static_variables) (variables local.ty);
-        let body = Invoke (local, List.map (fun item -> Local item) parameters) in
-        wrapped (Let (local, callback, Closure {parameters = List.map (fun item -> item, ty item.ty) parameters;
-            captures = [local]; repeatable = true; escaping = true; result = None; initializers = []; body}))
+        wrapped (Let (local, callback, stored local))
     | Lambda _ ->
         (* A callee whose parameter is a generic function, such as a map
            over a list, takes a callback of its declared arguments; the
@@ -1165,7 +1183,8 @@ let lower program types forms eliminations unsigned_operations =
                 closure, which captures its value. *)
              let evaluated = ref [] in
              let provided = List.mapi (fun index (argument : Functional_ir.expression) ->
-                 if is_function (Internal_error.nth expected index) then callback_argument state constant index argument
+                 if is_function (Internal_error.nth expected index) && not (shared_parameter constant index) then
+                   callback_argument state constant index argument
                  else
                    (* A field the helper borrows is read in place each
                       time the closure runs. *)

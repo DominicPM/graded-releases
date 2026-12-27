@@ -97,4 +97,8 @@ val merge : t list -> t
     equations may be dependencies of a public function. Lookup by a written
     name still goes through the theory's namespace. Code equations take
     precedence over a declaration's presentation as in {!register}, and
-    instance code equations are joined as in {!register_instance}. *)
+    instance code equations are joined as in {!register_instance}: the join
+    is that of registering each registry's entries and then its instance
+    code equations in turn, and the conflict refused is at the least symbol
+    of the first registry to conflict, among its entries and then among its
+    instance code equations. *)

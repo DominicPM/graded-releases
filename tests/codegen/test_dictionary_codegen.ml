@@ -10,10 +10,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 
 let theory, contexts = Library_fixture.load_export (Foundation.create (Bootstrap.create ())) "DictionaryClient" {|theory DictionaryClient where
 open import Data.Boolean.Basic
@@ -130,11 +128,6 @@ let source (candidate : Native.candidate) =
   String.concat "\n" (List.filter_map (fun (artifact : Native.artifact) ->
       if artifact.role = Native.Source then Some artifact.contents else None) candidate.artifacts)
 
-let contains text fragment =
-  let length = String.length fragment in
-  let rec scan index = index + length <= String.length text &&
-    (String.sub text index length = fragment || scan (index + 1)) in
-  scan 0
 
 (* The corpus presentation of words of symbolic width: exact naturals, with a
    dimension's dictionary presented by its size. *)

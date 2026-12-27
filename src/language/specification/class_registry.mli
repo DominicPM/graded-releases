@@ -159,3 +159,11 @@ val difference : state -> state -> state
     constants describe kernel declarations and stay whole: a class reached
     through a superclass keeps its own superclasses. The {!known_instances}
     stay whole too. *)
+
+val same_instances : state -> state -> bool
+(** Whether two states register the same instances, by key and alike, their
+    equations compared structurally ({!Syntax.compare_thm}). *)
+
+val same_whole : state -> state -> bool
+(** Whether two states hold the same classes, known instances and
+    dictionary-taking constants, by name: what {!difference} keeps whole. *)

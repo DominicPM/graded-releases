@@ -162,7 +162,8 @@ val eliminator : t -> term
     Any other datatype has the search's theorem, {!Inhabitance.prove}, or,
     when the search finds no value, the record's for its
     {!Inhabitance.chosen} constructor: the first holding no value of the
-    datatype's group. *)
+    datatype's group; without one, the record's for the first constructor
+    whose fields of the group the search fills. *)
 val inhabited : Environment.t -> t -> thm
 
 (** For an enumeration with constructors [C_1 … C_k], the expansions of

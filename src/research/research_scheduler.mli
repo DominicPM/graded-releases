@@ -25,35 +25,37 @@ val grace : t -> float
 
 val connection_capacity : int -> competitors:int -> int
 (** The operations one connection may run at once, of a capacity, while
-    this many other connections are attached or have operations running or
-    queued: all of it for a lone connection, and otherwise half of it, and
-    at least one, so that no connection holds every slot while another may
+    this many other connections compete for it ({!attach}): all of it for
+    a lone connection, and otherwise half of it, and at least one, so that no connection holds every slot while another may
     want one. A connection's
     abandoned operations still running count among them, but never so as to
     leave it no operation at all. *)
 
-val attach : ?admit:(unit -> unit) -> t -> int -> unit
+val attach : ?admit:(unit -> unit) -> t -> Research_owner.t -> unit
 (** [admit] runs under the scheduler lock after preparing the attached-owner
     replacement and before pointer-only publication. It may atomically open a
     handle session, in scheduler-to-handles lock order; it must not re-enter
     the scheduler. It must return without further allocation after publishing
     external ownership. If it raises, no scheduler owner is attached.
 
-    The owner's connection is open: it competes for capacity from now on,
-    whether or not it has operations. *)
+    The owner's connection is open: it competes for capacity from now on
+    while it has operations running or queued, and for two minutes after it
+    attached or its latest operation ended, so that an agent between calls
+    keeps its share, but a connection left open and idle, as an editor's
+    or a finished agent's, does not halve the capacity of one at work. *)
 
-val detach : t -> int -> unit
+val detach : t -> Research_owner.t -> unit
 (** The owner's connection has closed. *)
 
 val max_jobs : int
 (** Background jobs that may run, or wait to run, at once:
     {!Graded.Domain_budget.jobs}. *)
 
-val status : t -> owner:int -> (string * Graded_wire.Json.t) list
+val status : t -> owner:Research_owner.t -> (string * Graded_wire.Json.t) list
 (** [operationCapacity], [stepCapacity], [activeOperations], [queuedOperations], [reservedSteps] and
     [workspaceAbandonedOperations] across the workspace; [connectionCapacity],
     the operations the owner may run at once now, all of them while no other
-    connection is attached or has operations running or waiting;
+    connection competes for them ({!attach});
     [abandonedOperations],
     the owner's abandoned operations still running; [operations]: the
     owner's running and queued operations, each with its [tool], [state],
@@ -102,7 +104,7 @@ type load = {
           is free. *)
 }
 
-val load : t -> owner:int -> load
+val load : t -> owner:Research_owner.t -> load
 (** The scheduler's load now, as the owner sees it. *)
 
 val idle : t -> bool
@@ -114,10 +116,8 @@ val available : t -> bool
     operations still run, so that bounded operations are accepted. *)
 
 type attempt
-(** One run of a bounded operation. *)
-
-val current : unit -> attempt option
-(** The attempt running on the calling domain. *)
+(** One run of a bounded operation. While it runs, its
+    {!Research_attempt.t} is {!Research_attempt.current} on its domain. *)
 
 val stopping : attempt -> bool
 (** Whether the attempt has been told to stop: its limit passed or its
@@ -127,18 +127,21 @@ val abandoned : attempt -> bool
 (** Whether the attempt has been abandoned, so that whatever it still
     produces is discarded. *)
 
-val identity : attempt -> int
-(** A number distinguishing the attempt from every other. *)
-
 val set_progress : attempt -> (unit -> Graded_wire.Json.t) -> unit
 (** What the attempt is doing, as status reports it to its owner: read when
     asked, so that times in it are current. Raises [Graded.Search_control.Cancelled]
     after retirement; a late callback cannot reopen the retired cell. *)
 
-val waiting_for : attempt -> key:string -> string -> unit
-(** The attempt has begun to wait for what the text describes, as ["the
-    editor's check of Top"]: under [key] [""] for the theory lock, or under a
-    theory's name for another load's check of that theory. *)
+type wait =
+  | Processor  (** For a processor: a theory of the attempt's load is queued in the theory pool. *)
+  | Work  (** For other work: the theory lock, or another load's check of a theory. *)
+
+val waiting_for : attempt -> key:string -> wait -> string -> unit
+(** The attempt has begun a wait of the kind given for what the text
+    describes, as ["the editor's check of Top"] or ["a free processor to
+    check Top"]: under [key] [""] for the theory lock, or under a theory's
+    name for another load's check of that theory or for a processor to
+    check it. *)
 
 val stopped_waiting : attempt -> key:string -> unit
 (** The attempt has stopped the wait under [key], if it was waiting. *)
@@ -152,9 +155,9 @@ val heartbeat_interval : float
 type job
 (** A bounded operation submitted to run in the background. *)
 
-val run : ?on_stop:(unit -> unit) -> ?heartbeat:(admitted:bool -> counted:float -> unit) -> ?complete:(attempt -> unit) ->
-  ?job:job -> ?spent:float -> ?indeterminate:string -> t -> owner:int -> tool:string ->
-  steps:int -> seconds:int -> cancelled:(unit -> bool) -> discard:(attempt -> unit) -> (attempt -> 'a) -> 'a
+val run : ?on_stop:(unit -> unit) -> ?heartbeat:(admitted:bool -> counted:float -> unit) -> ?complete:(Research_attempt.t -> unit) ->
+  ?job:job -> ?spent:float -> ?indeterminate:string -> t -> owner:Research_owner.t -> tool:string ->
+  steps:int -> seconds:int -> cancelled:(unit -> bool) -> discard:(Research_attempt.t -> unit) -> (attempt -> 'a) -> 'a
 (** Queue the operation of [owner] reserving [steps], and once it is admitted
     run the work on a domain of the process's attempt pool ({!Research_pool}),
     which every scheduler shares and which keeps
@@ -190,9 +193,11 @@ val run : ?on_stop:(unit -> unit) -> ?heartbeat:(admitted:bool -> counted:float 
     moment it was admitted; the job's polls follow it ({!job_status}).
 
     A timeout's message says how
-    much of a call's time went to waiting for capacity, for how long some wait
-    on other work was under way (the theory lock, other loads' checks, a
-    processor), the longest such wait, and what it still waits for.
+    much of a call's time went to waiting for capacity; for how long some of
+    its theories were queued for a processor, and the theory that waited
+    longest; for how long some wait on other work (the theory lock, other
+    loads' checks) was under way, and the longest such wait; and what it
+    still waits for.
     Past [seconds] or once
     [cancelled] answers, the attempt is told to stop, which its work observes
     through {!stopping}, and [on_stop] is called to wake it from any wait
@@ -242,7 +247,7 @@ val release_domains : unit -> unit
     ones. A server calls this as it closes. *)
 
 val start_job : ?admit:(job -> unit) -> ?retain:(Graded_wire.Json.t -> unit) ->
-  ?before_start_commit:(unit -> unit) -> t -> (job -> (Graded_wire.Json.t, Graded_wire.Json.t) result) -> job
+  ?before_start_commit:(unit -> unit) -> t -> (job -> (Graded_wire.Json.t, Tool_failure.t) result) -> job
 (** [admit] reserves ownership before any job work can run; refusal takes
     no domain. Callers must roll back their admission if this function raises.
     The job slot is reserved before admission and before a domain is taken

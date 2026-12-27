@@ -3,20 +3,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 600.)
-        ~description:"word view families" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let coded expected = function
   | Ok _ -> false
   | Error problems -> List.exists (fun (problem : Problem.t) -> problem.code = expected) problems

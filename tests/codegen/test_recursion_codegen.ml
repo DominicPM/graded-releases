@@ -2,9 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let fixture = {|theory RecursionExample where
 
 open import Data.Boolean.Basic
@@ -155,6 +154,22 @@ fun pairwise_deep : chain bit → chain bit → chain bit where
   pairwise_deep (Link b (Link c bs)) (Link y End) = Link y End |
   pairwise_deep (Link b (Link c bs)) (Link y (Link z zs)) =
     Link b (pairwise_deep (Link c bs) (Link y (Link z zs)))
+/// The longer of two spines.
+fun longer : spine → spine → spine where
+  longer Stop n = n |
+  longer (Next m) Stop = Next m |
+  longer (Next m) (Next n) = Next (longer m n)
+/// The length of a longest common subsequence of two chains, by the
+/// recurrence on their first links, which a test marks [High] when they
+/// match. Of the two calls when the links differ, one keeps the first chain
+/// whole and takes apart only the second.
+fun common : (α → α → bit) → chain α → chain α → spine where
+  common same End ys = Stop |
+  common same (Link x xs) End = Stop |
+  common same (Link x xs) (Link y ys) =
+    (case same x y of
+       High ⇒ Next (common same xs ys) |
+       Low ⇒ longer (common same xs (Link y ys)) (common same (Link x xs) ys))
 fun constant_chain : chain α → chain (α → α) where
   constant_chain End = End |
   constant_chain (Link item rest) = Link (λother. item) (constant_chain rest)
@@ -279,6 +294,29 @@ def follow : (ι → ρ) → fan α ι ρ → α where
 /// at its declared arity while the definition's lambdas take the state too.
 def follow_from : (σ → ι → ρ) → (σ → σ) → fan α ι ρ → σ → α where
   follow_from answer next = fold_fan (λx s. x) (λi h s. h (answer s i) (next s))
+
+/// The same given the fan: a fold applied to all of its arguments, into a
+/// state transformer, whose callbacks it stores in the families it builds
+/// at its declared arity, one argument returning the transformer.
+def follow_through : (σ → ι → ρ) → (σ → σ) → fan α ι ρ → σ → α where
+  follow_through answer next tree = fold_fan (λx s. x) (λi h s. h (answer s i) (next s)) tree
+
+/// Push each element of a chain, and after it its image, onto another: the
+/// function reads each element, which is then kept.
+fun walk : (α → α) → chain α → chain α → chain α where
+  walk f End acc = acc |
+  walk f (Link x rest) acc = walk f rest (Link (f x) (Link x acc))
+
+/// Walk a chain onto nothing, owning the function.
+def walk_into : (α → α) → chain α → chain α where
+  walk_into f c = walk f c End
+
+/// Walk a chain under a composite, then walk what follows its first element
+/// onto a walk of a second chain. The function, which the composite passes
+/// an owned value, is lent to the outer walk while its last argument, made
+/// after it, takes the function on last.
+def walk_both : (α → α) → (α → α) → α → chain α → chain α → chain α where
+  walk_both f g x c d = (case walk (f ∘ g) c End of End ⇒ d | Link y rest ⇒ walk f (Link x rest) (walk_into f d))
 
 /// Groves and their rows of branches, declared together.
 data grove = Grove spine row
@@ -822,10 +860,6 @@ roots = ["RecursionExample.selected_copy"]
 profile = %S
 |} profile))) in
   List.hd config.targets
-let contains text part =
-  let rec loop index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || loop (index + 1)) in
-  loop 0
 let rust_client ?(external_client = false) ?(client = {|fn make(depth: usize) -> Spine {
     if depth == 0 { Spine::Stop } else { Spine::Next(link::Link::new(make(depth - 1))) }
 }
@@ -1349,7 +1383,7 @@ let () =
       let generate profile =
         let plan = Plan.build ~registry:Backend.defaults ~profile ~contexts:[source_theory] theory
             ["RecursionExample.fold_fan"; "RecursionExample.graft"; "RecursionExample.follow";
-             "RecursionExample.follow_from"] in
+             "RecursionExample.follow_from"; "RecursionExample.follow_through"] in
         Generation.build ~registry:Backend.defaults ~target:(target ~profile ()) theory plan in
       let generated = generate Compatibility.ocaml.id in
       check ("OCaml generates a fold through a function-space field: " ^ String.concat "; "
@@ -1364,7 +1398,9 @@ let () =
   assert (follow (fun i -> i < 15) sample = 1);
   assert (follow_from (fun s i -> i > s) (fun s -> s - 10) sample 15 = 2);
   assert (follow_from (fun s i -> i > s) (fun s -> s + 10) sample 15 = 3);
-  assert (follow_from (fun s i -> i > s) (fun s -> s + 10) sample 5 = 1)
+  assert (follow_from (fun s i -> i > s) (fun s -> s + 10) sample 5 = 1);
+  assert (follow_through (fun s i -> i > s) (fun s -> s - 10) sample 15 = 2);
+  assert (follow_through (fun s i -> i > s) (fun s -> s + 10) sample 5 = 1)
 |} (Option.get generated.candidate);
       let generated = generate Compatibility.rust.id in
       check ("Rust generates a fold through a function-space field: " ^ String.concat "; "
@@ -1392,6 +1428,29 @@ fn main() {
     let up = follow_from(|&s: &i64, i: i64| i > s, |s: i64| s + 10);
     assert_eq!(up(sample(), 15), 3);
     assert_eq!(up(sample(), 5), 1);
+    let through = follow_through(|&s: &i64, i: i64| i > s, |s: i64| s - 10, sample());
+    assert_eq!(through(15), 2);
+    assert_eq!(through(15), 2);
+    assert_eq!(follow_through(|&s: &i64, i: i64| i > s, |s: i64| s + 10, sample())(5), 1);
+}
+|} (Option.get generated.candidate));
+  run "a callback lent to a call is not moved by a later argument of the same call" (fun () ->
+      let plan = Plan.build ~registry:Backend.defaults ~profile:Compatibility.rust.id ~contexts:[source_theory] theory
+          ["RecursionExample.walk_both"] in
+      let generated = Generation.build ~registry:Backend.defaults ~target:(target ~profile:Compatibility.rust.id ()) theory plan in
+      check ("Rust generates a call lending a callback before a later argument takes it: " ^ String.concat "; "
+               (List.map Problem.text generated.problems)) (Generation.successful generated);
+      rust_client ~client:{|fn chain(values: &[u64]) -> Chain<u64> {
+    values.iter().rev().fold(Chain::End, |rest, &value| Chain::Link(value, link::Link::new(rest)))
+}
+fn length(value: Chain<u64>) -> usize {
+    match value { Chain::End => 0, Chain::Link(_, rest) => 1 + length(rest.into_inner()) }
+}
+fn main() {
+    let double = |value: u64| 2 * value;
+    let next = |value: u64| value + 1;
+    assert_eq!(length(walk_both(double, next, 7, chain(&[1, 2]), chain(&[3]))), 10);
+    assert_eq!(length(walk_both(double, next, 7, chain(&[]), chain(&[3, 4]))), 2);
 }
 |} (Option.get generated.candidate));
   run "a self call passing its source lambda's binder after the input is a call of the curried step" (fun () ->
@@ -1418,6 +1477,15 @@ fn main() {
       accounted "reverse_at");
   run "a lambda binder named as a field of another branch is not that field" (fun () ->
       accounted "trim_at");
+  run "a call keeping its input whole beside a call on its tail is accounted by functional induction" (fun () ->
+      let definition = definition (selected "common") "common" in
+      let receipt = chosen (Functional_recursion.certify ~equations:definition.symbol.equations theory definition.code) in
+      check "the functional induction principle is the proof rule"
+        (Option.is_some (Functional_recursion.functional_induction receipt));
+      check "the recursion has a closed constructive account"
+        (closed_constructive (Functional_recursion.correctness receipt)
+         && closed_constructive (Functional_recursion.totality receipt));
+      ignore (chosen (Functional_recursion.validate ~equations:definition.symbol.equations theory definition.code receipt)));
   run "a self call whose input is its source lambda's binder escapes the call computation" (fun () ->
       let definition = definition (selected "twice_labels") "twice_labels" in
       check "the escaping call is refused at its lambda"

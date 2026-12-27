@@ -22,7 +22,8 @@ val dependencies : t -> Kernel.simple_type -> Kernel.simple_type list
 val boxed : t -> Kernel.simple_type -> Kernel.simple_type -> bool
 (** [boxed types parent field]: whether the field of the parent datatype
     holds its value through a link, since it lies in the parent's recursive
-    representation cycle. *)
+    representation cycle, or since it is a datatype that makes a variant of
+    a recursive parent more than Clippy's 200 bytes larger than the next. *)
 
 val copy : t -> Kernel.simple_type -> bool
 (** Whether values of the type are [Copy]: other than a natural, an

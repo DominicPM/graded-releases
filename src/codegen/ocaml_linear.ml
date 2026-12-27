@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 open Native_lowering
@@ -34,13 +36,13 @@ let check ~control (program : Functional_program.t) definitions ownership roots 
        linear backend copies the captured array on each invocation. *)
     let rec check_updates name (expression : Functional_ir.expression) =
       Search_control.step control;
-      (match expression.node with
+      (match[@warning "-4"] expression.node with
        | Operation (operation, operands) ->
            Option.iter (fun array ->
                match Array_operation.kind array with
                | Update | Push when List.length operands < Array_operation.arity array ->
                    refuse Problem.OwnershipClone (name ^ " partially applies an array update")
-               | _ -> ()) (Functional_operation.array operation)
+               | Index | Length | Update | Push | Make | Fold -> ()) (Functional_operation.array operation)
        | _ -> ());
       List.iter (check_updates name) (Functional_ir.children expression) in
     List.iter (fun (definition : Functional_program.definition) ->
@@ -71,7 +73,7 @@ let thread ~control ~qualified ~roots definitions =
       let caller = name definition in
       let rec scan value =
         Search_control.step control;
-        (match value with
+        (match[@warning "-4"] value with
          | Global callee ->
              Hashtbl.add callers callee caller;
              Hashtbl.add callees caller callee
@@ -90,7 +92,7 @@ let thread ~control ~qualified ~roots definitions =
   let transform (definition : definition) =
     let enabled = Names.mem (name definition) affected in
     if Names.mem (name definition) roots then begin
-      let rec arity = function Arrow (_, rest) -> 1 + arity rest | _ -> 0 in
+      let rec arity = function Arrow (_, rest) -> 1 + arity rest | Variable _ | Named _ | External_type _ | Unsigned _ -> 0 in
       if List.length definition.parameters <> arity definition.signature then
         refuse Problem.OwnershipClone (name definition ^ " returns a closure")
     end;
@@ -112,7 +114,9 @@ let thread ~control ~qualified ~roots definitions =
            | None -> External_call (path, arguments))
       | External_value path when enabled ->
           (match scoped path with Some operation -> External_call (operation, [mode]) | None -> value)
-      | _ -> map_children rewrite value in
+      | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> map_children rewrite value in
     let body = rewrite definition.body in
     if not enabled then {definition with body} else begin
       if definition.parameters = [] then

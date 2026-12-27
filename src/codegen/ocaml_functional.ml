@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 open Native_lowering
@@ -68,9 +70,9 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
       match source with
       | Type_application (symbol, [argument; result], _) when symbol_equal symbol Syntax.function_symbol ->
           let arguments, result = function_type result in argument :: arguments, result
-      | result -> [], result in
+      | (Type_variable _ | Type_application _) as result -> [], result in
     let native_boolean source = match Datatype_layout.find datatype_layout source with
-      | Some group -> (match group.binding.representation with Some (Native_boolean _) -> true | _ -> false)
+      | Some group -> (match[@warning "-4"] group.binding.representation with Some (Native_boolean _) -> true | _ -> false)
       | None -> false in
     let opaque_quotient = opaque_quotient context and codata = codata context in
     let native_codata = native_codata context in
@@ -207,7 +209,8 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
     let generated_arities = List.fold_left (fun found (definition : Functional_program.definition) ->
         let rec arity count (body : Functional_ir.expression) = match body.node with
           | Lambda (_, body) -> arity (count + 1) body
-          | _ -> count in
+          | Local _ | Global _ | Apply _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _
+          | Measure _ | Present _ | Construct _ | Erased _ -> count in
         Terms.add definition.code.source (arity (List.length definition.code.parameters) definition.code.body) found)
         Terms.empty runtime_order in
     let generated_arities = List.fold_left (fun found (instance, generic) -> match Terms.find_opt generic found with
@@ -308,7 +311,8 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
       | Construct (_, fields) -> List.for_all (value thunks) fields
       | Delay layer -> value thunks layer
       | Let_tuple (_, bound, body) -> value thunks bound && value thunks body
-      | _ -> false in
+      | Apply _ | External_call _ | Project _ | Force _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _
+      | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
     let rec thunked definitions found =
       let found' = List.fold_left (fun found (definition : definition) ->
           if definition.parameters = [] && not definition.recursive
@@ -468,7 +472,9 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
         Native_names.add (qualified (Internal_error.nth definitions index).destination) (qualified body) found) Native_names.empty bodies in
     let rec redirect = function
       | Global name when Native_names.mem name renamed -> Global (Native_names.find name renamed)
-      | value -> map_children redirect value in
+      | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+        | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+        | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> map_children redirect value in
     let owning_path = Ocaml_array.path array_representation "owning" in
     let root_entries = List.mapi (fun position (index, (body : Layout.destination)) ->
         let (definition : definition) = Internal_error.nth entries index in
@@ -587,7 +593,7 @@ let lower ?control ?(on_event = fun _ -> ()) (settings : settings) (input : Func
           | Some destination -> qualified destination
           | None -> Symbol_reference.name copy.constant in
         let ty = Option.value ~default:copy.ty (carrier copy.ty) in
-        let kind = if native_array ty then "array" else match ty, Datatype_layout.find datatype_layout ty with
+        let kind = if native_array ty then "array" else match[@warning "-4"] ty, Datatype_layout.find datatype_layout ty with
           | _, Some {binding = {representation = Some (Record _); _}; _} -> "record"
           | _, Some {binding = {representation = Some (Native_list _); _}; _} -> "list"
           | Type_application (symbol, [_; _], _), _ when symbol_equal symbol Syntax.function_symbol -> "closure"

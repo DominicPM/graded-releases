@@ -292,7 +292,7 @@ let enumeration (vocabulary : Vocabulary.t) (context : Derivation_handler.contex
     try prove ~bound:context.bound goal
           (rewrite_tac (unfoldings @ definitions)
            >> Reasoner.auto (laws_at_index @ [ enumeration.index_injective ]))
-    with Refusal.Refused message -> refuse ("a law could not be proved: " ^ message) in
+    with Refusal.Refused {reason = message; _} -> refuse ("a law could not be proved: " ^ message) in
   let instances = declare context chain ~dictionaries:[] ~classes:[] ~compare ~le ~prove_obligation in
   let x = make_variable ("x", datatype.ty) and y = make_variable ("y", datatype.ty) in
   let le_by_index = prove ~bound:context.bound
@@ -582,7 +582,7 @@ let structural (vocabulary : Vocabulary.t) (context : Derivation_handler.context
           let statement = Syntax.make_iterated_forall (variables, Syntax.make_equation (
               app lexicographic_constant (List.map Definition_spec.pattern_term clause.arguments), clause.body)) in
           try Tactics.prove ~bound:context.bound statement Tactics.(repeat gen_tac >> Simp.simp_tactic ss [])
-          with Refusal.Refused message -> refuse ("the equations could not be stated through the containers' comparisons: " ^ message))
+          with Refusal.Refused {reason = message; _} -> refuse ("the equations could not be stated through the containers' comparisons: " ^ message))
           (clauses ~readable:true recursive)) in
   let compared a b flag = app recursive [ a; b; flag ] in
   let open Tactics in
@@ -590,7 +590,7 @@ let structural (vocabulary : Vocabulary.t) (context : Derivation_handler.context
     let control = Search_control.start { Search_control.default with max_steps = budget } in
     try prove ~bound:context.bound goal (tactic control) with
     | Search_control.Resource_limit _ -> refuse (what ^ " was not proved within its work budget")
-    | Refusal.Refused message -> refuse (what ^ " could not be proved: " ^ message) in
+    | Refusal.Refused {reason = message; _} -> refuse (what ^ " could not be proved: " ^ message) in
   (* Propositional steps over comparison values, each proved once by
      reflecting the values into propositions. *)
   let propositional what goal =

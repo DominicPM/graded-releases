@@ -4,8 +4,8 @@
 /**
  * Checking progress where people look, drawn from a {@link CheckingModel}: a
  * mark on every line of a Graded editor's gutter, with both colour and shape
- * distinguishing checked, active, waiting, paused, stopped, failed and
- * blocked regions; the
+ * distinguishing checked, active, running ahead, waiting, paused, stopped,
+ * failed and blocked regions; the
  * same states in the scrollbar; a badge and colour on each theory beneath a
  * theory root, with an outdated verdict greyed, and on each folder above
  * them; and a summary in the status bar. Views only ever redraw from the
@@ -20,7 +20,7 @@ const { states, verdicts } = require('./media/protocol');
  * darker shades for light themes under [media/gutter/light], and a scrollbar
  * mark in the theme colour [graded.overviewRuler.<state>].
  */
-const regionStates = Object.freeze([states.checked, states.checking, states.pending, states.paused, states.stopped, states.failed, states.blocked]);
+const regionStates = Object.freeze([states.checked, states.checking, states.ahead, states.pending, states.paused, states.stopped, states.failed, states.blocked]);
 
 /** Each file state's explorer badge and colour; a file with no state has not been checked. */
 const badges = Object.freeze({

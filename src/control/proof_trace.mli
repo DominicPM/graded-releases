@@ -298,8 +298,11 @@ val collect_warnings : (warning -> unit) -> (unit -> 'a) -> 'a
 
 val warn : ?at:location -> concern -> string -> unit
 (** Warn the author of the proof running on this domain, at [at] if given,
-    through the collector installed ({!collect_warnings}), if there is
-    one, and in the trace, as an event. *)
+    through the collector installed ({!collect_warnings}), and in the
+    trace, as an event. With no collector installed the warning is never
+    dropped: it is written as one line on the standard error, as
+    [warning [proof.fallback] at LOCATION: MESSAGE], with the diagnostic
+    code of its concern and the location only where [at] gives one. *)
 
 val source_snapshot : unit -> string list
 (** Open source scopes across all domains, outermost first, with elapsed time.

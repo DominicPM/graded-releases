@@ -729,7 +729,7 @@ qed
       check "a split beneath a binder named like its variable still applies"
         (match apply_split (split_of_thm rule) scrutinee beneath with
          | th -> alpha_equal (left_side (conclusion th)) beneath
-         | exception Refusal.Refused message -> prerr_endline message; false));
+         | exception Refusal.Refused {reason = message; _} -> prerr_endline message; false));
   run "the goal a simplification leaves has each variable once" (fun () ->
       let w = prop "(x:nat) ∈ a ∪ b ⇒ x ∈ b ∩ a" in
       let goal = mk_goal ~bound:World.intuitionistic w in
@@ -820,4 +820,22 @@ by simp
   shows ¬below p p
 by (simp del: irreflexive)
 |}));
+  (* A theory's successive simpsets are joined with the hidden theories'
+     from the join before: each way the next simpset may differ gives the
+     join made afresh. *)
+  run "a simpset joined again from an earlier join is the join made afresh" (fun () ->
+      let rule s = simp_conversion basic_ss (prop s) in
+      let first = rule "(p:prop) ∨ ⊥" and second = rule "(p:prop) ∧ ⊤" and third = rule "⊤ ∧ (p:prop)" in
+      let before = addsimps basic_ss [first] and other = addsimps basic_ss [second] in
+      let joined = merge [before; other] in
+      let proc _ _ = raise Not_applicable in
+      List.iter (fun (what, simpset) ->
+          check ("the join again agrees with a fresh join: " ^ what)
+            (disagreement (rejoin ~before ~joined simpset other) (merge [simpset; other]) = None))
+        ["nothing changed", before;
+         "a rule added", addsimps before [third];
+         "a rule added that the other has", addsimps before [second];
+         "a rule deleted", delsimps before [first];
+         "a procedure added", add_proc before "never applies" None proc;
+         "a dictionary type added", add_dictionary_type before (type_ "Data.List.Basic.list" [alpha_type])]);
   finish ()

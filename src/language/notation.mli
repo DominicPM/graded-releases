@@ -77,6 +77,10 @@ val difference : t -> t -> t
 (** The declarations and activations of the first table absent from the
     second, which it extends. *)
 
+val same_declarations : t -> t -> bool
+(** Whether two tables declare the same notations by canonical name, each
+    alike ({!Mixfix.equal}), and activate the same names. *)
+
 (** {1 Type variables} *)
 
 (** The [i]th type variable name: [α], [β], [γ], and so on, skipping [λ],

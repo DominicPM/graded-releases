@@ -128,6 +128,9 @@ let () =
         (fun () -> Parser.parse_definition (Environment.syntax environment) ~scope:list_scope
             "def bad : list α → nat where bad Nil = Zero | bad (Cons h t) = Zero");
       refused_at "nonuniform nested recursion" ~at:"1:42" "constructor Bad: the recursive occurrence bad nat must use the declared parameters, as bad α: a nonuniform occurrence is supported only as a field of its own, not inside another type [datatype.non_regular]" (fun () -> Parser.parse_datatype (Environment.syntax environment) "data bad α = Bad α (Data.List.Basic.list (bad nat))");
+      refused_at "polymorphic recursion" ~at:"1:70" "polymorphic recursion is not supported: bad is declared at list α → nat but called here at list (list α) → nat; a recursive call is at the type of the header [elaboration.type]" (fun () -> Parser.parse_definition (Environment.syntax environment) ~scope:list_scope "fun bad : list α → nat where bad Nil = Zero | bad (Cons x xs) = Suc (bad (Cons (Cons x Nil) Nil))");
+      refused_at "polymorphic recursion at another argument" ~at:"1:72" "polymorphic recursion is not supported: bad is declared at nat → list α → nat but called here at nat → list (list α) → nat; a recursive call is at the type of the header [elaboration.type]" (fun () -> Parser.parse_definition (Environment.syntax environment) ~scope:list_scope "fun bad : nat → list α → nat where bad n Nil = n | bad n (Cons x xs) = bad n (Cons (Cons x Nil) Nil)");
+      refused_at "an ill-typed recursive call is not polymorphic recursion" ~at:"1:74" "cannot unify list α with α [elaboration.application]" (fun () -> Parser.parse_definition (Environment.syntax environment) ~scope:list_scope "fun bad : list α → nat where bad Nil = Zero | bad (Cons x xs) = Suc (bad x)");
       refused_at "recursion to the left of an arrow" ~at:"1:20" "a field may not take bad as an argument of a function [declaration.failed]" (fun () -> Parser.parse_datatype (Environment.syntax environment) "data bad α = Bad α (bad α → nat)");
       check "failed parses have no effects" (snapshot () = before));
 
@@ -279,7 +282,7 @@ context = [];
       found "a great grandparent's member" (Some "L.P.Q.R.deep") locale "deep";
       found "a nearer parent hides a farther one" (Some "L.P.w") locale "w";
       (match resolve locale "same" with
-       | exception Refusal.Refused message -> check_eq "the same level cannot choose" ~show:Fun.id
+       | exception Refusal.Refused {reason = message; _} -> check_eq "the same level cannot choose" ~show:Fun.id
            "ambiguous identifier same: L.P.Q.same, L.S.T.same" message
        | _ -> check "a name the same level provides twice is ambiguous" false);
       let aliased = Namespace.alias "P" (id "L.P") locale in

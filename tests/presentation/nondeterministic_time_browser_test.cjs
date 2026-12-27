@@ -8,7 +8,7 @@ const http = require('node:http');
 const repo = path.resolve(__dirname, '../..');
 const output = temporaryDirectory('graded-nondeterministic-time-');
 fs.cpSync(path.join(repo, 'src/presentation/assets'), path.join(output, 'assets'), { recursive: true });
-fs.cpSync(path.join(repo, 'src/mathematics/assets/diagrams/computation'), path.join(output, 'assets/diagrams/computation'), { recursive: true });
+fs.cpSync(path.join(repo, 'src/libraries/complexity/assets/diagrams/computation'), path.join(output, 'assets/diagrams/computation'), { recursive: true });
 const preview = fs.readFileSync(path.join(output, 'assets/diagrams/computation/branch-allowance.svg'), 'utf8').replace('<svg ', '<svg class="figure-preview" ');
 fs.writeFileSync(path.join(output, 'index.html'), `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Branch allowance regression</title><link rel="stylesheet" href="assets/site.css"></head><body><main>
 <figure class="diagram"><div id="branches" class="interactive-figure" data-script="assets/diagrams/computation/branch-allowance.js">${preview}<div class="figure-stage" hidden></div></div><figcaption>Actual acceptance and a separate all-branch allowance.</figcaption></figure>

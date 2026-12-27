@@ -72,7 +72,43 @@ let generated_first body =
   check_ok "the generated LRA proof checks" result;
   !attempted, !replayed, !exact
 
+(* The simplifier writes [2 ^ (i + 40)] as [y + y] nested forty times over
+   [y = 2 ^ i]: forty-one distinct nodes on the spine of [+], and a tree of
+   2^40 leaves. *)
+let doubling proof = {|lemma doubling:
+  fixes i x : ℕ
+  shows 2 ^ (i + 40) < x
+by |} ^ proof
+
+(* The doubling lemma proved by [proof] under a control that is cancelled
+   at the poll after [polls], if given: its outcome, the polls made, the
+   search steps used and the work charged. *)
+let check_doubling ?polls proof =
+  let calls = ref 0 in
+  let cancelled () = incr calls; match polls with Some limit -> !calls > limit | None -> false in
+  let control = Search_control.start {Search_control.default with cancelled} in
+  let outcome, work = Work_budget.measured (fun () ->
+      match check_document ~control theory ("theory ArithDoubling where\n" ^ header ^ doubling proof ^ "\n") with
+      | Ok _ -> `Proved
+      | Error (diagnostic : Diagnostic.t) -> `Refused (Diagnostic.code_name diagnostic.code)
+      | exception Search_control.Cancelled -> `Cancelled) in
+  outcome, !calls, Search_control.used control, work
+
 let () =
+  run "linear arithmetic over a shared term walks its graph and observes cancellation" (fun () ->
+      let outcome, polls, steps, work = check_doubling "(simp; arith)" in
+      measure "(simp; arith) on the doubling: %d search steps, %d units of work, %d polls" steps work polls;
+      check (Printf.sprintf "arith refuses the doubling after %d units of work, a bound of its graph" work)
+        (outcome = `Refused "proof.failed" && work < 5_000_000);
+      let limit = polls / 2 in
+      let outcome, calls, _, _ = check_doubling ~polls:limit "(simp; arith)" in
+      check (Printf.sprintf "cancelled at poll %d of %d, the check stops at poll %d" (limit + 1) polls calls)
+        (outcome = `Cancelled && calls <= limit + 2));
+  run "the simplifier's splitting over a shared term costs its graph" (fun () ->
+      let outcome, _, steps, work = check_doubling "auto" in
+      measure "auto on the doubling: %d search steps, %d units of work" steps work;
+      check (Printf.sprintf "auto ends after %d search steps and %d units of work, a bound of its graph" steps work)
+        ((match outcome with `Refused _ -> true | `Proved | `Cancelled -> false) && work < 50_000_000));
   run "a generated LRA search past its allowance leaves the goal to exact elimination" (fun () ->
       let spins = ref 0 and exact = ref false in
       let module Spinning = Linear_simplex.Make (struct
@@ -499,7 +535,7 @@ using assms
 by arith
 |} in
       let _, entry = Library_fixture.load_with (Foundation.create (Bootstrap.create ())) "ClassicalLaws" text in
-      let excess = match entry.checked with
+      let excess = match Theory_loader.checked entry with
         | Some checked ->
             List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
             |> List.filter (fun (report : Diagnostic.t) -> report.code = Diagnostic.Statement_excess_grade)

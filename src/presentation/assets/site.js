@@ -147,8 +147,15 @@
     restoringFocus = true;
     try { back.focus(); } finally { restoringFocus = false; }
   };
+  /* A card already loaded describes its reference as the reference takes
+     the focus. One whose asset must first be loaded arrives after the
+     focus has been announced, so it is announced itself, its kind, place
+     and summary, if its reference still has the focus. */
+  const spoken = card => ['.where', '.summary']
+    .map(part => card.querySelector(part)?.textContent.replace(/\s+/g, ' ').trim()).filter(Boolean).join('. ');
   const show = target => {
     const request = ++popupRequest;
+    const key = cardKey(target), waited = !cardElements.has(key);
     popup.setAttribute('aria-busy', 'true');
     loadCard(target).then(found => {
       if (request !== popupRequest) return;
@@ -169,6 +176,7 @@
       popup.hidden = false;
       target.setAttribute('aria-describedby', 'graded-popup');
       place(target);
+      if (waited && cardElements.has(key) && document.activeElement === target) announce(spoken(card));
     });
   };
   const schedule = target => {
@@ -357,7 +365,9 @@
   const root = document.documentElement;
   const systemDark = matchMedia('(prefers-color-scheme: dark)');
   const system = () => (systemDark.matches ? 'dark' : 'light');
-  const dark = () => (root.dataset.theme || system()) === 'dark';
+  /* Without light-dark() the style sheet shows the light scheme alone. */
+  const schemes = typeof CSS !== 'undefined' && CSS.supports('color', 'light-dark(#000, #fff)');
+  const dark = () => schemes && (root.dataset.theme || system()) === 'dark';
   const labelTheme = () => {
     if (!themeButton) return;
     const next = dark() ? 'light' : 'dark';
@@ -445,8 +455,6 @@
         }
         const svg = element.querySelector('svg');
         element.classList.toggle('undrawn', !svg);
-        const caption = element.parentElement && element.parentElement.querySelector('figcaption');
-        if (caption) { if (svg) caption.setAttribute('aria-hidden', 'true'); else caption.removeAttribute('aria-hidden'); }
         if (!svg) continue;
         svg.setAttribute('role', 'img');
         svg.setAttribute('aria-label', element.dataset.alt || 'A diagram');

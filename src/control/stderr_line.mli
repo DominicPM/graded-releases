@@ -6,7 +6,15 @@ val print : string -> unit
     to the channel and flushes it, so that lines printed at once never
     interleave. A formatted print takes the channel's lock once for each
     piece it writes, and [prerr_endline] once for the text and again for the
-    newline, so their pieces can mix with another domain's. *)
+    newline, so their pieces can mix with another domain's. A standard error
+    that can no longer be written, as a pipe whose reader has gone, takes
+    the line and raises nothing, and is replaced as {!lost} does. *)
+
+val lost : unit -> unit
+(** Replace standard error, found unwritable, as a pipe whose reader has
+    gone, by the null device, so that every later write to it, such as an
+    exit handler's flush of a buffered formatter, succeeds and goes nowhere
+    rather than failing a run that has nothing left to tell that reader. *)
 
 val with_sink : (string -> unit) -> (unit -> 'a) -> 'a
 (** [with_sink capture action] runs [action] with every line {!print} is given,

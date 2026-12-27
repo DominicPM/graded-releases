@@ -190,7 +190,7 @@ Counter-mode constructions use one sampled complete function and a public bit
 length fixing chunk boundaries. Computed AES results establish functional
 behaviour; PRF/PRP-style security assumptions remain explicit. A semantic query
 budget is not a certificate of native running time or timing secrecy. Read the
-[cryptography entry point](../../src/mathematics/Cryptography/Cryptography.grd)
+[cryptography entry point](../../src/libraries/cryptography/Cryptography/Cryptography.grd)
 for the remaining obligations.
 
 ## Computability and complexity
@@ -213,7 +213,7 @@ Reductions include finite-program witnesses. Native Cook–Levin proves canonica
 binary CNF satisfiability NP-complete using a uniform polynomial-time native
 transducer. The library leaves `p_equals_np`, robustness across space models,
 TQBF completeness and `IP = PSPACE` open. See the
-[complexity overview](../../src/mathematics/Complexity/Complexity.grd).
+[complexity overview](../../src/libraries/complexity/Complexity/Complexity.grd).
 
 ## Programs and separation assertions
 

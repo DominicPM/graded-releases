@@ -60,17 +60,20 @@ let () =
           | None -> ())
         dependencies);
   run "no layer depends on a higher one" (fun () ->
-      List.iter
-        (fun (path, names) ->
-          match Option.bind (top path) rank with
-          | None -> ()
-          | Some own ->
-              List.iter
-                (fun name ->
-                  match Option.bind (Hashtbl.find_opt owners name) rank with
-                  | Some target when target > own ->
-                      check (path ^ " must not depend on " ^ name ^ ", in a higher layer") false
-                  | Some _ | None -> ())
-                names)
-        dependencies);
+      check "the record names modules of the layers" (Hashtbl.length owners > 0);
+      let upward =
+        List.concat_map
+          (fun (path, names) ->
+            match Option.bind (top path) rank with
+            | None -> []
+            | Some own ->
+                List.filter_map
+                  (fun name ->
+                    match Option.bind (Hashtbl.find_opt owners name) rank with
+                    | Some target when target > own -> Some (path ^ " depends on " ^ name ^ ", in a higher layer")
+                    | Some _ | None -> None)
+                  names)
+          dependencies
+      in
+      check_eq "no source depends on a module of a higher layer" ~show:(String.concat "\n") [] upward);
   finish ()

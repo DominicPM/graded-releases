@@ -70,4 +70,5 @@ let () =
         Search_control.used control in
       let ten = steps 10 and twenty = steps 20 and forty = steps 40 in
       check (Printf.sprintf "steps grow linearly (%d, %d, %d)" ten twenty forty)
-        (twenty < 3 * ten && forty < 3 * twenty))
+        (twenty < 3 * ten && forty < 3 * twenty));
+  finish ()

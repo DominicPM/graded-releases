@@ -1,17 +1,17 @@
 (** Assertion helpers shared by the test executables.  A failed assertion is
-    counted and reported, and {!finish} exits with status 1 if any failed, so
-    one executable reports every failure of a run.  An executable that ends
-    without {!finish}, by returning or by [exit], still fails, with status 2,
-    when an assertion failed.  One that uses more processor time than
-    [GRADED_TEST_TIMEOUT] seconds (by default 1800, and without limit when it
-    is 0) is ended with status 3, naming the block it was in. *)
+    counted and reported, and the executable exits with status 2 as it ends,
+    by returning or by [exit], if any failed or if a test module ran neither
+    an assertion nor a block, so that one executable, and every test module
+    linked into it, reports every failure of a run.  Assertions may be made
+    from several domains: each is counted, and a domain spawned inside a
+    block reports under its name.  A test module that uses more processor
+    time than [GRADED_TEST_TIMEOUT] seconds (by default 1800, and without
+    limit when it is 0) ends the executable with status 3, naming the block
+    it was in. *)
 
 open Graded
 
 (** {1 Assertions} *)
-
-(** The number of failures so far. *)
-val failures : int ref
 
 (** [check name condition] counts and reports a failure named [name] unless
     [condition] holds. A failure is reported under the names of the blocks
@@ -31,12 +31,26 @@ val check_eq : ?equal:('a -> 'a -> bool) -> string -> show:('a -> string) -> 'a 
     blocks enclosing this one. *)
 val run : string -> (unit -> unit) -> unit
 
-(** Exit with status 1 if any assertion failed, saying, when a randomised
-    test ran, which seed repeats the run. An executable in which neither an
-    assertion nor a block ran fails. With [GRADED_TEST_VERBOSE] set, also
-    print how many assertions ran, and name each block in which none did:
-    such a block checks something only if it raises when that fails. *)
+(** [succeeds name f] is a failure named [name] unless [f ()] returns,
+    reporting the exception it raised: an assertion for a step, such as a
+    compiled client's run, that checks what it runs by raising. *)
+val succeeds : string -> (unit -> unit) -> unit
+
+(** End a test module: it fails if neither an assertion nor a block ran in
+    it, and each of its blocks in which no assertion ran is named, since such
+    a block checks something only if it raises when that fails. The next
+    module has the whole processor-time limit. The verdict waits for the
+    executable to end, when the failures are counted, with the seed that
+    repeats the run when a randomised test ran, and, with
+    [GRADED_TEST_VERBOSE] set, the number of assertions. With
+    [GRADED_TEST_VERBOSE] set, each module also reports the processor time
+    it used, which decides how test modules share executables. *)
 val finish : unit -> unit
+
+(** Declare this run of the executable a helper that asserts nothing, such as
+    a child process a test spawns or a mode that prints the data a test
+    checks: ending it gives no verdict. *)
+val helper : unit -> unit
 
 (** {1 Randomness} *)
 
@@ -182,9 +196,10 @@ val contains : string -> string -> bool
 
 (** {1 Files} *)
 
-(** A fresh private directory, its real path, whose prefix is [prefix];
-    it and everything in it is removed when the test executable exits,
-    symbolic links unlinked rather than followed. *)
+(** [temporary_directory prefix] is {!Scratch.directory}[ prefix]: a fresh
+    private directory, its real path, whose name starts with [prefix]; it and
+    everything in it is removed when the test executable exits, symbolic links
+    unlinked rather than followed. *)
 val temporary_directory : string -> string
 
 (** Give this process, and the programs it starts from now on, a fresh runtime

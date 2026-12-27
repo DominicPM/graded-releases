@@ -40,6 +40,8 @@ make sail-to-graded        # build the plugin
 make sail-to-graded-test   # the golden tests
 make sail-arm-sources      # fetch the pinned Arm model
 make sail-arm-model        # translate the pinned Arm model (see Surveying)
+make sail-riscv-sources    # fetch the pinned RISC-V model
+make sail-riscv-check      # translate the published RISC-V configurations and compare them
 bin/sail_to_graded/toolchain.sh check          # preflight alone
 bin/sail_to_graded/toolchain.sh exec COMMAND   # any command in the toolchain
 ```
@@ -610,12 +612,15 @@ bodies. The SVE theory includes the five quadword and five predicated scalar
 reduction decoders and their measured reduction. The AArch32 theory includes
 both `VMOVL` decoders and the execution functions specialised at the widths in Sail.
 The commands below
-regenerate `Language.AArch64.Specification` and compare it with the library.
+regenerate `Language.AArch64.Specification` and compare it with the
+committed theories beneath `AARCH64_LIBRARY`, the root of the `aarch64`
+[library](../../docs/libraries.md) that holds them, by default
+`src/libraries/aarch64`.
 
 ```
 make sail-arm-sources   # clone sail-arm at the pinned commit into SAIL_ARM
 make sail-arm-model     # translate it into _build/sail-arm/out
-make sail-arm-check     # diff that against the committed specification
+make sail-arm-check     # diff that against the committed specification in AARCH64_LIBRARY
 make sail-arm-record    # after the check, record the translator and theories it agreed on
 make sail-arm-bench     # time and peak memory of the roots and the strict initialised model
 ```
@@ -834,7 +839,12 @@ bin/sail_to_graded/toolchain.sh exec bash bin/sail_to_graded/riscv-matrix.sh --c
 ```
 
 The check generates into a fresh directory and returns a nonzero status if
-the theory trees differ.
+the theory trees differ. It compares them with the theories beneath
+`RISCV_LIBRARY`, the root of the `riscv` library that holds
+`Language/RISCV`, by default `src/libraries/riscv`. `make sail-riscv-sources` clones the pinned checkout,
+`make sail-riscv-configurations` runs the CMake step above, and
+`make sail-riscv-model` and `make sail-riscv-check` run the matrix for the
+two published configurations, generating or checking them.
 
 With a shard table, the optional `SAIL_DECODER_PARTS` list selects exact
 rewritten Sail function names for independent first-success pieces. Each

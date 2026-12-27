@@ -46,10 +46,6 @@ def replace_bit : bits → bits → bits where replace_bit value other = apply_b
 |}
 let theory = loaded.theory
 let parse theory text = Parser.parse_type (Theory.syntax theory) ~scope:(Theory.scope theory) text
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in
-  find 0
 
 let () =
   run "quotient evidence is visible and retains its declaration" (fun () ->

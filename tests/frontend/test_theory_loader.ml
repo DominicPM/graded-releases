@@ -16,6 +16,37 @@ let source name version text = Source.make ~uri:("file:///" ^ name ^ ".grd") ~ve
    prelude's natural numerals. *)
 
 let () =
+  run "a load checks first the theories whose recorded checks took longest" (fun () ->
+      (* Three independent imports of a root on two processors: the two
+         that weigh most are dispatched first, and the third only once one
+         of them has finished. By source size Small weighs least; by their
+         records, Large does. *)
+      let texts = ["Small", "theory Small where\ndef small_value : prop where small_value = ⊤\n";
+                   "Medium", "theory Medium where\ndef medium_value : prop where medium_value = ⊤\n" ^ String.make 1024 ' ';
+                   "Large", "theory Large where\ndef large_value : prop where large_value = ⊤\n" ^ String.make 4096 ' ';
+                   "Top", "theory Top where\nimport Small\nimport Medium\nimport Large\n"] in
+      let read name = match List.assoc_opt (Theory_name.to_string name) texts with
+        | Some text -> Ok (source (Theory_name.to_string name) 1 text)
+        | None -> Error "missing" in
+      (* The import whose check began last. Not the first to begin after
+         another's ended: on a busy host the second processor may start only
+         after the first has checked one theory and taken the next. *)
+      let last recorded =
+        let started = ref [] and lock = Mutex.create () in
+        let on_activity event = Mutex.protect lock (fun () -> match event with
+            | Theory_loader.Checking name when Theory_name.to_string name <> "Top" ->
+                started := Theory_name.to_string name :: !started
+            | _ -> ()) in
+        ignore (Theory_loader.load ~jobs:2 ~on_activity (Theory_loader.create ?recorded base) ~read (theory_name "Top") |> success);
+        match !started with [] -> "none" | latest :: _ -> latest in
+      check_eq "without a record, the smallest source waits" ~show:Fun.id "Small" (last None);
+      let recorded name = match Theory_name.to_string name with
+        | "Small" -> Some 30. | "Medium" -> Some 20. | "Large" -> Some 0.1 | _ -> None in
+      check_eq "with one, the theory whose check took least" ~show:Fun.id "Large" (last (Some recorded));
+      (* A theory without a record is weighed by its source at the rate of
+         the recorded ones. *)
+      let partial name = match Theory_name.to_string name with "Small" -> Some 0.06 | "Medium" -> Some 0.001 | _ -> None in
+      check_eq "and one without a record by its source, at the recorded rate" ~show:Fun.id "Medium" (last (Some partial)));
   run "retained canonical theories release captured readers and preserve deferred hidden-name diagnostics" (fun () ->
       List.iter (fun (present, proposal) ->
           let stable_calls = ref 0 in
@@ -52,7 +83,7 @@ let () =
           Domain_cache.clear (); Gc.full_major (); Gc.full_major ();
           check "the still-live canonical theory owns neither reader nor unrelated captured source"
             (not (Weak.check weak 0) && not (Weak.check weak_reader 0));
-          let checked = Option.get entry.Theory_loader.checked in
+          let checked = Option.get (Theory_loader.checked entry) in
           let command = List.nth checked.document.commands 1 and result = List.nth checked.results 1 in
           let show warnings = List.map (fun (warning : Diagnostic.t) -> warning.code, warning.message) warnings in
           check "the server-owned resolver decides whether an unread Lib was available"
@@ -172,7 +203,7 @@ let () =
       let authority = Theory_loader.authority base and observations = Weak.create 1 in
       let populate () =
         let _, entry = Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Retained") |> success in
-        let checked = Option.get entry.checked in
+        let checked = Option.get (Theory_loader.checked entry) in
         let proof = (List.nth checked.results 1).proof in
         Weak.set observations 0 (Some proof);
         ref (Some entry), checked.initial, List.map (fun (result : Theory_document.result) -> result.theory) checked.results,
@@ -193,7 +224,7 @@ let () =
       let steps = ref [] in
       let _, current = Theory_loader.shared_load ~jobs:1 ~on_steps:(fun count -> steps := count :: !steps)
           authority ~read (theory_name "Retained") |> success in
-      let checked = Option.get current.checked in
+      let checked = Option.get (Theory_loader.checked current) in
       check "the replayable canonical entry needs no source recheck" (List.for_all (( = ) 0) !steps);
       check "initial and per-command lexical theories retain their exact identities"
         (checked.initial == initial && List.for_all2 (fun expected (result : Theory_document.result) -> expected == result.theory)
@@ -219,6 +250,18 @@ let () =
       let before = !visits in
       ignore (Theory_loader.trim_caches authority);
       check "maintenance does not run arbitrary publisher callbacks" (!visits = before));
+
+  run "a faulty publication listener stops neither the others nor the load that publishes" (fun () ->
+      let authority = Theory_loader.authority base in
+      let heard = ref 0 in
+      Theory_loader.on_publish authority (fun () -> incr heard);
+      Theory_loader.on_publish authority (fun () -> failwith "listener defect");
+      let read name = if Theory_name.to_string name = "Heard" then Ok (source "Heard" 1 "theory Heard where alias item = prop") else Error "missing" in
+      ignore (Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Heard") |> success);
+      let faults = (Theory_loader.cache_usage authority).faults in
+      check "the load published, the other listener heard it, and the defect is recorded once"
+        (!heard > 0 && List.length faults = 1 && contains (List.hd faults) "listener defect"
+         && (Theory_loader.cache_usage authority).hot = 1));
 
   run "tracked load ownership survives a registration-time control fault" (fun () ->
       let authority = Theory_loader.authority base in
@@ -501,7 +544,8 @@ let () =
         Some Theory_loader.{
           observe_proved = (fun _ -> incr proved);
           complete_theory = (fun _ -> incr completed);
-          close_verification = (fun () -> incr closed); image = None; install = (fun _ -> None)} in
+          close_verification = (fun () -> incr closed); image = None; interface = None; exportable = false; install_exported = (fun ~linked:_ _ _ -> None);
+          install = (fun _ _ -> None)} in
       let document = source "Verified" 1 "theory Verified where lemma fact: shows ⊤ by truth" in
       let read name = if Theory_name.to_string name = "Verified" then Ok document else Error "missing" in
       let authority = Theory_loader.authority ~verifier base in
@@ -605,7 +649,7 @@ let () =
         | "Elsewhere.Target" -> Ok target
         | _ -> Error "missing" in
       let _, entry = success (Theory_loader.load (Theory_loader.create base) ~read (theory_name "Root")) in
-      let warnings = (Option.get entry.Theory_loader.checked).warnings in
+      let warnings = (Option.get (Theory_loader.checked entry)).warnings in
       check "the invalid name produces one documentation warning"
         (match warnings with
          | [warning] -> warning.Diagnostic.code = Diagnostic.Documentation_link
@@ -642,7 +686,7 @@ let () =
         | "Root" -> Ok root
         | "Elsewhere.Target" -> Option.to_result ~none:"missing" !target
         | _ -> Error "missing" in
-      let warnings entry = (Option.get entry.Theory_loader.checked).warnings in
+      let warnings entry = (Option.get (Theory_loader.checked entry)).warnings in
       let cache, first = success (Theory_loader.load (Theory_loader.create base) ~read (theory_name "Root")) in
       check_eq "only the unknown target is warned about" ~show:string_of_int 1 (List.length (warnings first));
       check "navigation imports no theory, even when its source imports the caller"
@@ -657,7 +701,7 @@ let () =
       let cache, removed = success (Theory_loader.load cache ~read (theory_name "Root")) in
       check_eq "removing a navigation target refreshes a cached document" ~show:string_of_int 2 (List.length (warnings removed));
       let theorem entry = List.find_map (fun (result : Theory_document.result) -> result.theorem)
-          (Option.get entry.Theory_loader.checked).results |> Option.get in
+          (Option.get (Theory_loader.checked entry)).results |> Option.get in
       check "refresh preserves the checked proof" (theorem first == theorem removed);
       target := Some (source "Elsewhere.Target" 2 "theory Wrong.Name where");
       let cache, wrong = success (Theory_loader.load cache ~read (theory_name "Root")) in
@@ -689,7 +733,7 @@ let () =
         :: List.remove_assoc "Root" !files;
       let cache, appended = success (Theory_loader.load cache ~read (theory_name "Root")) in
       check "root edits and import permutations retain a checked prefix"
-        ((Option.get appended.checked).reused = 1);
+        ((Option.get (Theory_loader.checked appended)).reused = 1);
       check "prefix theorem retains its kernel identity"
         (List.hd (Theory.fact first.theory (id "Root.refl")).theorems
          == List.hd (Theory.fact appended.theory (id "Root.refl")).theorems);
@@ -697,10 +741,65 @@ let () =
         :: List.remove_assoc "A" !files;
       let _, changed = success (Theory_loader.load cache ~read (theory_name "Root")) in
       check "ancestor edit invalidates descendant" (changed.theory != first.theory);
-      check "ancestor edits prohibit command reuse" ((Option.get changed.checked).reused = 0);
+      check "ancestor edits prohibit command reuse" ((Option.get (Theory_loader.checked changed)).reused = 0);
       check "unaffected sibling retained" (List.assoc (theory_name "B") changed.dependencies == List.assoc (theory_name "B") first.dependencies);
       check "new ancestor fact visible" ((Theory.fact changed.theory (id "A.true")).theorems <> []));
 
+  run "an import whose interface a recheck leaves unchanged is not checked again in its importers" (fun () ->
+      let lower version body = source "Lower" version ("theory Lower where\n" ^ body) in
+      let original = "def twice : prop → prop where twice p = p ∧ p\n\
+                      lemma twice_true: shows twice ⊤\nproof -\n  show ?thesis by (simp add: twice.def)\nqed\n\
+                      declare twice.def [simp]\n" in
+      let files = ref [
+          "Lower", lower 1 original;
+          "Middle", source "Middle" 1 "theory Middle where\nimport Lower\nlemma used: shows Lower.twice ⊤ by (rule Lower.twice_true)\n";
+          "Root", source "Root" 1 "theory Root where\nimport Middle\nimport Lower\nlemma again: shows Lower.twice ⊤ by (rule Middle.used)\n"] in
+      let read name = match List.assoc_opt (Theory_name.to_string name) !files with
+        | Some source -> Ok source | None -> Error "missing" in
+      let entry cache name = List.assoc (theory_name name) (Theory_loader.entries cache) in
+      let digests cache =
+        let named = Hashtbl.create 8 in
+        List.iter (fun (theory, entry) -> Option.iter (fun (checked : Theory_document.checked) ->
+            Hashtbl.replace named (Source.identity checked.document.source) theory) (Theory_loader.checked entry))
+          (Theory_loader.entries cache);
+        List.map (fun name -> Theory_interface.digest ~imported:(fun source -> Hashtbl.find_opt named (Source.identity source))
+                     (Option.get (Theory_loader.checked (entry cache name)))) ["Middle"; "Root"] in
+      let cache, _ = success (Theory_loader.load ~jobs:1 (Theory_loader.create base) ~read (theory_name "Root")) in
+      let edit version body =
+        files := ("Lower", lower version body) :: List.remove_assoc "Lower" !files;
+        fst (success (Theory_loader.load ~jobs:1 cache ~read (theory_name "Root"))) in
+      let kept edited name = (entry edited name).theory == (entry cache name).theory in
+      List.iteri (fun index (what, body) ->
+          let edited = edit (index + 2) body in
+          check ("the edited import has its new document after " ^ what)
+            (Source.version (Option.get (Theory_loader.checked (entry edited "Lower"))).document.source = index + 2);
+          check ("but its importers join the theory they joined before, after " ^ what)
+            (kept edited "Lower" && kept edited "Middle" && kept edited "Root");
+          (* The importers kept give what a cold check of the edited sources gives. *)
+          let cold, _ = success (Theory_loader.load ~jobs:1 (Theory_loader.create base) ~read (theory_name "Root")) in
+          check ("and what a cold check gives, after " ^ what) (digests edited = digests cold && List.for_all Option.is_some (digests cold));
+          (* What importers hold lies in the source the published theory was
+             checked from; a client is shown it where the new check has it. *)
+          let origin theory = List.hd (Theory.fact theory (id "Lower.twice_true")).origins in
+          let held = origin (entry edited "Lower").theory
+          and current = origin (Option.get (Theory_loader.checked (entry edited "Lower"))).theory in
+          let shown = Source_forwarding.forward held in
+          check ("a held range is shown where the new check has it, after " ^ what)
+            (held.source != current.source && shown.source == current.source
+             && shown.start = current.start && shown.stop = current.stop);
+          let line json = Graded_wire.Json.(as_integer (member "line" (member "start" (member "range" json)))) in
+          check ("and a client is given its line there, after " ^ what)
+            (line (Graded_editor.Lsp_json.location held) = (Source.position current.source current.start).line))
+        ["another proof of a lemma", "def twice : prop → prop where twice p = p ∧ p\n\
+                                      lemma twice_true: shows twice ⊤\nproof -\n  show ?thesis by (simp only: twice.def; split; truth)\nqed\n\
+                                      declare twice.def [simp]\n";
+         "blank lines moving every command", "\n\n" ^ original];
+      List.iteri (fun index (what, body) ->
+          let edited = edit (index + 10) body in
+          check ("importers are checked again after " ^ what) (not (kept edited "Middle") && not (kept edited "Root")))
+        ["a simplification rule withdrawn", "def twice : prop → prop where twice p = p ∧ p\n\
+                                             lemma twice_true: shows twice ⊤\nproof -\n  show ?thesis by (simp add: twice.def)\nqed\n";
+         "a lemma added", original ^ "lemma extra: shows ⊤ by truth\n"]);
   run "automation invalidation crosses an unchanged imports-only intermediate" (fun () ->
       let text attribute = "theory A where def f : prop → prop where f p = p declare f.def [" ^ attribute ^ "] " in
       let a = ref (source "A" 1 (text "simp")) in
@@ -714,8 +813,8 @@ let () =
       a := source "A" 2 (text "algebra");
       let cache, after = success (Theory_loader.load ~jobs:1 cache ~read (theory_name "B")) in
       check "the intermediate keeps its source text and actual nominal declarations"
-        ((Source.text (Option.get before.checked).document.source =
-          Source.text (Option.get after.checked).document.source)
+        ((Source.text (Option.get (Theory_loader.checked before)).document.source =
+          Source.text (Option.get (Theory_loader.checked after)).document.source)
          && Kernel.Signature.same_declarations (Theory.signature before.theory) (Theory.signature after.theory));
       check "the descendant observes removal of its transitive simplification rule"
         (Result.is_error (Theory_loader.load ~jobs:1 cache ~read (theory_name "C"))));
@@ -751,7 +850,7 @@ let () =
           check "every actual nominal declaration survives the graph relocation"
             (Kernel.Signature.same_declarations (Theory.signature before.theory) (Theory.signature after.theory));
           check "the root moves to the current version"
-            (match after.checked with Some checked -> Source.version checked.document.source = 1 | None -> false);
+            (match Theory_loader.checked after with Some checked -> Source.version checked.document.source = 1 | None -> false);
           check "imports of unchanged text are reused as checked, at any revision"
             (List.for_all (fun (name, (entry : Theory_loader.entry)) ->
                  Theory_name.to_string name = Theory_name.to_string root
@@ -1048,14 +1147,14 @@ let () =
           success (Theory_loader.shared_check ~jobs:1 ~proposals:[name] authority ~read [name])) in
       let proposed = success (Result.map_error fst (List.assoc name outcomes)) in
       check "the edited root keeps the results needed for its receipt"
-        ((Option.get proposed.checked).results <> []);
+        ((Option.get (Theory_loader.checked proposed)).results <> []);
       let usage = Theory_loader.cache_usage authority in
       check "only the previously requested import retains command results"
         (usage.canonical = 2 && usage.with_results = 1);
       check "the proposal does not evict the warm import's existing results" (load "Warm" == warm);
       let cold = load "Cold" in
       check "requesting the cold import directly recovers its command results"
-        ((Option.get cold.checked).results <> []));
+        ((Option.get (Theory_loader.checked cold)).results <> []));
   run "changed automation invalidates descendants with unchanged nominal declarations" (fun () ->
       let text attribute = "theory A where def f : prop → prop where f p = p declare f.def [" ^ attribute ^ "] " in
       let a = ref (source "A" 1 (text "simp")) in
@@ -1245,12 +1344,15 @@ let () =
           Theory_loader.shared_check ~jobs:1 ~control ~on_activity ~proposals:[theory_name "Proposed"] authority ~read [theory_name "Proposed"] with
         | _ -> false
         | exception Search_control.Cancelled -> true);
+      (* The ancestor was checked as an import, so it is kept as importers
+         read it, which a load reading it so takes without checking it. *)
       let steps = ref [] in
-      let cache, _ = success (Theory_loader.shared_load ~jobs:1 ~on_steps:(fun n -> steps := n :: !steps)
-          authority ~read (theory_name "Ancestor")) in
+      ignore (success (Theory_loader.shared_check ~jobs:1 ~on_steps:(fun n -> steps := n :: !steps) ~root_results:false
+                         ~proposals:[] authority ~read [theory_name "Ancestor"]));
       check "the completed ancestor needs no replay" (!steps = [0]);
       check "cancellation does not publish the proposal"
-        (not (List.mem_assoc (theory_name "Proposed") (Theory_loader.entries cache))));
+        (not (List.exists (fun (observation : Theory_loader.observation) -> Theory_name.to_string observation.name = "Proposed")
+                (Theory_loader.observations authority))));
   run "unrelated preparations retain their separate unchanged imports" (fun () ->
       let authority = Theory_loader.authority base in
       let entered = Atomic.make false and released = Atomic.make false in
@@ -1280,8 +1382,8 @@ let () =
           ignore (success (Theory_loader.shared_check ~jobs:1 ~proposals:[theory_name "P"] authority ~read [theory_name "P"])));
       ignore (success (Domain.join later));
       let steps = ref [] in
-      ignore (success (Theory_loader.shared_load ~jobs:1 ~on_steps:(fun n -> steps := n :: !steps)
-          authority ~read (theory_name "Later")));
+      ignore (success (Theory_loader.shared_check ~jobs:1 ~on_steps:(fun n -> steps := n :: !steps) ~root_results:false
+                         ~proposals:[] authority ~read [theory_name "Later"]));
       check "a competing proposal does not discard the later import" (!steps = [0]);
       let entries = List.map (fun (observation : Theory_loader.observation) -> observation.name, observation.outcome)
           (Theory_loader.observations authority) in
@@ -1674,6 +1776,33 @@ let () =
       check_eq "every theory passed" ~show:string_of_int (leaves + links + 1) (List.length (List.filter (fun (_, status) -> status = Theory_loader.Passed) closure));
       check (Printf.sprintf "at most the leaves and the link in hand are held at once (%d of %d)" !most (leaves + links))
         (!most <= leaves + 20));
+  run "a publication keeps no document of a theory it has yet to check once discovery has read it" (fun () ->
+      (* Two hundred theories of a hundred lemmas each. A parsed document is
+         several times its source, so a load holding every document when
+         discovery ends holds several times the closure's source: twelve
+         times, when this was written. *)
+      let theories = 200 and lemmas = 100 in
+      let text index =
+        let name = Printf.sprintf "Wide%d" index in
+        "theory " ^ name ^ " where" ^ (if index > 0 then Printf.sprintf " import Wide%d" (index - 1) else "")
+        ^ String.concat "" (List.init lemmas (fun lemma -> Printf.sprintf "\nlemma fact_%d: shows ⊤ by truth" lemma)) in
+      let sources = Array.init theories (fun index -> source (Printf.sprintf "Wide%d" index) 1 (text index)) in
+      let read theory = match Scanf.sscanf_opt (Theory_name.to_string theory) "Wide%d%!" Fun.id with
+        | Some index when index < theories -> Ok sources.(index)
+        | Some _ | None -> Error "missing" in
+      let source_bytes = Array.fold_left (fun total source -> total + String.length (Source.text source)) 0 sources in
+      Gc.full_major ();
+      let before = (Gc.quick_stat ()).live_words in
+      let held = ref 0 in
+      let on_activity = function
+        | Theory_loader.Closure _ -> Gc.full_major (); held := ((Gc.quick_stat ()).live_words - before) * (Sys.word_size / 8)
+        | _ -> () in
+      ignore (success (Theory_loader.check_publication ~jobs:1 ~on_activity ~on_checked:(fun _ _ -> ()) base ~read
+                         (theory_name (Printf.sprintf "Wide%d" (theories - 1)))));
+      (* The sources were made before the load, so they are not counted. *)
+      check (Printf.sprintf "discovery keeps less than the sources it read (%d bytes more held, for %d bytes of source)"
+               !held source_bytes)
+        (!held < source_bytes));
   run "failure retains warm entries for later branches" (fun () ->
       let authority = Theory_loader.authority base in
       let old = source "B" 1 "theory B where data flag = Off | On nat " in
@@ -1979,9 +2108,7 @@ by truth|};
           | Some text -> Ok (source (Theory_name.to_string name) 1 text) | None -> Error "missing" in
         Result.map snd (Theory_loader.load (Theory_loader.create base) ~read (theory_name "Root")) in
       List.iter (fun (name, importer) ->
-          match load importer with
-          | Ok _ -> ()
-          | Error diagnostic -> check (name ^ ": " ^ Diagnostic.to_string diagnostic) false)
+          check_ok name (load importer))
         ["over a hidden instance", "Private"; "over a visible instance", "Instances"]);
   run "independent instances of one class and head conflict at their join, naming both" (fun () ->
       let instance name = "theory " ^ name ^ " where import Lib\ninstance Lib.pointed Lib.colour where\n  def point : Lib.colour where\n    point = Lib.Red\nby truth" in
@@ -2038,12 +2165,8 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
           | Some text -> Ok (source (Theory_name.to_string name) 1 text) | None -> Error "missing" in
         Work_budget.with_limit ~steps:2_000_000 ~poll:ignore (fun () ->
             Theory_loader.load (Theory_loader.create base) ~read (theory_name "Root")) in
-      (match load " import Marked" with
-       | Ok _ -> ()
-       | Error diagnostic -> check ("with the instance visible: " ^ Diagnostic.to_string diagnostic) false);
-      match load "" with
-      | Ok _ -> ()
-      | Error diagnostic -> check ("through the ancestry: " ^ Diagnostic.to_string diagnostic) false);
+      check_ok "with the instance visible" (load " import Marked");
+      check_ok "through the ancestry" (load ""));
   run "where theories retain structural scope errors" (fun () ->
       check "a duplicate import is a syntax error"
         (match parse_theory (source "Root" 1 "theory Root where import A import A  ") with
@@ -2130,6 +2253,39 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       let events, _ = observe "lemma general: fixes beacon : prop \u{2192} prop shows beacon p = p by refl" in
       check "a fixed variable shadows the constant without a warning"
         (not (List.exists (function Theory_loader.Warned _ -> true | _ -> false) events)));
+  run "a local claim that reads a hidden constant's name as a variable is refused before its proof runs" (fun () ->
+      (* [Lib] is in the ancestry of [Root] through [Between], but no import
+         of [Root] makes [beacon] visible. A statement so read is warned
+         about; a local claim is refused, at the name, before its proof. *)
+      let files root = [
+        "Lib", "theory Lib where\ndef beacon : prop \u{2192} prop where beacon p = p\n";
+        "Between", "theory Between where\nimport Lib\n";
+        "Root", "theory Root where\nimport Between\n" ^ root ^ "\n"] in
+      let status root =
+        let read name = match List.assoc_opt (Theory_name.to_string name) (files root) with
+          | Some text -> Ok (source (Theory_name.to_string name) 1 text) | None -> Error "missing" in
+        match Theory_loader.check ~jobs:1 (Theory_loader.create base) ~read (theory_name "Root") with
+        | Ok (_, statuses) -> List.assoc_opt "Root" (List.map (fun (name, status) -> Theory_name.to_string name, status) statuses)
+        | Error diagnostic -> failwith diagnostic.message in
+      check "a statement that reads the name as a variable still checks"
+        (status "lemma general: shows beacon p \u{21D2} beacon p by iprover" = Some Theory_loader.Passed);
+      let refused label claim =
+        match status ("lemma ident: shows q \u{21D2} q\nproof -\n  " ^ claim ^ "\n  show ?thesis by iprover\nqed") with
+        | Some (Theory_loader.Failed diagnostic) ->
+            check_eq (label ^ ": the code") ~show:Fun.id "term.hidden_constant" (Diagnostic.code_name diagnostic.code);
+            check_eq (label ^ ": at the name") ~show:Fun.id "beacon" (Source.slice diagnostic.primary);
+            check (label ^ ": naming the declaring theory: " ^ diagnostic.message)
+              (Text.contains diagnostic.message "Lib declares a constant \u{201C}beacon\u{201D}")
+        | _ -> check (label ^ " is refused") false in
+      refused "a have" "have h: beacon p \u{21D2} beacon p by iprover";
+      (* The claim is refused before its proof, which names no fact, is read. *)
+      refused "a have whose proof would fail" "have h: beacon p = p\n    by (rule no_such_fact)";
+      refused "an obtain" "obtain r where beacon r = r by iprover";
+      refused "an assume" "assume h: beacon q";
+      (match status "lemma ident: shows q \u{21D2} q\nproof -\n  have h: beacon q \u{21D2} beacon q for beacon : prop \u{2192} prop by iprover\n  show ?thesis by iprover\nqed" with
+       | Some Theory_loader.Passed -> check "a variable the claim declares may share the name" true
+       | Some (Theory_loader.Failed diagnostic) -> check ("a variable the claim declares may share the name: " ^ diagnostic.message) false
+       | _ -> check "a variable the claim declares may share the name" false));
   run "a nested argument whose container a theory the ancestry lacks registers names that theory" (fun () ->
       (* [Boxes] registers the container of [Box]'s boxes, and nothing [Root]
          imports reaches it: the authority indexes the registration, so a
@@ -2551,7 +2707,7 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       let root = source "Root" 1 "theory Root where\nimport A\nlemma again: shows r ⇒ r by (intro; assumption)\n" in
       let read name = match Theory_name.to_string name with "A" -> Ok !a | "Root" -> Ok root | _ -> Error "missing" in
       let snapshots (entry : Theory_loader.entry) =
-        List.concat_map (fun (result : Theory_document.result) -> Theory_document.snapshots result.proof) (Option.get entry.checked).results in
+        List.concat_map (fun (result : Theory_document.result) -> Theory_document.snapshots result.proof) (Option.get (Theory_loader.checked entry)).results in
       (* The observations of a theory checked as the requested one. *)
       let direct () =
         let _, entry = success (Theory_loader.load ~jobs:1 (Theory_loader.create base) ~read (theory_name "A")) in
@@ -2563,7 +2719,7 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       let cache, importer = success (Theory_loader.load ~jobs:1 (Theory_loader.create base) ~read (theory_name "Root")) in
       let dependency = List.assoc (theory_name "A") (Theory_loader.entries cache) in
       let pending (entry : Theory_loader.entry) = List.exists (fun (result : Theory_document.result) -> Theory_document.pending result.proof)
-          (Option.get entry.checked).results in
+          (Option.get (Theory_loader.checked entry)).results in
       check "the requested theory is observed as it is checked" (snapshots importer <> [] && not (pending importer));
       check "a theory it imports is not" (pending dependency);
       check "a theory it imports gives the observations it would have as the requested theory"
@@ -2571,7 +2727,7 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       check "after which it is" (not (pending dependency));
       check "and the same ones again" (describe (snapshots dependency) = expected);
       check "its theorems and declarations do not depend on them"
-        (List.length (List.filter_map (fun (result : Theory_document.result) -> result.theorem) (Option.get dependency.checked).results) = 2
+        (List.length (List.filter_map (fun (result : Theory_document.result) -> result.theorem) (Option.get (Theory_loader.checked dependency)).results) = 2
          && (Theory.fact importer.theory (id "A.second")).theorems <> []);
       (* Documentation above the header moves every command: the observations of the reused ones are moved too. *)
       a := source "A" 2 ("/// Moved down.\ntheory A where\n" ^ proofs);
@@ -2587,7 +2743,7 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       let verifier (input : Theory_loader.verification_input) =
         sessions := Theory_name.to_string input.verification_document.name :: !sessions;
         Some Theory_loader.{observe_proved = ignore; complete_theory = ignore; close_verification = ignore;
-          image = None; install = (fun _ -> None)} in
+          image = None; interface = None; exportable = false; install_exported = (fun ~linked:_ _ _ -> None); install = (fun _ _ -> None)} in
       let read name = match Theory_name.to_string name with
         | "Base" -> Ok (source "Base" 1 "theory Base where lemma known: shows ⊤ by truth")
         | "Edited" -> Ok (source "Edited" 2 "theory Edited where import Base lemma changed: shows ⊤ by truth")
@@ -2622,6 +2778,25 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       check "a reused entry is kept" (Weak.check weak 0);
       check "the least recently used entry is evicted" (not (Weak.check weak 1));
       check "more recently published entries are kept" (Weak.check weak 2 && Weak.check weak 3 && Weak.check weak 4));
+
+  run "the warm cache evicts a theory nothing warm imports, never an import a warm theory still holds" (fun () ->
+      let read name = match Theory_name.to_string name with
+        | "Bottom" -> Ok (source "Bottom" 1 "theory Bottom where def low : prop where low = ⊤")
+        | "Middle" -> Ok (source "Middle" 1 "theory Middle where import Bottom def mid : prop where mid = ⊤")
+        | "Summit" -> Ok (source "Summit" 1 "theory Summit where import Middle def high : prop where high = ⊤")
+        | "Aside" -> Ok (source "Aside" 1 "theory Aside where def apart : prop where apart = ⊤")
+        | _ -> Error "missing" in
+      let authority = Theory_loader.authority ~retention:3 base in
+      let weak = Weak.create 2 in
+      let populate () =
+        let _, summit = success (Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Summit")) in
+        Weak.set weak 0 (Some summit.theory);
+        check_eq "a theory and its imports are owned together" ~show:string_of_int 3 (Theory_loader.cache_usage authority).hot;
+        ignore (success (Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Aside"))) in
+      populate ();
+      Domain_cache.clear (); (try raise Exit with Exit -> ()); Gc.full_major (); Gc.full_major ();
+      check_eq "the retention still bounds the owned entries" ~show:string_of_int 3 (Theory_loader.cache_usage authority).hot;
+      check "the theory nothing imports went, though its imports were used before it" (not (Weak.check weak 0)));
 
   run "an unrelated load leaves evicted theory metadata weak" (fun () ->
       let authority = Theory_loader.authority ~retention:1 base in
@@ -2757,7 +2932,7 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
         (List.assoc (theory_name "Shared") left.dependencies == List.assoc (theory_name "Shared") right.dependencies);
       let _, root = success (Theory_loader.shared_load ~jobs:1 authority ~read:(reader 0) (theory_name "Shared")) in
       check "a root reports its own revision"
-        (match root.checked with Some checked -> Source.version checked.document.source = 0 | None -> false));
+        (match Theory_loader.checked root with Some checked -> Source.version checked.document.source = 0 | None -> false));
 
   run "a failing load is rejected with its first canonical failure and reports only its prefix" (fun () ->
       let read name = match Theory_name.to_string name with
@@ -2811,8 +2986,9 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
         | _ -> failwith "the proposal did not check" in
       check_eq "an unapplied proposal is not promoted" ~show:string_of_int 0 (Theory_loader.promote_proposals authority ~read:files);
       let trimmed = Option.get (Theory_loader.relieve_pressure ~keep_proposals:true authority) in
-      check "apply admission trims the hot cache and keeps the checked proposal"
-        (trimmed.hot > 0 && trimmed.proposals = 0 && (Theory_loader.cache_usage authority).proposals = 1);
+      check "apply admission keeps the checked proposal, and the warm theories a recent root still holds"
+        (trimmed.hot = 0 && trimmed.proposals = 0 && (Theory_loader.cache_usage authority).proposals = 1
+         && (Theory_loader.cache_usage authority).hot = 3);
       disk := new_text;
       check_eq "the applied proposal is promoted" ~show:string_of_int 1 (Theory_loader.promote_proposals authority ~read:files);
       let checking = ref [] in
@@ -2905,7 +3081,7 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       ignore (success (Domain.join stale));
       let _, current = success (Theory_loader.shared_load ~jobs:1 authority ~read:files (theory_name "Edited")) in
       check "a later load takes the new text"
-        (match current.checked with Some checked -> Source.text checked.document.source = edited | None -> false);
+        (match Theory_loader.checked current with Some checked -> Source.text checked.document.source = edited | None -> false);
       check "with the new declaration, not the old proposition"
         (not (Kernel.type_equal (Theory.constant_interface current.theory (id "Edited.edited")) Kernel.prop_type));
       match success (Theory_loader.shared_check ~jobs:1 ~proposals:[] authority ~read:files [theory_name "User"]) with
@@ -2979,11 +3155,11 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
                      | ("Lib" | "Left" | "Right"), Theory_loader.Passed -> true
                      | _ -> false) closure);
               check (label "the returned entries keep what the release leaves")
-                (List.for_all (fun (_, (entry : Theory_loader.entry)) -> match release, entry.checked with
-                     | Theory_loader.Keep, Some checked -> not entry.released && checked.results <> []
-                     | Results, Some checked -> entry.released && checked.results = []
-                     | Documents, None -> entry.released
-                     | (Keep | Results | Documents), _ -> false)
+                (List.for_all (fun (_, (entry : Theory_loader.entry)) -> match release, entry.held with
+                     | Theory_loader.Keep, Whole checked -> checked.results <> []
+                     | Results, Without_results checked -> checked.results = []
+                     | Documents, Released -> true
+                     | (Keep | Results | Documents), (Base | Whole _ | Without_results _ | Released) -> false)
                    (List.filter (fun (name, _) -> List.mem_assoc (Theory_name.to_string name) imports) (Theory_loader.entries loader)));
               (* A warm theory taken unchanged is seen too, unless its results
                  went; an import released to its results is taken without
@@ -3008,6 +3184,49 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
             (match Theory_loader.check ~jobs ~on_checked:(fun _ _ -> raise Exit) (Theory_loader.create base) ~read (theory_name "Left") with
              | _ -> false
              | exception Exit -> true)) [1; 2]);
+  run "a check releasing whole keeps of each import only what importers read, and they join the same" (fun () ->
+      (* A locale, its facts carried across an interpretation, notation and
+         an umbrella re-exporting both: what an importer joins of each. *)
+      let files = [
+        "Lib", "theory Lib where\ndef lib_value : prop where lib_value = ⊤\n\
+                notation lib_word : \"lib_word\" at 1001 = lib_value\n\
+                locale Base = fixes p : prop assumes h : p where\n  lemma first: shows p by exact h\nend";
+        "Mid", "theory Mid where\nopen import Lib\ncontext Lib.Base where\n  lemma later: shows p ∧ p by (split; exact h)\nend\n\
+                interpretation Instance: Lib.Base (⊤) by truth\n\
+                def mid_value : prop where mid_value = lib_word";
+        "Umbrella", "theory Umbrella where\nimport Lib public\nimport Mid public";
+        "Root", "theory Root where\nopen import Umbrella\n\
+                 lemma unfolded: shows mid_value = lib_word by (simp add: mid_value.def)\n\
+                 lemma carried: shows ⊤ ∧ ⊤ by (exact Instance.later)"] in
+      let read name = match List.assoc_opt (Theory_name.to_string name) files with
+        | Some text -> Ok (source (Theory_name.to_string name) 1 text) | None -> Error "missing" in
+      let named = Hashtbl.create 8 in
+      List.iter (fun (name, _) -> match read (theory_name name) with
+          | Ok source -> Hashtbl.replace named (Source.identity source) (theory_name name)
+          | Error _ -> ()) files;
+      let digest checked = Theory_interface.digest ~imported:(fun source -> Hashtbl.find_opt named (Source.identity source)) checked in
+      let checked release =
+        let lock = Mutex.create () and seen = ref [] in
+        let on_checked name (checked : Theory_document.checked) =
+          Mutex.protect lock (fun () -> seen := (Theory_name.to_string name, checked) :: !seen) in
+        let loader, closure = success (Theory_loader.check ~jobs:1 ~on_checked ~release (Theory_loader.create base) ~read
+                                         (theory_name "Root")) in
+        check "every theory passes" (List.for_all (fun (_, status) -> match status with
+            | Theory_loader.Passed -> true | Failed _ | Blocked _ -> false) closure);
+        loader, List.sort (fun (a, _) (b, _) -> compare a b) !seen in
+      let _, kept = checked Theory_loader.Keep and loader, released = checked Theory_loader.Documents in
+      let facts (checked : Theory_document.checked) =
+        List.sort compare (List.map (fun (fact : Theory.fact) -> Ident.to_string fact.name) (Theory.facts checked.theory)) in
+      List.iter2 (fun (name, kept) (_, released) ->
+          check (name ^ " has the facts it has when every theory is kept") (facts kept = facts released);
+          check (name ^ " has the interface it has when every theory is kept") (digest kept = digest released)) kept released;
+      let entries = List.map (fun (name, entry) -> Theory_name.to_string name, entry) (Theory_loader.entries loader) in
+      check "no import's entry outlives the theories importing it"
+        (List.for_all (fun name -> not (List.mem_assoc name entries)) ["Lib"; "Mid"; "Umbrella"]);
+      match List.assoc_opt "Root" entries with
+      | Some ({held = Released; _} as entry) ->
+          check "the requested theory's entry keeps none of the facts its imports joined" (Theory.facts entry.theory = [])
+      | Some _ | None -> check "the requested theory's entry is released whole" false);
 
   run "a theory held after its load keeps no checked document of its ancestry" (fun () ->
       (* A chain of theories, each importing the one before and declaring a
@@ -3031,7 +3250,7 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       let load () =
         let loaded, entry = Theory_loader.load ~jobs:2 (Theory_loader.create base) ~read (theory_name (name (count - 1)))
                             |> success in
-        let checked = List.filter_map (fun (_, (entry : Theory_loader.entry)) -> entry.checked) (Theory_loader.entries loaded) in
+        let checked = List.filter_map (fun (_, (entry : Theory_loader.entry)) -> Theory_loader.checked entry) (Theory_loader.entries loaded) in
         let documents = Weak.create (List.length checked) and results = Weak.create (List.length checked) in
         List.iteri (fun index (checked : Theory_document.checked) ->
             Weak.set documents index (Some checked); Weak.set results index (Some checked.results)) checked;
@@ -3047,4 +3266,135 @@ lemma use: shows Lib.anchored (Lib.point : Lib.colour) by (simp only: Lib.anchor
       check "the held theory still has what its import declared"
         (Option.is_some (Theory.find_macro held (id "Link6.link6_closing")));
       ignore (Sys.opaque_identity held));
+
+  run "a warm theory over a superseded import is no longer kept" (fun () ->
+      (* Base ← Middle_i ← Top_i: each top is loaded and released, and so
+         kept warm. Base then changes, and one top is loaded again: every
+         other warm theory was checked over the old Base, and a load can
+         never take it again, so nothing keeps the old Base alive. *)
+      let tops = 6 in
+      let base_version = ref 1 and old_base = Weak.create 1 in
+      let read name =
+        let name = Theory_name.to_string name in
+        match String.split_on_char '_' name with
+        | ["Base"] -> Ok (source name !base_version
+                            (Printf.sprintf "theory Base where\n/// Version %d.\ndef base_value : prop where base_value = ⊤\n" !base_version))
+        | ["Middle"; index] -> Ok (source name 1 (Printf.sprintf
+                                    "theory %s where\nimport Base\ndef middle_value%s : prop where middle_value%s = Base.base_value\n" name index index))
+        | ["Top"; index] -> Ok (source name 1 (Printf.sprintf
+                                 "theory %s where\nimport Middle_%s\ndef top_value : prop where top_value = ⊤\n" name index))
+        | _ -> Error "missing" in
+      let authority = Theory_loader.authority base in
+      let shared name = snd (Theory_loader.shared_load ~jobs:1 authority ~read (theory_name name) |> success) in
+      let load index = shared ("Top_" ^ string_of_int index) in
+      Weak.set old_base 0 (Some (List.assoc (theory_name "Base") (shared "Middle_1").dependencies));
+      for index = 1 to tops do ignore (load index) done;
+      base_version := 2;
+      ignore (load 1);
+      Domain_cache.clear (); Gc.full_major (); Gc.full_major ();
+      let usage = Theory_loader.cache_usage authority in
+      check (Printf.sprintf "only the reloaded tower stays warm (%d warm)" usage.hot) (usage.hot = 3);
+      check "the superseded Base is collected" (not (Weak.check old_base 0)));
+
+  run "a theory kept for its importers answers a request again under the identity they hold" (fun () ->
+      let files = [
+        "Lib", source "Lib" 1 "theory Lib where\ndata flag = Off | On nat\nlemma identity: shows p ⇒ p by iprover\n";
+        "Top", source "Top" 1 "theory Top where\nimport Lib\nlemma again: shows p ⇒ p by iprover\n"] in
+      let read name = match List.assoc_opt (Theory_name.to_string name) files with
+        | Some source -> Ok source | None -> Error "missing" in
+      let authority = Theory_loader.authority base in
+      let _, top = Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Top") |> success in
+      let held = List.assoc (theory_name "Lib") top.dependencies in
+      check "an import keeps no command results"
+        ((Theory_loader.cache_usage authority).with_results = 1);
+      let _, lib = Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Lib") |> success in
+      check "asked about its commands, the theory has their results again"
+        (match Theory_loader.checked lib with Some checked -> checked.results <> [] | None -> false);
+      check "and is the theory its importer holds" (lib.theory == held);
+      let steps = ref [] in
+      let _, again = Theory_loader.shared_load ~jobs:1 ~on_steps:(fun n -> steps := n :: !steps) authority ~read (theory_name "Top")
+                     |> success in
+      check "so the importer is taken as it was" (again.theory == top.theory && List.for_all (( = ) 0) !steps));
+
+  run "a theory asked about again shares the import join its importers hold" (fun () ->
+      (* Lib joins four imports; Top imports Lib, which so keeps no command
+         results. Asked about its commands, Lib is checked again, and its
+         importers keep the theory they hold: the two share the join of
+         Lib's imports, so that what the importers' theory alone holds is
+         no more than Lib's own declarations. *)
+      let dependency index =
+        let name = Printf.sprintf "Dep%d" index in
+        name, source name 1 (Printf.sprintf "theory %s where\n%s" name
+                               (String.concat "" (List.init 40 (fun constant ->
+                                    Printf.sprintf "def value%d_%d : prop where value%d_%d = ⊤\n" index constant index constant)))) in
+      let files = List.init 4 dependency @ [
+          "Lib", source "Lib" 1 "theory Lib where\nimport Dep0\nimport Dep1\nimport Dep2\nimport Dep3\n\
+                                 def flag : prop where flag = ⊤\nlemma identity: shows p ⇒ p by iprover\n";
+          "Top", source "Top" 1 "theory Top where\nimport Lib\nlemma again: shows p ⇒ p by iprover\n"] in
+      let read name = match List.assoc_opt (Theory_name.to_string name) files with
+        | Some source -> Ok source | None -> Error "missing" in
+      let authority = Theory_loader.authority base in
+      let _, top = Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Top") |> success in
+      let held = List.assoc (theory_name "Lib") top.dependencies in
+      let _, lib = Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Lib") |> success in
+      check "the theory answering is the one its importer holds" (lib.theory == held);
+      let checked = match Theory_loader.checked lib with Some checked -> checked | None -> failwith "no checked document" in
+      let words value = 8 * Obj.reachable_words (Obj.repr value) in
+      let importers_alone = words (held, checked) - words checked and own = words checked - words checked.initial in
+      measure "an answering check over a theory its importers hold: %d bytes held by the importers' theory alone, %d by the check's own"
+        importers_alone own;
+      check (Printf.sprintf "the importers' theory alone holds no more than the check's own (%d and %d bytes)" importers_alone own)
+        (importers_alone <= own);
+      ignore (Sys.opaque_identity top));
+
+  run "the authority keeps the command results of few theories" (fun () ->
+      let read name =
+        let name = Theory_name.to_string name in
+        if String.starts_with ~prefix:"Asked" name then Ok (source name 1 ("theory " ^ name ^ " where lemma identity: shows p ⇒ p by iprover"))
+        else Error "missing" in
+      let authority = Theory_loader.authority base in
+      for index = 1 to 40 do
+        ignore (Theory_loader.shared_load ~jobs:1 authority ~read (theory_name ("Asked" ^ string_of_int index)) |> success)
+      done;
+      let usage = Theory_loader.cache_usage authority in
+      check (Printf.sprintf "the 16 asked about last keep their results (%d of %d do)" usage.with_results usage.canonical)
+        (usage.with_results = 16 && usage.canonical = 40));
+
+  run "under memory restraint a load waits for the loads started before it" (fun () ->
+      (* On a host too small for anything, the oldest load goes on, so
+         nothing waits for ever, while a load started after it queues
+         nothing until it has finished. *)
+      let files = [
+        "Slow", source "Slow" 1 "theory Slow where lemma identity: shows p ⇒ p by iprover ";
+        "Later", source "Later" 1 "theory Later where lemma identity: shows p ⇒ p by iprover "] in
+      let read name = match List.assoc_opt (Theory_name.to_string name) files with
+        | Some source -> Ok source | None -> Error "missing" in
+      let entered = Atomic.make false and released = Atomic.make false and queued_later = Atomic.make false in
+      let wait predicate =
+        let deadline = patient_deadline () in
+        while not (predicate ()) do
+          if Deadline.expired deadline then failwith "restrained load barrier expired";
+          Unix.sleepf 0.001
+        done in
+      let backend _ _ _ document =
+        if Theory_name.to_string document.Theory_syntax.name = "Slow" then (
+          Atomic.set entered true; wait (fun () -> Atomic.get released));
+        Ok None in
+      let authority = Theory_loader.authority base in
+      let restore () = Runtime_memory.install_host ~physical_bytes:0 ~footprint:(fun () -> 0) ~available:(fun () -> 0) in
+      Fun.protect ~finally:(fun () -> Atomic.set released true; restore ()) (fun () ->
+          Runtime_memory.install_host ~physical_bytes:1024 ~footprint:(fun () -> 0) ~available:(fun () -> 0);
+          let slow = Domain.spawn (fun () ->
+              Theory_loader.shared_load ~jobs:1 ~backend:(Theory_document.backend backend) authority ~read (theory_name "Slow")) in
+          wait (fun () -> Atomic.get entered);
+          let later = Domain.spawn (fun () ->
+              Theory_loader.shared_load ~jobs:1 ~on_activity:(function
+                  | Queued name when Theory_name.to_string name = "Later" -> Atomic.set queued_later true
+                  | _ -> ()) authority ~read (theory_name "Later")) in
+          Unix.sleepf 0.3;
+          check "the later load queues nothing while the older one runs" (not (Atomic.get queued_later));
+          Atomic.set released true;
+          ignore (success (Domain.join slow));
+          ignore (success (Domain.join later));
+          check "then it runs" (Atomic.get queued_later)));
   finish ()

@@ -2,8 +2,8 @@
     and, once the kernel checks it, to cite. *)
 open Graded
 
-let synopsis = "graded_cli evidence [--root DIRECTORY] [--jobs N] [--steps N] [--work N] [--check] [--kernel] THEORY.NAME REGISTRATION PROBLEM\n\
-               \       graded_cli evidence [--root DIRECTORY] [--jobs N] [--steps N] [--work N] [--kernel] --evaluate THEORY.NAME TERM"
+let synopsis = "graded_cli evidence [--root DIRECTORY] [--library-path DIRECTORY] [--jobs N] [--steps N] [--work N] [--check] [--kernel] THEORY.NAME REGISTRATION PROBLEM\n\
+               \       graded_cli evidence [--root DIRECTORY] [--library-path DIRECTORY] [--jobs N] [--steps N] [--work N] [--kernel] --evaluate THEORY.NAME TERM"
 
 (* The nodes of a term as a tree, which is what printing it costs. *)
 let rec size = function
@@ -40,9 +40,9 @@ let run () =
     raise (Runtime_options.Usage ("invalid theory name " ^ theory_name)) in
   let setup = Runtime_options.setup options in
   let {Runtime_options.base; read; backend; _} = setup in
-  let root, read = Runtime_options.roots read [theory_name] in
+  let root, read, admit = Runtime_options.roots ?admit:setup.admit read [theory_name] in
   let loaded = Theory_loader.load ~jobs:options.jobs ~backend:(backend ())
-      (Theory_loader.create ?verifier:(Runtime_options.verifier setup) base) ~read root in
+      (Theory_loader.create ?verifier:(Runtime_options.verifier setup) ?recorded:(Runtime_options.recorded setup) ?admit base) ~read root in
   Runtime_options.report_artefacts setup;
   match loaded with
   | Error diagnostic -> Format.eprintf "%a@." (Diagnostic.pp ?uri:None) diagnostic; 1
@@ -51,7 +51,7 @@ let run () =
       (* A theory's opened imports end with its source. They are opened
          again, with the theory itself, so that the certificate is printed in
          the notation the theory's source reads. *)
-      let opened = match named.checked with
+      let opened = match Theory_loader.checked named with
         | None -> [theory_name]
         | Some checked -> theory_name :: List.map (fun (import : Theory_syntax.import) -> import.path) checked.document.imports in
       let theory = Theory.with_scope named.theory (List.fold_left (fun scope name ->
@@ -88,7 +88,7 @@ let run () =
             same in
       match request with
       | `Evaluate text ->
-          let term = try Theory.parse_term theory text with Graded.Refusal.Refused message ->
+          let term = try Theory.parse_term theory text with Graded.Refusal.Refused {reason = message; _} ->
             raise (Runtime_options.Usage ("the term does not read in " ^ Theory_name.to_string theory_name ^ ": " ^ message)) in
           (match timed (fun () -> Native_search.evaluate ~allowance:!work environment goal term) with
            | exception Search_control.Resource_limit {message; _} -> prerr_endline ("no native value: " ^ message); 1
@@ -104,7 +104,7 @@ let run () =
             | Some entry -> entry
             | None -> raise (Runtime_options.Usage ("no registration " ^ registration ^ " is visible in " ^ Theory_name.to_string theory_name)) in
           let search, _ = Reflective_search.search entry in
-          let problem = try Kernel.make_constant (Theory.signature theory) (problem, []) with Graded.Refusal.Refused message ->
+          let problem = try Kernel.make_constant (Theory.signature theory) (problem, []) with Graded.Refusal.Refused {reason = message; _} ->
             raise (Runtime_options.Usage ("no closed constant " ^ problem ^ ": " ^ message)) in
           match timed (fun () -> Native_search.propose ~allowance:!work ~accept:Fun.id environment goal ~search problem) with
           | exception Search_control.Resource_limit {message; _} -> prerr_endline ("no native certificate: " ^ message); 1
@@ -120,7 +120,7 @@ let run () =
                 let candidate = {Reflective.problem; certificate; reification = Conversion.reflexive target.w} in
                 match timed (fun () -> Reflective.reconstruct environment procedure candidate target) with
                 | _, seconds -> Printf.eprintf "kernel check: %.3f s, accepted\n%!" seconds; true
-                | exception Graded.Refusal.Refused message -> Printf.eprintf "kernel check: refused: %s\n%!" message; false
+                | exception Graded.Refusal.Refused {reason = message; _} -> Printf.eprintf "kernel check: refused: %s\n%!" message; false
                 | exception Search_control.Resource_limit {message; _} ->
                     Printf.eprintf "kernel check: no verdict within --steps: %s\n%!" message; false
               end in

@@ -2,7 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 let theory, contexts = Library_fixture.load_export (Foundation.create (Bootstrap.create ())) "ExactBayes" {|theory ExactBayes where
 open import Arithmetic.Natural.Addition
 open import Arithmetic.Natural.Algebra

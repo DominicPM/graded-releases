@@ -759,8 +759,8 @@ let fact_value writer (value : Fact_value.t) =
   C.option C.thm writer value.general;
   C.list (C.pair C.string C.string) writer value.renamed
 
-let read_fact_value reader =
-  let theorem = C.read_thm reader in
+let read_fact_value_deferred reader =
+  let theorem = C.read_thm_deferred reader in
   let cases = C.read_option (fun reader -> match C.read_int reader with
       | 0 -> Fact_value.Continuation (C.read_list C.read_string reader)
       | 1 ->
@@ -774,9 +774,14 @@ let read_fact_value reader =
               let name = C.read_string reader in
               {Proof_case.name; premises = C.read_list hypothesis reader}) reader}
       | _ -> bad "cases") reader in
-  let general = C.read_option C.read_thm reader in
+  let general = C.read_option C.read_thm_deferred reader in
   let renamed = C.read_list (C.read_pair C.read_string C.read_string) reader in
-  Fact_value.restore ~theorem ~cases ~general ~renamed
+  fun () ->
+    let theorem = theorem () in
+    let general = Option.map (fun general -> general ()) general in
+    Fact_value.restore ~theorem ~cases ~general ~renamed
+
+let read_fact_value reader = read_fact_value_deferred reader ()
 
 (* {1 Classes and quotients} *)
 

@@ -31,7 +31,7 @@ let make ~name ~parameter ~ty ~superclasses ~methods =
   if not (distinct methods) then internal "names a method twice";
   { name; parameter; ty; superclasses; methods }
 
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 
 (** [by_instance] holds the instances visible here; [known] every instance
     declared anywhere in the loaded ancestry, visible or not. Coherence is a
@@ -274,7 +274,20 @@ let same_instance (a : instance) (b : instance) =
   && List.equal (fun x y -> Kernel.alpha_equal (Kernel.conclusion x) (Kernel.conclusion y)) a.unfoldings b.unfoldings
 
 let difference left right =
+  if left == right then {left with by_instance = Names.empty} else
   { left with by_instance = Names.filter (fun key _ -> not (Names.mem key right.by_instance)) left.by_instance }
+
+let same_whole left right =
+  let keys table = List.map fst (Names.bindings table) in
+  List.equal String.equal (keys left.by_name) (keys right.by_name)
+  && List.equal String.equal (keys left.known) (keys right.known)
+  && List.equal String.equal (keys left.by_constant) (keys right.by_constant)
+
+let same_instances left right =
+  List.equal (fun (key, (a : instance)) (key', (b : instance)) ->
+      String.equal key key' && Ident.equal a.name b.name && Ident.equal a.type_class b.type_class && a.head = b.head
+      && Kernel.type_equal a.ty b.ty && List.equal (fun a b -> Syntax.compare_thm a b = 0) a.unfoldings b.unfoldings)
+    (Names.bindings left.by_instance) (Names.bindings right.by_instance)
 
 let conflict key (a : instance) (b : instance) = key ^ ": " ^ Ident.to_string a.name ^ " and " ^ Ident.to_string b.name
 

@@ -4,7 +4,7 @@
 generates Graded theories for the tokens, expanded context-free grammar and
 LR automaton. Mapping tables supply the Graded names and imports.
 
-The [OCaml example](../../src/mathematics/Language/OCaml/Source) uses
+The [OCaml example](../../src/libraries/ocaml/Language/OCaml/Source) uses
 `parsing/parser.mly` from OCaml 5.5.1. Graded checks the automaton against
 the grammar and parses source by evaluation.
 
@@ -84,7 +84,7 @@ change of output with `dune promote` in this directory.
 `OCAML_PARSER_SCRATCH` (default `_build/ocaml-parser`) holds the fetched
 `parser.mly`, Menhir's `parser.cmly` and the generated theories in `out/`.
 The check compares `Tokens.grd`, `Grammar.grd`, `Decoding.grd` and the `Automaton`
-directory with those in `src/mathematics/Language/OCaml/Source`. Run
+directory with those in `src/libraries/ocaml/Language/OCaml/Source`. Run
 `make menhir-to-graded-test` and `make ocaml-parser-check` locally after
 changing the generator or its inputs.
 

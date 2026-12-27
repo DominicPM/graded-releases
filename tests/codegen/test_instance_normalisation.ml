@@ -2,7 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 let base = Numeral_prelude.fresh ()
 let fixture = {|theory InstanceNormalisation where
 data bit = Low | High

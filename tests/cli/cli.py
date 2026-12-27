@@ -2,6 +2,7 @@
 import collections
 import os
 import hashlib
+import http.server
 import json
 import pathlib
 import re
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 import corpus_values
 
@@ -30,6 +32,22 @@ PLAIN["PATH"] = os.pathsep.join([os.path.dirname(os.path.abspath(os.environ[vari
 
 # Bounds only a hung run: no machine load delays a correct one this long.
 PATIENCE = 600
+
+
+def source_copy(path):
+    # Where a recorded file is rewritten: in the source tree. Dune runs this
+    # script on read-only copies of its dependencies in the build context
+    # INSIDE_DUNE names, and gives the source tree as DUNE_SOURCEROOT; a path
+    # outside that context, or a run outside dune, is its own source.
+    path = pathlib.Path(path)
+    build, source = os.environ.get("INSIDE_DUNE"), os.environ.get("DUNE_SOURCEROOT")
+    if not build or not source:
+        return path
+    try:
+        relative = path.resolve().relative_to(pathlib.Path(build).resolve())
+    except ValueError:
+        return path
+    return pathlib.Path(source) / relative
 
 
 def watched(arguments, silence, **options):
@@ -129,7 +147,7 @@ class StyleTests(Fixture):
         other = self.write("A/Other.grd", "/// Another theory.\ntheory A.Other where\n")
         run = self.run_cli("style", str(other))
         self.assertEqual(run.returncode, 1, run.stderr)
-        self.assertIn(f"{self.root}: A.A: missing public import A.Other", run.stderr)
+        self.assertIn(f"{self.root}: error: A.A: missing public import A.Other", run.stderr)
         self.write("A/A.grd", owner + "import A.Other public\n")
         run = self.run_cli("style", str(other))
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -160,7 +178,7 @@ lemma value:
 lemma other: shows ⊤ by truth
 """)
         self.assertEqual(run.stderr.strip().splitlines(),
-                         [f"{source}:11: the declaration is missing documentation"])
+                         [f"{source}:11: error: the declaration is missing documentation"])
 
     def test_qed_with_finishing_method_alignment(self):
         source = self.write("QedMethods.grd", """/// A theory.
@@ -1193,10 +1211,10 @@ qed
         self.assertEqual(clean.returncode, 0, clean.stderr)
         run = self.run_cli("style", str(good), str(bad))
         self.assertEqual(run.returncode, 1, run.stderr)
-        self.assertIn(f"{bad}:1: the theory is missing documentation", run.stderr)
-        self.assertIn(f"{bad}:3: the declaration is missing documentation", run.stderr)
-        self.assertIn(f"{bad}:6: a proof step is not indented", run.stderr)
-        self.assertIn(f"{bad}:7: a justification is not indented", run.stderr)
+        self.assertIn(f"{bad}:1: error: the theory is missing documentation", run.stderr)
+        self.assertIn(f"{bad}:3: error: the declaration is missing documentation", run.stderr)
+        self.assertIn(f"{bad}:6: error: a proof step is not indented", run.stderr)
+        self.assertIn(f"{bad}:7: error: a justification is not indented", run.stderr)
         self.assertNotIn(str(good), run.stderr)
 
     def test_scope_exemption_and_nested_proof(self):
@@ -2079,6 +2097,120 @@ class CheckTests(Fixture):
         # The theory the names are loaded through is not shown.
         self.assertNotIn("CommandLineRoots", run.stderr + run.stdout)
 
+    def test_a_library_imports_only_what_it_requires(self):
+        # Two libraries beside each other: [base] owns Base, and [user] owns
+        # User and requires [base], whose theory it imports.
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("user/library.json", '{"name": "user", "requires": ["base"], "namespaces": ["User"]}\n')
+        self.write("user/User/Top.grd", "theory User.Top where\nimport Base.Fact\n"
+                   "lemma top: shows ⊤ by (exact Base.Fact.fact)\n")
+        run = self.run_cli("check", "--root", str(self.root / "user"), "User.Top")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "Checked User.Top: 2 theories checked, with 2 theorem results.\n")
+        # Several theories are checked together through a theory of no
+        # library, which imports each of them.
+        self.write("user/User/Second.grd", "theory User.Second where\nimport Base.Fact\n")
+        run = self.run_cli("check", "--root", str(self.root / "user"), "User.Top", "User.Second")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Checked User.Top, User.Second", run.stdout)
+        # Without the requirement, the import is refused where it is written.
+        self.write("user/library.json", '{"name": "user", "namespaces": ["User"]}\n')
+        run = self.run_cli("check", "--root", str(self.root / "user"), "User.Top")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("error[import.boundary]: no library owns the theory Base.Fact", run.stderr)
+        self.assertIn("--> User/Top.grd:2:", run.stderr)
+        # A requirement found nowhere on the library path is a usage error.
+        self.write("user/library.json", '{"name": "user", "requires": ["absent"], "namespaces": ["User"]}\n')
+        run = self.run_cli("check", "--root", str(self.root / "user"), "--library-path", str(self.root / "base"), "User.Top")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("the library absent is not found on the library path", run.stderr)
+
+    def test_a_library_pinned_to_another_release_is_refused(self):
+        release = self.run_cli("--version").stdout.split()[1].rstrip(",")
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("user/User/Top.grd", "theory User.Top where\nimport Base.Fact\n")
+        manifest = '{"name": "user", "requires": ["base"], "namespaces": ["User"], "prover": "%s"}\n'
+        # A development build satisfies no pin, not even of the release it is
+        # being prepared as, and a pin naming a development version is malformed.
+        development = release.endswith("-dev")
+        prepared = release.removesuffix("-dev")
+        self.write("user/library.json", manifest % prepared)
+        run = self.run_cli("check", "--root", str(self.root / "user"), "User.Top")
+        if development:
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn(f"requires Graded release {prepared}, but this prover is the development build {release}, "
+                          "which satisfies no pin", run.stderr)
+            self.write("user/library.json", manifest % release)
+            run = self.run_cli("check", "--root", str(self.root / "user"), "User.Top")
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn(f'pins the prover to "{release}", a development version', run.stderr)
+        else:
+            self.assertEqual(run.returncode, 0, run.stderr)
+        # A pin naming another release stops the command before any theory
+        # is checked, naming both releases.
+        other = "2000-01-02" if prepared == "2000-01-01" else "2000-01-01"
+        self.write("user/library.json", manifest % other)
+        run = self.run_cli("check", "--root", str(self.root / "user"), "User.Top")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        this = f"the development build {release}" if development else f"release {release}"
+        self.assertIn(f"the library user requires Graded release {other}, but this prover is {this}", run.stderr)
+        self.assertNotIn("checking", run.stderr)
+
+    def test_a_library_check_writes_its_lock_and_a_locked_check_keeps_to_it(self):
+        release, build = (lambda words: (words[1].rstrip(","), words[3]))(self.run_cli("--version").stdout.split())
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("user/library.json", '{"name": "user", "requires": ["base"], "namespaces": ["User"]}\n')
+        self.write("user/User/Top.grd", "theory User.Top where\nimport Base.Fact\n")
+        user = str(self.root / "user")
+        lock = self.root / "user" / "library.lock"
+        # Locking needs a lock to keep to.
+        run = self.run_cli("check", "--root", user, "--locked", "User.Top")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--locked needs the lock file", run.stderr)
+        self.assertFalse(lock.exists())
+        run = self.run_cli("check", "--root", user, "User.Top")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        recorded = json.loads(lock.read_text())
+        self.assertEqual(recorded["library"], "user")
+        self.assertEqual((recorded["prover"]["release"], recorded["prover"]["build"]), (release, build))
+        self.assertEqual([(entry["name"], entry["root"]) for entry in recorded["libraries"]], [("base", "../base")])
+        text = lock.read_bytes()
+        run = self.run_cli("check", "--root", user, "User.Top")
+        self.assertEqual(lock.read_bytes(), text, "the same build writes the same bytes")
+        run = self.run_cli("check", "--root", user, "--locked", "User.Top")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        # A requirement's changed sources stop a locked check before any
+        # theory is checked, and leave the lock as it was.
+        self.write("base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ ∧ ⊤ by (auto)\n")
+        run = self.run_cli("check", "--root", user, "--locked", "User.Top")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("differs from the lock file", run.stderr)
+        self.assertIn("the digest of the library base", run.stderr)
+        self.assertNotIn("checking", run.stderr)
+        self.assertEqual(lock.read_bytes(), text)
+        # A check without --locked updates the lock.
+        run = self.run_cli("check", "--root", user, "User.Top")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotEqual(lock.read_bytes(), text)
+        self.assertEqual(self.run_cli("check", "--root", user, "--locked", "User.Top").returncode, 0)
+        # A library in a root the user cannot write is still checked.
+        lock.unlink()
+        (self.root / "user").chmod(0o555)
+        try:
+            run = self.run_cli("check", "--root", user, "User.Top")
+        finally:
+            (self.root / "user").chmod(0o755)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("library.lock is not written", run.stderr)
+        # A root without a library has nothing to lock.
+        self.write("Plain.grd", "theory Plain where\n")
+        run = self.run_cli("check", "--root", str(self.root), "--locked", "Plain")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--locked needs a root holding library.json", run.stderr)
+
     def test_the_root_defaults_to_the_current_directory(self):
         self.write("Here.grd", "theory Here where\nlemma here: shows ⊤ by (truth)\n")
         run = self.run_cli("check", "Here", cwd=self.root)
@@ -2098,26 +2230,38 @@ class CheckTests(Fixture):
         self.assertEqual(run.returncode, 2, run.stderr)
         self.assertEqual(run.stderr.splitlines(), [
             "graded_cli: check requires at least one theory name",
-            "usage: graded_cli check [--root DIRECTORY] [--jobs N] [--ml-sdk DIRECTORY] [--ocamlc PROGRAM] "
-            "[--ml-timeout SECONDS] [--require-documentation] [--format text|json] [--trace[=spans|events]] [--profile] "
-            "[--lemma NAME | --lemma-basename NAME | --at THEORY.NAME:LINE] [--json FILE] [--trace-nodes N] "
+            "usage: graded_cli check [--root DIRECTORY] [--library-path DIRECTORY] [--jobs N] [--ml-sdk DIRECTORY] [--ocamlc PROGRAM] "
+            "[--ml-timeout SECONDS] [--workers N] [--worker-memory MIB] [--require-documentation] [--fork-proofs] [--locked] [--format text|json] "
+            "[--trace[=spans|events]] [--profile] "
+            "[--lemma NAME | --lemma-basename NAME | --at THEORY.NAME:LINE] [--trace-json FILE] [--trace-nodes N] "
             "[--live SECONDS] [--timeout SECONDS] THEORY.NAME..."])
         run = self.run_cli("html", "--root", str(self.root), "Top")
         self.assertEqual(run.stderr.splitlines(), [
             "graded_cli: html requires --output DIRECTORY",
-            "usage: graded_cli html [--root DIRECTORY] --output DIRECTORY [--publication-output DIRECTORY] [--jobs N] "
-            "[--render-jobs N] [--tikz-jobs N] [--require-documentation] [--validate-library] THEORY.NAME..."])
+            "usage: graded_cli html [--root DIRECTORY] [--library-path DIRECTORY] --output DIRECTORY [--publication-output DIRECTORY] [--jobs N] "
+            "[--render-jobs N] [--tikz-jobs N] [--require-documentation] [--validate-library] [--documentation-url LIBRARY=ADDRESS] "
+            "[THEORY.NAME...]"])
         run = self.run_cli("audit", "--root", str(self.root))
         self.assertEqual(run.stderr.splitlines()[1],
-                         "usage: graded_cli audit premises|context|imports|tags [--root DIRECTORY] [--jobs N] "
+                         "usage: graded_cli audit premises|context|imports|tags [--root DIRECTORY] "
+                         "[--library-path DIRECTORY] [--jobs N] "
                          "[--against LIST.tsv] THEORY.NAME...")
         run = self.run_cli()
         self.assertEqual(run.stderr.splitlines(), [
-            "graded_cli: a command is required: check, html, book, publish, audit, style, export, "
-            "evidence, sat or smtlib",
-            "usage: graded_cli check|html|book|publish|audit|style|export|evidence|sat|smtlib "
-            "[OPTION...], "
-            "and graded_cli COMMAND --help for a command's options"])
+            "graded_cli: a command is required: check, html, book, publish, share, pack, fetch, library, audit, style, "
+            "export, users, evidence, sat or smtlib",
+            "usage: graded_cli COMMAND [OPTION...], with graded_cli help COMMAND for a command's options"])
+        for arguments in (["help"], ["--help"]):
+            with self.subTest(arguments=arguments):
+                run = self.run_cli(*arguments)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                listed = [line.split()[0] for line in run.stdout.split("Commands:\n")[1].split("\n\n")[0].splitlines()]
+                self.assertEqual(listed, ["check", "html", "book", "publish", "share", "pack", "fetch", "library", "audit", "style",
+                                          "export", "users", "evidence", "sat", "smtlib"])
+        self.assertEqual(self.run_cli("help", "sat").stdout, self.run_cli("sat", "--help").stdout)
+        run = self.run_cli("help", "frobnicate")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn('unknown command "frobnicate"; the commands are check, html', run.stderr)
 
     def test_sat_writes_only_refutations_and_preserves_existing_files(self):
         cnf = self.write("problem.cnf", "p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n")
@@ -2131,14 +2275,18 @@ class CheckTests(Fixture):
         original = cnf.read_bytes()
         refused = self.run_cli("sat", "--lrat", str(cnf), str(cnf))
         self.assertEqual(refused.returncode, 1)
+        self.assertIn("a refutation is written only to a new file", refused.stderr)
+        self.assertEqual(refused.stdout, "", "the file is refused before the search")
         self.assertEqual(cnf.read_bytes(), original)
 
     def test_each_command_lists_only_its_own_options(self):
         for command, own, others in [
                 ("check", ["--lemma-basename", "--require-documentation", "--format", "--trace[=LEVEL]"], ["--output", "--against"]),
-                ("html", ["--output", "--render-jobs", "--tikz-jobs", "--require-documentation", "--validate-library"],
+                ("html", ["--output", "--render-jobs", "--tikz-jobs", "--require-documentation", "--validate-library",
+                          "--documentation-url"],
                  ["--trace[=LEVEL]", "--lemma", "--against"]),
                 ("audit", ["--against"], ["--output", "--trace[=LEVEL]", "--require-documentation"]),
+                ("share", ["--to", "--signing-key"], ["--output", "--against", "--trace[=LEVEL]"]),
                 ("export", ["--profile", "--json", "--events"], ["--against", "--trace[=LEVEL]", "--require-documentation"]),
                 ("evidence", ["--check", "--kernel", "--evaluate", "--steps"], ["--profile", "--against", "--trace[=LEVEL]"])]:
             with self.subTest(command=command):
@@ -2150,10 +2298,11 @@ class CheckTests(Fixture):
                 for option in others:
                     self.assertNotIn("  " + option + " ", run.stdout)
 
-    def test_the_version_names_the_build(self):
+    def test_the_version_names_the_release_and_build(self):
         run = self.run_cli("--version")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertRegex(run.stdout, r"^graded_cli, build [0-9a-f]+\n$")
+        # A release identifier, or in any commit but a release's a development version.
+        self.assertRegex(run.stdout, r"^graded_cli [0-9]{4}-[0-9]{2}-[0-9]{2}(-[0-9]+)?(-dev)?, build [0-9a-f]+\n$")
         self.assertEqual(self.run_cli("check", "--version").stdout, run.stdout)
 
     def test_an_invalid_name_states_the_naming_rule(self):
@@ -2171,8 +2320,11 @@ class CheckTests(Fixture):
                 (["chekc", "--profile", "--root", str(self.root), "A"], 'unknown command "chekc"'),
                 (["--root", str(self.root), "check", "A"], "the command check comes first"),
                 (["audit", "premises", "--root", str(self.root)], "audit takes a mode"),
-                (["html", "--root", str(self.root), "--output", str(self.root / "site")], "html requires at least one theory name"),
-                (["check", "--root", str(self.root), "--jobs", "0", "A"], "--jobs must be positive")]:
+                (["html", "--root", str(self.root), "--output", str(self.root / "site")], "html requires a theory name, unless its root holds a library"),
+                (["check", "--root", str(self.root), "--jobs", "0", "A"], "--jobs must be positive"),
+                (["check", "--root", str(self.root / "missing"), "A"], "cannot be opened"),
+                (["check", "--root", str(self.root), "--memory-limit", "-5", "A"],
+                 "--memory-limit must be a nonnegative number of MiB")]:
             with self.subTest(arguments=arguments):
                 run = self.run_cli(*arguments)
                 self.assertEqual(run.returncode, 2, run.stderr)
@@ -2219,6 +2371,27 @@ class ReportTests(Fixture):
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertEqual(json.loads(run.stdout)["exitStatus"], 1)
         self.assertIn("documentation.missing", {each["code"] for each in json.loads(run.stdout)["diagnostics"]})
+
+    def test_a_machine_readable_report_is_printed_whatever_stops_the_check(self):
+        self.write("A.grd", "theory A where\nlemma a: shows ⊤ by auto\n")
+        run = self.check("--format", "json", "--memory-limit", "1", "A")
+        self.assertEqual(run.returncode, 4, run.stderr)
+        report = json.loads(run.stdout)
+        self.assertEqual((report["exitStatus"], report["checked"], report["diagnostics"]), (4, 0, []))
+        self.assertIn("memory budget was reached", report["failure"])
+        self.assertIn("graded_cli: " + report["failure"], run.stderr)
+
+    def test_a_closed_standard_error_changes_no_outcome(self):
+        # Progress lines that no one reads stop none of the work they report.
+        self.write("A.grd", "theory A where\nlemma a: shows ⊤ by (truth)\n")
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            run = subprocess.run([CLI, "check", "--root", str(self.root), "A"], stdout=subprocess.PIPE, stderr=write,
+                                 text=True, timeout=PATIENCE, env=PLAIN)
+        finally:
+            os.close(write)
+        self.assertEqual((run.returncode, run.stdout), (0, "Checked A: 1 theory checked, with 1 theorem result.\n"))
 
     def test_a_format_is_one_of_those_offered_and_leaves_the_traces_their_own_reports(self):
         self.write("A.grd", "theory A where\n")
@@ -2299,6 +2472,29 @@ lemma x: shows ⊤ by closing
 
 
 class FlagTests(Fixture):
+    def test_forked_proofs_report_what_an_ordered_check_does(self):
+        lemmas = "".join(f"/// Fact {index}.\nlemma fact{index}: fixes p q : prop shows p ⇒ q ⇒ q ∧ p by iprover\n"
+                         for index in range(8))
+        self.write("Forked.grd", "/// Independent lemmas.\ntheory Forked where\n" + lemmas
+                   + "/// An unused premise.\nlemma unused: fixes p q : prop assumes extra: p shows q ⇒ q by iprover\n")
+        self.write("Failing.grd", "/// A failure among them.\ntheory Failing where\n" + lemmas
+                   + "/// Unprovable.\nlemma claim: fixes p q : prop shows p ⇒ q by iprover\n" + lemmas.replace("fact", "later"))
+        for theory, status in (("Forked", 0), ("Failing", 1)):
+            with self.subTest(theory=theory):
+                runs = [self.run_cli("check", "--root", str(self.root), "--format", "json", *fork, theory)
+                        for fork in ((), ("--fork-proofs",))]
+                self.assertEqual([run.returncode for run in runs], [status, status], runs[1].stderr)
+                ordered, forked = (json.loads(run.stdout) for run in runs)
+                self.assertNotIn("forked", ordered)
+                self.assertIsInstance(forked.pop("forked"), int)
+                self.assertEqual(ordered, forked)
+        run = self.run_cli("check", "--root", str(self.root), "--fork-proofs", "Forked")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("ran ahead of their theories' ordered checks", run.stderr)
+        run = self.run_cli("html", "--fork-proofs", "--root", str(self.root), "--output", str(self.root / "site"), "Forked")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--fork-proofs applies only to check", run.stderr)
+
     def test_theory_images_record_a_miss_then_load_an_unchanged_import(self):
         self.write("Recorded.grd", "/// A recording fixture.\ntheory Recorded where\n/// Identity is reflexive.\nlemma identity: shows (λx:prop. x) = (λx:prop. x) by refl\n")
         self.write("Consumer.grd", "/// An importer.\ntheory Consumer where\nimport Recorded\n/// Identity again.\nlemma again: shows (λx:prop. x) = (λx:prop. x) by (rule Recorded.identity)\n")
@@ -2333,6 +2529,686 @@ class FlagTests(Fixture):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertNotIn("theory images", run.stderr)
         self.assertFalse(unopened.exists())
+
+    def test_packs_hold_a_library_s_images_for_loads_to_read(self):
+        # Two libraries: [user] requires [base]. Each is packed on its own,
+        # and a load reads both packs, an edited theory falling back to its source.
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("user/library.json", '{"name": "user", "requires": ["base"], "namespaces": ["User"]}\n')
+        self.write("user/User/Top.grd", "theory User.Top where\nimport Base.Fact\nlemma top: shows ⊤ by (exact Base.Fact.fact)\n")
+        self.write("user/User/Second.grd", "theory User.Second where\nimport Base.Fact\n")
+        cache = self.root / "cache"
+
+        def pack(library, *arguments):
+            return self.run_cli("pack", "--root", str(self.root / library), "--jobs", "1", "--artefact-cache", str(cache), *arguments)
+
+        def check(*arguments):
+            return self.run_cli("check", "--root", str(self.root / "user"), "--jobs", "1", "--artefacts", "cache",
+                                "--artefact-cache", str(cache), *arguments, "User.Top")
+
+        packed = pack("base")
+        self.assertEqual(packed.returncode, 0, packed.stdout + packed.stderr)
+        self.assertRegex(packed.stdout, r"(?m)^Packed 1 image of 1 theory of library base into \S+/images/packs/[0-9a-f]{64}\.grp\.$")
+        self.assertRegex(packed.stdout, r"(?m)^Library base has the interface digest [0-9a-f]{64} over its theories\.$")
+        packed = pack("user")
+        self.assertEqual(packed.returncode, 0, packed.stdout + packed.stderr)
+        self.assertIn("Packed 2 images of 2 theories of library user", packed.stdout)
+        self.assertEqual(len(list((cache / "images" / "packs").glob("*.grp"))), 2)
+        # Packing the same images again, read this time from the pack and
+        # installed over their headers, gives the same pack and library digest.
+        again = pack("user")
+        self.assertEqual(again.stdout.splitlines()[-2:], packed.stdout.splitlines()[-2:])
+        for image in (cache / "images").glob("*.gr[it]"):
+            image.unlink()
+        run = check()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("1 theories installed whole", run.stderr)
+        self.assertRegex(run.stderr, r"graded: theory images: 1 image read from the pack of library base \([0-9a-f]{64}\), "
+                                     r"interface [0-9a-f]{64} over its theories")
+        self.assertIn("1 image read from the pack of library user", run.stderr)
+        self.assertIn("0 images written", run.stderr)
+        # Rebuilding the required library after an edit inside a proof gives
+        # it the same interface digest, and its dependants keep their keys:
+        # their images are read again from their own pack, and none is written.
+        digest = re.search(r"interface digest ([0-9a-f]{64})", pack("base").stdout).group(1)
+        self.write("base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth | blast)\n")
+        rebuilt = pack("base")
+        self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+        self.assertIn(f"interface digest {digest} over its theories", rebuilt.stdout)
+        kept = check()
+        self.assertEqual(kept.returncode, 0, kept.stdout + kept.stderr)
+        self.assertIn("1 image read from the pack of library user", kept.stderr)
+        self.assertIn("0 images written", kept.stderr)
+        # Requiring documentation reads the packed import whole, its lemma as well as its header.
+        required = check("--require-documentation")
+        self.assertEqual(required.returncode, 1, required.stderr)
+        self.assertEqual(required.stderr.count("[documentation.missing]"), 4, required.stderr)
+        self.assertIn("1 image read from the pack of library base", required.stderr)
+        # An edited theory of the library is checked from source; its import still comes from the pack.
+        self.write("user/User/Top.grd", "theory User.Top where\nimport Base.Fact\nlemma top: shows ⊤ by (exact Base.Fact.fact)\nlemma again: shows ⊤ by (truth)\n")
+        run = check()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("1 image read from the pack of library base", run.stderr)
+        self.assertNotIn("from the pack of library user", run.stderr)
+        # What is not a library, names theories or reads no images is refused before anything is checked.
+        self.write("plain/Plain.grd", "theory Plain where\n")
+        for arguments, reason in [(("--root", str(self.root / "plain")), "pack needs a library root"),
+                                  (("--root", str(self.root / "user"), "User.Top"), "pack takes no theory names"),
+                                  (("--root", str(self.root / "user"), "--cold"), "pack reads theory images, so it cannot be --cold")]:
+            refused = self.run_cli("pack", *arguments)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn(reason, refused.stderr)
+        # A library whose theory fails is not packed.
+        self.write("user/User/Second.grd", "theory User.Second where\nlemma broken: shows ⊥ by (truth)\n")
+        failed = pack("user")
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertNotIn("Packed", failed.stdout)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "builder signatures need OpenSSH")
+    def test_signed_images_from_a_shared_store(self):
+        self.write("Recorded.grd", "/// A recording fixture.\ntheory Recorded where\n/// Identity is reflexive.\nlemma identity: shows (λx:prop. x) = (λx:prop. x) by refl\n")
+        self.write("Consumer.grd", "/// An importer.\ntheory Consumer where\nimport Recorded\n/// Identity again.\nlemma again: shows (λx:prop. x) = (λx:prop. x) by (rule Recorded.identity)\n")
+        machines = self.root / "machines"
+        for name in ("builder", "client", "configuration"):
+            (machines / name).mkdir(parents=True)
+        key = machines / "farm"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "farm", "-f", str(key)], check=True)
+        shared = self.root / "shared"
+
+        def run(machine, *arguments, signed=""):
+            # Each machine has its own secret, and none trusts a builder unless told.
+            environment = dict(PLAIN, XDG_STATE_HOME=str(machines / machine), XDG_CONFIG_HOME=str(machines / "configuration"),
+                               GRADED_SIGNED_IMAGES=signed)
+            return subprocess.run([CLI, *arguments], capture_output=True, text=True, timeout=PATIENCE, env=environment)
+
+        def check(cache, *arguments, shared_store=True, signed=""):
+            return run("client", "check", "--root", str(self.root), "--jobs", "1", "--artefact-cache", str(self.root / cache),
+                       *(("--shared-images", str(shared)) if shared_store else ()), *arguments, "Consumer", signed=signed)
+
+        published = run("builder", "share", "--root", str(self.root), "--jobs", "1", "--artefact-cache", str(machines / "builder" / "cache"),
+                        "--to", str(shared), "--signing-key", str(key), "Consumer")
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertIn("(verify: none read)", published.stderr)
+        self.assertIn("Published 2 images into", published.stdout)
+        self.assertEqual(len(list((shared / "indexes").glob("*.index"))), 1)
+        trusted = ("--trusted-builder", str(key) + ".pub")
+        # Untrusted, the images are refused; trusted, the import is installed and its builder named.
+        run_untrusted = check("untrusted", "--artefacts", "cache")
+        self.assertEqual(run_untrusted.returncode, 0, run_untrusted.stderr)
+        self.assertIn("2 from source", run_untrusted.stderr)
+        self.assertIn("not a trusted builder's", run_untrusted.stderr)
+        self.assertNotIn("trusted from builder", run_untrusted.stderr)
+        run_trusted = check("trusted", "--artefacts", "cache", *trusted)
+        self.assertEqual(run_trusted.returncode, 0, run_trusted.stderr)
+        self.assertIn("1 theories installed whole", run_trusted.stderr)
+        self.assertIn("2 signed images copied from shared stores", run_trusted.stderr)
+        self.assertRegex(run_trusted.stderr, r"1 theory trusted from builder farm \(ED25519 key SHA256:\S+, ssh-ed25519 \S+\)")
+        # The configuration directory's list is read as well, and must be private.
+        listed = machines / "configuration" / "graded" / "trusted-builders"
+        listed.parent.mkdir()
+        listed.write_text("ci@farm " + " ".join((key.parent / "farm.pub").read_text().split()[:2]) + "\n")
+        listed.chmod(0o600)
+        run_listed = check("listed", "--artefacts", "cache")
+        self.assertRegex(run_listed.stderr, r"1 theory trusted from builder ci@farm")
+        # GRADED_SIGNED_IMAGES=off, as the release checks set it, ignores the configured
+        # trust and shared stores, and the copies the store already holds.
+        (machines / "configuration" / "graded" / "shared-images").write_text(str(shared) + "\n")
+        unsigned = check("listed", "--artefacts", "cache", shared_store=False, signed="off")
+        self.assertEqual(unsigned.returncode, 0, unsigned.stderr)
+        self.assertIn("2 from source", unsigned.stderr)
+        self.assertIn("a builder this machine does not trust signed it", unsigned.stderr)
+        self.assertNotIn("trusted from builder", unsigned.stderr)
+        self.assertNotIn("copied from shared stores", unsigned.stderr)
+        for arguments in (("--shared-images", str(shared)), trusted, ("--verify-images",)):
+            refused = check("refused", *arguments, shared_store=False, signed="off")
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn(arguments[0] + " reads signed images, which GRADED_SIGNED_IMAGES=off forbids", refused.stderr)
+        (machines / "configuration" / "graded" / "shared-images").unlink()
+        # A cold check and a verified check read no image, signed or sealed.
+        for arguments in (("--cold",), ("--artefacts", "verify")):
+            run_source = check("trusted", *arguments)
+            self.assertEqual(run_source.returncode, 0, run_source.stderr)
+            self.assertNotIn("trusted from builder", run_source.stderr)
+            self.assertNotIn("installed whole", run_source.stderr.replace("0 theories installed whole", ""))
+        # Every signed image is compared with a fresh check.
+        verified = check("verified", "--verify-images")
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn("2 signed images compared with fresh checks, 0 differ", verified.stderr)
+        # The farm signs a Recorded whose record differs: a defect, which fails the check.
+        index = next((shared / "indexes").glob("*.index")).read_text()
+        image = next(line.split()[1] for line in index.splitlines() if line.startswith("image ") and line.endswith(" Recorded"))
+        payload = bytearray((shared / image).read_bytes())
+        payload[-1] ^= 1
+        (shared / image).write_bytes(bytes(payload))
+        prover = next(line for line in index.splitlines() if line.startswith("prover "))
+        message = "graded-image-index 1\n%s\nimage %s %s Recorded\n" % (prover, image, hashlib.blake2b(bytes(payload), digest_size=32).hexdigest())
+        signature = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", "graded-image-index"],
+                                   input=message, capture_output=True, text=True, check=True).stdout
+        name = hashlib.blake2b(message.encode(), digest_size=32).hexdigest() + ".index"
+        (shared / "indexes" / name).write_text(message + signature)
+        differing = check("differing", "--verify-images")
+        self.assertEqual(differing.returncode, 1, differing.stdout + differing.stderr)
+        self.assertIn("defect: the image of Recorded signed by ci@farm", differing.stderr)
+        for arguments, reason in [(("--verify-images", "--cold"), "--verify-images reads signed images, which --cold forbids"),
+                                  (("--verify-images", "--artefacts", "cache"), "takes no --artefacts"),
+                                  (("--trusted-builder", str(self.root / "absent.pub")), "absent.pub")]:
+            refused = check("refused", *arguments)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn(reason, refused.stderr)
+        unsigned = run("builder", "share", "--root", str(self.root), "--to", str(shared), "Consumer")
+        self.assertEqual(unsigned.returncode, 2, unsigned.stderr)
+        self.assertIn("share requires --signing-key FILE", unsigned.stderr)
+
+    def test_library_changes_lists_the_exports_removed_or_restated(self):
+        manifest = '{"name": "base", "namespaces": ["Base"]}\n'
+        self.write("old/library.json", manifest)
+        self.write("old/Base/Fact.grd", "theory Base.Fact where\nimport Base.Gone public\n"
+                   "lemma kept: shows ⊤ by (truth)\nlemma moved:\n  shows ⊤\n  by (truth)\n"
+                   "lemma dropped: shows ⊤ by (truth)\nlemma (at grade C) graded: shows ⊤ by (truth)\n")
+        self.write("old/Base/Gone.grd", "theory Base.Gone where\n")
+        self.write("old/Base/Edited.grd", "theory Base.Edited where\nlemma same: shows ⊤ by (truth)\n")
+        self.write("new/library.json", manifest)
+        self.write("new/Base/Fact.grd", "theory Base.Fact where\n"
+                   "lemma kept: shows ⊤ by (truth)\nlemma moved: shows ⊤\n  by (auto)\n"
+                   "lemma graded: shows ⊤ by (truth)\n")
+        self.write("new/Base/Edited.grd", "theory Base.Edited where\nlemma same: shows ⊤ by (auto)\n")
+        self.write("new/Base/Added.grd", "theory Base.Added where\n")
+        run = self.run_cli("library", "changes", str(self.root / "old"), str(self.root / "new"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        text = run.stdout
+        self.assertTrue(text.startswith("## Library base\n"), text)
+        self.assertIn("Removed theories:\n\n- `Base.Gone`\n", text)
+        self.assertIn("### Base.Fact\n\nNo longer re-exports `Base.Gone`.\n", text)
+        self.assertIn("Removed `dropped`:\n\n```graded\nlemma dropped: shows ⊤\n```\n", text)
+        self.assertIn("Restated `graded`, from:\n\n```graded\nlemma (at grade C) graded: shows ⊤\n```\n\nto:\n\n"
+                      "```graded\nlemma graded: shows ⊤\n```\n", text)
+        # A statement laid out anew, a changed proof and an edited proof are no change.
+        self.assertNotIn("`kept`", text)
+        self.assertNotIn("`moved`", text)
+        self.assertNotIn("Base.Edited", text)
+        self.assertTrue(text.endswith("1 theory added; 1 theory edited without changing a statement.\n"), text)
+        # A version in a store is named by its release.
+        release = self.run_cli("--version").stdout.split()[1].rstrip(",")
+        published = self.run_cli("library", "publish", "--root", str(self.root / "old"), "--to", str(self.root / "store"))
+        self.assertEqual(published.returncode, 0, published.stderr)
+        stored = self.run_cli("library", "changes", "--store", str(self.root / "store"), "base@" + release, str(self.root / "new"))
+        self.assertEqual(stored.returncode, 0, stored.stderr)
+        self.assertEqual(stored.stdout.split("\n", 3)[3], text.split("\n", 3)[3])
+        refused = self.run_cli("library", "changes", "--store", str(self.root / "store"), "base@2000-01-01", str(self.root / "new"))
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("no library store holds release or sources 2000-01-01 of the library base", refused.stderr)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "builder signatures need OpenSSH")
+    def test_fetch_installs_a_library_s_requirements_from_a_store(self):
+        # A builder publishes the library base, its sources and its signed
+        # pack, into a store; a client fetches it for the library user.
+        self.write("source/base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("source/base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("work/user/library.json", '{"name": "user", "requires": ["base"], "namespaces": ["User"]}\n')
+        self.write("work/user/User/Top.grd", "theory User.Top where\nimport Base.Fact\nlemma top: shows ⊤ by (exact Base.Fact.fact)\n")
+        machines = self.root / "machines"
+        for name in ("builder", "client", "configuration"):
+            (machines / name).mkdir(parents=True)
+        key = machines / "farm"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "farm", "-f", str(key)], check=True)
+        store, base, user = self.root / "store", str(self.root / "source/base"), self.root / "work/user"
+        trusted = ("--trusted-builder", str(key) + ".pub")
+
+        def run(machine, *arguments):
+            environment = dict(PLAIN, XDG_STATE_HOME=str(machines / machine), XDG_CONFIG_HOME=str(machines / "configuration"),
+                               GRADED_SIGNED_IMAGES="")
+            return subprocess.run([CLI, *arguments], capture_output=True, text=True, timeout=PATIENCE, env=environment)
+
+        def fetch(*arguments, root=user, stores=(store,)):
+            return run("client", "fetch", "--root", str(root), *(word for each in stores for word in ("--store", str(each))),
+                       "--artefact-cache", str(self.root / "client-cache"), *arguments)
+
+        published = run("builder", "library", "publish", "--root", base, "--to", str(store))
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertRegex(published.stdout, r"^Published release \S+ of the library base \(sources [0-9a-f]{12}\) into \S+: "
+                                           r"2 files written, 0 files already there\.\n$")
+        shared = run("builder", "share", "--pack", "--root", base, "--jobs", "1", "--artefact-cache",
+                     str(machines / "builder" / "cache"), "--to", str(store), "--signing-key", str(key))
+        self.assertEqual(shared.returncode, 0, shared.stdout + shared.stderr)
+        # No builder trusted: nothing is fetched.
+        untrusted = fetch()
+        self.assertEqual(untrusted.returncode, 1, untrusted.stdout + untrusted.stderr)
+        self.assertIn("no builder is trusted", untrusted.stderr)
+        self.assertFalse((user / ".graded").exists())
+        fetched = fetch(*trusted)
+        self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
+        self.assertRegex(fetched.stdout, r"^Fetched base \(sources [0-9a-f]{12}\) into \.graded/libraries/base; its pack "
+                                         r"[0-9a-f]{12}, signed by builder farm \(ED25519 key SHA256:\S+\), is copied into the store\.\n$")
+        self.assertTrue((user / ".graded/libraries/base/Base/Fact.grd").exists())
+        lock = json.loads((user / "library.lock").read_text())
+        self.assertEqual([(entry["name"], entry["root"]) for entry in lock["libraries"]], [("base", ".graded/libraries/base")])
+        # The fetched library is found on the library path, and read from
+        # its pack while its builder is trusted.
+        checked = run("client", "check", "--root", str(user), "--jobs", "1", "--artefacts", "cache", "--artefact-cache",
+                      str(self.root / "client-cache"), *trusted, "--locked", "User.Top")
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertIn("read from the pack of library base", checked.stderr)
+        self.assertIn("Kept base", fetch(*trusted).stdout)
+        # New sources of base: a development release's record names them
+        # instead, while a release's record is never changed, so a release
+        # build publishes them into another store. Either way the lock still
+        # pins the sources fetched, and an update finds no pack of the new.
+        self.write("source/base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ ∧ ⊤ by (auto)\n")
+        release = run("builder", "--version").stdout.split()[1].rstrip(",")
+        if release.endswith("-dev"):
+            stores = (store,)
+            republished = run("builder", "library", "publish", "--root", base, "--to", str(store))
+            self.assertEqual(republished.returncode, 0, republished.stdout + republished.stderr)
+            self.assertIn("1 file written, 1 file already there; the development release named the sources", republished.stdout)
+        else:
+            refused = run("builder", "library", "publish", "--root", base, "--to", str(store))
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn(f"already records release {release} of the library base", refused.stderr)
+            self.assertIn("a release is never published again with other sources", refused.stderr)
+            renewed = self.root / "renewed"
+            stores = (renewed, store)
+            republished = run("builder", "library", "publish", "--root", base, "--to", str(renewed))
+            self.assertEqual(republished.returncode, 0, republished.stdout + republished.stderr)
+        kept = fetch(*trusted, stores=stores)
+        self.assertIn("Kept base", kept.stdout, kept.stdout + kept.stderr)
+        unpacked = fetch("--update", *trusted, stores=stores)
+        self.assertEqual(unpacked.returncode, 1, unpacked.stdout + unpacked.stderr)
+        missing = r"no pack of the library base with the sources [0-9a-f]{64} is published in \S+"
+        self.assertRegex(unpacked.stderr, rf"the library base is untrusted: {missing}(; {missing})*; "
+                                          r"trust its builder with --trusted-builder FILE, or fetch with --cold")
+        self.assertIn("by (truth)", (user / ".graded/libraries/base/Base/Fact.grd").read_text())
+        cold = fetch("--update", "--cold", stores=stores)
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        self.assertIn("no pack is read, so its theories are checked from source", cold.stdout)
+        self.assertIn("by (auto)", (user / ".graded/libraries/base/Base/Fact.grd").read_text())
+        self.assertNotEqual(json.loads((user / "library.lock").read_text())["libraries"][0]["digest"],
+                            lock["libraries"][0]["digest"])
+        # A requirement no store holds, and a store whose file was altered.
+        self.write("work/other/library.json", '{"name": "other", "requires": ["absent"], "namespaces": ["Other"]}\n')
+        absent = fetch("--cold", root=self.root / "work/other")
+        self.assertEqual(absent.returncode, 1, absent.stderr)
+        self.assertRegex(absent.stderr, r"no library store records release \S+ of the library absent \(searched \S+/store\)")
+        for item in (store / "objects").glob("*/*"):
+            item.chmod(0o644)
+            item.write_text(item.read_text() + " ")
+        self.write("work/again/library.json", '{"name": "again", "requires": ["base"], "namespaces": ["Again"]}\n')
+        altered = fetch("--cold", root=self.root / "work/again")
+        self.assertEqual(altered.returncode, 1, altered.stderr)
+        self.assertIn("does not match the digest that names it", altered.stderr)
+        self.assertFalse((self.root / "work/again/.graded/libraries/base").exists())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("curl"), "served stores need OpenSSH and curl")
+    def test_fetch_reads_a_served_store_and_a_remote_cache(self):
+        # A builder publishes base's sources, and its pack under its key, into
+        # a store a loopback server serves; a client fetches both by HTTP.
+        self.write("source/base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("source/base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        for name in ("user", "again", "other"):
+            self.write(f"work/{name}/library.json", '{"name": "%s", "requires": ["base"], "namespaces": ["%s"]}\n'
+                       % (name, name.capitalize()))
+        self.write("work/user/User/Top.grd", "theory User.Top where\nimport Base.Fact\nlemma top: shows ⊤ by (exact Base.Fact.fact)\n")
+        machines = self.root / "machines"
+        for name in ("builder", "client", "configuration"):
+            (machines / name).mkdir(parents=True)
+        keys = {}
+        for name in ("farm", "stranger"):
+            keys[name] = machines / name
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(keys[name])], check=True)
+        store, base, work = self.root / "store", str(self.root / "source/base"), self.root / "work"
+
+        def run(machine, *arguments):
+            environment = dict(PLAIN, XDG_STATE_HOME=str(machines / machine), XDG_CONFIG_HOME=str(machines / "configuration"),
+                               GRADED_REMOTE_CACHE="", GRADED_SIGNED_IMAGES="")
+            return subprocess.run([CLI, *arguments], capture_output=True, text=True, timeout=PATIENCE, env=environment)
+
+        def fetch(name, store_named, *arguments, trusted="farm"):
+            return run("client", "fetch", "--root", str(work / name), "--store", store_named,
+                       "--artefact-cache", str(self.root / ("client-cache-" + name)), "--trusted-builder", str(keys[trusted]) + ".pub",
+                       *arguments)
+
+        def share(cache):
+            return run("builder", "share", "--remote", "--root", base, "--jobs", "1", "--artefact-cache",
+                       str(machines / "builder" / "cache"), "--signing-key", str(keys["farm"]), "--remote-cache", cache)
+
+        published = run("builder", "library", "publish", "--root", base, "--to", str(store))
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        shared = share(str(store))
+        self.assertEqual(shared.returncode, 0, shared.stdout + shared.stderr)
+        altered_once, requested = set(), []
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, directory=str(store), **keywords)
+
+            def log_message(self, *arguments):
+                pass
+
+            def do_GET(self):
+                requested.append(self.path)
+                if self.path.startswith("/objects/") and not altered_once:
+                    # The first source file asked for is altered on its way, once.
+                    altered_once.add(self.path)
+                    body = (store / self.path.lstrip("/")).read_bytes() + b" "
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                super().do_GET()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            # Sources and pack by HTTP, a source altered on its way fetched again.
+            fetched = fetch("user", url + "/")
+            self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
+            self.assertRegex(fetched.stdout, r"^Fetched base \(sources [0-9a-f]{12}\) into \.graded/libraries/base; its pack "
+                                             r"[0-9a-f]{12}, signed by builder farm \(ED25519 key SHA256:\S+\), is fetched from "
+                                             r"the remote cache %s\.\n$" % re.escape(url))
+            self.assertEqual([requested.count(path) for path in altered_once], [2])
+            self.assertIn("by (truth)", (work / "user/.graded/libraries/base/Base/Fact.grd").read_text())
+            checked = run("client", "check", "--root", str(work / "user"), "--jobs", "1", "--artefacts", "cache",
+                          "--artefact-cache", str(self.root / "client-cache-user"), "--trusted-builder", str(keys["farm"]) + ".pub",
+                          "--locked", "User.Top")
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertIn("read from the pack of library base", checked.stderr)
+            # A pack signed by a builder this client does not trust is refused.
+            untrusted = fetch("again", url, trusted="stranger")
+            self.assertEqual(untrusted.returncode, 1, untrusted.stdout + untrusted.stderr)
+            self.assertRegex(untrusted.stderr, r"the library base is untrusted: %s: the pack [0-9a-f]{64}: the signing key ssh-ed25519 \S+ is not a "
+                                               r"trusted builder's" % re.escape(url))
+            self.assertFalse((work / "again/.graded").exists())
+            refused = run("builder", "library", "publish", "--root", base, "--to", url)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("a library is published into a store's directory, not its URL", refused.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+        unreachable = fetch("again", url)
+        self.assertEqual(unreachable.returncode, 2, unreachable.stdout + unreachable.stderr)
+        self.assertIn("the library store %s cannot give graded-library-store: it cannot be reached" % url, unreachable.stderr)
+        # A store holding only sources: the pack comes from the remote cache.
+        sources = self.root / "sources"
+        self.assertEqual(run("builder", "library", "publish", "--root", base, "--to", str(sources)).returncode, 0)
+        cache = self.root / "cache"
+        self.assertEqual(share(str(cache)).returncode, 0)
+        remote = fetch("other", str(sources), "--remote-cache", str(cache))
+        self.assertEqual(remote.returncode, 0, remote.stdout + remote.stderr)
+        self.assertRegex(remote.stdout, r"; its pack [0-9a-f]{12}, signed by builder farm \(ED25519 key SHA256:\S+\), is fetched "
+                                        r"from the remote cache \S+/cache\.\n$")
+        missing = fetch("again", str(sources))
+        self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+        self.assertRegex(missing.stderr, r"the library base is untrusted: no pack of the library base with the sources [0-9a-f]{64} "
+                                         r"is published in \S+/sources/packs; trust its builder")
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "builder signatures need OpenSSH")
+    def test_a_builder_s_signed_pack_is_copied_and_read(self):
+        self.write("lib/library.json", '{"name": "lib", "namespaces": ["Lib"]}\n')
+        self.write("lib/Lib/Fact.grd", "theory Lib.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("lib/Lib/Top.grd", "theory Lib.Top where\nimport Lib.Fact\nlemma top: shows ⊤ by (exact Lib.Fact.fact)\n")
+        machines = self.root / "machines"
+        for name in ("builder", "client", "configuration"):
+            (machines / name).mkdir(parents=True)
+        key = machines / "farm"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "farm", "-f", str(key)], check=True)
+        shared = self.root / "shared"
+        library = str(self.root / "lib")
+
+        def run(machine, *arguments, signed=""):
+            environment = dict(PLAIN, XDG_STATE_HOME=str(machines / machine), XDG_CONFIG_HOME=str(machines / "configuration"),
+                               GRADED_SIGNED_IMAGES=signed)
+            return subprocess.run([CLI, *arguments], capture_output=True, text=True, timeout=PATIENCE, env=environment)
+
+        def check(cache, *arguments, signed=""):
+            return run("client", "check", "--root", library, "--jobs", "1", "--artefact-cache", str(self.root / cache),
+                       *arguments, "Lib.Top", signed=signed)
+
+        published = run("builder", "share", "--pack", "--root", library, "--jobs", "1",
+                        "--artefact-cache", str(machines / "builder" / "cache"), "--to", str(shared), "--signing-key", str(key))
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertIn("(verify: none read)", published.stderr)
+        self.assertRegex(published.stdout,
+                         r"(?m)^Published 2 images of 2 theories of library lib as the signed pack \S+/shared/packs/[0-9a-f]{64}\.grp\.$")
+        self.assertEqual(len(list((shared / "packs").glob("*.grp"))), 1)
+        reading = ("--artefacts", "cache", "--shared-images", str(shared))
+        trusted = ("--trusted-builder", str(key) + ".pub")
+        # Untrusted, the pack is refused; trusted, it is copied and read, naming its builder.
+        untrusted = check("untrusted", *reading)
+        self.assertEqual(untrusted.returncode, 0, untrusted.stderr)
+        self.assertIn("2 from source", untrusted.stderr)
+        self.assertIn("not a trusted builder's", untrusted.stderr)
+        self.assertNotIn("read from the pack", untrusted.stderr)
+        copied = check("trusted", *reading, *trusted)
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+        self.assertIn("1 theories installed whole", copied.stderr)
+        self.assertRegex(copied.stderr, r"graded: theory images: 2 images read from the pack of library lib \([0-9a-f]{64}\), signed by builder farm")
+        self.assertIn("1 theory trusted from builder farm", copied.stderr)
+        self.assertEqual(len(list((self.root / "trusted" / "images" / "packs").glob("*.grp"))), 1)
+        # GRADED_SIGNED_IMAGES=off refuses the copied pack's members.
+        unsigned = check("trusted", "--artefacts", "cache", signed="off")
+        self.assertEqual(unsigned.returncode, 0, unsigned.stderr)
+        self.assertIn("2 from source", unsigned.stderr)
+        self.assertIn("a builder this machine does not trust signed it", unsigned.stderr)
+        self.assertNotIn("trusted from builder", unsigned.stderr)
+        # Every member of the copied pack is compared with a fresh check.
+        verified = check("verified", "--shared-images", str(shared), *trusted, "--verify-images")
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn("2 signed images compared with fresh checks, 0 differ", verified.stderr)
+        for arguments, reason in [(("--pack", "Lib.Top"), "share --pack takes no theory names"),
+                                  ((), "share requires at least one theory name, or --pack")]:
+            refused = run("builder", "share", "--root", library, "--to", str(shared), "--signing-key", str(key), *arguments)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn(reason, refused.stderr)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("curl"), "remote caches need OpenSSH and curl")
+    def test_a_remote_cache_serves_the_packs_builders_publish(self):
+        # [app] requires [lib]; a builder publishes lib's pack, and a client checking app fetches it by key.
+        self.write("lib/library.json", '{"name": "lib", "namespaces": ["Lib"]}\n')
+        fact = "theory Lib.Fact where\nlemma fact: shows ⊤ by (truth)\n"
+        self.write("lib/Lib/Fact.grd", fact)
+        self.write("lib/Lib/Top.grd", "theory Lib.Top where\nimport Lib.Fact\nlemma top: shows ⊤ by (exact Lib.Fact.fact)\n")
+        self.write("app/library.json", '{"name": "app", "requires": ["lib"], "namespaces": ["App"]}\n')
+        self.write("app/App/Main.grd", "theory App.Main where\nimport Lib.Top\nlemma main: shows ⊤ by (exact Lib.Top.top)\n")
+        machines = self.root / "machines"
+        for name in ("builder", "client", "configuration"):
+            (machines / name).mkdir(parents=True)
+        key = machines / "farm"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "farm", "-f", str(key)], check=True)
+        trusted = ("--trusted-builder", str(key) + ".pub")
+
+        def environment(machine, signed="", remote=None):
+            return dict(PLAIN, XDG_STATE_HOME=str(machines / machine), XDG_CONFIG_HOME=str(machines / "configuration"),
+                        GRADED_SIGNED_IMAGES=signed, GRADED_REMOTE_CACHE=remote or "")
+
+        def run(machine, *arguments, signed="", remote=None):
+            return subprocess.run([CLI, *arguments], capture_output=True, text=True, timeout=PATIENCE,
+                                  env=environment(machine, signed, remote))
+
+        def checking(cache, *arguments):
+            return [CLI, "check", "--root", str(self.root / "app"), "--jobs", "1", "--artefacts", "cache",
+                    "--artefact-cache", str(self.root / cache), *arguments, "App.Main"]
+
+        def check(cache, *arguments, signed="", remote=None):
+            return subprocess.run(checking(cache, *arguments), capture_output=True, text=True, timeout=PATIENCE,
+                                  env=environment("client", signed, remote))
+
+        def share(cache, *arguments):
+            return run("builder", "share", "--remote", "--root", str(self.root / "lib"), "--jobs", "1",
+                       "--artefact-cache", str(machines / "builder" / "cache"), "--signing-key", str(key),
+                       "--remote-cache", cache, *arguments)
+
+        def fetched(run):
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("1 from source", run.stderr)
+            self.assertRegex(run.stderr, r"graded: theory images: 2 images read from the pack of library lib \([0-9a-f]{64}\), "
+                                         r"signed by builder farm")
+
+        def checked_here(run, reason):
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn(reason, run.stderr)
+            self.assertIn("3 from source", run.stderr)
+            self.assertNotIn("read from the pack", run.stderr)
+
+        # A directory: published files are named by content, the key entry last.
+        directory = self.root / "remote"
+        directory.mkdir()
+        published = share(str(directory))
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertRegex(published.stdout, r"(?m)^Published 2 images of 2 theories of library lib as the signed pack [0-9a-f]{64} "
+                                           r"into the remote cache \S+/remote under the key [0-9a-f]{64} \(3 files written, 0 there already\)\.$")
+        self.assertEqual(len(list((directory / "keys").iterdir())), 1)
+        self.assertEqual(len(list((directory / "packs").glob("*.grp"))), 1)
+        # A hit: the pack is fetched, verified and read; asked again, it is held already.
+        hit = check("directory", "--remote-cache", str(directory), *trusted)
+        fetched(hit)
+        self.assertRegex(hit.stderr, r"graded: remote cache \S+/remote: fetched the pack of library lib \([0-9a-f]{64}\), "
+                                     r"signed by builder farm, \d+ bytes")
+        held = check("directory", "--remote-cache", str(directory), *trusted)
+        fetched(held)
+        self.assertNotIn("remote cache", held.stderr)
+        # The environment names the cache when the command line does not.
+        fetched(check("environment", *trusted, remote=str(directory)))
+        # An untrusted signer is refused, naming the key, and lib is checked here.
+        untrusted = check("untrusted", "--remote-cache", str(directory))
+        checked_here(untrusted, "refused for library lib: the pack ")
+        self.assertRegex(untrusted.stderr, r"the signing key ssh-ed25519 \S+ is not a trusted builder's")
+        # A miss: other sources of lib have another key.
+        self.write("lib/Lib/Fact.grd", fact + "lemma more: shows ⊤ by (truth)\n")
+        checked_here(check("miss", "--remote-cache", str(directory), *trusted),
+                     "no pack of library lib for these sources and this build")
+        self.write("lib/Lib/Fact.grd", fact)
+        # Nothing remote is read cold, nor with GRADED_SIGNED_IMAGES=off.
+        cold = check("cold", "--remote-cache", str(directory), *trusted, "--cold")
+        self.assertEqual(cold.returncode, 0, cold.stderr)
+        self.assertNotIn("remote cache", cold.stderr)
+        unsigned = check("unsigned", remote=str(directory), signed="off")
+        checked_here(unsigned, "3 from source")
+        self.assertNotIn("remote cache", unsigned.stderr)
+        refused = check("unsigned", "--remote-cache", str(directory), signed="off")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("--remote-cache reads signed images, which GRADED_SIGNED_IMAGES=off forbids", refused.stderr)
+
+        # A loopback HTTP server over a directory, answering GET, HEAD and PUT.
+        served = self.root / "served"
+        corrupt_once = set()
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *arguments):
+                pass
+
+            def target(self):
+                return served / self.path[len("/cache/"):] if self.path.startswith("/cache/") else None
+
+            def answer(self, body):
+                requests.append((self.command, self.path))
+                path = self.target()
+                if path is None or not path.is_file():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = path.read_bytes()
+                if body and self.path in corrupt_once:
+                    corrupt_once.discard(self.path)
+                    data = bytes([data[0] ^ 1]) + data[1:]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(data)
+
+            def do_GET(self):
+                self.answer(True)
+
+            def do_HEAD(self):
+                self.answer(False)
+
+            def do_PUT(self):
+                requests.append(("PUT", self.path))
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                path = self.target()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                self.send_response(201)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        url = "http://127.0.0.1:%d/cache" % server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            published = share(url)
+            self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+            self.assertIn("(3 files written, 0 there already)", published.stdout)
+            self.assertEqual([path.split("/")[2] for method, path in requests if method == "PUT"], ["packs", "packs", "keys"])
+            again = share(url)
+            self.assertIn("(1 files written, 2 there already)", again.stdout)
+            fetched(check("http", "--remote-cache", url, *trusted))
+            # A segment altered in transfer is fetched again, once.
+            segment = "/cache/packs/" + next(served.glob("packs/*.grs")).name
+            corrupt_once.add(segment)
+            del requests[:]
+            fetched(check("healed", "--remote-cache", url, *trusted))
+            self.assertEqual(requests.count(("GET", segment)), 2)
+            # A segment altered in the cache is refused once fetched twice.
+            stored = next(served.glob("packs/*.grs"))
+            original = stored.read_bytes()
+            stored.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            checked_here(check("corrupt", "--remote-cache", url, *trusted), "does not match its digest, when fetched twice")
+            stored.write_bytes(original)
+            # Two clients fetching into one store at once both read the pack.
+            clients = [subprocess.Popen(checking("concurrent", "--remote-cache", url, *trusted), stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, env=environment("client")) for _ in range(2)]
+            for client in clients:
+                stdout, stderr = client.communicate(timeout=PATIENCE)
+                fetched(subprocess.CompletedProcess(client.args, client.returncode, stdout, stderr))
+        finally:
+            server.shutdown()
+            server.server_close()
+        # An unreachable cache is said once, and everything is checked here.
+        checked_here(check("unreachable", "--remote-cache", url, *trusted), "remote cache " + url + " is unreachable")
+        for arguments, reason in [(("--to", str(directory)), "share --remote publishes into the remote cache, and takes no --to"),
+                                  (("Lib.Top",), "share --remote takes no theory names")]:
+            refused = share(str(directory), *arguments)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn(reason, refused.stderr)
+        refused = run("builder", "share", "--remote", "--root", str(self.root / "lib"), "--signing-key", str(key))
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("share --remote needs a remote cache", refused.stderr)
+        refused = check("malformed", "--remote-cache", "ftp://example/cache")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("--remote-cache: the remote cache URL ftp://example/cache is neither http, https nor file", refused.stderr)
+
+    def test_users_lists_the_theories_whose_proofs_called_a_method(self):
+        self.write("Recorded.grd", "/// A recording fixture.\ntheory Recorded where\n/// Identity is reflexive.\nlemma identity: shows (λx:prop. x) = (λx:prop. x) by refl\n")
+        self.write("Consumer.grd", "/// An importer.\ntheory Consumer where\nimport Recorded\n/// Identity again.\nlemma again: shows (λx:prop. x) = (λx:prop. x) by (rule Recorded.identity)\n")
+        directory = self.root / "cache"
+        run = self.run_cli("check", "--root", str(self.root), "--jobs", "1", "--artefacts", "cache",
+                           "--artefact-cache", str(directory), "Consumer")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        run = self.run_cli("users", "--artefact-cache", str(directory), "--format", "json", "refl", "simp")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        listed = json.loads(run.stdout)
+        self.assertEqual([(entry["theory"], entry["methods"]) for entry in listed["theories"]], [("Recorded", ["refl"])])
+        self.assertIn("checkSeconds", listed["theories"][0])
+        run = self.run_cli("users", "--artefact-cache", str(directory), "--format", "json")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(sorted((entry["method"], entry["theories"]) for entry in json.loads(run.stdout)["methods"]),
+                         [("refl", 1), ("rule", 1)])
+        # A root restricts the list to the theories it holds.
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        run = self.run_cli("users", "--root", str(elsewhere), "--artefact-cache", str(directory), "rule")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("0 of 0 theories", run.stdout)
+        run = self.run_cli("users", "--root", str(self.root), "--artefact-cache", str(directory), "rule")
+        self.assertIn("1 of 2 theories", run.stdout)
+        self.assertIn("Consumer  rule", run.stdout)
 
     def test_a_changed_import_is_checked_from_source_and_its_image_rewritten(self):
         self.write("Recorded.grd", "/// A recording fixture.\ntheory Recorded where\n/// Identity is reflexive.\nlemma identity: shows (λx:prop. x) = (λx:prop. x) by refl\n")
@@ -2390,17 +3266,123 @@ class FlagTests(Fixture):
                 self.assertIn(reason, run.stderr)
 
 
+class WorkerTests(Fixture):
+    """A check spread over worker processes reports and stores exactly what a
+    check in one process does."""
+
+    THEORIES = {
+        "base/Base/Left.grd": "/// One root of the base.\ntheory Base.Left where\n/// A primitive result.\nlemma left: shows (λx:prop. x) = (λx:prop. x) by refl\n",
+        "base/Base/Right.grd": "/// The other root of the base.\ntheory Base.Right where\n/// Truth.\nlemma (at grade I) right: shows ⊤ by truth\n",
+        "base/Base/Upper.grd": "/// Above the left root.\ntheory Base.Upper where\nimport Base.Left\n/// Truth again.\nlemma upper: shows ⊤ by truth\n",
+        "base/Base/Lower.grd": "/// Above the right root.\ntheory Base.Lower where\nimport Base.Right\n/// Truth again.\nlemma lower: shows ⊤ by truth\n",
+        "app/App/First.grd": "/// Over the upper theory.\ntheory App.First where\nimport Base.Upper\n/// Truth.\nlemma first: shows ⊤ by truth\n",
+        "app/App/Second.grd": "/// Over the lower theory.\ntheory App.Second where\nimport Base.Lower\n/// Truth.\nlemma second: shows ⊤ by truth\n",
+        "app/App/Top.grd": "/// Everything.\ntheory App.Top where\nimport App.First\nimport App.Second\n",
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.write("base/library.json", json.dumps({"name": "base", "requires": [], "namespaces": ["Base"]}))
+        self.write("app/library.json", json.dumps({"name": "app", "requires": ["base"], "namespaces": ["App"]}))
+        for name, text in self.THEORIES.items():
+            self.write(name, text)
+        self.environment = dict(PLAIN, XDG_STATE_HOME=str(self.root / "state"))
+
+    def checked(self, store, *options, environment=None, named=("App.Top",)):
+        run = subprocess.run([CLI, "check", "--root", str(self.root / "app"), "--artefacts", "cache",
+                              "--artefact-cache", str(self.root / store), "--jobs", "3", *options, *named],
+                             capture_output=True, text=True, timeout=PATIENCE, env=environment or self.environment)
+        images = {}
+        for path in sorted((self.root / store).rglob("*")):
+            # Timings, check durations and temporaries vary from run to run.
+            if path.is_file() and path.suffix not in (".grt", ".tsv") and not path.name.startswith("."):
+                images[str(path.relative_to(self.root / store))] = path.read_bytes()
+        # What a run reports of its theories, in order per theory; the
+        # store's counters and the workers' summary differ by design.
+        lines = [line for line in run.stderr.splitlines()
+                 if not line.startswith("graded: theory images") and not line.startswith("graded_cli: workers")
+                 and "worker ended" not in line and "theories of the closure" not in line]
+        return run, images, sorted(lines)
+
+    def test_workers_give_the_output_and_images_of_one_process(self):
+        alone, alone_images, alone_lines = self.checked("one")
+        self.assertEqual(alone.returncode, 0, alone.stderr)
+        self.assertIn("statement.redundant_grade", alone.stdout + alone.stderr)
+        self.assertGreater(len(alone_images), 6)
+        for workers in ("1", "3"):
+            with self.subTest(workers=workers):
+                run, images, lines = self.checked("workers-" + workers, "--workers", workers)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout, alone.stdout)
+                self.assertEqual(lines, alone_lines)
+                self.assertEqual(images, alone_images)
+                self.assertRegex(run.stderr, r"graded_cli: workers checked ([1-9]\d*) of \1 units .*0 lost, 0 theories skipped, 0 current")
+                if workers == "1":
+                    self.assertIn("at most 1 at once", run.stderr)
+        # Over the images of a finished check, no worker starts.
+        again, images, lines = self.checked("workers-3", "--workers", "3")
+        self.assertEqual((again.returncode, again.stdout, lines), (0, alone.stdout, alone_lines))
+        self.assertRegex(again.stderr, r"graded_cli: workers checked 0 of 0 units .*, 6 current\)")
+
+    def test_named_theories_that_others_import_go_to_the_workers(self):
+        # As when a library's umbrellas, the prelude's among them, are named:
+        # every other theory imports a named one, and only the theory that
+        # nothing imports is left for the check after the workers.
+        named = ("Base.Left", "Base.Right", "App.Top")
+        alone, alone_images, alone_lines = self.checked("one", named=named)
+        self.assertEqual(alone.returncode, 0, alone.stderr)
+        run, images, lines = self.checked("workers", "--workers", "3", named=named,
+                                          environment=dict(self.environment, GRADED_WORKER_ESTIMATES="1"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((run.stdout, images), (alone.stdout, alone_images))
+        self.assertEqual([line for line in lines if not line.startswith("graded_cli: unit ")], alone_lines)
+        self.assertRegex(run.stderr, r"graded_cli: workers checked ([1-9]\d*) of \1 units .*0 lost, 0 theories skipped, 0 current")
+        units = [int(count) for count in re.findall(r"graded_cli: unit \d+ of (\d+) theories", run.stderr)]
+        self.assertEqual(sum(units), len(self.THEORIES) - 1, run.stderr)
+
+    def test_admission_keeps_within_the_memory_budget(self):
+        alone, alone_images, alone_lines = self.checked("one")
+        run, images, lines = self.checked("small", "--workers", "3", "--worker-memory", "1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        # Every estimate exceeds the budget, so a unit starts only when none runs.
+        self.assertIn("at most 1 at once", run.stderr)
+        self.assertRegex(run.stderr, r"at most 1 at once, [1-9]\d* held for memory")
+        self.assertEqual((run.stdout, lines, images), (alone.stdout, alone_lines, alone_images))
+
+    def test_a_crashed_worker_costs_only_time(self):
+        alone, alone_images, alone_lines = self.checked("one")
+        run, images, lines = self.checked("crashed", "--workers", "3",
+                                          environment=dict(self.environment, GRADED_TEST_WORKER_CRASH="Base.Right"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("a worker ended without checking unit", run.stderr)
+        self.assertRegex(run.stderr, r"1 lost, [1-9]\d* theories skipped")
+        self.assertEqual((run.stdout, lines, images), (alone.stdout, alone_lines, alone_images))
+
+    def test_workers_need_the_image_store(self):
+        for options, reason in [(["--workers", "2"], "--workers needs --artefacts cache"),
+                                (["--worker-memory", "64"], "--worker-memory applies only with --workers"),
+                                (["--workers", "0"], "--workers must be positive")]:
+            with self.subTest(options=options):
+                run = self.run_cli("check", "--root", str(self.root / "app"), *options, "App.Top")
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn(reason, run.stderr)
+        run = self.run_cli("check", "--root", str(self.root / "app"), "--artefacts", "cache", "--workers", "2",
+                           "--profile", "App.Top")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--workers cannot be combined with --trace", run.stderr)
+
+
 class AuditTests(Fixture):
     def test_premises_imports_and_context(self):
         self.write("Helper.grd", "theory Helper where\nlemma helper: shows ⊤ by (truth)\n")
         self.write("Audited.grd", "theory Audited where\nimport Helper\n"
                    "lemma unused: fixes a : prop assumes h: a shows ⊤ by (truth)\n")
-        for mode, finding in [("premises", "Audited:3: unused: assumption h is not needed\n"),
-                              ("imports", "Audited:2: import Helper is not needed\n"),
+        for mode, finding in [("premises", "Audited.grd:3: warning: unused: assumption h is not needed\n"),
+                              ("imports", "Audited.grd:2: warning: import Helper is not needed\n"),
                               ("context", "")]:
             with self.subTest(mode=mode):
                 run = self.run_cli("audit", mode, "--root", str(self.root), "Audited")
-                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.returncode, 1 if finding else 0, run.stderr)
                 self.assertEqual(run.stdout, finding)
         run = self.run_cli("audit", "assumptions", "--root", str(self.root), "Audited")
         self.assertEqual(run.returncode, 2, run.stderr)
@@ -2413,9 +3395,9 @@ class AuditTests(Fixture):
         self.write("Audited.grd", "theory Audited where\nimport Prelude.Basic\nimport Prelude.Other as O\n"
                    "lemma again: shows ⊤ by (rule O.other)\n")
         run = self.run_cli("audit", "imports", "--root", str(self.root), "Audited")
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.returncode, 1, run.stderr)
         # The prelude already supplies the plain import; the alias is used.
-        self.assertEqual(run.stdout, "Audited:2: import Prelude.Basic is not needed\n")
+        self.assertEqual(run.stdout, "Audited.grd:2: warning: import Prelude.Basic is not needed\n")
 
     def test_an_audit_installs_the_imports_it_does_not_audit(self):
         self.write("Helper.grd", "theory Helper where\nlemma helper: shows ⊤ by (truth)\n")
@@ -2424,13 +3406,13 @@ class AuditTests(Fixture):
                    "lemma unused: fixes a : prop assumes h: a shows ⊤ by (truth)\n")
         arguments = ("audit", "premises", "--root", str(self.root), "--jobs", "1", "--artefacts", "cache",
                      "--artefact-cache", str(self.root / "cache"), "Audited")
-        self.assertEqual(self.run_cli(*arguments).returncode, 0)
+        self.assertEqual(self.run_cli(*arguments).returncode, 1)
         run = self.run_cli(*arguments)
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.returncode, 1, run.stderr)
         # Helper is only context; the re-exported Shown is audited command by command.
         self.assertIn("1 theories installed whole (0 failed), 1 with proofs from images", run.stderr)
-        self.assertEqual(run.stdout, "Audited:3: unused: assumption h is not needed\n"
-                                     "Shown:3: shown: assumption h is not needed\n")
+        self.assertEqual(run.stdout, "Audited.grd:3: warning: unused: assumption h is not needed\n"
+                                     "Shown.grd:3: warning: shown: assumption h is not needed\n")
 
     def test_a_constraint_stronger_than_its_proof_needs_is_found(self):
         self.write("Weakened.grd", "\n".join([
@@ -2455,9 +3437,9 @@ class AuditTests(Fixture):
             "by (simp add: commutative.comm)",
             ""]))
         run = self.run_cli("audit", "context", "--root", str(self.root), "Weakened")
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.returncode, 1, run.stderr)
         # The commutative law is needed by the second lemma only.
-        self.assertEqual(run.stdout, "Weakened:10: regrouped: constraint commutative could be associative\n")
+        self.assertEqual(run.stdout, "Weakened.grd:10: warning: regrouped: constraint commutative could be associative\n")
 
     def test_lemmas_in_locale_and_context_blocks_are_audited(self):
         self.write("Located.grd", "\n".join([
@@ -2493,8 +3475,8 @@ class AuditTests(Fixture):
         for mode, finding in [("premises", "assumption extra is not needed"),
                               ("context", "constraint commutative could be associative")]:
             run = self.run_cli("audit", mode, "--root", str(self.root), "Located")
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertEqual(run.stdout, f"Located:14: inside: {finding}\nLocated:22: again: {finding}\n", mode)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertEqual(run.stdout, f"Located.grd:14: warning: inside: {finding}\nLocated.grd:22: warning: again: {finding}\n", mode)
 
 
 class TagAuditTests(Fixture):
@@ -2515,7 +3497,7 @@ class TagAuditTests(Fixture):
         run = self.audit()
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertIn("1 declarations tagged 1000theorems\n", run.stdout)
-        self.assertIn("Tagged:8: fact Tagged.l1: #nolist:3 is of a set the documentation registry does not register\n", run.stdout)
+        self.assertIn("Tagged.grd:8: error: fact Tagged.l1: #nolist:3 is of a set the documentation registry does not register\n", run.stdout)
 
     def test_a_key_the_list_lacks_fails_and_a_coverage_gap_does_not(self):
         listing = self.write("List.tsv", "Q1\t03\tLogic\tOne\nQ2\t05\tCombinatorics\tTwo\n")
@@ -2529,6 +3511,14 @@ class TagAuditTests(Fixture):
         run = self.audit("--against", str(listing))
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("1 of 2 entries tagged\n", run.stdout)
+
+    def test_a_list_that_cannot_be_read_is_refused_before_any_theory_is_loaded(self):
+        self.write("README.md", self.REGISTRY)
+        self.write("Tagged.grd", "theory Tagged where\nimport Missing\n")
+        run = self.audit("--against", str(self.root / "Missing.tsv"))
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("Missing.tsv", run.stderr)
+        self.assertNotIn("import.source", run.stderr)
 
     def test_a_malformed_row_of_the_list_is_refused(self):
         listing = self.write("List.tsv", "Q1\t03\tLogic\tOne\nQ2 and nothing more\n")
@@ -2544,7 +3534,7 @@ class TracingTests(Fixture):
         report = self.root / "trace.json"
         for options in [["--profile"], ["--trace"], ["--trace=spans"], ["--trace=events"],
                         ["--lemma", "Traced.traced"], ["--lemma-basename", "traced"], ["--at", "Traced:2"],
-                        ["--json", str(report)],
+                        ["--trace-json", str(report)],
                         ["--profile", "--trace-nodes", "50"], ["--live", "600"], ["--timeout", "600"]]:
             with self.subTest(options=options):
                 run = self.run_cli("check", "--root", str(self.root), *options, "Traced")
@@ -2761,6 +3751,8 @@ class SiteTests(SiteFixture):
         run = self.run_cli("html", "--root", str(self.root), "--memory-limit", "1", "--output", str(output), "Tight")
         self.assertEqual(run.returncode, 4, run.stderr)
         self.assertIn("memory budget was reached", run.stderr)
+        self.assertRegex(run.stderr, r"the run stopped (before discovery|with \d+ of the \d+ theories)")
+        self.assertIn("HTML_MEMORY_LIMIT_MB=MIB for make html", run.stderr)
         self.assertNotIn("Fatal error", run.stderr)
         self.assertNotIn("research objects", run.stderr)
         self.assertFalse(output.exists())
@@ -2895,6 +3887,105 @@ class SiteTests(SiteFixture):
         self.assertIn("configured documentation metadata is missing", missing_metadata.stderr)
         self.assertEqual((output / "index.html").read_text(), previous)
 
+    def test_html_spans_the_libraries_on_the_library_path(self):
+        # [base] supplies the catalogue, and [user], beside it on the
+        # library path, is built on it.
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("base/Base/Fact.grd", "/// Facts.\ntheory Base.Fact where\n\n/// A fact.\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("base/Base/Base.grd", "/// The base.\ntheory Base.Base where\n\nimport Base.Fact public\n")
+        self.write("base/README.md", "# Base\n\n## Users\n\nSubject: User\n\n"
+                   "| Result | Fact | Grade |\n| --- | --- | --- |\n| Top | `User.Top.top` | I |\n")
+        self.write("shelf/user/library.json", '{"name": "user", "requires": ["base"], "namespaces": ["User"]}\n')
+        self.write("shelf/user/User/Top.grd", "/// The top.\ntheory User.Top where\n\nimport Base.Fact\n\n"
+                   "/// Another.\nlemma top: shows ⊤ by (exact Base.Fact.fact)\n")
+        self.write("shelf/user/User/User.grd", "/// Users.\ntheory User.User where\n\nimport User.Top public\n")
+        def site(name, root, *arguments):
+            output = self.root / name
+            return output, self.run_cli("html", "--root", str(self.root / root), "--output", str(output), *arguments)
+        # Without a theory named, the site documents the root's library and
+        # each library the library path offers, whole, from their owners.
+        output, run = site("spanning", "base", "--library-path", str(self.root / "shelf"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue((output / "Base.Base.html").is_file())
+        self.assertTrue((output / "User.User.html").is_file())
+        self.assertTrue((output / "User.Top.html").is_file())
+        # The catalogue's fact is found in the library owning it, and its
+        # subject beneath that library's root.
+        self.assertIn("User.Top.top", (output / "index.html").read_text())
+        # A subset site still reads every library, so that it finds the
+        # catalogue's fact where it belongs and omits it as not shown.
+        output, run = site("base-only", "base", "--library-path", str(self.root / "shelf"), "Base.Fact")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("User.Top", (output / "index.html").read_text())
+        # A site of a library's root publishes the theories of its requirements.
+        output, run = site("user", "shelf/user", "--library-path", str(self.root / "base"), "User.Top")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue((output / "Base.Fact.html").is_file())
+        # A requirement published on its own site is linked there instead.
+        output, run = site("linked", "shelf/user", "--library-path", str(self.root / "base"),
+                           "--documentation-url", "base=https://example.org/base")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse((output / "Base.Fact.html").exists())
+        self.assertIn('href="https://example.org/base/Base.Fact.html#fact%3ABase.Fact.fact"',
+                      (output / "User.Top.html").read_text())
+        self.assertTrue((output / "User.User.html").is_file())
+        # Its manifest may give the address, which the option replaces.
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"], "documentation": "https://example.org/b/"}\n')
+        output, run = site("manifest", "shelf/user", "--library-path", str(self.root / "base"), "User.Top")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('href="https://example.org/b/Base.Fact.html', (output / "User.Top.html").read_text())
+        output, run = site("unknown", "shelf/user", "--library-path", str(self.root / "base"),
+                           "--documentation-url", "knots=https://example.org/knots/", "User.Top")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--documentation-url names the library knots, which the site does not read", run.stderr)
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        # Each theory is admitted as its own library's: the base cannot see
+        # the library built on it.
+        self.write("base/Base/Fact.grd", "/// Facts.\ntheory Base.Fact where\n\nimport User.Top\n")
+        output, run = site("refused", "base", "--library-path", str(self.root / "shelf"), "Base.Fact")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("import.boundary", run.stderr)
+        self.assertFalse(output.exists())
+
+    def test_html_reads_a_theorys_figures_beneath_the_root_of_its_library(self):
+        # [user], on the library path, keeps its figure beneath its own root,
+        # as each library of the repository does.
+        self.write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        self.write("base/Base/Fact.grd", "/// Facts.\ntheory Base.Fact where\n\n/// A fact.\nlemma fact: shows ⊤ by (truth)\n")
+        self.write("base/Base/Base.grd", "/// The base.\ntheory Base.Base where\n\nimport Base.Fact public\n")
+        self.write("shelf/user/library.json", '{"name": "user", "requires": ["base"], "namespaces": ["User"]}\n')
+        self.write("shelf/user/User/Top.grd", "/// The top.\ntheory User.Top where\n\nimport Base.Fact\n\n"
+                   "/// Another.\n///\n/// ```interactive The user library's figure\n"
+                   "/// assets/diagrams/computation/stacks.js\n/// ```\nlemma top: shows ⊤ by (exact Base.Fact.fact)\n")
+        self.write("shelf/user/User/User.grd", "/// Users.\ntheory User.User where\n\nimport User.Top public\n")
+        script = "GradedDiagrams.define(document.currentScript, {});\n"
+        preview = '<svg xmlns="http://www.w3.org/2000/svg"><desc>Two stacks.</desc></svg>\n'
+        self.write("shelf/user/assets/diagrams/computation/stacks.js", script)
+        self.write("shelf/user/assets/diagrams/computation/stacks.svg", preview)
+        output = self.root / "site"
+        def publish():
+            return self.run_cli("html", "--root", str(self.root / "base"), "--library-path", str(self.root / "shelf"),
+                                "--output", str(output))
+        run = publish()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((output / "assets/diagrams/computation/stacks.js").read_text(), script)
+        self.assertIn('data-script="assets/diagrams/computation/stacks.js"', (output / "User.Top.html").read_text())
+        # The base's file at the same path is the same address in the site:
+        # only identical contents may share it.
+        self.write("base/Base/Fact.grd", "/// Facts.\ntheory Base.Fact where\n\n/// A fact.\n///\n"
+                   "/// ```interactive The base library's figure\n/// assets/diagrams/computation/stacks.js\n/// ```\n"
+                   "lemma fact: shows ⊤ by (truth)\n")
+        self.write("base/assets/diagrams/computation/stacks.js", script)
+        self.write("base/assets/diagrams/computation/stacks.svg", preview)
+        run = publish()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.write("base/assets/diagrams/computation/stacks.svg", preview.replace("Two", "Other"))
+        run = publish()
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("error[documentation.asset]", run.stderr)
+        self.assertIn("assets/diagrams/computation/stacks.svg beneath ", run.stderr)
+        self.assertIn("differs from the file at the same path beneath ", run.stderr)
+
     def test_html_counts_a_single_theory_in_the_singular(self):
         self.write("Single.grd", "/// One theory.\ntheory Single where\n\n/// A fact.\nlemma fact: shows ⊤ by (truth)\n")
         output = self.root / "site"
@@ -2931,6 +4022,53 @@ class SiteSearchTermsTests(SiteFixture):
         self.assertEqual(check.returncode, 0, check.stderr)
         searched = set("".join((output / "assets" / "search" / "text" / "0.js").read_text(encoding="utf-8")))
         self.assertEqual([character for character in characters if character not in searched], [])
+
+
+class LibraryFetchTests(Fixture):
+    MATHEMATICS = pathlib.Path(__file__).resolve().parents[2] / "src/mathematics"
+
+    def test_a_user_library_checks_a_theory_against_the_mathematics_it_fetched(self):
+        # The library a new user writes, as the first-theory tutorial has it,
+        # with nothing on the library path: mathematics comes from a store.
+        self.write("greeting/library.json", json.dumps({"name": "greeting", "requires": ["mathematics"],
+                                                        "namespaces": ["Greeting"]}))
+        self.write("greeting/Greeting/Basic.grd", """/// A first theory built on the mathematics library.
+theory Greeting.Basic where
+
+open import Data.Boolean.Basic
+
+/// True is a left identity for conjunction, here applied to itself.
+lemma true_and_true:
+  shows (True && True) = True
+by (simp add: true_conjunction)
+""")
+        environment = {name: value for name, value in PLAIN.items() if name != "GRADED_LIBRARY_PATH"}
+        environment.update(XDG_CACHE_HOME=str(self.root / "cache"), XDG_STATE_HOME=str(self.root / "state"),
+                           XDG_CONFIG_HOME=str(self.root / "configuration"))
+        store, user = self.root / "store", self.root / "greeting"
+
+        def run(*arguments):
+            return subprocess.run([CLI, *arguments], capture_output=True, text=True, timeout=PATIENCE, env=environment)
+
+        unfetched = run("check", "--root", str(user), "--jobs", "1", "Greeting.Basic")
+        self.assertEqual(unfetched.returncode, 2, unfetched.stdout + unfetched.stderr)
+        self.assertIn("mathematics", unfetched.stderr)
+        published = run("library", "publish", "--root", str(self.MATHEMATICS), "--to", str(store))
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertRegex(published.stdout, r"^Published release \S+ of the library mathematics ")
+        # No builder signs a pack here, so the library is checked from source.
+        fetched = run("fetch", "--root", str(user), "--store", str(store), "--cold")
+        self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
+        self.assertEqual(fetched.stdout, "Fetched mathematics (sources %s) into .graded/libraries/mathematics; no pack is "
+                                         "read, so its theories are checked from source.\n"
+                         % published.stdout.split("(sources ")[1][:12])
+        lock = json.loads((user / "library.lock").read_text())
+        self.assertEqual([(entry["name"], entry["root"]) for entry in lock["libraries"]],
+                         [("mathematics", ".graded/libraries/mathematics")])
+        checked = run("check", "--root", str(user), "--jobs", "1", "--locked", "Greeting.Basic")
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertIn("Checked Greeting.Basic: ", checked.stdout)
+        self.assertNotIn("--> Greeting/Basic.grd", checked.stderr)
 
 
 class CorpusValueTests(unittest.TestCase):
@@ -3239,15 +4377,18 @@ class CorpusValueTests(unittest.TestCase):
 
 class EvidenceTests(Fixture):
     def run_evidence(self, *arguments):
-        return self.run_cli("evidence", "--root", str(self.root), "--jobs", "1",
-                            "--artefacts", "cache", *arguments)
+        return self.run_cli("evidence", "--root", str(self.root), "--library-path", str(self.mathematics),
+                            "--jobs", "1", "--artefacts", "cache", *arguments)
 
-    # A problem theory beside the library: every top-level directory of the
-    # library is linked into the fixture's root, which holds the problem.
+    # A problem theory in a library of its own, built on the mathematics as
+    # a user's library is.
+    def problem_library(self, name):
+        self.mathematics = pathlib.Path(__file__).resolve().parents[2] / "src/mathematics"
+        self.write("library.json", json.dumps({"name": name.lower(), "requires": ["mathematics"],
+                                               "namespaces": [name]}))
+
     def test_a_native_certificate_is_printed_and_checked(self):
-        library = pathlib.Path(__file__).resolve().parents[2] / "src/mathematics"
-        for directory in library.iterdir():
-            (self.root / directory.name).symlink_to(directory)
+        self.problem_library("Problems")
         self.write("Problems.grd", """theory Problems where
 open import Arithmetic.Integer.Basic
 open import Arithmetic.Integer.Equality
@@ -3273,9 +4414,7 @@ def classic_problem : network ℕ ℤ × ℕ × ℕ × claim (ℕ → ℕ → �
         self.assertRegex(run.stderr, r"kernel search: [0-9.]+ s, the same certificate")
 
     def test_a_native_value_is_printed_and_compared(self):
-        library = pathlib.Path(__file__).resolve().parents[2] / "src/mathematics"
-        for directory in library.iterdir():
-            (self.root / directory.name).symlink_to(directory)
+        self.problem_library("Towns")
         self.write("Towns.grd", """theory Towns where
 import Arithmetic.Natural.Addition
 import Arithmetic.Natural.Algebra
@@ -3344,6 +4483,19 @@ class SmtlibProtocolTests(SmtlibFixture):
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn("--validate-bytes needs --certify", run.stderr)
 
+    def test_a_model_checked_only_in_part_answers_unknown_and_says_why(self):
+        # SMT-LIB leaves division by zero to the model, so the runner reads
+        # its value on trust, and the engine's claim of sat is not printed.
+        script = self.write("leaf.smt2", "(set-logic QF_NIA)\n(declare-const x Int)\n"
+                            "(assert (= (div x 0) 5))\n(check-sat)\n")
+        run = self.run_cli("smtlib", "--statistics", str(script))
+        self.assertEqual((run.returncode, run.stdout), (0, "unknown\n"), run.stderr)
+        reason, statistics = run.stderr.splitlines()
+        self.assertEqual(reason, "smtlib: the runner checks the engine's model only in part, "
+                         "taking the values of 1 term from the model on trust")
+        self.assertEqual({key: json.loads(statistics)[key] for key in ("answer", "model_check")},
+                         {"answer": "sat", "model_check": "partial"})
+
     def test_a_malformed_script_is_refused_where_it_goes_wrong(self):
         malformed = self.write("malformed.smt2", "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (< x\n")
         run = self.run_cli("smtlib", str(malformed))
@@ -3363,6 +4515,32 @@ class SmtlibProtocolTests(SmtlibFixture):
 
 
 class SmtlibTests(SmtlibFixture):
+    """The statement and certificate of a script without bit-vectors, read in
+    a fixture library's vocabulary: the library's own without the machine
+    words, whose closure is most of the cost of checking it cold."""
+    WORDS = ("Data.Word.", "Logic.SMT.BitVector.", "Sets.Finite.Dimension")
+    VOCABULARY = ("--vocabulary", "Fixture.Vocabulary")
+
+    def setUp(self):
+        super().setUp()
+        source = (self.LIBRARY / "Logic/SMT/SMTLIB/Statement.grd").read_text()
+        body = source[source.index("\ntheory ") + 1:].replace(
+            "theory Logic.SMT.SMTLIB.Statement where", "theory Fixture.Vocabulary where", 1)
+        lines = [line for line in body.splitlines(keepends=True)
+                 if not (line.startswith("open import ") and line.split()[2].startswith(self.WORDS))]
+        self.write("fixture/library.json", '{"name": "fixture", "requires": ["mathematics"], "namespaces": ["Fixture"]}\n')
+        self.write("fixture/Fixture/Vocabulary.grd",
+                   "/// The vocabulary of `Logic.SMT.SMTLIB.Statement` without its machine words.\n" + "".join(lines))
+
+    def run_with_vocabulary(self, *arguments):
+        # The library's theories are checked once into its own store, which
+        # later runs reuse; the fixture's vocabulary and each statement or
+        # certificate are checked every time.
+        project = next(directory for directory in self.LIBRARY.parents if (directory / "dune-project").exists())
+        return self.run_cli("smtlib", "--root", str(self.root / "fixture"), "--library-path", str(self.LIBRARY),
+                            *self.VOCABULARY, "--jobs", "2", "--artefacts", "cache",
+                            "--artefact-cache", str(project / "_build/cache/graded/proofs"), *arguments)
+
     def test_a_statement_is_printed_only_when_it_reads_back(self):
         # Every construct of the translation at once, each clause of which
         # must read back in the vocabulary as the term the statement denotes.
@@ -3382,7 +4560,8 @@ class SmtlibTests(SmtlibFixture):
         run = self.run_with_vocabulary("--print-statement", str(script))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("open import Arithmetic.Integer.Order\n", run.stdout)
-        self.assertIn("// α is the declared sort U\n// s_a_b is the declared symbol a b\n\nlemma (at grade C) script:\n",
+        self.assertIn('// α is the declared sort "U"\n// s_a_b is the declared symbol "a b"\n\n'
+                      "lemma (at grade C) script:\n",
                       run.stdout)
         self.assertTrue(run.stdout.endswith("    shows ⊥\n"), run.stdout)
         # SMT-LIB leaves division by zero unspecified, while Graded's gives zero.
@@ -3497,12 +4676,17 @@ class ExportFixture(Fixture):
     # produce: the generated code, the ledger of refused roots by diagnostic
     # code, and the outcome of every native check, differential comparison and
     # stress workload. A change to the generator or to those theories changes
-    # these files with it; GRADED_UPDATE_EXPECTED=1 rewrites them instead of
-    # comparing, but a root that is newly refused or a native check that newly
-    # fails is recorded only with GRADED_ACCEPT_REFUSALS=1 as well, since the
-    # size of the generated files would hide it in review. Timings are
-    # printed, never compared.
+    # these files with it. GRADED_UPDATE_EXPECTED=1 rewrites them instead of
+    # comparing, all at once when the run has finished, and records nothing
+    # that loses ground unless the loss is accepted, since the size of the
+    # generated files would hide it in review: a newly refused root with
+    # GRADED_ACCEPT_REFUSALS=1, and any other loss, a native check or stress
+    # workload that passed and now does not, or a differential root that now
+    # fares worse, only by naming it in GRADED_ACCEPT_LOSSES, names separated
+    # by semicolons. Timings are printed, never compared.
     CORPUS = pathlib.Path(__file__).resolve().parent / "codegen-corpus"
+    # The alias of tests/cli/dune that runs this corpus.
+    CORPUS_ALIAS = "native-codegen"
     CORPUS_MAPPINGS = ["Boolean.boolean", "List.list", "Maybe.option", "Natural.natural", "Product.tuple",
                        "UnsignedWord.word_view"]
     CORPUS_NATURAL = {"ml": ("Graded_rational", "natural", "Zarith naturals"),
@@ -3539,27 +4723,109 @@ class ExportFixture(Fixture):
         self.copy_library_theories("Data.Data", "Codata.Codata", "Language.Extraction.Extraction")
         return self.write("corpus.toml", text)
 
+    def setUp(self):
+        super().setUp()
+        # The ledgers of this run that GRADED_UPDATE_EXPECTED=1 records.
+        self.corpus_ledgers = {}
+
+    # A differential root's outcomes from best to worst; any other outcome,
+    # a disagreement, crash or timeout, is worse than all of them.
+    CORPUS_DIFFERENTIAL_RANKS = ("executed-agree-kernel-checked", "executed-agree-unchecked", "not-testable")
+
+    @classmethod
+    def corpus_losses(cls, name, recorded, actual, differential=""):
+        # What the new ledger loses against the recorded one, as pairs of a
+        # kind and a name: "refusal" for a newly refused root, and "outcome"
+        # for a root a target published before and now refuses, as the
+        # recorded differential ledger shows, for a native check or stress
+        # workload, recorded as passing or new, that does not pass, or for a
+        # differential root whose outcome is worse than before, or than
+        # untestable when the root is new.
+        def rows(text):
+            return [line.split("\t") for line in text.splitlines() if "\t" in line]
+        if name == "refusals":
+            # Each root the differential ledger has a row for was published
+            # by every target its row does not say refused it.
+            published = {row[1]: row[2] if len(row) > 2 else "" for row in rows(differential)}
+
+            def regressed(target, root):
+                refused = published.get(root, "refused by " + target)
+                return not (refused.startswith("refused by ") and target in refused.removeprefix("refused by ").split(", "))
+            before = {tuple(row) for row in rows(recorded)}
+            losses = [("outcome", f"refused {target} {root}") if regressed(target, root) else ("refusal", " ".join(row))
+                      for row in sorted({tuple(row) for row in rows(actual)} - before)
+                      for _, target, root, _ in [row]]
+            # A root refused for several reasons is one loss.
+            return list(dict.fromkeys(losses))
+        if name == "outcomes":
+            def checks(text):
+                return dict(line.rsplit(": ", 1) for line in text.splitlines()
+                            if line.startswith(("native ", "stress ")) and ": " in line)
+            before = checks(recorded)
+            return [("outcome", label) for label, outcome in sorted(checks(actual).items())
+                    if outcome != "pass" and before.get(label, "pass") == "pass"]
+        if name == "differential":
+            def rank(outcome):
+                ranks = cls.CORPUS_DIFFERENTIAL_RANKS
+                return ranks.index(outcome) if outcome in ranks else len(ranks)
+            before = {row[1]: row[0] for row in rows(recorded)}
+            return [("outcome", f"differential {row[1]}") for row in sorted(rows(actual), key=lambda row: row[1])
+                    if rank(row[0]) > rank(before.get(row[1], "not-testable"))]
+        return []
+
     @staticmethod
-    def corpus_losses(name, recorded, actual):
-        # What the new ledger loses: a refused root, or a native check that
-        # does not pass, that the recorded one does not have.
-        def losses(text):
-            return {line for line in text.splitlines()
-                    if (name == "refusals" and "\t" in line)
-                    or (name == "outcomes" and line.startswith("native ") and not line.endswith(": pass"))}
-        return sorted(losses(actual) - losses(recorded))
+    def corpus_unaccepted(losses):
+        # Why the losses cannot be recorded under the switches set, or None.
+        refusals = os.environ.get("GRADED_ACCEPT_REFUSALS") == "1"
+        named = {entry.strip() for entry in os.environ.get("GRADED_ACCEPT_LOSSES", "").split(";") if entry.strip()}
+        refused = [loss for kind, loss in losses if kind == "refusal" and not refusals]
+        outcomes = [loss for kind, loss in losses if kind == "outcome"]
+        lost = [loss for loss in outcomes if loss not in named]
+        stray = sorted(named - set(outcomes))
+        reasons = []
+        if refused:
+            reasons.append("newly refused roots, which GRADED_ACCEPT_REFUSALS=1 accepts:\n  " + "\n  ".join(refused))
+        if lost:
+            reasons.append("checks that no longer pass, or roots a target published before and now refuses, "
+                           "which only naming each in GRADED_ACCEPT_LOSSES accepts:\n  "
+                           + "\n  ".join(lost) + f"\nGRADED_ACCEPT_LOSSES='{';'.join(outcomes)}'")
+        if stray:
+            reasons.append("GRADED_ACCEPT_LOSSES names what this run does not lose:\n  " + "\n  ".join(stray))
+        return "\n".join(reasons) or None
 
     def corpus_expect(self, name, actual, details=""):
-        path = self.CORPUS / f"{name}.expected"
+        # Compared at once, so that a changed ledger fails before the slower
+        # checks run; under GRADED_UPDATE_EXPECTED=1, kept for corpus_record.
         if os.environ.get("GRADED_UPDATE_EXPECTED") == "1":
-            losses = self.corpus_losses(name, path.read_text() if path.exists() else "", actual)
-            if losses and os.environ.get("GRADED_ACCEPT_REFUSALS") != "1":
-                self.fail(f"codegen-corpus/{name}.expected would record new losses; GRADED_ACCEPT_REFUSALS=1 "
-                          "with GRADED_UPDATE_EXPECTED=1 accepts them\n" + "\n".join(losses) + f"\n{details}")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(actual)
-        self.assertEqual(actual, path.read_text(), f"codegen-corpus/{name}.expected differs; "
-                         f"GRADED_UPDATE_EXPECTED=1 records an intended change\n{details}")
+            self.corpus_ledgers[name] = (actual, details)
+            return
+        path = self.CORPUS / f"{name}.expected"
+        self.assertEqual(actual, path.read_text(), f"{self.CORPUS.name}/{name}.expected differs; record an "
+                         f"intended change with GRADED_UPDATE_EXPECTED=1 opam exec -- dune build "
+                         f"@tests/{self.CORPUS_ALIAS}\n{details}")
+
+    def corpus_record(self):
+        # Under GRADED_UPDATE_EXPECTED=1, writes every ledger of the run to
+        # the source tree, or none when one would record a loss not accepted.
+        if os.environ.get("GRADED_UPDATE_EXPECTED") != "1":
+            return
+        directory = source_copy(self.CORPUS)
+
+        def recorded(name):
+            path = directory / f"{name}.expected"
+            return path.read_text() if path.exists() else ""
+        losses, details = [], []
+        for name, (actual, detail) in self.corpus_ledgers.items():
+            found = self.corpus_losses(name, recorded(name), actual, recorded("differential"))
+            losses += found
+            if found and detail:
+                details.append(detail)
+        reasons = self.corpus_unaccepted(losses)
+        if reasons:
+            self.fail(f"{directory} would record losses, so nothing was written:\n{reasons}\n" + "\n".join(details))
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, (actual, _) in self.corpus_ledgers.items():
+            (directory / f"{name}.expected").write_text(actual)
 
     @staticmethod
     def corpus_ledger(targets):
@@ -5653,7 +6919,8 @@ fn main() {
         package = self.root / "naive-bayes"
         report = self.root / "naive-bayes.json"
         rust_runtime = pathlib.Path(CLI).parents[1] / "tests" / "rust_runtime"
-        run = self.run_cli("export", "generate", "--root", str(repository / "src/mathematics"),
+        run = self.run_cli("export", "generate", "--root", str(repository / "src/libraries/machine-learning"),
+                           "--library-path", str(repository / "src/mathematics"),
                            "--profile", str(profile), "--output", str(package), "--external-contract",
                            "--validate", "--include", str(rust_runtime), "--compiler-timeout", "60",
                            "--json", str(report), "--jobs", "1", "--artefacts", "cache")
@@ -5799,6 +7066,7 @@ class CorpusTests(ExportFixture):
               f"differential {differed:.0f} s, stress {stressed:.0f} s", file=sys.stderr)
         self.corpus_expect("differential", ledger, "\n".join(details))
         self.corpus_expect("outcomes", outcomes, "\n".join(details))
+        self.corpus_record()
 
 
 class HybridCorpusTests(CorpusTests):
@@ -5808,8 +7076,139 @@ class HybridCorpusTests(CorpusTests):
     no longer. Rust's naturals stay external, so its code is the main gate's
     and is not recorded again."""
     CORPUS = pathlib.Path(__file__).resolve().parent / "codegen-corpus-hybrid"
+    CORPUS_ALIAS = "native-codegen-hybrid"
     CORPUS_HYBRID = ("ml",)
     CORPUS_FILES = ("ml/graded.ml", "ml/graded.mli")
+
+
+def record(corpus, ledgers):
+    # Records ledgers of a corpus kept in a directory, as the corpus gate
+    # does under GRADED_UPDATE_EXPECTED=1.
+    recorder = CorpusTests("test_codegen_corpus_matches_its_ledger")
+    recorder.CORPUS, recorder.corpus_ledgers = corpus, {}
+    with unittest.mock.patch.dict(os.environ, {"GRADED_UPDATE_EXPECTED": "1"}):
+        for name, text in ledgers.items():
+            recorder.corpus_expect(name, text)
+        recorder.corpus_record()
+
+
+class CorpusRecordingTests(unittest.TestCase):
+    """Recording the corpus rewrites the source tree's ledgers, not the
+    read-only copies dune runs the corpus gate on, and records no loss that
+    a switch does not accept."""
+
+    def test_dune_gives_the_source_of_its_copies(self):
+        if "INSIDE_DUNE" not in os.environ:
+            self.skipTest("run outside dune")
+        here = pathlib.Path(__file__).resolve()
+        source = source_copy(here)
+        self.assertNotEqual(source.resolve(), here)
+        self.assertEqual(source.read_text(), here.read_text())
+        self.assertTrue((source_copy(CorpusTests.CORPUS) / "outcomes.expected").is_file())
+
+    def test_an_update_writes_the_source_tree_and_leaves_the_copy(self):
+        recorded = "native ocaml runtime: pass\ndifferential crash: 0\n"
+        changed = "native ocaml runtime: pass\ndifferential crash: 1\n"
+        with tempfile.TemporaryDirectory() as scratch:
+            build, source = pathlib.Path(scratch, "_build", "default"), pathlib.Path(scratch, "source")
+            ledgers = []
+            for root in (build, source):
+                corpus = root / "tests" / "cli" / "codegen-corpus"
+                corpus.mkdir(parents=True)
+                (corpus / "outcomes.expected").write_text(recorded)
+                ledgers.append(corpus / "outcomes.expected")
+            copy, original = ledgers
+            copy.chmod(0o444)
+            with unittest.mock.patch.dict(os.environ, {"INSIDE_DUNE": str(build), "DUNE_SOURCEROOT": str(source)}):
+                record(copy.parent, {"outcomes": changed})
+            self.assertEqual((copy.read_text(), original.read_text()), (recorded, changed))
+            # Run outside dune, the script's own directory is the source.
+            outside = {name: value for name, value in os.environ.items()
+                       if name not in ("INSIDE_DUNE", "DUNE_SOURCEROOT")}
+            with unittest.mock.patch.dict(os.environ, outside, clear=True):
+                record(original.parent, {"outcomes": recorded})
+            self.assertEqual(original.read_text(), recorded)
+
+    RECORDED = {"refusals": "published ml 2\n\nexport.grade\tml\tData.A.a\t-\n",
+                "outcomes": "native clippy -D warnings: pass\nnative rustfmt lib.rs: fail\nstress rs deep 1000000: pass\n",
+                "differential": ("not-testable\tData.A.a\trefused by ml\n"
+                                 "executed-agree-kernel-checked\tData.A.b\t\nexecuted-agree-unchecked\tData.A.c\t\n"
+                                 "not-testable\tData.A.d\targument type nat\n")}
+
+    def recording(self, changed, **switches):
+        # Records the ledgers, some of them changed, under the given switches
+        # alone: None when they were written, otherwise the failure, after
+        # checking that nothing was written.
+        with tempfile.TemporaryDirectory() as scratch:
+            corpus = pathlib.Path(scratch)
+            for name, text in self.RECORDED.items():
+                (corpus / f"{name}.expected").write_text(text)
+            environment = {name: value for name, value in os.environ.items()
+                           if name not in ("INSIDE_DUNE", "DUNE_SOURCEROOT", "GRADED_ACCEPT_REFUSALS",
+                                           "GRADED_ACCEPT_LOSSES")}
+            ledgers = dict(self.RECORDED, **changed)
+
+            def written():
+                return {name: (corpus / f"{name}.expected").read_text() for name in ledgers}
+            with unittest.mock.patch.dict(os.environ, dict(environment, **switches), clear=True):
+                try:
+                    record(corpus, ledgers)
+                except AssertionError as failure:
+                    self.assertEqual(written(), self.RECORDED, "a refused recording writes nothing")
+                    return str(failure)
+            self.assertEqual(written(), ledgers)
+            return None
+
+    def test_a_newly_refused_root_needs_the_refusal_switch(self):
+        # Data.A.e is new, and a new reason refuses Data.A.a where it was already refused.
+        refused = {"refusals": self.RECORDED["refusals"] + "export.grade\trs\tData.A.e\t-\n"
+                   + "export.proposition\tml\tData.A.a\tData.A.z\n"}
+        failure = self.recording(refused)
+        self.assertIn("export.grade rs Data.A.e -", failure)
+        self.assertIn("export.proposition ml Data.A.a Data.A.z", failure)
+        self.assertIsNone(self.recording(refused, GRADED_ACCEPT_REFUSALS="1"))
+
+    def test_a_root_a_target_published_before_is_accepted_only_by_name(self):
+        # Both targets published Data.A.b, and rs published Data.A.a; rs now refuses each, Data.A.b for two reasons.
+        refused = {"refusals": self.RECORDED["refusals"] + "export.grade\trs\tData.A.a\t-\n"
+                   + "export.grade\trs\tData.A.b\t-\nexport.proposition\trs\tData.A.b\tData.A.z\n"}
+        failure = self.recording(refused, GRADED_ACCEPT_REFUSALS="1")
+        self.assertIn("\n  refused rs Data.A.a\n  refused rs Data.A.b\n", failure)
+        self.assertIn("GRADED_ACCEPT_LOSSES='refused rs Data.A.a;refused rs Data.A.b'", failure)
+        self.assertIn("refused rs Data.A.a", self.recording(refused, GRADED_ACCEPT_LOSSES="refused rs Data.A.b"))
+        self.assertIsNone(self.recording(refused, GRADED_ACCEPT_LOSSES="refused rs Data.A.a; refused rs Data.A.b"))
+
+    def test_the_refusal_switch_does_not_accept_a_check_that_stopped_passing(self):
+        failing = {"refusals": self.RECORDED["refusals"] + "export.grade\trs\tData.A.e\t-\n",
+                   "outcomes": self.RECORDED["outcomes"].replace("clippy -D warnings: pass", "clippy -D warnings: fail")}
+        failure = self.recording(failing, GRADED_ACCEPT_REFUSALS="1")
+        self.assertIn("native clippy -D warnings", failure)
+        self.assertNotIn("export.grade rs", failure)
+        self.assertIsNone(self.recording(failing, GRADED_ACCEPT_REFUSALS="1",
+                                         GRADED_ACCEPT_LOSSES="native clippy -D warnings"))
+
+    def test_each_outcome_loss_is_accepted_only_by_name(self):
+        worse = {"outcomes": self.RECORDED["outcomes"].replace("1000000: pass", "1000000: crash (signal 11)"),
+                 "differential": self.RECORDED["differential"].replace("executed-agree-unchecked\tData.A.c",
+                                                                       "crash\tData.A.c")}
+        failure = self.recording(worse, GRADED_ACCEPT_LOSSES="stress rs deep 1000000")
+        self.assertIn("\n  differential Data.A.c", failure)
+        self.assertNotIn("\n  stress rs deep", failure)
+        self.assertIsNone(self.recording(worse, GRADED_ACCEPT_LOSSES="stress rs deep 1000000; differential Data.A.c"))
+        # A name the run does not lose is refused, so that a mistyped name accepts nothing.
+        self.assertIn("does not lose:\n  differential Data.A.b", self.recording(worse, GRADED_ACCEPT_LOSSES=(
+            "stress rs deep 1000000;differential Data.A.c;differential Data.A.b")))
+
+    def test_gains_and_unchanged_failures_are_not_losses(self):
+        better = {"outcomes": self.RECORDED["outcomes"].replace("rustfmt lib.rs: fail", "rustfmt lib.rs: pass"),
+                  "differential": self.RECORDED["differential"].replace(
+                      "not-testable\tData.A.d\targument type nat", "executed-agree-unchecked\tData.A.d\t")
+                  + "executed-agree-unchecked\tData.A.e\t\n",
+                  "refusals": "published ml 1\n\n"}
+        self.assertIsNone(self.recording(better))
+        self.assertIsNone(self.recording({"outcomes": self.RECORDED["outcomes"].replace("fail", "timeout")}))
+        self.assertIsNotNone(self.recording({"differential": self.RECORDED["differential"].replace(
+            "executed-agree-kernel-checked\tData.A.b", "executed-agree-unchecked\tData.A.b")}))
 
 
 class RuleTests(unittest.TestCase):

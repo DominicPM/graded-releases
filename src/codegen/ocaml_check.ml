@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Ocaml_ir
 
@@ -49,7 +51,7 @@ let faults units =
           each arguments
       | Lambda (name, body) -> go (Names.add name scope) body
       | Construct (form, fields) ->
-          (match arity form, form with
+          (match[@warning "-4"] arity form, form with
            | Some count, _ when count <> List.length fields ->
                fault where ("a constructor of arity " ^ string_of_int count ^ " is applied to " ^ string_of_int (List.length fields) ^ " operands")
            | None, Named_constructor name ->

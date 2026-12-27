@@ -502,11 +502,21 @@ type 'label forest = {
 
 let statistics forest = forest.statistics
 
-type item = { rule : rule; dot : int; origin : int; prefix : node }
+(** An item of [rule] read up to [dot] from [origin], with the prefix it
+    has read. A token touching the symbol before it is bound to an operand
+    only where that symbol ends one, which depends on the reading:
+    [origin_ends] is whether the token before [origin] ended an operand in
+    the reading that predicted the item, and [ends] whether the token before
+    the item's position does in the reading the item continues. Items that
+    differ in them are distinct, so that a reading never continues with what
+    only another allows. Both are [false] where no token touches a symbol
+    before it, since nothing can then depend on them. *)
+type item = { rule : rule; dot : int; origin : int; prefix : node; origin_ends : bool; ends : bool }
 
 (** A step up a chain of completions: completing a symbol by the rule [by]
-    from [from], whose body before its last symbol is the prefix [after]. *)
-type step = { by : rule; from : int; after : node }
+    from [from], whose body before its last symbol is the prefix [after],
+    with the [origin_ends] of the item completing it. *)
+type step = { by : rule; from : int; after : node; from_ends : bool }
 
 (** The items of one chart position that wait for a category to complete
     there. *)
@@ -517,14 +527,26 @@ type waiters = { mutable waiting : item list }
 type discarded = { mutable at : int; terminal : terminal }
 
 (** A corner group a completion passed over at [corner_at], with the rules
-    of it the token there could not read. *)
-type passed_corners = { mutable corner_at : int; passed_group : corner_group }
+    of it the token there could not read, and whether it was passed where
+    the token before ended an operand ([after_ends]), where it did not
+    ([after_other]), or both. *)
+type passed_corners = { mutable corner_at : int; passed_group : corner_group; mutable after_ends : bool;
+                        mutable after_other : bool }
 
 exception Rejected of Diagnostic.t
 
-(** One integer for a rule, a dot and an origin, so looking an item up
-    allocates nothing. The grammar and input limits keep the fields apart. *)
-let item_key rule dot origin = (((rule.number lsl 10) lor dot) lsl 32) lor origin
+(** The most tokens one parse reads, which keeps the fields of an
+    {!item_key} apart. *)
+let maximum_tokens = 1 lsl 30
+
+(** A flag as one bit of a key. *)
+let bit flag = if flag then 1 else 0
+
+(** One integer for a rule, a dot, an origin and the two context flags, so
+    looking an item up allocates nothing. The grammar and input limits keep
+    the fields apart. *)
+let item_key rule dot origin ~origin_ends ~ends =
+  (((((rule.number lsl 10) lor dot) lsl 2) lor (bit origin_ends lsl 1) lor bit ends) lsl 30) lor origin
 
 let rec matches matcher (token : Lexer.token) = match matcher with
   | Exactly literal -> Lexer.spelled token literal
@@ -681,6 +703,7 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
         invalid_arg "parser: tokens do not belong to this source range";
       previous := token.range.stop) tokens;
   let length = Array.length tokens in
+  if length >= maximum_tokens then invalid_arg "parser: too many tokens";
   let indexed = Array.map (indexed_token grammar) tokens in
   let categories = Array.length grammar.rules in
   let position_of (rule : rule) = grammar.positions.(rule.number) in
@@ -704,31 +727,38 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
     count_node last;
     {identity = !nodes; first; last; shape} in
   let edge column = build edges column in
-  (* Whether some reading took the token before each position as the last
-     symbol of a production after another, so that it ends an operand
-     there. A symbol may open one construct and close another, as the bar
-     of [|x|] does, so this is a matter of where it stands, not of its
-     spelling: the bracket after the closing bar of [|f|[s]] is left-bound,
-     and the one after the opening bar of [|[a, b]|] is not. Every reading
-     of a token is scanned before the column after it is processed, so a
-     position is settled before any terminal there is matched. A token
-     read by the terminal before it in the same rule, as the [.] of a
-     notation [e glued "." glued "hash"], is the item it is written
-     against, so a glued literal touching it touches what it must. *)
-  let ends_operand = Array.make (length + 1) false in
-  let matches_at ?(after_terminal = false) matcher index =
+  (* A token touching a symbol before it is bound to an operand where the
+     reading took that symbol as the last of a production after another, so
+     that it ends an operand there. A symbol may open one construct and
+     close another, as the bar of [|x|] does, so this is a matter of the
+     reading, not of the spelling: the bracket after the closing bar of
+     [|f|[s]] is left-bound, and the one after the opening bar of [|[a, b]|]
+     is not. In [|x |[a, b]| |] the middle bar does both, in two readings,
+     so each item carries whether the symbol before it ended an operand in
+     its own ({!item}). A token read by the terminal before it in the same
+     rule, as the [.] of a notation [e glued "." glued "hash"], is the item
+     it is written against, so a glued literal touching it touches what it
+     must. [touching] says where a token touches a symbol before it: only
+     there can a reading's flag matter, and elsewhere it is [false], so
+     that items differ in it only where they must. *)
+  let touching = Array.init (length + 1) (fun index ->
+      index < length && match contact tokens index with
+      | Against_symbol -> true
+      | Apart | Against_operand -> false) in
+  let matches_at ?(after_terminal = false) ~ends matcher index =
     matches matcher tokens.(index)
     && match matcher with
     | Bound (attached, _) ->
         attached = (match contact tokens index with
             | Apart -> false
             | Against_operand -> true
-            | Against_symbol -> after_terminal || ends_operand.(index))
+            | Against_symbol -> after_terminal || ends)
     | Exactly _ | One_of _ | Of_class _ | Name_outside _ | Outside _ -> true in
-  (* The terminal at [dot] of [rule] matching the token at [index]. *)
-  let matches_in (rule : rule) dot matcher index =
+  (* The terminal at [dot] of [rule] matching the token at [index], in a
+     reading in which the token before it ended an operand if [ends]. *)
+  let matches_in (rule : rule) dot ~ends matcher index =
     let after_terminal = dot > 0 && (match rule.body.(dot - 1) with Read _ -> true | Expect _ -> false) in
-    matches_at ~after_terminal matcher index in
+    matches_at ~after_terminal ~ends matcher index in
   (* Dead advanced items still locate syntax errors. Keep only the furthest
      discarded frontier, deduplicated by dotted production, so diagnostic
      storage is bounded by the grammar rather than input times grammar:
@@ -760,12 +790,19 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
                 Int_table.clear blocked_closings);
               Int_table.replace blocked_closings key terminal)
         | Read _ | Expect _ -> ()) in
-  let remember_corners column group =
+  let remember_corners column ~ends group =
     if group.readers > 0 && column >= !blocked_column then (
       blocked_column := column;
       match Int_table.find_opt blocked_corners group.group with
-      | Some blocked -> blocked.corner_at <- column
-      | None -> Int_table.replace blocked_corners group.group {corner_at = column; passed_group = group}) in
+      | Some blocked ->
+          if blocked.corner_at <> column then (
+            blocked.corner_at <- column;
+            blocked.after_ends <- false;
+            blocked.after_other <- false);
+          if ends then blocked.after_ends <- true else blocked.after_other <- true
+      | None ->
+          Int_table.replace blocked_corners group.group
+            {corner_at = column; passed_group = group; after_ends = ends; after_other = not ends}) in
   (* The chart. Every item is added at the position being processed or, when
      it reads that position's token, at the next, after the position is
      complete; so only the current position's items and symbols are ever
@@ -782,17 +819,25 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
   let predictions = ref [] in
   let frontier = ref 0 and frontier_predictions = ref [] in
   (* The items a completion advanced here, by {!item_key}, and the symbols
-     completed here, by origin and category. *)
+     completed here, by origin, category and the two flags of the items
+     completing them ({!completed_key}). *)
   let advanced = Int_table.create 16 and completed = Int_table.create 16 in
-  (* Which items wait at each position for each category, by position and
-     category. *)
+  let completed_key origin category ~origin_ends ~ends =
+    (((((origin * categories) + category) lsl 1) lor bit origin_ends) lsl 1) lor bit ends in
+  (* Which items wait at each position for each category, by position,
+     category and the items' own [ends], which is the [origin_ends] of what
+     they wait for. *)
   let waiting = Int_table.create 16 in
+  let waiting_key column category ~ends = (((column * categories) + category) lsl 1) lor bit ends in
   (* The position at which each category was last predicted, and every
-     category predicted at every position, by position and category: a
-     production predicted by its left corner is advanced where that corner
-     completes, from the position it was predicted at. *)
-  let predicted = Array.make categories (-1) in
+     category predicted at every position, by category, position and
+     whether the token before the position ended an operand in the readings
+     that predicted it: a production predicted by its left corner is
+     advanced where that corner completes, from the position it was
+     predicted at. *)
+  let predicted = Array.make (2 * categories) (-1) in
   let predicted_at = Int_table.create 16 in
+  let predicted_key column category ~ends = (((column * categories) + category) lsl 1) lor bit ends in
   (* The empty prefix of the productions predicted at each position: one
      node, which nothing extends, though each item at it counts it as a
      node. *)
@@ -803,7 +848,7 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
         let shared = node column column (Prefix {empty = true; alternatives = []}) in
         openings.(column) <- Some shared;
         shared in
-  let create column rule dot origin =
+  let create column rule dot origin ~origin_ends ~ends =
     build states column;
     let prefix =
       if dot > 0 then node origin column (Prefix {empty = false; alternatives = []})
@@ -812,12 +857,12 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
         let prefix = opening column in
         if shared then count_node column;
         prefix) in
-    let item = {rule; dot; origin; prefix} in
+    let item = {rule; dot; origin; prefix; origin_ends; ends} in
     if dot < Array.length rule.body then (
       match rule.body.(dot) with
       | Read _ -> ()
       | Expect expected ->
-          let key = column * categories + expected in
+          let key = waiting_key column expected ~ends in
           match Int_table.find_opt waiting key with
           | Some waiters -> waiters.waiting <- item :: waiters.waiting
           | None -> Int_table.replace waiting key {waiting = [item]});
@@ -825,10 +870,10 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
     item in
   (* Whether an item would wait at a terminal that cannot be read here; it
      is then discarded, though it still explains a syntax error. *)
-  let blocked column rule dot =
+  let blocked column rule dot ~ends =
     dot > 0 && dot < Array.length rule.body
     && match rule.body.(dot) with
-    | Read (_, matcher) -> column = length || not (matches_in rule dot matcher column)
+    | Read (_, matcher) -> column = length || not (matches_in rule dot ~ends matcher column)
     | Expect _ -> false in
   let discard column rule dot origin =
     (* A completion can have many waiting parents; discarding them must
@@ -843,25 +888,31 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
           prefix.alternatives <- split :: prefix.alternatives)
     | Token _ | Category _ -> assert false in
   (* The item of [rule] at [dot] from [origin], with [prefix], advanced past
-     a symbol completed here as [child]. *)
-  let advance_from column rule dot origin prefix child =
+     a symbol completed here as [child], by items whose last token ended an
+     operand if [ends]. *)
+  let advance_from column rule dot origin ~origin_ends prefix child ~ends =
     let dot = dot + 1 in
-    if blocked column rule dot then discard column rule dot origin
+    if blocked column rule dot ~ends then discard column rule dot origin
     else
-      let key = item_key rule dot origin in
+      let key = item_key rule dot origin ~origin_ends ~ends in
       let next = match Int_table.find_opt advanced key with
         | Some next -> next
         | None ->
-            let next = create column rule dot origin in
+            let next = create column rule dot origin ~origin_ends ~ends in
             Int_table.replace advanced key next;
             next in
       extend column next {left = prefix; right = child} in
-  let advance column item child = advance_from column item.rule item.dot item.origin item.prefix child in
-  (* [item] advanced past the token before [column], as [leaf]. *)
+  let advance column item child ~ends =
+    advance_from column item.rule item.dot item.origin ~origin_ends:item.origin_ends item.prefix child ~ends in
+  (* [item] advanced past the token before [column], as [leaf]: the token
+     ends an operand if the terminal reading it closes the rule after
+     another symbol. *)
   let read column item leaf =
     let rule = item.rule and dot = item.dot + 1 in
-    if blocked column rule dot then discard column rule dot item.origin
-    else extend column (create column rule dot item.origin) {left = item.prefix; right = leaf} in
+    let ends = closes rule item.dot && touching.(column) in
+    if blocked column rule dot ~ends then discard column rule dot item.origin
+    else extend column (create column rule dot item.origin ~origin_ends:item.origin_ends ~ends)
+        {left = item.prefix; right = leaf} in
   (* The rules of [dispatch] the token at [column] could read, in their
      order, the first of [before] the other, given to [visit]. *)
   let visit_dispatch before column dispatch visit =
@@ -875,39 +926,43 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
   (* A production beginning with a terminal can only succeed at a matching
      token. One beginning with a category predicts that category, and is
      advanced past it wherever it completes from here: here already, if it
-     is nullable and complete, and otherwise as {!process} completes it. *)
-  let rec start column (rule : rule) =
+     is nullable and complete, and otherwise as {!process} completes it.
+     [ends] is whether the token before [column] ended an operand in the
+     readings predicting the production; what completes here from here has
+     read no token, so it carries the same flag at both ends. *)
+  let rec start column ~ends (rule : rule) =
     if cancelled () then raise Control_exception.Cancelled;
-    if Array.length rule.body = 0 then ignore (create column rule 0 column)
+    if Array.length rule.body = 0 then ignore (create column rule 0 column ~origin_ends:ends ~ends)
     else match rule.body.(0) with
       | Expect corner ->
-          predict column corner;
-          (match Int_table.find_opt completed (column * categories + corner) with
-           | Some child -> advance_from column rule 0 column (opening column) child
+          predict column corner ~ends;
+          (match Int_table.find_opt completed (completed_key column corner ~origin_ends:ends ~ends) with
+           | Some child -> advance_from column rule 0 column ~origin_ends:ends (opening column) child ~ends
            | None -> ())
-      | Read (_, matcher) when column = length || not (matches_at matcher column) -> ()
-      | Read _ -> ignore (create column rule 0 column)
-  and predict column category =
-    if predicted.(category) <> column then (
-      predicted.(category) <- column;
-      Int_table.replace predicted_at (column * categories + category) ();
-      predictions := category :: !predictions;
+      | Read (_, matcher) when column = length || not (matches_at ~ends matcher column) -> ()
+      | Read _ -> ignore (create column rule 0 column ~origin_ends:ends ~ends)
+  and predict column category ~ends =
+    let slot = (2 * category) + bit ends in
+    if predicted.(slot) <> column then (
+      predicted.(slot) <- column;
+      Int_table.replace predicted_at (predicted_key column category ~ends) ();
+      if predicted.(slot lxor 1) <> column then predictions := category :: !predictions;
       visit_dispatch (fun (rule : rule) (other : rule) -> position_of rule > position_of other) column
-        grammar.predictions.(category) (start column)) in
+        grammar.predictions.(category) (start column ~ends)) in
   (* The productions predicted at [origin] whose left corner [category] has
      completed here as [symbol], advanced past it. *)
-  let rec advance_corners column origin symbol = function
+  let rec advance_corners column origin ~origin_ends symbol ~ends = function
     | [] -> ()
     | group :: groups ->
         if cancelled () then raise Control_exception.Cancelled;
-        if Int_table.mem predicted_at (origin * categories + group.parent) then (
-          remember_corners column group;
+        if Int_table.mem predicted_at (predicted_key origin group.parent ~ends:origin_ends) then (
+          remember_corners column ~ends group;
           visit_dispatch (fun (rule : rule) (other : rule) -> position_of rule < position_of other) column group.following
-            (fun rule -> advance_from column rule 0 origin (opening origin) symbol));
-        advance_corners column origin symbol groups in
-  let rec advance_all column symbol = function
+            (fun rule -> advance_from column rule 0 origin ~origin_ends (opening origin) symbol ~ends));
+        advance_corners column origin ~origin_ends symbol ~ends groups in
+  let rec advance_all column symbol ~ends = function
     | [] -> ()
-    | candidate :: candidates -> advance column candidate symbol; advance_all column symbol candidates in
+    | candidate :: candidates -> advance column candidate symbol ~ends; advance_all column symbol ~ends candidates in
   (* A right-recursive chain, such as a conjunction of many operands, has
      every suffix complete at each operand, though only the longest is ever
      read. Building each suffix where it completes costs work quadratic in
@@ -925,23 +980,26 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
      no item waits for it and the one rule a corner predicted there could
      extend it by is that category alone, as a precedence level passes to
      the next. A corner whose rules cannot read the token is still
-     remembered as passed, for the diagnostic it would give. *)
+     remembered as passed, for the diagnostic it would give. Every step of
+     a chain completes with the [ends] of its lowest completion, which no
+     step depends on. *)
   let classes = List.length token_classes + 1 in
   let token_key column =
     if column = length then 0
     else let token = indexed.(column) in 1 + (token.literal + 1) * classes + token.token_class + 1 in
   let token_keys = (Names.cardinal grammar.literals + 1) * classes + 1 in
-  let step column origin category =
-    let extending = List.filter (fun group -> Int_table.mem predicted_at (origin * categories + group.parent))
+  let step column origin ~origin_ends category =
+    let extending = List.filter (fun group -> Int_table.mem predicted_at (predicted_key origin group.parent ~ends:origin_ends))
         grammar.corners.(category) in
     let readers = ref [] in
     List.iter (fun group ->
         visit_dispatch (fun _ _ -> true) column group.following (fun rule -> readers := rule :: !readers)) extending;
     let passed = List.filter (fun group -> group.readers > 0) extending in
-    match Int_table.find_opt waiting (origin * categories + category), !readers with
+    match Int_table.find_opt waiting (waiting_key origin category ~ends:origin_ends), !readers with
     | Some {waiting = [waiter]}, [] when waiter.dot = Array.length waiter.rule.body - 1 ->
-        Some ({by = waiter.rule; from = waiter.origin; after = waiter.prefix}, passed)
-    | None, [rule] when Array.length rule.body = 1 -> Some ({by = rule; from = origin; after = opening origin}, passed)
+        Some ({by = waiter.rule; from = waiter.origin; after = waiter.prefix; from_ends = waiter.origin_ends}, passed)
+    | None, [rule] when Array.length rule.body = 1 ->
+        Some ({by = rule; from = origin; after = opening origin; from_ends = origin_ends}, passed)
     | (Some _ | None), _ -> None in
   (* The steps up from a category completed from [origin] before the token
      at [column], the lowest first, each completing the symbol the next one
@@ -950,18 +1008,18 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
      already processed and the token's spelling and class, so each is
      remembered by those; one that comes back to where it began is cut. *)
   let chains = Int_table.create 16 in
-  let chain column origin category =
+  let chain column origin ~origin_ends category =
     let token = token_key column in
-    let rec climb origin category below =
-      let key = (origin * categories + category) * token_keys + token in
+    let rec climb origin origin_ends category below =
+      let key = (predicted_key origin category ~ends:origin_ends * token_keys) + token in
       match Int_table.find_opt chains key with
       | Some known -> remember known below
       | None ->
-          match step column origin category with
+          match step column origin ~origin_ends category with
           | None -> remember ([], []) below
           | Some (next, passed) ->
               Int_table.replace chains key ([], []);
-              climb next.from next.by.category ((key, next, passed) :: below)
+              climb next.from next.from_ends next.by.category ((key, next, passed) :: below)
     and remember ((steps, corners) as above) = function
       | [] -> above
       | (key, next, passed) :: below ->
@@ -971,31 +1029,33 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
           let known = (next :: steps, corners) in
           Int_table.replace chains key known;
           remember known below in
-    climb origin category [] in
+    climb origin origin_ends category [] in
   (* The nodes whose derivations through a chain are deferred, by identity:
-     each node's origin and category, and the lowest node completed in each
-     chain it tops, with its own origin and category, and the chain. *)
+     each node's {!completed_key} and [ends], and the lowest node completed
+     in each chain it tops, with its own key, and the chain. *)
   let deferred = Int_table.create 16 in
-  let defer top key bottom_key bottom chain =
-    let chains = match Int_table.find_opt deferred top.identity with Some (_, chains) -> chains | None -> [] in
-    Int_table.replace deferred top.identity (key, (bottom_key, bottom, chain) :: chains) in
-  (* [symbol], completed here as [bottom_key], passed to the top of its
-     [chain] of two or more steps. *)
-  let shortcut column bottom_key symbol (chain, passed) =
-    List.iter (remember_corners column) passed;
-    let rec ends = function
+  let defer top key ~ends bottom_key bottom chain =
+    let chains = match Int_table.find_opt deferred top.identity with Some (_, _, chains) -> chains | None -> [] in
+    Int_table.replace deferred top.identity (key, ends, (bottom_key, bottom, chain) :: chains) in
+  (* [symbol], completed here as [bottom_key] by items whose last token
+     ended an operand if [ends], passed to the top of its [chain] of two or
+     more steps. *)
+  let shortcut column bottom_key symbol ~ends (chain, passed) =
+    List.iter (remember_corners column ~ends) passed;
+    let rec ends_of = function
       | [penultimate; top] -> penultimate, top
-      | _ :: above -> ends above
+      | _ :: above -> ends_of above
       | [] -> Internal_error.violated "a chain shortcut has fewer than two steps" in
-    let penultimate, top = ends chain in
-    let key = penultimate.from * categories + penultimate.by.category in
+    let penultimate, top = ends_of chain in
+    let key = completed_key penultimate.from penultimate.by.category ~origin_ends:penultimate.from_ends ~ends in
     match Int_table.find_opt completed key with
-    | Some completion -> defer completion key bottom_key symbol chain
+    | Some completion -> defer completion key ~ends bottom_key symbol chain
     | None ->
         let completion = node penultimate.from column (Category {alternatives = []}) in
         Int_table.replace completed key completion;
-        defer completion key bottom_key symbol chain;
-        advance_from column top.by (Array.length top.by.body - 1) top.from top.after completion in
+        defer completion key ~ends bottom_key symbol chain;
+        advance_from column top.by (Array.length top.by.body - 1) top.from ~origin_ends:top.from_ends top.after completion
+          ~ends in
   (* Process the position [column], and return the last position processed. *)
   let rec process column =
     (* The items that read this column's token, advanced past it once the
@@ -1007,7 +1067,7 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
       let item = Dynarray.get items !next in
       incr next;
       if item.dot = Array.length item.rule.body then (
-        let key = item.origin * categories + item.rule.category in
+        let key = completed_key item.origin item.rule.category ~origin_ends:item.origin_ends ~ends:item.ends in
         match Int_table.find_opt completed key with
         | Some symbol -> (match symbol.shape with
             | Category category ->
@@ -1019,25 +1079,26 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
             let symbol = node item.origin column (Category {alternatives = [(item.rule, item.prefix)]}) in
             edge column;
             Int_table.replace completed key symbol;
-            match if item.origin < column then chain column item.origin item.rule.category else ([], []) with
-            | (_ :: _ :: _, _) as chain -> shortcut column key symbol chain
+            match if item.origin < column then chain column item.origin ~origin_ends:item.origin_ends item.rule.category
+              else ([], []) with
+            | (_ :: _ :: _, _) as chain -> shortcut column key symbol ~ends:item.ends chain
             | ([] | [_]), _ ->
                 (* Snapshot waiters: nullable completion may add new items to
                    this same column. Their prediction step sees the completed
                    symbol. *)
-                (match Int_table.find_opt waiting key with
-                 | Some waiters -> advance_all column symbol waiters.waiting
+                (match Int_table.find_opt waiting (waiting_key item.origin item.rule.category ~ends:item.origin_ends) with
+                 | Some waiters -> advance_all column symbol ~ends:item.ends waiters.waiting
                  | None -> ());
-                advance_corners column item.origin symbol grammar.corners.(item.rule.category))
+                advance_corners column item.origin ~origin_ends:item.origin_ends symbol ~ends:item.ends
+                  grammar.corners.(item.rule.category))
       else
         match item.rule.body.(item.dot) with
         | Expect expected ->
-            predict column expected;
-            (match Int_table.find_opt completed (column * categories + expected) with
-             | Some child -> advance column item child
+            predict column expected ~ends:item.ends;
+            (match Int_table.find_opt completed (completed_key column expected ~origin_ends:item.ends ~ends:item.ends) with
+             | Some child -> advance column item child ~ends:item.ends
              | None -> ())
-        | Read (_, matcher) when column < length && matches_in item.rule item.dot matcher column ->
-            if closes item.rule item.dot then ends_operand.(column + 1) <- true;
+        | Read (_, matcher) when column < length && matches_in item.rule item.dot ~ends:item.ends matcher column ->
             scanned := item :: !scanned
         | Read _ -> ()
     done;
@@ -1084,7 +1145,7 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
     let complete top =
       match Int_table.find_opt deferred top.identity with
       | None -> ()
-      | Some (top_key, chains) ->
+      | Some (top_key, ends, chains) ->
           Int_table.remove deferred top.identity;
           let levels = Int_table.create 16 in
           Int_table.replace levels top_key top;
@@ -1093,7 +1154,7 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
               let rec climb child = function
                 | [] | [_] -> ()
                 | next :: above ->
-                    let key = next.from * categories + next.by.category in
+                    let key = completed_key next.from next.by.category ~origin_ends:next.from_ends ~ends in
                     let parent = match Int_table.find_opt levels key with
                       | Some parent -> parent
                       | None ->
@@ -1116,9 +1177,10 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
         | Prefix prefix -> List.iter visit_split prefix.alternatives)
     done in
   try
-    predict 0 start_category;
+    predict 0 start_category ~ends:false;
     let last = process 0 in
-    match if last = length then Int_table.find_opt completed start_category else None with
+    match if last = length then Int_table.find_opt completed (completed_key 0 start_category ~origin_ends:false ~ends:false)
+      else None with
     | Some root ->
         if Int_table.length deferred > 0 then complete_chains root;
         Ok {root; statistics = {states = !states; nodes = !nodes; edges = !edges}; locate = range;
@@ -1141,18 +1203,24 @@ let parse ?allowance ?(cancelled = fun () -> false) ?(unlisted = []) labelled ~s
               acc grammar.rules.(category))
             [] predictions in
         let predicted = if farthest = !blocked_column then
-            let passed (rule : rule) acc =
+            (* A rule is passed where some reading that passed its group
+               could not read the token after the corner. *)
+            let passed ~after_ends ~after_other (rule : rule) acc =
               match rule.body.(1) with
-              | Read (terminal, matcher) when not (farthest < length && matches_in rule 1 matcher farthest) ->
+              | Read (terminal, matcher)
+                when not (farthest < length && (not after_ends || matches_in rule 1 ~ends:true matcher farthest)
+                          && (not after_other || matches_in rule 1 ~ends:false matcher farthest)) ->
                   expectations terminal @ acc
               | Read _ | Expect _ -> acc in
-            let passed_corner acc group = List.fold_left (fun acc (rule : rule) ->
+            let passed_corner acc blocked = List.fold_left (fun acc (rule : rule) ->
                 if cancelled () then raise Control_exception.Cancelled;
-                if Array.length rule.body > 1 then passed rule acc else acc) acc group.members in
+                if Array.length rule.body > 1 then
+                  passed ~after_ends:blocked.after_ends ~after_other:blocked.after_other rule acc
+                else acc) acc blocked.passed_group.members in
             Int_table.fold (fun _ discarded acc ->
                 if discarded.at = farthest then expectations discarded.terminal @ acc else acc) blocked_terminals predicted
             |> Int_table.fold (fun _ blocked acc ->
-                if blocked.corner_at = farthest then passed_corner acc blocked.passed_group else acc) blocked_corners
+                if blocked.corner_at = farthest then passed_corner acc blocked else acc) blocked_corners
           else predicted in
         let expected = List.fold_left (fun acc item ->
             if item.dot < Array.length item.rule.body then

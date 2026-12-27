@@ -93,7 +93,7 @@ let content cards ~headers ?overview theory (checked : Theory_document.Presentat
         headings := `Heading (level, id, title) :: !headings;
         level, id) linker (Entity_card.parsed cards documentation) in
   let doc html = Html.(element "div" ~attributes:["class", "doc"] html ++ markup "\n") in
-  let prose documentation = add (doc (prose_html documentation)) in
+  let prose ?base documentation = add (doc (prose_html ?base documentation)) in
   (* Documentation as checking resolved it, found by where it begins; failing
      that, as written, with no references resolved. *)
   let documentation (result : Theory_document.Presentation.result) block first last =
@@ -176,9 +176,9 @@ let content cards ~headers ?overview theory (checked : Theory_document.Presentat
     headings := `Heading (2, "theories", "Theories") :: !headings
   end;
   List.iteri (fun position ((command : Theory_syntax.command), (result : Theory_document.Presentation.result)) ->
-      let leading () = Option.iter (fun block ->
+      let leading ?base () = Option.iter (fun block ->
           let span = Documentation.span block in
-          prose (documentation result block span.start span.stop)) command.documentation in
+          prose ?base (documentation result block span.start span.stop)) command.documentation in
       (* Only a heading opens a section. *)
       match[@warning "-4"] command.node with
       | Heading (level, title) ->
@@ -270,16 +270,21 @@ let content cards ~headers ?overview theory (checked : Theory_document.Presentat
                                                  "title", Printf.sprintf "Source, line %d" line;
                                                  "aria-label", Printf.sprintf "Source of %s, line %d" name line] (Html.text "Source")]
             | _ -> [] in
+          (* The kind and name head the declaration, one level below the
+             section it is in, and its documentation's headings are below
+             that. *)
+          let level = min 6 (!section_level + 1) in
           add Html.(element "div" ~attributes:["class", "decl-head"]
-                      (element "span" ~attributes:["class", "kind"] (text kind)
-                       ++ (match primary, name with
-                           | Some entity, Some name ->
-                               element "a" ~attributes:["class", "name"; "href", "#" ^ fragment (Entity_index.key entity)] (text name)
-                           | _ -> empty)
+                      (element "span" ~attributes:["class", "title"; "role", "heading"; "aria-level", string_of_int level]
+                         (element "span" ~attributes:["class", "kind"] (text kind)
+                          ++ (match primary, name with
+                              | Some entity, Some name ->
+                                  element "a" ~attributes:["class", "name"; "href", "#" ^ fragment (Entity_index.key entity)] (text name)
+                              | _ -> empty))
                        ++ concat (context @ grade) ++ badges
                        ++ element "span" ~attributes:["class", "actions"] (concat actions))
                     ++ markup "\n");
-          leading ();
+          leading ~base:level ();
           (* Member documentation and proofs interrupt the code; everything
              else is code, kept as written. *)
           let members = ref [] and run = ref [] in
@@ -319,7 +324,7 @@ let content cards ~headers ?overview theory (checked : Theory_document.Presentat
                    let block = Documentation.block run in
                    let documentation = documentation result block first last in
                    add Html.(element "div" ~attributes:["class", "doc member"]
-                               (prose_html ~base:(max 2 !section_level) documentation
+                               (prose_html ~base:level documentation
                                 ++ Tag_registry.badges registry (Documentation.tags documentation))
                              ++ markup "\n")
                | `Line -> code ~classes:"code by" first last

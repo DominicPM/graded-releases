@@ -2,6 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 open Kernel
 let initial = Foundation.create (Bootstrap.create ())
 let empty = {Mapping_entry.types=[];terms=[]}
@@ -89,7 +90,6 @@ let () =
           ignore (Mapping_entry.validate (Mapping_entry.context ~control initial) entry); false
         with Search_control.Cancelled -> true));
   run "external mappings share the generic entry index" (fun () ->
-      let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems)) in
       let source = Source.make ~uri:"memory:///contract" ~version:0 "contract" in
       let contract = Mapping.{label="external-zero";statement="Total pure native zero";source=Some (Source.range source 0 8)} in
       let operation = chosen (Mapping.external_operation (Theory.signature initial) ~source:Syntax.zero_term

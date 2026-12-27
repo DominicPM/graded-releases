@@ -17,6 +17,23 @@ let load constraint_ =
     Yojson.Safe.to_file path source;
     Feature_constraints.load ~known:(fun name -> name = "FEAT_A" || name = "FEAT_B") path)
 
+(* A consequence over many features that always holds is recognised without
+   trying each of its 2^48 assignments. *)
+let wide_consequence () =
+  let features = List.init 48 (fun index -> identifier (Printf.sprintf "FEAT_%d" index)) in
+  let all = List.fold_left (binary "&&") (List.hd features) (List.tl features) in
+  let field = binary ">=" field (integer 1) in
+  let source = `Assoc [
+    "_meta", `Assoc ["version", `Assoc ["ref", `String "test"]];
+    "parameters", `List [];
+    "constraints", `List [binary "==>" all (binary "&&" (List.hd features) field)]] in
+  let path = Filename.temp_file "graded-feature-constraint" ".json" in
+  Fun.protect ~finally:(fun () -> Sys.remove path) (fun () ->
+    Yojson.Safe.to_file path source;
+    match (Feature_constraints.load ~known:(String.starts_with ~prefix:"FEAT_") path).global with
+    | [Implementation {consequence = None; _}] -> ()
+    | _ -> failwith "a valid consequence over many features was kept")
+
 let reject constraint_ =
   match load constraint_ with
   | exception Failure message when String.starts_with ~prefix:"Features.json:" message -> ()
@@ -44,6 +61,7 @@ let () =
   (match (load (binary "<=>" a comparison)).Feature_constraints.global with
    | [Implementation {consequence = None; _}] -> ()
    | _ -> failwith "an equivalence with a field comparison implies nothing of features");
+  wide_consequence ();
   let path = `Assoc ["_type", `String "AST.DotAtom";
     "values", `List [identifier "DEVICE"; identifier "REGISTER"; identifier "FIELD"]] in
   let unsigned = `Assoc ["_type", `String "AST.Function"; "name", `String "UInt";

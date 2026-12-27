@@ -22,11 +22,12 @@ const notifications = Object.freeze({
 /** The requests the extension sends the server, by the name this extension uses. */
 const requests = Object.freeze({
   goals: 'graded/goals', search: 'graded/search', definition: 'graded/definition', documentation: 'graded/documentation',
-  syntax: 'graded/syntax', checking: 'graded/checking', check: 'graded/check', checkCancel: 'graded/checkCancel'
+  syntax: 'graded/syntax', checking: 'graded/checking', check: 'graded/check', checkCancel: 'graded/checkCancel',
+  ping: 'graded/ping'
 });
 
-/** The LSP request the extension sends, and nothing else, to tell that a server still answers. */
-const heartbeatRequest = 'workspace/symbol';
+/** The request the extension sends, and nothing else, to tell that a server still answers: one the protocol loop answers at once, asking no work of it. */
+const heartbeatRequest = requests.ping;
 
 /** @typedef {{line: number, character: number}} Position A zero-based line and UTF-16 code unit column. */
 /** @typedef {{start: Position, end: Position}} Range */

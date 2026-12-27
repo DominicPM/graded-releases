@@ -84,11 +84,6 @@ let failure action = match action () with
   | _ -> None
   | exception Publication_error.Failed message -> Some message
 
-let contains text fragment =
-  let size = String.length fragment in
-  let rec search index =
-    index + size <= String.length text && (String.sub text index size = fragment || search (index + 1)) in
-  search 0
 
 let () =
   run "page inserts are filled exactly where their markers are" (fun () ->

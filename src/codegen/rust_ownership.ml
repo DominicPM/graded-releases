@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 open Rust_ir
@@ -27,7 +29,7 @@ type context = {
 }
 
 let by_reference ~datatype_layout ~(input : Functional_native.input) ty =
-  match Datatype_layout.find datatype_layout ty with
+  match[@warning "-4"] Datatype_layout.find datatype_layout ty with
   | Some {binding = {representation = Some (Record _ | Variant | Tuple); _}; _} ->
       Option.is_none (Mapping.representation input.mappings ty)
   | _ -> false
@@ -41,10 +43,17 @@ let apply context body =
   let rec moves id value = match value with
     | Local local | Callback local | Owned_callback local -> local.id = id
     | Borrow (Local _ | Project (Local _, _, _)) -> false
-    | value -> List.exists (moves id) (children value) in
+    | (Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+      | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _
+      | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> List.exists (moves id) (children value) in
   let rec recurs value = match value with
     | Call (name, arguments) when self_call name arguments -> true
-    | value -> List.exists recurs (children value) in
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> List.exists recurs (children value) in
   (* An entry is copied only where the loop leaves, so at most once a
      call, never once an iteration. *)
   let rec leaving_moves id value =
@@ -54,7 +63,10 @@ let apply context body =
     | Conditional (condition, yes, no) -> not (moves id condition) && leaving_moves id yes && leaving_moves id no
     | Let (_, bound, body) -> not (moves id bound) && leaving_moves id body
     | List_match (list, _, nil, _, _, cons) -> not (moves id list) && leaving_moves id nil && leaving_moves id cons
-    | value -> not (moves id value) in
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Convert _
+      | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | Project _
+      | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Vector _) as value -> not (moves id value) in
   (* A record or other datatype taken apart by reference binds its
      fields by reference. A field of a copy type is read through the
      reference; any other field is only read, or, where the record
@@ -65,8 +77,12 @@ let apply context body =
   let rec captures_any ids value = match value with
     | Closure closure when closure.escaping
                            && List.exists (fun (local : local) -> List.mem local.id ids) closure.captures -> true
-    | value -> List.exists (captures_any ids) (children value) in
-  let native_array ty = match Datatype_layout.find datatype_layout ty with
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> List.exists (captures_any ids) (children value) in
+  let native_array ty = match[@warning "-4"] Datatype_layout.find datatype_layout ty with
     | Some {binding = {representation = Some (Native_array _); _}; _} -> true
     | _ -> false in
   let rec only_read ids value = match value with
@@ -100,7 +116,11 @@ let apply context body =
             | Local local when List.mem local.id ids && not (is_function local.ty) && receives_reference position
                                && not (native_array local.ty)
                                && List.exists (fun (parameter : local) -> parameter.id = local.id) parameters -> true
-            | argument -> only_read ids argument) arguments)
+            | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+              | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+              | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+              | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+              | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as argument -> only_read ids argument) arguments)
     (* A closure that does not outlive the body may read a borrowed
        value through its captured reference. *)
     | Closure closure when List.exists (fun (local : local) -> List.mem local.id ids) closure.captures
@@ -113,23 +133,34 @@ let apply context body =
         List.for_all2 (fun (parameter : local) argument -> match argument with
             | Local local | Borrow (Local local) when List.mem local.id ids -> List.mem parameter.id ids
             | Local _ | Borrow (Local _) -> only_read ids argument
-            | argument -> not (List.mem parameter.id ids) && only_read ids argument) parameters arguments
+            | (Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+              | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+              | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+              | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+              | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as argument -> not (List.mem parameter.id ids) && only_read ids argument) parameters arguments
     | List_match (Local list, collection, nil, head, tail, cons) when List.mem list.id ids ->
         let entry = (head : local).ty in
         not (Locals.mem collection.id (add (uses nil) (uses cons))) &&
         (copy entry || not (moves head.id cons) ||
          (not (carries_array [] entry) && leaving_moves head.id cons)) &&
         (popped := (list, head, cons) :: !popped; only_read ids nil && only_read (tail.id :: ids) cons)
-    | value -> List.for_all (only_read ids) (children value) in
+    | (Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+      | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _
+      | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> List.for_all (only_read ids) (children value) in
   let rec invoked id value = match value with
     | Invoke (callable, arguments) when Locals.mem callable.id callable_names ->
-        List.exists (function Local local -> local.id = id | argument -> invoked id argument) arguments
-    | value -> List.exists (invoked id) (children value) in
+        List.exists (function Local local -> local.id = id | (Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as argument -> invoked id argument) arguments
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> List.exists (invoked id) (children value) in
   let lendable (local : local) =
     popped := [];
     field_copies := carries_array [] local.ty;
     Locals.mem local.id (uses body) && only_read [local.id] body &&
-    match Datatype_layout.find datatype_layout local.ty with
+    match[@warning "-4"] Datatype_layout.find datatype_layout local.ty with
     | Some {binding = {representation = Some (Native_array _); _}; _} -> !popped = []
     | Some {binding = {representation = Some (Native_list _); _}; _} -> true
     (* A generic value used more than once is lent where it reaches a
@@ -152,7 +183,11 @@ let apply context body =
   let lent_ids = List.map (fun (local : local) -> local.id) lent in
   let rec unborrow value = match value with
     | Borrow (Local local) when List.mem local.id lent_ids -> Local local
-    | value -> map_children unborrow value in
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> map_children unborrow value in
   let body = if lent = [] then body else unborrow body in
   lent_parameters := if lent = [] then Terms.remove code.source !lent_parameters else Terms.add code.source
       (List.filter_map Fun.id (List.mapi (fun index (local : local) ->
@@ -168,24 +203,43 @@ let apply context body =
   let rec moved value = match value with
     | Local local -> if List.mem local.id lent_ids then [] else [local.id]
     | Borrow (Local _ | Project (Local _, _, _)) -> []
-    | value -> List.concat_map moved (children value) in
+    | (Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _
+      | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+      | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _
+      | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _
+      | Let _ | Match _ | Vector _) as value -> List.concat_map moved (children value) in
   let rec lent value = match value with
     | Borrow (Local local | Project (Local local, _, _)) -> [local.id]
-    | value -> List.concat_map lent (children value) in
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> List.concat_map lent (children value) in
   let rec calls_back value = match value with
     | Callback _ | Owned_callback _ | Invoke _ | Invoke_value _ -> true
     | Closure closure -> closure.escaping || calls_back closure.body
-    | value -> List.exists calls_back (children value) in
+    | (Local _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _
+      | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _
+      | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _
+      | Box _ | Shared_callable _ | Let _ | Match _ | Vector _) as value -> List.exists calls_back (children value) in
   (* Whether evaluating an operand later could change the order of
      effects: it calls a callback, or builds a closure. *)
   let rec effectful value = match value with
     | Closure _ -> true
     | Borrow value | Let (_, _, value) -> effectful value
-    | value -> calls_back value in
+    | (Local _ | Callback _ | Owned_callback _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _
+      | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+      | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _
+      | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Match _
+      | Vector _) as value -> calls_back value in
   (* The records an operand reads a field of by a selector call. *)
   let rec read_fields value = match value with
     | Call (name, [Local local]) when Option.is_some (selection name) -> [local.id]
-    | value -> List.concat_map read_fields (children value) in
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> List.concat_map read_fields (children value) in
   (* An operand that only borrows a local an earlier operand moves, or
      reads one of its fields, is evaluated first, into a local of its
      own, so that the move needs no clone of the whole local. Source
@@ -204,7 +258,11 @@ let apply context body =
           let rec holds_borrow = function
             | Closure _ | Borrow (Local _ | Project _) -> true
             | Borrow value | Let (_, _, value) -> holds_borrow value
-            | _ -> false in
+            | Local _ | Callback _ | Owned_callback _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Match _ | Vector _ -> false in
           if earlier <> [] && not (calls_back argument) && not (holds_borrow argument)
              && List.exists (fun id -> List.mem id taken) (lent argument @ read_fields argument) then begin
             (* The local is read once, where the operand stood, so it
@@ -224,14 +282,18 @@ let apply context body =
   let update_of name = Option.bind (Hashtbl.find_opt callees name) (fun constant -> Terms.find_opt constant !updaters) in
   let updated name arguments = match update_of name with
     | Some (_, _, record, _) when List.length arguments = 2 ->
-        (match Internal_error.nth arguments record with Local local -> Some local | _ -> None)
+        (match[@warning "-4"] Internal_error.nth arguments record with Local local -> Some local | _ -> None)
     | _ -> None in
   let rec selected found value =
     let found = match value with
       | Call (name, [Local local]) when Option.is_some (selection name) -> local :: found
       | Project (Local local, _, _) -> local :: found
       | Call (name, arguments) -> Option.fold ~none:found ~some:(fun local -> local :: found) (updated name arguments)
-      | _ -> found in
+      | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _ -> found in
     List.fold_left selected found (children value) in
   let selected value = List.fold_left (fun found (local : local) ->
       if local.boxed || List.mem local.id lent_ids || List.exists (fun (other : local) -> other.id = local.id) found
@@ -245,7 +307,10 @@ let apply context body =
     | Local local | Callback local | Owned_callback local -> local.id <> id
     | Invoke (local, arguments) -> local.id <> id && List.for_all (only_selected id) arguments
     | Closure closure when List.exists (fun (local : local) -> local.id = id) closure.captures -> false
-    | value -> List.for_all (only_selected id) (children value) in
+    | (Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+      | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _
+      | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> List.for_all (only_selected id) (children value) in
   let take_apart (record : local) value =
     match record_layout record with
     | None -> value
@@ -264,11 +329,15 @@ let apply context body =
               let _, index, _, update = Internal_error.expected "update_of" (update_of name) in
               Construct (constructor, List.mapi (fun position (field : local) ->
                   if position = index then read (Internal_error.nth arguments update) else Local field) fields)
-          | value -> (match map_children read value with
+          | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> (match[@warning "-4"] map_children read value with
               | Call (name, arguments) as value ->
                   (match update_of name with
                    | Some (built, index, record, update) when List.length arguments = 2 ->
-                       (match Internal_error.nth arguments record with
+                       (match[@warning "-4"] Internal_error.nth arguments record with
                         | Construct (rebuilt, fields) when absolute_path current_modules rebuilt.path = built.path ->
                             Construct (rebuilt, List.mapi (fun position field ->
                                 if position = index then Internal_error.nth arguments update else field) fields)
@@ -281,7 +350,11 @@ let apply context body =
     | Call (name, [Local local]) when local.id = id && Option.is_some (selection name) -> 1
     | Project (Local local, _, _) when local.id = id -> 1
     | Call (name, arguments) when (match updated name arguments with Some local -> local.id = id | None -> false) -> 2
-    | value -> List.fold_left (fun count child -> count + reads id child) 0 (children value) in
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> List.fold_left (fun count child -> count + reads id child) 0 (children value) in
   (* Whether a value only borrows a local, directly or through a
      nested closure that does not outlive it and only borrows the
      local in turn. *)
@@ -290,7 +363,10 @@ let apply context body =
     | Local local | Callback local | Owned_callback local -> local.id <> id
     | Closure inner when List.exists (fun (local : local) -> local.id = id) inner.captures ->
         not inner.escaping && only_borrowed id inner.body
-    | value -> List.for_all (only_borrowed id) (children value) in
+    | (Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+      | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _
+      | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> List.for_all (only_borrowed id) (children value) in
   (* A call the branch makes whatever path it takes, borrowing the
      whole record, directly or through a closure argument that does
      not outlive the call, and reading only locals bound outside the
@@ -306,13 +382,21 @@ let apply context body =
             | (Closure closure | Borrow (Closure closure)) as argument ->
                 List.exists (fun (local : local) -> local.id = record.id) closure.captures
                 && only_borrowed record.id argument
-            | _ -> false) arguments
+            | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Let _ | Match _ | Vector _ -> false) arguments
              && not (calls_back value)
              && Locals.for_all (fun id _ -> Locals.mem id free) (uses value) ->
           let local = named_local "read" Syntax.nat_type in
           bindings := (local, value) :: !bindings;
           Local local
-      | value -> map_strict_children lift value in
+      | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+        | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+        | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+        | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+        | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> map_strict_children lift value in
     let value = lift value in
     List.rev !bindings, value in
   let taken_apart future value =
@@ -324,7 +408,7 @@ let apply context body =
           if not (only_selected record.id lifted) || reads record.id lifted < 2 then value
           else List.fold_right (fun (local, call) body -> Let (local, call, body)) bindings
               (take_apart record lifted)) value (selected value) in
-  let rec ownership future = function
+  let rec ownership future = function[@warning "-4"]
     | Local local as value ->
         if Option.value ~default:0 (Locals.find_opt local.id future) = 0 || copy local.ty
            || List.mem local.id lent_ids then value
@@ -366,7 +450,8 @@ let apply context body =
     | Closure closure ->
         (* A closure that does not outlive the enclosing body, and only
            borrows a value that is used after it, captures a reference
-           to the value instead of a copy, and reads through it. *)
+           to the value instead of a copy, and reads through it; a
+           callback it borrows so is passed on as that reference. *)
         let referenced = ref [] in
         let initializers = List.filter_map (fun (local : local) ->
             let retained = Option.value ~default:0 (Locals.find_opt local.id future) > 0 in
@@ -377,7 +462,10 @@ let apply context body =
                 if (closure.escaping || owns local closure.body) && retained then begin
                   clone_callbacks := Locals.add local.id () !clone_callbacks;
                   Clone (Callback local)
-                end else if retained && not (shared_callback local) then Borrow (Callback local) else Callback local
+                end else if retained && not (shared_callback local) then begin
+                  referenced := local.id :: !referenced;
+                  Borrow (Callback local)
+                end else Callback local
               else if local.boxed && retained then (
                 List.iter (fun name -> clone_variables := Names.add name !clone_variables) (variables local.ty);
                 (* Preserve the pattern binding's Box representation in the
@@ -391,7 +479,11 @@ let apply context body =
               else ownership future (Local local) in
             match value with
             | Local _ | Callback _ -> None
-            | value -> Some (local, value)) closure.captures in
+            | (Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _
+              | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+              | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _
+              | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+              | Closure _ | Let _ | Match _ | Vector _) as value -> Some (local, value)) closure.captures in
         let retained = if closure.repeatable then List.fold_left (fun used (local : local) ->
             Locals.add local.id 1 used) Locals.empty closure.captures else Locals.empty in
         let enclosing = !persistent in
@@ -401,7 +493,12 @@ let apply context body =
         persistent := enclosing;
         let rec through value = match value with
           | Borrow (Local local) when List.mem local.id !referenced -> Local local
-          | value -> map_children through value in
+          | Borrow (Callback local) when List.mem local.id !referenced -> Callback local
+          | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> map_children through value in
         let body = if !referenced = [] then body else through body in
         Closure {closure with initializers; body}
     | Box value -> Box (ownership future value)
@@ -412,7 +509,11 @@ let apply context body =
         let rec place = function
           | Local _ as value -> value
           | Observation (value, field, false) -> Observation (place value, field, false)
-          | value -> ownership future value in
+          | (Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> ownership future value in
         Observation (place value, field, cloned)
     (* A field read from a record used again later, or from a borrowed
        record, copies only that field, not the whole record. *)
@@ -442,7 +543,11 @@ let apply context body =
         (* A borrowed parameter is already a reference. *)
         let borrowed = function
           | Local parameter when List.mem parameter.id lent_ids -> true
-          | _ -> false in
+          | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+          | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+          | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+          | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+          | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> false in
         let shown = List.mapi (fun index argument ->
             if List.mem index positions && not (borrowed argument) then Borrow argument else argument) arguments in
         (* An argument moving a local that an earlier argument lends
@@ -465,7 +570,7 @@ let apply context body =
          | None ->
             let arguments = sequence (add future (Locals.singleton local.id 1)) shown in
             if Locals.mem local.id callable_names && not (Hashtbl.mem fixed local.id) then
-              List.iteri (fun index argument -> match argument with
+              List.iteri (fun index argument -> match[@warning "-4"] argument with
                   | argument when borrowed argument && not (List.mem index (lent_positions local)) ->
                       Hashtbl.replace lending local.id (List.sort_uniq compare (index :: lent_positions local));
                       found_lending := true
@@ -498,7 +603,8 @@ let apply context body =
         Match (ownership subsequent value, List.map (fun (name, fields, body) -> name, fields, branch future body) branches)
   and branch future value = ownership future (taken_apart future value)
   (* A call's argument lent to it stays borrowed until the call, so
-     with [held] a later argument moving the same value copies it. *)
+     with [held] a later argument moving the same value, or the same
+     callback, copies it or borrows it in turn. *)
   and sequence ?(held = false) future = function
     | [] -> []
     | argument :: rest ->
@@ -507,12 +613,16 @@ let apply context body =
         (* A call holds what an earlier argument borrows, directly or
            as a closure's reference, until it returns. *)
         let rec borrowed = function
-          | Borrow (Local local | Project (Local local, _, _)) -> [local]
-          | Closure closure | Borrow (Closure closure) when not closure.escaping -> List.filter_map (function
-              | _, Borrow (Local local) -> Some local
+          | Borrow (Local local | Project (Local local, _, _) | Callback local) -> [local]
+          | Closure closure | Borrow (Closure closure) when not closure.escaping -> List.filter_map (function[@warning "-4"]
+              | _, Borrow (Local local | Callback local) -> Some local
               | _ -> None) closure.initializers
           | Let (_, _, body) -> borrowed body
-          | _ -> [] in
+          | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+          | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+          | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+          | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+          | Shared_callable _ | Closure _ | Match _ | Vector _ -> [] in
         let borrowed = borrowed argument in
         let future = if held then List.fold_left (fun future (local : local) ->
             add future (Locals.singleton local.id 1)) future borrowed else future in
@@ -522,29 +632,42 @@ let apply context body =
      read by those calls first, each into a local of its own, when the
      scope makes them whatever path it takes: making a pure call early
      costs no more than copying the array would. *)
-  let rec early value = match map_children early value with
+  let rec early value = match[@warning "-4"] map_children early value with
     | Let (bound_local, bound, _) as value ->
         let outside = Locals.remove bound_local.id (uses value) in
         let rec moved_locals value = match value with
           | Local local when not (List.mem local.id lent_ids) -> [local]
           | Borrow (Local _ | Project (Local _, _, _)) | Closure _ -> []
           | Call (name, [Local _]) when Option.is_some (selection name) -> []
-          | value -> List.concat_map moved_locals (children value) in
+          | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Let _ | Match _ | Vector _) as value -> List.concat_map moved_locals (children value) in
         List.fold_left (fun value (local : local) ->
-            match value with
+            match[@warning "-4"] value with
             | Let (bound_local, bound, body) when carries_array [] local.ty ->
                 let reads = ref [] in
                 let rec lift value = match value with
                   | Call (_, arguments)
                     when List.exists (function
                            | Borrow (Local lent | Project (Local lent, _, _)) -> lent.id = local.id
-                           | _ -> false) arguments
+                           | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _
+                           | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _
+                           | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+                           | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _
+                           | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _
+                           | Match _ | Vector _ -> false) arguments
                          && not (calls_back value)
                          && Locals.for_all (fun id _ -> Locals.mem id outside) (uses value) ->
                       let read = named_local "read" Syntax.nat_type in
                       reads := (read, value) :: !reads;
                       Local read
-                  | value -> map_strict_children lift value in
+                  | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+                    | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+                    | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _
+                    | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _
+                    | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> map_strict_children lift value in
                 let lifted = lift body in
                 if !reads = [] || Locals.mem local.id (uses lifted) then value
                 else List.fold_left (fun body (read, call) -> Let (read, call, body))

@@ -1468,11 +1468,10 @@ let source_guards_with_environment ~computation_limit ~limits environment descri
     let conversion = if alpha_equal normalized truth_term then conversion else
         let computed =
           try Computation.evaluate evaluator normalized with
-          | Refusal.Refused message when String.starts_with ~prefix:"compute: " message ->
-              (* The invocation's callback scope is still open here. A
-                 caller's similarly spelled failure remains guarded until
-                 it passes this local semantic-refusal boundary. *)
-              refuse ("a source semantic guard did not reduce to truth: " ^ message) in
+          | Refusal.Refused {origin = Not_applicable; reason} ->
+              (* The invocation's callback scope is still open here: a
+                 kernel rejection or a fault passes on unchanged. *)
+              refuse ("a source semantic guard did not reduce to truth: " ^ reason) in
         let transported = Simp.simp_conversion rules (right_side (conclusion computed)) in
         transitivity conversion (transitivity computed transported) in
     require (alpha_equal (right_side (conclusion conversion)) truth_term) "a source semantic guard did not reduce to truth";

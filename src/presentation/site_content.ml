@@ -400,13 +400,7 @@ let draw_pictures ?(path = "") pictures page =
              Buffer.add_string buffer (inline_svg ~path ~kind:"t" ~key ~occurrence:!occurrence ~classes ~alt ~size svg);
              incr occurrence;
              Buffer.add_string buffer "</div>";
-             (* The drawing is named by the caption's text, so its caption is
-                not read a second time. *)
-             let next = body_stop + 6 and caption = "<figcaption>" in
-             if occurs_at html next caption then begin
-               Buffer.add_string buffer "<figcaption aria-hidden=\"true\">";
-               copy (next + String.length caption)
-             end else copy next
+             copy (body_stop + 6)
          | Some (Error message) ->
              failures := (key, message) :: !failures;
              Buffer.add_string buffer "<pre class=\"tikz undrawn\"";

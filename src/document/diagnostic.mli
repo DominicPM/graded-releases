@@ -70,11 +70,14 @@ type code =
   | Extension_warning
   | Fact_unknown
   | Import_conflict
+  | Import_boundary
   | Import_cycle
   | Import_name
   | Import_reserved
   | Import_resource
   | Import_source
+  | Import_unused_alias
+      (** A hint that an import binds an alias the theory never uses. *)
   | Instance_missing_superclass
   | Internal_exception
   | Lex_antiquotation
@@ -209,6 +212,7 @@ val presentation : code -> presentation
 (** The presentation of a code: {!Advice} for [name.shorter],
     [notation.available], [style.advice] and
     [syntax.redundant_parentheses], {!Unnecessary} for
+    [import.unused_alias], [proof.unreached_method] and
     [statement.unused_premise], {!Performance} for [performance.slow_proof]
     and [performance.slow_theory], and {!Plain} for every other. Editors and
     research receipts both follow it. *)

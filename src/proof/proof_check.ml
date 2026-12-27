@@ -67,7 +67,12 @@ type snapshot = {
 
 type result = { theorem : Kernel.thm; snapshots : snapshot list; source_checked : bool }
 
-type execution = Finished of result | Suspended of continuation * snapshot list
+(* What a run executes, and so what it ends with: a whole proof ends in its
+   theorem, and a command block resumed in a continuation ends in the
+   continuation after it, with the block's observations. *)
+type _ mode =
+  | Whole : result mode
+  | Resumed : continuation -> (continuation * snapshot list) mode
 
 type claim = { parent : continuation; command : Proof_text.t; hole : Source.range; child : continuation }
 exception Captured of continuation * Source.range
@@ -208,7 +213,7 @@ let exhausted range message =
   raise (Rejected (Diagnostic.exhaustion ~code:Diagnostic.Proof_resource ~phase:Diagnostic.Proof range message))
 
 let protect ?(code = Diagnostic.Proof_structured) range action =
-  try action () with Refusal.Refused message -> reject code range message
+  try action () with Refusal.Refused {reason = message; _} -> reject code range message
 
 let unwrap = function Ok value -> value | Error diagnostic -> raise (Rejected diagnostic)
 
@@ -239,8 +244,12 @@ let method_ ({observe; max_steps; extensions; control; on_occurrences; on_altern
 let current range state = match Proof_state.goals state with
   | goal :: _ -> goal | [] -> reject Diagnostic.Proof_no_goal range "the proof has no remaining goal"
 
-let cited {on_occurrences; _} site (fact : Theory.fact) = Option.iter (fun report ->
-    report [{Parser.range = site; kind = Fact (Ident.to_string fact.name)}]) on_occurrences
+(* A citation by a qualified name is also reported as one a shorter
+   spelling might write. *)
+let cited {on_occurrences; _} ~shorter site (fact : Theory.fact) = Option.iter (fun report ->
+    let name = Ident.to_string fact.name in
+    let qualified = if String.contains (Source.slice site) '.' then [{Parser.range = site; kind = Qualified (name, Fact_name shorter)}] else [] in
+    report ({Parser.range = site; kind = Fact name} :: qualified)) on_occurrences
 
 let read_term {cancelled; on_occurrences; _} theory context ~abbreviations ?expected range =
   Parser.parse_term_range ~abbreviations ?expected ?on_occurrences ~cancelled (Theory.syntax theory)
@@ -261,7 +270,9 @@ let read_facts ({control; cancelled; _} as checker) theory context ~abbreviation
           Proof_trace.event Proof_trace.Event "rule set members left out" (fun () ->
               Printf.sprintf "the rule set %s leaves out %d members above the grade %s"
                 (Ident.to_string fact.name) (List.length omitted) (World_name.name (Proof_context.bound context)));
-        cited checker reference.site fact; fact.values)
+        let shorter () = Proof_facts.shorter_citation theory ~bound:(Proof_context.bound context)
+            ~local:(fun name -> Option.is_some (Proof_context.find_values context name)) ~written:reference.name reference.site fact in
+        cited checker ~shorter reference.site fact; fact.values)
         (Theory.cite theory ~bound:(Proof_context.bound context) reference.name) in
   (* As in Isar, ‹p› is a fact in scope that states p. *)
   let stated proposition =
@@ -293,6 +304,47 @@ let chained_at theory context values =
 
 let anonymous {unnamed; _} name = if name <> "" then name else (incr unnamed; Printf.sprintf "‹fact %d›" !unnamed)
 
+(* Where a claim first writes a name as a whole word, or the claim itself
+   when it does not. *)
+let first_written (ranges : Source.range list) name =
+  let word c = c = '_' || c = '\'' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+               || Char.code c >= 0x80 in
+  let in_range (range : Source.range) =
+    let text = Source.slice range in
+    let rec from start = match Text.find ~from:start text name with
+      | None -> None
+      | Some index ->
+          let stop = index + String.length name in
+          if (index = 0 || not (word text.[index - 1])) && (stop = String.length text || not (word text.[stop]))
+          then Some (Source.range range.source (range.start + index) (range.start + stop))
+          else from (index + 1) in
+    from 0 in
+  match List.find_map in_range ranges, ranges with
+  | Some found, _ -> found
+  | None, first :: _ -> first
+  | None, [] -> invalid_arg "first_written: no range"
+
+(* A local claim generalises the variables it does not find fixed. One
+   whose name a constant of the theory's ancestry, or of an imported theory
+   not opened, has at a compatible type is almost certainly that constant,
+   misread because no import makes it visible: the claim is then more
+   general than meant, and its proof can spend the theory's allowance
+   searching before it fails far from the cause. It is refused before its
+   proof runs. Only the ancestry is consulted, never the rest of a
+   workspace, so that whether a claim is accepted depends on its theory's
+   imports alone. A statement of a command is only warned about. *)
+let refuse_misread theory ranges (claim : Statement.local) =
+  List.iter (fun v ->
+      let name, ty = Syntax.destruct_variable v in
+      if Option.is_none (Theory.locale_name_hint theory name) then
+        Option.iter (fun hint ->
+            raise (Rejected (Diagnostic.error ~code:Diagnostic.Term_hidden_constant ~phase:Diagnostic.Elaboration
+                               (first_written ranges name)
+                               (hint ^ "; a local claim may not generalise a name so read: declare a variable meant \
+                                        to share the name in the claim's for clause"))))
+          (Theory.hidden_constant_hint ~ty ~flexible:claim.open_types theory name))
+    claim.implicit_parameters
+
 (* The parameters and every clause of one command are elaborated in a single
    inference session, so a type one clause fixes reaches the others. The
    goal's leading parameters are lexically in scope: a clause that names one
@@ -313,6 +365,7 @@ let claim_parameters {cancelled; on_occurrences; _} theory context ~abbreviation
   let claim = Proof_statement.{parameters = declarations; assumptions = []; conclusions = List.map (fun range -> "", range) ranges} in
   let local = Parser.parse_local_claim ~abbreviations ?on_occurrences ~cancelled (Theory.syntax theory)
       ~scope:(Theory.scope theory) ~fixed:(Proof_context.variables context @ pending) ~assumptions:(Proof_context.hypotheses context) claim range |> unwrap in
+  refuse_misread theory ranges local;
   let propositions = List.map snd local.conclusions in
   (* A parameter at a type variable of the claim's own is introduced at a
      type nothing determines: the step's methods look for a witness at
@@ -490,6 +543,7 @@ let quantified_in_goal names =
 let check_assume ({checker = ({cancelled; on_occurrences; _} as checker); frame = {state; context; chain; calculation; theory; _}; abbreviations; claim_thesis; _} as here) (name, range) =
   let claim = Parser.parse_local_range ~abbreviations ?on_occurrences ~cancelled (Theory.syntax theory)
       ~scope:(Theory.scope theory) ~fixed:(Proof_context.variables context) ~assumptions:(Proof_context.hypotheses context) ?thesis:claim_thesis ~name range |> unwrap in
+  refuse_misread theory [range] claim;
   (* An assumption generalises the variables it does not find fixed, and
      one naming only the goal's parameters, as a block of a statement with
      neither fixes nor assumes may, would assume them arbitrary, at a type
@@ -508,6 +562,7 @@ let check_assume ({checker = ({cancelled; on_occurrences; _} as checker); frame 
 let check_presume ({checker = ({cancelled; on_occurrences; _} as checker); frame = {context; calculation; theory; _}; step; abbreviations; claim_thesis; _} as here) (name, range) =
   let claim = Parser.parse_local_range ~abbreviations ?on_occurrences ~cancelled (Theory.syntax theory)
       ~scope:(Theory.scope theory) ~fixed:(Proof_context.variables context) ~assumptions:(Proof_context.hypotheses context) ?thesis:claim_thesis ~name range |> unwrap in
+  refuse_misread theory [range] claim;
   let labels = List.map (fun (name, _) -> anonymous checker name) claim.conclusions in
   if List.length labels <> List.length (List.sort_uniq String.compare labels) then
     reject Diagnostic.Proof_duplicate_fact step.range "presumed facts must have distinct names";
@@ -916,6 +971,7 @@ and prove_claim ({checker = ({cancelled; on_occurrences; _} as checker); frame =
       ~scope:(Theory.scope theory) ~fixed:(Proof_context.variables context) ~assumptions:(Proof_context.hypotheses context) ?thesis:claim_thesis ~name range with
     | Ok claim -> claim
     | Error diagnostic -> raise (Rejected (ellipsis_note context state diagnostic)) in
+  refuse_misread theory [range] claim;
   (* A whole conclusion that is a variable the claim generalises, and that
      none of its premises mentions, claims every proposition. Written as a
      name for falsity, such as False, it is almost certainly meant as ⊥. A
@@ -987,7 +1043,7 @@ and check_show ({checker = {control; _}; frame = {state; context; calculation; t
     | (Proof_state.Unmatched | Refusal.Refused _) as failure when unused <> [] ->
       (* An exported result quantifies every fixed parameter, including
          one the claim never mentions, which the goal cannot match. *)
-      let message = match failure with Refusal.Refused message -> message | _ -> unmatched in
+      let message = match failure with Refusal.Refused {reason = message; _} -> message | _ -> unmatched in
       Refusal.refuse (Printf.sprintf "%s: the result is generalised over %s, which the claim does not use; fix only variables the goal quantifies"
                   message (String.concat ", " (List.map (fun v -> fst (Syntax.destruct_variable v)) unused)))
     | Proof_state.Unmatched ->
@@ -1101,8 +1157,8 @@ let delimiting (proof : Proof_text.t) cancelled = Option.map (fun report occurre
         | Variable _ | Constant _ | Type_constructor _ | Type_alias _ | Type_variable _ | Notation _ | Fact _
         | Application _ | Lambda _ | Notated _ | Qualified _ -> occurrence) occurrences))
 
-let run ~notepad ?(observe = true) ?resume ?(capture = false) ?(certificates = []) ?(max_steps = 10_000) ?extensions ?control ?prelude ?(own = []) ?on_failure ?on_occurrences ?on_alternatives theory original proof =
-  Callback_guard.protect_option on_occurrences (fun on_occurrences ->
+let run (type outcome) ~notepad ?(observe = true) ?(capture = false) ?(certificates = []) ?(max_steps = 10_000) ?extensions ?control ?prelude ?(own = []) ?on_failure ?on_occurrences ?on_alternatives (mode : outcome mode) theory original proof =
+  Callback_guard.protect_option on_occurrences (fun on_occurrences : (outcome, Diagnostic.t) Stdlib.result ->
   if max_steps < 1 then invalid_arg "structured proof step limit must be positive";
   let control = Search_control.resolve control in
   let on_occurrences = delimiting proof (fun () -> Search_control.poll control; false) on_occurrences in
@@ -1113,23 +1169,23 @@ let run ~notepad ?(observe = true) ?resume ?(capture = false) ?(certificates = [
     validation = Proof_state.validation signature;
     steps = ref 0; snapshots = ref []; snapshot_count = ref 0; omitted_snapshots = ref 0;
     current_goals = ref [original];
-    unnamed = ref (Option.fold ~none:0 ~some:(fun frame -> frame.anonymous_serial) resume);
+    unnamed = ref (match mode with Whole -> 0 | Resumed frame -> frame.anonymous_serial);
   } in
   let failure diagnostic =
     Option.iter (fun report -> report (List.rev !(checker.snapshots))) on_failure;
     Error (Proof_report.attach theory !(checker.current_goals) diagnostic) in
   try
-    match resume with
-    | Some frame ->
+    match mode with
+    | Resumed frame ->
         (* Only a command block can be resumed. *)
         let commands = match[@warning "-4"] proof.Proof_text.node with
           | Proof_text.Block commands -> commands
           | _ -> reject Diagnostic.Proof_resume proof.range "continuation expects a complete command block" in
         let frame : frame = execute_many checker 0 proof.range frame commands in
-        Ok (Suspended (frame, List.rev !(checker.snapshots)))
-    | None ->
+        Ok (frame, List.rev !(checker.snapshots))
+    | Whole ->
         let theorem = complete checker theory ~goal_free:notepad 0 original proof in
-        Ok (Finished {theorem; snapshots = List.rev !(checker.snapshots); source_checked = true})
+        Ok {theorem; snapshots = List.rev !(checker.snapshots); source_checked = true}
   with
   | Rejected diagnostic -> failure diagnostic
   | Search_control.Resource_limit {message; _} -> failure
@@ -1139,7 +1195,7 @@ let run ~notepad ?(observe = true) ?resume ?(capture = false) ?(certificates = [
      diagnostic on the proof rather than escaping the checker. A fault of the
      checker, such as {!Internal_error.Violated}, is not the author's: it
      propagates to the entry point, which reports an internal error. *)
-  | Refusal.Refused message -> failure
+  | Refusal.Refused {reason = message; _} -> failure
       (Diagnostic.error ~code:Diagnostic.Proof_structured ~phase:Diagnostic.Proof proof.range message))
 
 
@@ -1157,9 +1213,8 @@ let prove ?observe ?max_steps ?extensions ?control ?prelude ?own ?on_failure ?on
       if !depth = 0 then seconds := !seconds +. (Unix.gettimeofday () -. started) in
   let action () =
     incr depth;
-    Result.map (function Finished result -> result | Suspended _ -> Internal_error.violated "a proof without a hole suspended")
-      (run ~notepad:false ?observe ?max_steps ?extensions ?control ?prelude ?own ?on_failure ?on_occurrences ?on_alternatives
-         theory original proof) in
+    run ~notepad:false ?observe ?max_steps ?extensions ?control ?prelude ?own ?on_failure ?on_occurrences ?on_alternatives
+      Whole theory original proof in
   match action () with
   | result -> finally (); result
   | exception error -> finally (); raise error
@@ -1168,8 +1223,8 @@ let notepad ?max_steps ?extensions ?control ?on_failure ?on_occurrences theory ~
   let goal = Tactics.{ctx = variables; asl = facts; ambient = []; w = Syntax.truth_term; bound = Theory.allowance} in
   (* The internal frame supplies scope and grade to forward commands. Its truth
      placeholder is neither displayed nor published as a notepad result. *)
-  Result.map (function Finished result -> result.snapshots | Suspended _ -> Internal_error.violated "a notepad suspended")
-    (run ~notepad:true ?max_steps ?extensions ?control ?on_failure ?on_occurrences theory goal proof)
+  Result.map (fun (result : result) -> result.snapshots)
+    (run ~notepad:true ?max_steps ?extensions ?control ?on_failure ?on_occurrences Whole theory goal proof)
 
 let start ?control ?prelude ?(own = []) theory goal =
   let signature = Theory.signature theory in
@@ -1186,8 +1241,7 @@ let advance ?max_steps ?extensions ?control ?on_occurrences (frame : continuatio
   let control = Search_control.resolve control in
   let original = Proof_context.goal (Proof_context.root frame.context) Syntax.truth_term in
   Search_control.reconstruct control (fun () ->
-      Result.map (function Suspended (frame, snapshots) -> frame, snapshots | Finished _ -> Internal_error.violated "a resumed proof finished before its hole")
-        (run ~notepad:frame.goal_free ~resume:frame ?max_steps ?extensions ~control ?on_occurrences frame.theory original proof))
+      run ~notepad:frame.goal_free ?max_steps ?extensions ~control ?on_occurrences (Resumed frame) frame.theory original proof)
 
 let pending (frame : continuation) = Proof_state.goals frame.state
 let language (frame : continuation) = frame.theory
@@ -1206,7 +1260,7 @@ let fork ?control ?on_occurrences (parent : continuation) command =
   let placeholder = Proof_context.goal (Proof_context.root parent.context) Syntax.truth_term in
   try
     match Search_control.reconstruct control (fun () ->
-        run ~notepad:parent.goal_free ~resume:parent ~capture:true ~control ?on_occurrences parent.theory placeholder command) with
+        run ~notepad:parent.goal_free ~capture:true ~control ?on_occurrences (Resumed parent) parent.theory placeholder command) with
     | Error diagnostic -> Error diagnostic
     | Ok _ -> Error (Diagnostic.error ~code:Diagnostic.Research_no_claim ~phase:Diagnostic.Proof command.range
         "a local proposal must contain one claim with a proof: have, show, obtain or consider")
@@ -1219,6 +1273,5 @@ let join ?control ?parent claim theorem =
   let parent = Option.value ~default:claim.parent parent in
   let placeholder = Proof_context.goal (Proof_context.root parent.context) Syntax.truth_term in
   Search_control.reconstruct control (fun () ->
-      Result.map (function Suspended (frame, _) -> frame | Finished _ -> Internal_error.violated "a resumed proof finished before its hole")
-        (run ~notepad:parent.goal_free ~resume:parent ~certificates:[claim.hole, theorem] ~control
+      Result.map fst (run ~notepad:parent.goal_free ~certificates:[claim.hole, theorem] ~control (Resumed parent)
            parent.theory placeholder claim.command))

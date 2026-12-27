@@ -98,6 +98,19 @@ let () =
       check_ok "the comparison is proved" checked;
       check "the engine's refutation replayed"
         (List.mem "kernel replay accepted the engine's refutation" messages));
+  (* A product with a negated factor is an uninterpreted term of the
+     engine, unrelated to the product without the negation, so that a
+     bound on [x / d ⋅ p] said nothing of [-(x / d) ⋅ p] and the search
+     spent its whole allowance. The front end states the relation. *)
+  run "a product with a negated factor is the negation of the product" (fun () ->
+      List.iter (fun statement ->
+          let checked, messages = smt_messages (field_example statement) in
+          check_ok ("the comparison is proved: " ^ statement) checked;
+          check ("the engine's refutation replayed: " ^ statement)
+            (List.mem "kernel replay accepted the engine's refutation" messages))
+        ["x / d ⋅ p ≤ x ⇒ -x ≤ -(x / d) ⋅ p";
+         "x / d ⋅ p ≤ x ⇒ -x ≤ x / d ⋅ -p";
+         "x ⋅ p ≤ d ⇒ -x ⋅ -p ≤ d"]);
   run "a model that leaves a power uninterpreted is no countermodel" (fun () ->
       let checked, messages = smt_messages (smt_example "(0 : ℚ) ≤ x ^ 2") in
       check "the comparison is not proved" (Result.is_error checked);

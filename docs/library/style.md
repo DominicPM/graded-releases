@@ -112,7 +112,11 @@ namespace alias for genuine ambiguity; do not qualify every ordinary name. The
 style checker reports a qualifier of three or more components, such as
 `Sets.ZFC.Pairs`, written three times or more in a theory, and a checked name
 qualified more than its scope needs carries a `name.shorter` hint whose fix
-writes the shortest spelling that reads there as the same constant.
+writes the shortest spelling that reads there as the same constant; a fact a
+proof cites with such a name carries one that cites the same fact. An
+import alias that nothing uses, or that nothing would use once those names
+are written at their shortest, carries an `import.unused_alias` hint whose
+fix removes it.
 
 ### The prelude is bootstrap support
 

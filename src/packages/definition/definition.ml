@@ -323,7 +323,8 @@ let by_rules rules =
   fun tm th ->
     let stated = normal tm and proved = normal (conclusion th) in
     if not (alpha_equal (right_side (conclusion stated)) (right_side (conclusion proved))) then
-      Refusal.refuse "define: a call through a nested argument does not compute to its image";
+      Package_diagnostic.mismatch "define: a call through a nested argument does not compute to its image"
+        ~expected:(right_side (conclusion stated)) ~reached:(right_side (conclusion proved));
     equality_modus_ponens (sym stated) (equality_modus_ponens proved th)
 
 (** For each function [g] that {!through_nestings} mapped over an image, the
@@ -794,7 +795,10 @@ let define_compiled environment ?definitions ?(fixed = 0) ~validate_spec ~recurs
     let evaluated = List.assoc i evaluated in
     let expected = substitute [constant, to_variable f] leaf.body in
     if not (alpha_equal (right_side (conclusion evaluated)) expected) then
-      Refusal.refuse "define: a completed equation does not follow from the case tree";
+      Package_diagnostic.mismatch ~syntax:(Environment.syntax environment)
+        (Printf.sprintf "define: the completed equation %d, an instance of equation %d, does not follow from the case tree"
+           (i + 1) (leaf.equation + 1))
+        ~expected ~reached:(right_side (conclusion evaluated));
     generalise_list (compiled.prefix @ List.map fst leaf.presented) (instantiate_theorem leaf.presented (Pattern_match.discharge_guards ~substitutions:[constant,to_variable f] leaf evaluated)) in
   let equations = list_conj (List.map equation order) in
   (* Facts are closed: the rules quantify the class dictionaries first. The
@@ -1135,7 +1139,10 @@ let define_mutual_functions environment (specs : Definition_spec.t list) =
         let leaf = compiled.leaves.(leaf_index) in
         let evaluated = List.assoc leaf_index evaluated in
         if not (alpha_equal (right_side (conclusion evaluated)) (substitute substitutions leaf.body)) then
-          Refusal.refuse "define: a completed equation does not follow from the case tree";
+          Package_diagnostic.mismatch ~syntax:(Environment.syntax environment)
+            (Printf.sprintf "define: the completed equation %d of %s, an instance of its equation %d, does not follow from the case tree"
+               (leaf_index + 1) (fst (destruct_constant constant)) (leaf.equation + 1))
+            ~expected:(substitute substitutions leaf.body) ~reached:(right_side (conclusion evaluated));
         generalise_list (List.map fst leaf.presented)
           (instantiate_theorem leaf.presented (Pattern_match.discharge_guards ~substitutions leaf evaluated)) in
       let equations = list_conj (List.map equation order) in

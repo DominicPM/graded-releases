@@ -1012,7 +1012,9 @@ let refutation ~depth ~inhabitant control tagged gl =
     records only what the proof needs. *)
 let blast ?(depth = 8) ?control ?(dictionaries = Dictionary_matching.no_dictionaries) ?(introductions = [])
     ?(eliminations = []) ?inhabitant ths : tactic =
- fun original -> Proof_trace.span Proof_trace.Engine "blast" ~detail:(fun () -> show original.w) @@ fun () ->
+ fun original ->
+  Mechanism_usage.(note_engine Tableau);
+  Proof_trace.span Proof_trace.Engine "blast" ~detail:(fun () -> show original.w) @@ fun () ->
   if depth < 0 then invalid_arg "search depth must be nonnegative";
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
@@ -1034,7 +1036,7 @@ let blast ?(depth = 8) ?control ?(dictionaries = Dictionary_matching.no_dictiona
       else (
         match Iprover.iprover ~depth ~control ~dictionaries ~inhabitant used original with
         | state -> state
-        | exception Refusal.Refused reason ->
+        | exception Refusal.Refused {reason; _} ->
             (* The refusal is for grade, the classical proof's; why the
                intuitionistic search failed goes to the trace. *)
             if Search_control.tracing control then

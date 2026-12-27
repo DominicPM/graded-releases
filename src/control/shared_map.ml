@@ -85,6 +85,17 @@ module Make (Key : Map.OrderedType) = struct
   let rec exists f = function
     | Empty -> false
     | Node current -> exists f current.left || f current.key current.value || exists f current.right
+  let for_all f tree = not (exists (fun key value -> not (f key value)) tree)
+
+  (* The least key, in key order, at which [holds] is true, which is
+     monotone in the key: its subtree is searched only where it can be. *)
+  let find_first_opt holds tree =
+    let rec search found = function
+      | Empty -> found
+      | Node current ->
+          if holds current.key then search (Some (current.key, current.value)) current.left
+          else search found current.right in
+    search None tree
   let bindings tree = List.rev (fold (fun key value found -> (key, value) :: found) tree [])
   let of_seq entries = Seq.fold_left (fun tree (key, value) -> add key value tree) empty entries
 
@@ -100,16 +111,43 @@ module Make (Key : Map.OrderedType) = struct
       | Node current -> balance (join left key value current.left) current.key current.value current.right
     else node left key value right
 
-  let rec take_first = function
+  let rec remove key = function
+    | Empty -> Empty
+    | Node current as tree ->
+        let order = Key.compare key current.key in
+        if order = 0 then concat current.left current.right
+        else if order < 0 then
+          let left = remove key current.left in
+          if left == current.left then tree else balance left current.key current.value current.right
+        else
+          let right = remove key current.right in
+          if right == current.right then tree else balance current.left current.key current.value right
+
+  and take_first = function
     | Empty -> raise Not_found
     | Node {left = Empty; key; value; right; _} -> key, value, right
     | Node current ->
         let key, value, left = take_first current.left in
         key, value, balance left current.key current.value current.right
 
-  let concat left right = match left, right with
+  and concat left right = match left, right with
     | Empty, tree | tree, Empty -> tree
     | Node _, Node _ -> let key, value, right = take_first right in join left key value right
+
+  let update key change tree =
+    let held = find_opt key tree in
+    match change held, held with
+    | None, None -> tree
+    | None, Some _ -> remove key tree
+    | Some value, _ -> add key value tree
+
+  let rec map f = function
+    | Empty -> Empty
+    | Node current ->
+        let left = map f current.left in
+        let value = f current.value in
+        let right = map f current.right in
+        Node {left; key = current.key; value; right; height = current.height; serial = fresh_serial ()}
 
   let rec split key = function
     | Empty -> Empty, None, Empty
@@ -123,26 +161,50 @@ module Make (Key : Map.OrderedType) = struct
           let rest, value, right = split key current.right in
           join current.left current.key current.value rest, value, right
 
+  (* The least subtree of [tree] that holds every key of [tree] strictly
+     between the keys of the bounding nodes, an empty bound being none. The
+     bounds are nodes, not keys, so that narrowing allocates nothing. *)
+  let rec narrow lower upper tree = match tree with
+    | Empty -> tree
+    | Node current ->
+        let beyond bound order = match bound with Node bound -> order (Key.compare current.key bound.key) | Empty -> false in
+        if beyond lower (fun order -> order <= 0) then narrow lower upper current.right
+        else if beyond upper (fun order -> order >= 0) then narrow lower upper current.left
+        else tree
+
+  (* Whether every key of [small] is in [large] with a value [holds] accepts.
+     Each subtree of [small] is compared with the least subtree of [large]
+     that holds every key of [large] in its range, the bounds its ancestors'
+     keys set, so a subtree the two share physically, as where one map was
+     built from the other, is passed over unvisited, and each lookup starts
+     from that subtree rather than from the root. *)
+  let includes holds large small =
+    let rec visit large small lower upper = match small with
+      | Empty -> true
+      | Node current ->
+          let large = narrow lower upper large in
+          large == small
+          || (match find_opt current.key large with
+              | None -> false
+              | Some held -> holds current.key held current.value)
+             && visit large current.left lower small
+             && visit large current.right small upper in
+    visit large small Empty Empty
+
   (* Whether the union of [large] with [small] is [large] itself: each entry
      of [small] is in [large], and [combine] keeps [large]'s value, taking
      the two in [order]. Only lookups, which allocate nothing. *)
-  let rec absorbs combine ~order large small = match small with
-    | Empty -> true
-    | Node _ when large == small -> true
-    | Node current ->
-        (match find_opt current.key large with
-         | None -> false
-         | Some held ->
-             (* A conflict, which [combine] refuses by raising whatever its
-                caller handles as a refusal, is left to the union, to refuse
-                as it would.  Control exceptions are not refusals. *)
-             match (match order with
-                 | `Large_first -> combine current.key held current.value
-                 | `Small_first -> combine current.key current.value held) with
-             | Some value -> value == held
-             | None -> false
-             | exception error when not (Control_exception.is_control error) -> false)
-        && absorbs combine ~order large current.left && absorbs combine ~order large current.right
+  let absorbs combine ~order large small =
+    includes (fun key held value ->
+        (* A conflict, which [combine] refuses by raising whatever its
+           caller handles as a refusal, is left to the union, to refuse as
+           it would.  Control exceptions are not refusals. *)
+        match (match order with
+            | `Large_first -> combine key held value
+            | `Small_first -> combine key value held) with
+        | Some value -> value == held
+        | None -> false
+        | exception error when not (Control_exception.is_control error) -> false) large small
 
   (* A node whose children and value come out of the union unchanged is kept,
      so a subtree the right side adds nothing to, or holds physically itself,
@@ -171,6 +233,37 @@ module Make (Key : Map.OrderedType) = struct
     if absorbs combine ~order:`Large_first left right then left
     else if absorbs combine ~order:`Small_first right left then right
     else join_trees combine left right
+
+  (* Splitting [right] at a node of [left] whose key is [right]'s root
+     returns [right]'s children themselves, so where [left] was built from
+     [right] by insertions the two are compared down the same subtrees, and
+     each subtree they share is dropped whole, unvisited. *)
+  let rec difference left right = match left, right with
+    | Empty, _ -> Empty
+    | _, Empty -> left
+    | Node _, Node _ when left == right -> Empty
+    | Node current, Node _ ->
+        let below, present, above = split current.key right in
+        let lower = difference current.left below and upper = difference current.right above in
+        if Option.is_some present then concat lower upper
+        else if lower == current.left && upper == current.right then left
+        else join lower current.key current.value upper
+
+  (* Compared down the same subtrees as {!difference}, in key order. *)
+  let fold_changes f left right initial =
+    let rec visit left right found = match left, right with
+      | Empty, Empty -> found
+      | Empty, Node _ -> fold (fun key value found -> f key None (Some value) found) right found
+      | Node _, Empty -> fold (fun key value found -> f key (Some value) None found) left found
+      | Node _, Node _ when left == right -> found
+      | Node current, Node _ ->
+          let below, present, above = split current.key right in
+          let found = visit current.left below found in
+          let found = match present with
+            | Some held when held == current.value -> found
+            | Some _ | None -> f current.key (Some current.value) present found in
+          visit current.right above found in
+    visit left right initial
 
   let rec filter predicate = function
     | Empty -> Empty

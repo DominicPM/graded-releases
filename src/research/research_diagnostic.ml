@@ -111,9 +111,41 @@ let fixes (diagnostic : Diagnostic.t) =
                             places)]))
     diagnostic.suggestions
 
+(* The first suggested fix of each diagnostic, as one set of edits per file
+   or argument, ordered by position. A fix is taken whole or not at all: one
+   with an edit overlapping an earlier fix's, or repeating it, is left out
+   and counted, so that the set applies in one pass to the text it names and
+   never half a fix. A fix with an edit in neither the agent's text nor a
+   workspace file is left out without being counted. *)
+let combined_fixes (diagnostics : Diagnostic.t list) =
+  let fixes = List.filter_map (fun (diagnostic : Diagnostic.t) ->
+      match diagnostic.suggestions with
+      | [] -> None
+      | (suggestion : Diagnostic.suggestion) :: _ ->
+          let edits = List.map (fun (edit : Diagnostic.edit) ->
+              Option.map (fun (place, range) -> place, (range, edit.replacement)) (relocate edit.range)) suggestion.edits in
+          if edits = [] || List.exists Option.is_none edits then None else Some (List.filter_map Fun.id edits)) diagnostics in
+  let first_start fix = List.fold_left (fun least (_, ((range : Source.range), _)) -> min least range.start) max_int fix in
+  let ordered = List.stable_sort (fun left right -> compare (first_start left) (first_start right)) fixes in
+  let overlaps (place, ((range : Source.range), _)) (other, ((taken : Source.range), _)) =
+    place = other && range.start < taken.stop && taken.start < range.stop
+    || place = other && range.start = taken.start && range.stop = taken.stop in
+  let skipped = ref 0 in
+  let kept = List.fold_left (fun kept fix ->
+      if List.exists (fun edit -> List.exists (overlaps edit) kept) fix then (incr skipped; kept) else kept @ fix) [] ordered in
+  let places = List.fold_left (fun places (place, _) -> if List.mem place places then places else places @ [place]) [] kept in
+  List.map (fun place ->
+      let own = List.filter_map (fun (other, edit) -> if other = place then Some edit else None) kept in
+      let own = List.stable_sort (fun ((left : Source.range), _) ((right : Source.range), _) ->
+          compare (left.start, left.stop) (right.start, right.stop)) own in
+      J.Object [place_member place;
+                "edits", J.Array (List.map (fun (range, replacement) ->
+                    J.Object ["range", range_json range; "newText", J.String replacement]) own)]) places, !skipped
+
 let render (diagnostic : Diagnostic.t) =
   let optional key = Option.fold ~none:[] ~some:(fun value -> [key, value]) in
   J.Object (["code", J.String (Diagnostic.code_name diagnostic.code); "message", J.String (message diagnostic)]
+            @ (if diagnostic.exhausted then ["exhausted", J.Bool true] else [])
             @ optional "location" (location diagnostic.primary)
             @ (match goals diagnostic with [] -> [] | goals -> ["goals", J.Array goals])
             @ (match fixes diagnostic with [] -> [] | fixes -> ["fixes", J.Array fixes])
@@ -121,11 +153,24 @@ let render (diagnostic : Diagnostic.t) =
                 J.Object (optional "location" (location item.range) @ ["message", J.String (Lsp_json.sentence item.message)]))
                 diagnostic.related)])
 
+let place (diagnostic : Diagnostic.t) =
+  Option.map (fun (place, (range : Source.range)) ->
+      let start = Source.position range.source range.start in
+      Printf.sprintf "%s:%d:%d" (match place with Argument argument -> argument | File uri -> Workspace.display uri)
+        (start.line + 1) (start.character + 1)) (relocate diagnostic.primary)
+
 let text (diagnostic : Diagnostic.t) =
-  let where = match relocate diagnostic.primary with
-    | None -> ""
-    | Some (place, range) ->
-        let start = Source.position range.source range.start in
-        Printf.sprintf "%s:%d:%d: " (match place with Argument argument -> argument | File uri -> Workspace.display uri)
-          (start.line + 1) (start.character + 1) in
+  let where = match place diagnostic with None -> "" | Some place -> place ^ ": " in
   where ^ Lsp_json.sentence diagnostic.message
+
+(* A name read as a variable where a hidden constant, type or locale was
+   meant leaves a statement more general than intended, whose proof may
+   search long before it fails: of everything a check warns about, that
+   says first why it is slow. *)
+let misreading (diagnostic : Diagnostic.t) = match[@warning "-4"] diagnostic.code with
+  | Diagnostic.Term_hidden_constant | Term_locale_name | Type_hidden_type -> true
+  | _ -> false
+
+let misreadings_first warnings =
+  let misread, others = List.partition misreading warnings in
+  misread @ others

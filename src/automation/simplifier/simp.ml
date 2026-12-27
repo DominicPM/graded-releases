@@ -113,8 +113,11 @@ let term_less t u = term_ord t u < 0
 (** {2 Rules and simpsets} *)
 
 (** Rules, congruences and split rules filed by the name they are looked
-    up under. *)
-module Buckets = Stdlib.Map.Make (String)
+    up under. A simpset is built from the one before it by filing a few
+    rules, so the tables of successive simpsets share all but the paths to
+    what changed, and their differences are found by visiting those paths
+    alone ({!Shared_map.Make.fold_changes}). *)
+module Buckets = Shared_map.Make (String)
 
 let bucket key table = Option.value ~default:[] (Buckets.find_opt key table)
 
@@ -163,9 +166,9 @@ type rule = {
   rule_grade : World.t;  (** {!Tactics.support} of [rule_thm]: no instance of the rule needs less *)
   closed_numerals : bool;
       (** Some argument of the left side has a closed natural-number
-          subterm, the only part {!prepare_rule} rewrites. A rule without
-          one cannot be prepared, so a miss against it costs no more than
-          the match. *)
+          subterm or a numeral of a carrier, the only parts
+          {!prepare_rule} rewrites. A rule without one cannot be prepared,
+          so a miss against it costs no more than the match. *)
   settled : term list;
       (** Dictionaries the left side leaves open, which class inference
           settles at each instance ({!settled_dictionaries}). *)
@@ -621,6 +624,15 @@ let unusable ~settled ~assumed protected variables conds l r =
 (** Maps keyed by terms, in {!Kernel.term_compare} order. *)
 module Terms = Stdlib.Map.Make (struct type t = term let compare = term_compare end)
 
+(** Whether [tm] is a numeral at a carrier: the prelude's [numeral] applied
+    to its two dictionaries and the binary digits it denotes, as [2] is at
+    every type with a one and an addition. The simplifier unfolds it by its
+    equations, writing [2] as [1 + 1] at a carrier other than ℕ, so a rule
+    whose left side says [2] is prepared as one that says [Suc (Suc Zero)]
+    is ({!prepare_rule}). *)
+let is_carrier_numeral tm =
+  String.equal (head_name tm) "Prelude.Operations.numeral" && List.length (snd (strip_applications tm)) = 3
+
 (** The variables of a rule that class inference settles at each
     instance: dictionaries [dictionary] recognises that its left side does
     not mention but whose types are fixed by the left side's types, or by
@@ -667,6 +679,7 @@ let mk_rule ?(dictionary = fun _ -> false) (protected, conds, th) =
     not (Term_nodes.mem entered tm)
     && (Term_nodes.replace entered tm ();
         (type_equal (type_of tm) nat_type && List.is_empty (free_set tm))
+        || (is_carrier_numeral tm && List.for_all (fun v -> Variable_set.mem v protected_set) (free_set tm))
         || match tm with
            | Application (f, x, _) -> contains_closed_numeral f || contains_closed_numeral x
            | Abstraction (_, b, _) -> contains_closed_numeral b
@@ -786,13 +799,27 @@ let split_type sp = type_of sp.split_dvar
     capture one of its free variables. *)
 let replace_all s z tm =
   let blocked = free_variables s in
+  (* A subterm shared within [tm] is replaced in once, charged, and stays
+     shared in the result; a subterm without [s] is kept as it is. *)
+  let replaced = Term_nodes.create 32 in
   let rec go tm =
-    if alpha_equal tm s then z
-    else
-      match tm with
-      | Application (f, x, _) -> make_application (go f, go x)
-      | Abstraction (v, b, _) -> if List.exists (alpha_equal (var_term v)) blocked then tm else make_abstraction (var_term v, go b)
-      | Variable _ | Constant _ -> tm
+    match Term_nodes.find_opt replaced tm with
+    | Some result -> result
+    | None ->
+        Work_budget.step ();
+        let result =
+          if alpha_equal tm s then z
+          else
+            match tm with
+            | Application (f, x, _) ->
+                let f' = go f and x' = go x in
+                if f' == f && x' == x then tm else make_application (f', x')
+            | Abstraction (v, b, _) ->
+                if List.exists (alpha_equal (var_term v)) blocked then tm
+                else let b' = go b in if b' == b then tm else make_abstraction (var_term v, b')
+            | Variable _ | Constant _ -> tm in
+        Term_nodes.add replaced tm result;
+        result
   in
   go tm
 
@@ -802,10 +829,12 @@ let instantiate_split spec sp s tm =
   (* [replace_all] descends under binders, so [z] avoids the bound
      variables of [tm] as well as its free ones: a binder named [z] would
      otherwise capture the occurrences of [s] beneath it. *)
-  let rec binders found = function
-    | Abstraction (v, body, _) -> binders (var_term v :: found) body
-    | Application (f, x, _) -> binders (binders found f) x
-    | Variable _ | Constant _ -> found in
+  let binders found tm =
+    let found = ref found in
+    Term_nodes.visit (function
+        | Abstraction (v, _, _) -> found := var_term v :: !found
+        | Application _ | Variable _ | Constant _ -> ()) [tm];
+    !found in
   let z = variant (binders (free_variables tm @ free_variables s) tm) (make_variable ("z", type_of s)) in
   let abstraction = make_abstraction (z, replace_all s z tm) in
   let tyi = match type_match_opt (type_of sp.split_dvar) (type_of s) [] with Some shape -> shape | None -> Refusal.refuse "split: the term is not of the type the rule splits" in
@@ -915,6 +944,26 @@ let compare_rule a b = Syntax.compare_thm a.rule_thm b.rule_thm
 
 let rule_bucket rules = { rules; index = Atomic.make None }
 
+(** Whether a subterm of a rule's left side is a wildcard of its path. *)
+let wildcard operations rule ~root tm =
+  (* Any other term is a wildcard only as a closed natural below the root. *)
+  match[@warning "-4"] strip_applications tm with
+  | (Variable _ as head), _ -> not (term_member head rule.protected)
+  | Constant (symbol, _), _ :: _ when List.exists (symbol_equal symbol) operations -> true
+  | _ -> (not root) && type_equal (type_of tm) nat_type && List.is_empty (free_variables tm)
+
+(** A rule's left side as a path of the net of a bucket, in which the
+    dictionary [operations] are wildcards. *)
+let rule_path operations rule = Rule_index.path ~star:(wildcard operations rule) rule.rule_lhs
+
+(** The net of [bucket], if one is built, changed by [change] for a bucket
+    that differs from it by a few rules: changing the persistent net costs
+    a path a rule, where building it again costs one for every rule. Like
+    building it, this is charged to no proof. *)
+let changed_index bucket change =
+  Atomic.make (Option.map (fun (operations, net) -> (operations, Work_budget.uncharged (fun () -> change operations net)))
+                 (Atomic.get bucket.index))
+
 (** The rules filed under a head. *)
 let rules_under key table = match Buckets.find_opt key table with Some bucket -> bucket.rules | None -> []
 
@@ -923,12 +972,60 @@ let rule_bindings table = List.map (fun (key, bucket) -> (key, bucket.rules)) (B
 
 let rule_buckets_of_list groups = buckets_of_list (List.map (fun (key, rules) -> (key, rule_bucket rules)) groups)
 
-(* The rules of every table, each head's in canonical order, as
-   {!Context_merge.grouped} joins them. A head whose rules one of its
-   buckets, already in that order, holds all of, as an import's holds those
-   of what it imported, keeps that bucket and with it the index built for
-   it. Start with the largest input table so that keeping a bucket also
-   keeps the surrounding map wherever the other inputs leave it alone. *)
+(* Whether rules are in canonical order, each before the next. *)
+let rec canonical_rules = function
+  | first :: (second :: _ as rest) -> compare_rule first second < 0 && canonical_rules rest
+  | [] | [_] -> true
+
+(* Buckets by physical identity, hashed by the identity of their first
+   rule's left side. *)
+module Bucket_table = Ephemeron.K1.Make (struct
+    type t = rule_bucket
+    let equal = ( == )
+    let hash bucket = match bucket.rules with [] -> 0 | rule :: _ -> node_hash rule.rule_lhs
+  end)
+
+(* Whether each bucket asked about on this domain is in canonical order: a
+   table's buckets are shared by every table built from it, and a join
+   asks about every bucket of the tables it joins, comparing each rule with
+   the next. *)
+let canonical_buckets = Domain.DLS.new_key (fun () -> Bucket_table.create 1024)
+
+let () = Domain_cache.register (fun () -> Bucket_table.reset (Domain.DLS.get canonical_buckets))
+
+let canonical_bucket bucket =
+  let known = Domain.DLS.get canonical_buckets in
+  match Bucket_table.find_opt known bucket with
+  | Some canonical -> canonical
+  | None -> let canonical = canonical_rules bucket.rules in Bucket_table.replace known bucket canonical; canonical
+
+(* Whether canonical [large] holds every rule of canonical [small]. *)
+let rec rules_within small large = match small, large with
+  | [], _ -> true
+  | _, [] -> false
+  | rule :: rest, rule' :: rest' ->
+      let order = compare_rule rule rule' in
+      if order = 0 then rules_within rest rest' else order > 0 && rules_within small rest'
+
+(* One head's rules in every bucket that files them, in canonical order, as
+   {!Context_merge.grouped} joins them. Where one bucket, already in that
+   order, holds all of them, as an import's holds those of what it
+   imported, that bucket is kept, and with it the index built for it. The
+   buckets come in the reverse of their tables' order, the first of the
+   longest being the one kept. *)
+let merge_head buckets =
+  let largest = match buckets with
+    | [] -> Internal_error.violated "a collected head has no bucket"
+    | first :: _ ->
+        List.fold_left (fun largest bucket ->
+            if List.compare_lengths bucket.rules largest.rules > 0 then bucket else largest) first buckets in
+  let holds bucket = bucket == largest || (canonical_bucket bucket && rules_within bucket.rules largest.rules) in
+  if canonical_bucket largest && List.for_all holds buckets then largest
+  else rule_bucket (List.sort_uniq compare_rule (List.concat_map (fun bucket -> bucket.rules) buckets))
+
+(* The rules of every table, each head's joined by {!merge_head}. Start with
+   the largest input table so that keeping a bucket also keeps the
+   surrounding map wherever the other inputs leave it alone. *)
 let merge_rule_buckets tables =
   let collected = Hashtbl.create 64 in
   let start, _ = List.fold_left (fun (largest, size) table ->
@@ -936,32 +1033,25 @@ let merge_rule_buckets tables =
           Hashtbl.replace collected key (bucket :: Option.value ~default:[] (Hashtbl.find_opt collected key));
           heads + 1) table 0 in
       if heads > size then table, heads else largest, size) (Buckets.empty, 0) tables in
-  let rec canonical = function
-    | first :: (second :: _ as rest) -> compare_rule first second < 0 && canonical rest
-    | [] | [_] -> true in
-  (* Whether canonical [large] holds every rule of canonical [small]. *)
-  let rec within small large = match small, large with
-    | [], _ -> true
-    | _, [] -> false
-    | rule :: rest, rule' :: rest' ->
-        let order = compare_rule rule rule' in
-        if order = 0 then within rest rest' else order > 0 && within small rest' in
-  Hashtbl.fold (fun key buckets table ->
-      let largest = match buckets with
-        | [] -> Internal_error.violated "a collected head has no bucket"
-        | first :: _ ->
-            List.fold_left (fun largest bucket ->
-                if List.compare_lengths bucket.rules largest.rules > 0 then bucket else largest) first buckets in
-      let holds bucket = bucket == largest || (canonical bucket.rules && within bucket.rules largest.rules) in
-      let bucket =
-        if canonical largest.rules && List.for_all holds buckets then largest
-        else rule_bucket (List.sort_uniq compare_rule (List.concat_map (fun bucket -> bucket.rules) buckets)) in
-      Buckets.add key bucket table) collected start
+  Hashtbl.fold (fun key buckets table -> Buckets.add key (merge_head buckets) table) collected start
+
+(* The join of [rules] with [other], given [joined], the join of [before]
+   with [other], as {!merge_rule_buckets} joins two tables, the first
+   first: only the heads at which [rules] and [before] differ are joined
+   again, and the rest of [joined] is kept. *)
+let rejoin_rule_buckets ~before ~joined rules other =
+  Buckets.fold_changes (fun key _ now table ->
+      match Option.to_list (Buckets.find_opt key other) @ Option.to_list now with
+      | [] -> Buckets.remove key table
+      | buckets -> Buckets.add key (merge_head buckets) table) before rules joined
 
 (** The bucket without the rules [keep] refuses, itself when it refuses none. *)
 let filter_bucket keep bucket =
-  let kept = List.filter keep bucket.rules in
-  if List.compare_lengths kept bucket.rules = 0 then bucket else rule_bucket kept
+  match List.partition keep bucket.rules with
+  | _, [] -> bucket
+  | kept, gone ->
+      let remove operations net rule = Rule_index.remove net (rule_path operations rule) (fun other -> other == rule) in
+      { rules = kept; index = changed_index bucket (fun operations net -> List.fold_left (remove operations) net gone) }
 
 (** The simpset with its rules replaced, for a change that may bear on
     closed terms. *)
@@ -979,7 +1069,12 @@ let only_open_terms rule =
     those it imported. *)
 let add_rule ss rule =
   let key = head_name rule.rule_lhs in
-  let rules = Buckets.add key (rule_bucket (rule :: rules_under key ss.ss_rules)) ss.ss_rules in
+  let bucket = match Buckets.find_opt key ss.ss_rules with
+    | Some bucket ->
+        { rules = rule :: bucket.rules;
+          index = changed_index bucket (fun operations net -> Rule_index.prepend net (rule_path operations rule) rule) }
+    | None -> rule_bucket [rule] in
+  let rules = Buckets.add key bucket ss.ss_rules in
   {
     ss with
     ss_rules = rules;
@@ -1332,7 +1427,7 @@ let addsplits ss ths =
       | ss ->
           if tracing ss then report ss "split rule: %s" (show (conclusion th));
           ss
-      | exception Refusal.Refused why ->
+      | exception Refusal.Refused {reason = why; _} ->
           if tracing ss then report ss "ignoring %s: %s" (show (conclusion th)) why;
           ss)
     ss ths
@@ -1377,13 +1472,12 @@ let widen_split_scope ss scope ~fresh facts =
         && List.exists (fun sp ->
             List.mem (head_name term) sp.split_heads
             && (try ignore (type_match (split_type sp) (type_of v) []); true with Refusal.Refused _ -> false)) sps in
-  let rec subterms acc t =
-    let acc = t :: acc in
-    match t with
-    | Application (f, x, _) -> subterms (subterms acc f) x
-    | Abstraction (_, b, _) -> subterms acc b
-    | Variable _ | Constant _ -> acc in
-  let all = List.fold_left subterms [] facts in
+  (* The distinct subterms of the facts, each node once and charged, so
+     that a shared subterm is listed once ({!Term_nodes.visit}). *)
+  let all =
+    let found = ref [] in
+    Term_nodes.visit (fun t -> found := t :: !found) facts;
+    !found in
   let present = free_variables_of_list facts in
   let is_fresh x = List.exists (alpha_equal x) fresh in
   let arguments term = snd (strip_applications term) in
@@ -1543,7 +1637,23 @@ let stuck ss seen tm =
               else None)
             sps
   in
+  (* A subterm shared within the term is searched once under the binders
+     it is met within: the nodes found to hold no scrutinee are kept with
+     the list of binders, physically, they were searched under, and each
+     node searched charges the work budget a step. A term whose tree is
+     exponentially larger than its graph, such as a doubling [x + x]
+     nested many times, then costs the size of its graph. *)
+  let barren = Term_nodes.create 32 in
   let rec go bound tm =
+    let searched = Option.value ~default:[] (Term_nodes.find_opt barren tm) in
+    if List.memq bound searched then None
+    else begin
+      Work_budget.step ();
+      let found = search bound tm in
+      if Option.is_none found then Term_nodes.replace barren tm (bound :: searched);
+      found
+    end
+  and search bound tm =
     (* Any other term is searched through its subterms. *)
     match[@warning "-4"] strip_applications tm with
     | Constant (s, _), (_ :: _ as args) when not (is_logical_symbol s) -> (
@@ -1678,14 +1788,6 @@ let differ_in_dictionaries dictionaries l r =
     of any shape, and an abstraction by eta, so either passes over any
     subterm of a left side. *)
 
-(** Whether a subterm of a rule's left side is a wildcard of its path. *)
-let wildcard operations rule ~root tm =
-  (* Any other term is a wildcard only as a closed natural below the root. *)
-  match[@warning "-4"] strip_applications tm with
-  | (Variable _ as head), _ -> not (term_member head rule.protected)
-  | Constant (symbol, _), _ :: _ when List.exists (symbol_equal symbol) operations -> true
-  | _ -> (not root) && type_equal (type_of tm) nat_type && List.is_empty (free_variables tm)
-
 (** A bucket this small is tried whole: its net would cost more than it saves. *)
 let indexed_bucket = 4
 
@@ -1706,8 +1808,8 @@ let candidates ss key tm =
         | Some _ | None ->
             (* The net outlives this proof, so building it is charged to
                none: a proof costs the same whichever builds it first. *)
-            let net = Work_budget.uncharged (fun () -> Rule_index.build (List.map (fun rule ->
-                (Rule_index.path ~star:(wildcard operations rule) rule.rule_lhs, rule)) bucket.rules)) in
+            let net = Work_budget.uncharged (fun () ->
+                Rule_index.build (List.map (fun rule -> (rule_path operations rule, rule)) bucket.rules)) in
             Atomic.set bucket.index (Some (operations, net));
             net in
       Rule_index.candidates ~wild:(is_dictionary ss.ss_dictionaries) net tm
@@ -2114,9 +2216,13 @@ and try_rule_pattern ?(prepare = true) ss rule tm =
          defining value there, as [0] at ℕ is [Zero], whether or not the
          simpset holds the equation that says so. *)
       let closed_natural tm = type_equal (type_of tm) nat_type && List.is_empty (free_variables tm) in
+      (* A numeral at a carrier is closed when it holds no variable the rule
+         matches: its dictionaries are the rule's own, as when the rule was
+         a fact of the goal, and not a class instance the target supplies. *)
+      let fixed_numeral tm = is_carrier_numeral tm && List.for_all (fun v -> term_member v rule.protected) (free_variables tm) in
       (* Whether a closed pattern holds a part to prepare. *)
       let rec preparable tm =
-        (closed_natural tm && reducible tm)
+        ((closed_natural tm || fixed_numeral tm) && reducible tm)
         || match tm with
            | Application (f, x, _) -> preparable f || preparable x
            | Abstraction (_, body, _) -> preparable body
@@ -2137,7 +2243,7 @@ and try_rule_pattern ?(prepare = true) ss rule tm =
         else if not (try ignore (type_match (type_of pattern) (type_of target) []); true with Refusal.Refused _ -> false)
         then None
         else
-          let closed = closed_natural pattern && List.is_empty (free_variables target) in
+          let closed = (closed_natural pattern && List.is_empty (free_variables target)) || fixed_numeral pattern in
           if closed && reducible pattern then Some ([ pattern ], target)
           else if closed && Option.is_some (dictionaries_equal_remembered ss pattern target) then Some ([], pattern)
           else if closed && not inside && not (preparable pattern) then None
@@ -2522,21 +2628,21 @@ let basic_ss =
      for rewrite rules of Isabelle's default simpset, the vacuous cases of
      its [ex_simps] and [all_simps] and its one-point simprocs, so that
      [simp only:] leaves them out as it leaves out those rules. *)
-  let fitting prefix conv tm =
-    try conv tm with Refusal.Refused message when String.starts_with ~prefix message -> raise Not_applicable in
+  let fitting conv tm =
+    try conv tm with Refusal.Refused {origin = Not_applicable; _} -> raise Not_applicable in
   (* A vacuous quantifier goes where its type has an element over the goal's
      variables: types may be empty, so [∃x. ⊤] says that one exists. *)
-  let vacuous prefix conv ss tm =
+  let vacuous conv ss tm =
     (* Only a quantifier binds a variable here. *)
     let x, body = match[@warning "-4"] connective tm with
       | Exists (x, body) | Forall (x, body) -> (x, body)
       | _ -> raise Not_applicable in
     if is_free_in x body then raise Not_applicable
     else match element ss (type_of x) with
-      | Some w -> fitting prefix (conv w) tm
+      | Some w -> fitting (conv w) tm
       | None -> raise Not_applicable in
-  let ss = add_proc ~rule:true ss "forall_vacuous" (Some "!") (vacuous "forall_vacuous_conversion:" forall_vacuous_conversion) in
-  let ss = add_proc ~rule:true ss "exists_vacuous" (Some "?") (vacuous "exists_vacuous_conversion:" exists_vacuous_conversion) in
+  let ss = add_proc ~rule:true ss "forall_vacuous" (Some "!") (vacuous forall_vacuous_conversion) in
+  let ss = add_proc ~rule:true ss "exists_vacuous" (Some "?") (vacuous exists_vacuous_conversion) in
   (* An independent conjunct comes out of a universal only when its type
      has an element. Otherwise the universal could be vacuously true while
      that conjunct is false. Exposing it also retains the usable content of
@@ -2575,7 +2681,7 @@ let basic_ss =
                   (term_equal l x && not (is_free_in x r)) || (term_equal r x && not (is_free_in x l))) in
             inside false body
         | _ -> false in
-      if applicable then fitting "exists_leaf_conversion:" exists_leaf_conversion tm else raise Not_applicable) in
+      if applicable then fitting exists_leaf_conversion tm else raise Not_applicable) in
   let ss = add_proc ss "one_point" (Some "?") (fun _ tm ->
       (* Only an existential applies. *)
       let applicable = match[@warning "-4"] connective tm with
@@ -2592,11 +2698,9 @@ let basic_ss =
         | _ -> false in
       if applicable then exists_equation_conversion tm else raise Not_applicable) in
   let ss = add_proc ss "exists_disjunct_one_point" (Some "?") (fun _ tm ->
-      try exists_disjunction_conversion tm
-      with Refusal.Refused message when String.starts_with ~prefix:"exists_disjunction_conversion:" message -> raise Not_applicable) in
+      fitting exists_disjunction_conversion tm) in
   let ss = add_proc ss "forall_one_point" (Some "!") (fun _ tm ->
-      try forall_equation_conversion tm
-      with Refusal.Refused message when String.starts_with ~prefix:"forall_equation_conversion:" message -> raise Not_applicable) in
+      fitting forall_equation_conversion tm) in
   (* A double negation goes where it is assumed and the goal's bound
      admits the excluded middle.  Where it is to be proved, or read both
      ways, it stays: [¬¬p] is proved by refuting [¬p], which the
@@ -2614,6 +2718,7 @@ let basic_ss =
 (** {2 Simplifying terms and theorems} *)
 
 let simp_conversion ss tm =
+  Mechanism_usage.(note_engine Simplifier);
   (* Rewriting an associative expression repeatedly revisits unchanged
      subterms. Share their certified results within this conversion only.
      Physical simpset identity separates conditional assumptions, solvers
@@ -2729,6 +2834,7 @@ let contains_rule_subject control rules term =
     with whatever the flags allow. *)
 let generic_simp_tactic ~use ~full ss : tactic =
  fun gl ->
+  Mechanism_usage.(note_engine Simplifier);
   let ss = with_bound (with_scope ss gl.ctx) gl.bound in
   let asms = Array.of_list gl.asl in
   let changed = ref [] in
@@ -2929,9 +3035,17 @@ let assumptions_full_simp_tactic ss ths = asm_full_simp_tac_ss (addsimps ss ths)
 let simp ss ths = assumptions_full_simp_tactic ss ths
 
 
-let merge = function
+(* The join of [simpsets], the first's fields kept where no other is
+   joined. With [previous], [(before, joined)] where [joined] is the join of
+   [before] with the same simpsets after the first, a field the first shares
+   physically with [before] is [joined]'s, which is what joining it again
+   would give: each field of a join is read off that field of each simpset
+   alone. The rules are joined again only at the heads where the first's
+   differ from [before]'s. *)
+let join ?previous simpsets =
+  match simpsets with
   | [] -> invalid_arg "Simp.merge: no simpset to join"
-  | first :: _ as simpsets ->
+  | first :: rest ->
       List.iter (fun ss ->
           if Option.is_some ss.ss_work || Option.is_some ss.ss_split_done then
             invalid_arg "cannot import an active simplifier invocation";
@@ -2943,57 +3057,131 @@ let merge = function
           | None, None -> ()
           | Some a, Some b when a == b -> ()
           | _ -> Context_merge.refuse "simplifier" "trace callbacks") simpsets;
+      (* [joined]'s [value] where the first shares [part] with [before]. *)
+      let kept_by : type a b. (simpset -> a) -> (simpset -> b) -> (unit -> b) -> b = fun part value compute ->
+        match previous with
+        | Some (before, joined) when part first == part before -> value joined
+        | Some _ | None -> compute () in
+      let kept part compute = kept_by part part compute in
       let every part = List.map part simpsets in
       let least part = List.fold_left (fun least ss -> min least (part ss)) max_int simpsets in
-      let ss_procs = Context_merge.named ~kind:"simplification procedure" ~key:(fun procedure -> procedure.proc_name)
-          ~equal:(fun a b -> a.proc_key = b.proc_key && a.proc_operand = b.proc_operand && a.proc_rule = b.proc_rule && a.proc_early = b.proc_early
-                             && a.proc_cited = b.proc_cited && a.proc_offered = b.proc_offered && a.proc_conv == b.proc_conv)
-          (every (fun ss -> ss.ss_procs)) in
+      let ss_procs = kept (fun ss -> ss.ss_procs) (fun () ->
+          Context_merge.named ~kind:"simplification procedure" ~key:(fun procedure -> procedure.proc_name)
+            ~equal:(fun a b -> a.proc_key = b.proc_key && a.proc_operand = b.proc_operand && a.proc_rule = b.proc_rule
+                               && a.proc_early = b.proc_early && a.proc_cited = b.proc_cited
+                               && a.proc_offered = b.proc_offered && a.proc_conv == b.proc_conv)
+            (every (fun ss -> ss.ss_procs))) in
       (* Rules, split rules and congruences are told apart by what their
          theorems say; every other field of a rule is read off its theorem. *)
-      let rules = merge_rule_buckets (every (fun ss -> ss.ss_rules)) in
-      let ss_congs = buckets_of_list (Context_merge.named ~kind:"congruence" ~key:fst
-          ~equal:(fun (k, a) (k', b) -> String.equal k k' && Syntax.compare_thm a b = 0)
-          (every (fun ss -> Buckets.bindings ss.ss_congs))) in
+      let rules = match previous, rest with
+        | Some (before, joined), [other] ->
+            rejoin_rule_buckets ~before:before.ss_rules ~joined:joined.ss_rules first.ss_rules other.ss_rules
+        | _ -> merge_rule_buckets (every (fun ss -> ss.ss_rules)) in
+      let ss_congs = kept (fun ss -> ss.ss_congs) (fun () ->
+          buckets_of_list (Context_merge.named ~kind:"congruence" ~key:fst
+                             ~equal:(fun (k, a) (k', b) -> String.equal k k' && Syntax.compare_thm a b = 0)
+                             (every (fun ss -> Buckets.bindings ss.ss_congs)))) in
       { first with
-        ss_proc_index = index_procs ss_procs;
+        ss_proc_index = kept_by (fun ss -> ss.ss_procs) (fun ss -> ss.ss_proc_index) (fun () -> index_procs ss_procs);
         ss_rules = rules;
         ss_closed_rules = rules;
-        ss_splits = buckets_of_list (Context_merge.grouped ~compare:(fun a b -> Syntax.compare_thm a.split_thm b.split_thm)
-            (every (fun ss -> Buckets.bindings ss.ss_splits)));
+        ss_splits = kept (fun ss -> ss.ss_splits) (fun () ->
+            buckets_of_list (Context_merge.grouped ~compare:(fun a b -> Syntax.compare_thm a.split_thm b.split_thm)
+                               (every (fun ss -> Buckets.bindings ss.ss_splits))));
         ss_procs; ss_congs;
-        ss_readings = List.fold_left (fun known ss ->
-            known @ List.filter (fun law -> not (List.exists (fun k -> alpha_equal (conclusion k) (conclusion law)) known))
-              ss.ss_readings) [] simpsets;
-        ss_scope = List.fold_left (fun scope ss -> Syntax.context_union scope ss.ss_scope) [] simpsets;
+        ss_readings = kept (fun ss -> ss.ss_readings) (fun () ->
+            List.fold_left (fun known ss ->
+                known @ List.filter (fun law -> not (List.exists (fun k -> alpha_equal (conclusion k) (conclusion law)) known))
+                  ss.ss_readings) [] simpsets);
+        ss_scope = kept (fun ss -> ss.ss_scope) (fun () ->
+            List.fold_left (fun scope ss -> Syntax.context_union scope ss.ss_scope) [] simpsets);
         ss_elements = List.find_map (fun ss -> ss.ss_elements) simpsets;
-        ss_avoid = List.fold_left (fun avoid ss -> Syntax.context_union avoid ss.ss_avoid) [] simpsets;
-        ss_dictionary_types = List.fold_left (fun known ss ->
-            List.fold_left (fun known name -> if List.exists (symbol_equal name) known then known else name :: known)
-              known ss.ss_dictionary_types) [] simpsets;
-        ss_dictionaries = merge_dictionaries (every (fun ss -> ss.ss_dictionaries));
+        ss_avoid = kept (fun ss -> ss.ss_avoid) (fun () ->
+            List.fold_left (fun avoid ss -> Syntax.context_union avoid ss.ss_avoid) [] simpsets);
+        ss_dictionary_types = kept (fun ss -> ss.ss_dictionary_types) (fun () ->
+            let met = Hashtbl.create 64 in
+            List.fold_left (fun known ss ->
+                List.fold_left (fun known name ->
+                    if Hashtbl.mem met name.stamp then known else (Hashtbl.replace met name.stamp (); name :: known))
+                  known ss.ss_dictionary_types) [] simpsets);
+        ss_dictionaries = kept (fun ss -> ss.ss_dictionaries) (fun () -> merge_dictionaries (every (fun ss -> ss.ss_dictionaries)));
         ss_control = {first.ss_control with max_steps = least (fun ss -> ss.ss_control.max_steps)};
         ss_limit = least (fun ss -> ss.ss_limit);
         ss_split_limit = least (fun ss -> ss.ss_split_limit);
       }
 
+let merge simpsets = join simpsets
+
+let rejoin ~before ~joined simpset other =
+  if simpset == before then joined else join ~previous:(before, joined) [simpset; other]
+
+let disagreement left right =
+  let same_lists equal left right = List.equal equal left right in
+  let same_table equal left right =
+    same_lists (fun (key, value) (key', value') -> String.equal key key' && equal value value')
+      (Buckets.bindings left) (Buckets.bindings right) in
+  let same_rules = same_table (fun bucket bucket' -> same_lists ( == ) bucket.rules bucket'.rules) in
+  let same_index left right =
+    same_lists ( == ) left.headless right.headless
+    && same_table (same_lists ( == )) left.by_head right.by_head
+    && same_table (same_table (same_lists ( == ))) left.by_operand right.by_operand in
+  let control ss = ss.ss_control.max_steps, ss.ss_limit, ss.ss_split_limit in
+  List.find_map (fun (field, same) -> if same then None else Some field) [
+    "rules", same_rules left.ss_rules right.ss_rules;
+    "closed rules", same_rules left.ss_closed_rules right.ss_closed_rules;
+    "congruences", same_table ( == ) left.ss_congs right.ss_congs;
+    "split rules", same_table (same_lists ( == )) left.ss_splits right.ss_splits;
+    "procedures", same_lists ( == ) left.ss_procs right.ss_procs;
+    "procedure index", same_index left.ss_proc_index right.ss_proc_index;
+    "readings", same_lists ( == ) left.ss_readings right.ss_readings;
+    "scope", same_lists ( == ) left.ss_scope right.ss_scope;
+    "elements", Option.equal ( == ) left.ss_elements right.ss_elements;
+    "avoided variables", same_lists ( == ) left.ss_avoid right.ss_avoid;
+    "dictionary types", same_lists symbol_equal left.ss_dictionary_types right.ss_dictionary_types;
+    "dictionaries", same_dictionaries left.ss_dictionaries right.ss_dictionaries;
+    "limits", control left = control right;
+  ]
+
 let forget_indexes ss =
   Buckets.iter (fun _ bucket -> if Option.is_some (Atomic.get bucket.index) then Atomic.set bucket.index None) ss.ss_rules
 
 let difference left right =
-  let procs = Context_merge.named_difference ~key:(fun procedure -> procedure.proc_name) left.ss_procs right.ss_procs in
-  let rules = rule_buckets_of_list (Context_merge.grouped_difference ~compare:compare_rule
+  let itself = left == right in
+  let procs = if itself then [] else
+      Context_merge.named_difference ~key:(fun procedure -> procedure.proc_name) left.ss_procs right.ss_procs in
+  let rules = rule_buckets_of_list (if itself then [] else Context_merge.grouped_difference ~compare:compare_rule
       (rule_bindings left.ss_rules) (rule_bindings right.ss_rules)) in
   { left with
     ss_rules = rules;
     ss_closed_rules = rules;
-    ss_splits = buckets_of_list (Context_merge.grouped_difference ~compare:(fun a b -> Syntax.compare_thm a.split_thm b.split_thm)
-        (Buckets.bindings left.ss_splits) (Buckets.bindings right.ss_splits));
+    ss_splits = buckets_of_list (if itself then [] else
+        Context_merge.grouped_difference ~compare:(fun a b -> Syntax.compare_thm a.split_thm b.split_thm)
+          (Buckets.bindings left.ss_splits) (Buckets.bindings right.ss_splits));
     ss_procs = procs;
     ss_proc_index = index_procs procs;
-    ss_congs = buckets_of_list (Context_merge.difference ~compare:(fun (k, a) (k', b) ->
+    ss_congs = buckets_of_list (if itself then [] else Context_merge.difference ~compare:(fun (k, a) (k', b) ->
         match String.compare k k' with 0 -> Syntax.compare_thm a b | order -> order)
         (Buckets.bindings left.ss_congs) (Buckets.bindings right.ss_congs));
-    ss_readings = List.filter (fun law ->
+    ss_readings = if itself then [] else List.filter (fun law ->
         not (List.exists (fun known -> alpha_equal (conclusion known) (conclusion law)) right.ss_readings)) left.ss_readings;
     ss_dictionaries = difference_dictionaries left.ss_dictionaries right.ss_dictionaries }
+
+let same_whole left right =
+  let names symbols = List.map (fun (symbol : _ symbol) -> symbol.name) symbols in
+  List.equal String.equal (names left.ss_dictionary_types) (names right.ss_dictionary_types)
+  && List.equal String.equal (names (Dictionary_matching.operations left.ss_dictionaries))
+    (names (Dictionary_matching.operations right.ss_dictionaries))
+
+let same_registrations left right =
+  let same_thm a b = Syntax.compare_thm a b = 0 in
+  List.equal (fun (key, rules) (key', rules') -> key = key' && List.equal (fun a b -> compare_rule a b = 0) rules rules')
+    (rule_bindings left.ss_rules) (rule_bindings right.ss_rules)
+  && List.equal (fun (key, splits) (key', splits') ->
+      key = key' && List.equal (fun a b -> same_thm a.split_thm b.split_thm) splits splits')
+    (Buckets.bindings left.ss_splits) (Buckets.bindings right.ss_splits)
+  && List.equal (fun (key, a) (key', b) -> key = key' && same_thm a b)
+    (Buckets.bindings left.ss_congs) (Buckets.bindings right.ss_congs)
+  && List.equal (fun a b -> String.equal a.proc_name b.proc_name) left.ss_procs right.ss_procs
+  && List.equal same_thm left.ss_readings right.ss_readings
+  && List.equal same_thm (Dictionary_matching.dictionary_equations left.ss_dictionaries)
+    (Dictionary_matching.dictionary_equations right.ss_dictionaries)

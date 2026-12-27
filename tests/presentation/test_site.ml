@@ -478,6 +478,19 @@ theory Nested.Interactive where
 /// ~~~
 section Construction
 |};
+  "Shelf.Figured", {|/// A theory of another library, with figures of its own.
+///
+/// ~~~interactive The shelf's own figure
+/// assets/diagrams/shelf/own.js
+/// ~~~
+///
+/// ~~~interactive The figure that the other library also holds
+/// assets/diagrams/example.js
+/// ~~~
+theory Shelf.Figured where
+
+import Nested.Interactive
+|};
   "Gathered", {|/// Everything about the fixture, gathered.
 theory Gathered where
 
@@ -510,6 +523,29 @@ let values name html =
     | Some index -> scan (index + 1) found
     | None -> found in
   scan 0 []
+
+(* A style sheet's text with each light-dark(light, dark) replaced by its
+   light value. *)
+let light_values text =
+  let opening = "light-dark(" in
+  let buffer = Buffer.create (String.length text) in
+  let rec copy from = match Text.find ~from text opening with
+    | None -> Buffer.add_substring buffer text from (String.length text - from)
+    | Some start ->
+        Buffer.add_substring buffer text from (start - from);
+        let rec scan index depth comma =
+          match text.[index] with
+          | '(' -> scan (index + 1) (depth + 1) comma
+          | ')' when depth = 0 -> index, Option.get comma
+          | ')' -> scan (index + 1) (depth - 1) comma
+          | ',' when depth = 0 && comma = None -> scan (index + 1) depth (Some index)
+          | _ -> scan (index + 1) depth comma in
+        let first = start + String.length opening in
+        let stop, comma = scan first 0 None in
+        Buffer.add_string buffer (String.trim (String.sub text first (comma - first)));
+        copy (stop + 1) in
+  copy 0;
+  Buffer.contents buffer
 
 (* The key of every popup a page's references open, as site.js reads it:
    the value of data-e, or, where it is bare, the declaration the link's
@@ -659,7 +695,7 @@ let checked ?(root = "Fixture") () =
     | Ok (loader, _) -> loader
     | Error diagnostic -> failwith (Diagnostic.to_string diagnostic) in
   List.filter_map (fun (name, (entry : Theory_loader.entry)) ->
-      Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) entry.checked)
+      Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) (Theory_loader.checked entry))
     (Theory_loader.entries loader)
 
 (* A store for what a site of cards keeps on disk, of its own. *)
@@ -771,6 +807,34 @@ let () =
       let cards = List.assoc "/assets/cards/Linking.Citing.js" citing_first in
       check "a card links a theory with a page, its quotes escaped as JSON"
         (contains cards "<a class=\\\"ref\\\" href=\\\"Linking.Cited.html\\\">"));
+  run "a theory another site publishes is linked there and has no page here" (fun () ->
+      let open Graded_presentation in
+      let theories = checked ~root:"Linking" () in
+      let cited = Theory_name.of_string "Linking.Cited" in
+      let published theory = if Theory_name.to_string theory = "Linking.Cited" then Some "https://example.org/cited" else None in
+      let index = Entity_index.build ~published ~summarise:(fun _ _ _ -> Html.empty) theories in
+      check_eq "a declaration links beneath the site's address" ~show:(Option.value ~default:"none")
+        (Some "https://example.org/cited/Linking.Cited.html#constant%3ALinking.Cited.cited")
+        (Option.bind (Entity_index.entity Documentation.Constant "Linking.Cited.cited") (Entity_index.href index));
+      check_eq "the theory links to its page there" ~show:(Option.value ~default:"none")
+        (Some "https://example.org/cited/Linking.Cited.html") (Entity_index.href index (Documentation.theory_entity cited));
+      check "it is not among the theories with pages here"
+        (not (List.exists (fun (theory : Entity_index.theory) -> Theory_name.to_string theory.name = "Linking.Cited")
+                (Entity_index.theories index)));
+      check "a link to another site leads elsewhere, and one here does not"
+        (Entity_index.elsewhere "https://example.org/cited/Linking.Cited.html#x" && not (Entity_index.elsewhere "Linking.Cited.html#x"));
+      let output = temporary_directory "graded-published-site" in
+      ignore (Site_fixture.write ~jobs:1 ~published ~base ~output ~roots:[] theories);
+      let files = Site_fixture.files output in
+      check "no page is written for it" (not (List.mem_assoc "/Linking.Cited.html" files));
+      check "its importer's page is written" (List.mem_assoc "/Linking.html" files);
+      let citing = List.assoc "/Linking.Citing.html" files in
+      check "a citation links to its page there, opening no popup"
+        (contains citing "<a class=\"ref\" href=\"https://example.org/cited/Linking.Cited.html\">");
+      check "no page links to a page of it here"
+        (List.for_all (fun (_, contents) -> not (contains contents "href=\"Linking.Cited.html")) files);
+      check "no search row names it"
+        (List.for_all (fun (path, contents) -> not (contains path "search") || not (contains contents "Linking.Cited.cited")) files));
   run "a site frozen on several domains is the site frozen on one" (fun () ->
       let theories = checked ~root:"Later" () in
       let files jobs = files ~jobs theories in
@@ -796,11 +860,11 @@ let () =
       (* A name belongs to the longest prefix of it that is a theory file. *)
       let root = temporary_directory "graded-catalogue-owners" in
       List.iter (fun file -> Out_channel.with_open_bin (Filename.concat root file) ignore) ["Fixture.grd"; "Outside.grd"];
-      let catalogue = Graded_presentation.Catalogue.within ~root ~theories:["Fixture"] catalogue in
+      let catalogue = Graded_presentation.Catalogue.within ~roots:[root] ~theories:["Fixture"] catalogue in
       check_eq "the available and broken entries remain" ~show:string_of_int 3 (List.length (List.hd catalogue).entries);
       let areas subject = [{Graded_presentation.Catalogue.title = "Area"; subject; entries = []}] in
       Unix.mkdir (Filename.concat root "Subject") 0o700;
-      let unknown subject = List.length (Graded_presentation.Catalogue.unknown_subjects ~root (areas subject)) = 1 in
+      let unknown subject = List.length (Graded_presentation.Catalogue.unknown_subjects ~roots:[root] (areas subject)) = 1 in
       check "a directory under the root is a subject" (not (unknown (Some "Subject")));
       check "an area without a subject is not unknown" (not (unknown None));
       check "a theory file is no subject" (unknown (Some "Fixture.grd"));
@@ -827,7 +891,9 @@ let () =
       check "introduction headings avoid later formal anchors" (contains page "<h2 id=\"construction-3\"");
       check "introduction subheadings have their own level" (contains page "<h3 id=\"details\"");
       check "section prose nests beneath the formal section" (contains page "<h3 id=\"construction-5\"");
-      check "result prose headings are included" (contains page "<h3 id=\"construction-6\"");
+      check "a result is headed one level below its section, and its prose headings below that"
+        (contains page "<span class=\"title\" role=\"heading\" aria-level=\"3\"><span class=\"kind\">lemma</span><a class=\"name\" href=\"#fact%3AArticleHeadings.first\">first</a></span>"
+         && contains page "<h4 id=\"construction-6\"");
       check "punctuation-only headings get nonempty unique anchors" (List.mem "section" ids && List.mem "section-2" ids);
       check "introduction appears in the outline" (contains page "<li class=\"level-2\"><a href=\"#construction-3\">Construction</a></li>");
       check "subheading appears in the outline" (contains page "<li class=\"level-3\"><a href=\"#details\">Details</a></li>");
@@ -936,6 +1002,7 @@ let () =
       let checked = checked ~root:"Nested.Interactive" () in
       let output = temporary_directory "graded-figure-site" in
       let root = temporary_directory "graded-figure-root" in
+      let asset_root _ = Some root in
       let path = Filename.concat root "assets/diagrams" in
       Graded_core.File.make_directory path;
       let write path text = Out_channel.with_open_bin path (fun out -> output_string out text) in
@@ -946,22 +1013,22 @@ let () =
         | exception Graded_presentation.Figure_assets.Rejected diagnostic ->
             check "an asset error is at the figure's fence" ((Diagnostic.code_name diagnostic.code) = "documentation.asset" && diagnostic.primary.stop > diagnostic.primary.start) in
       rejected (fun () -> Site_fixture.write ~base ~output ~roots:[] checked);
-      rejected (fun () -> Site_fixture.write ~base ~asset_root:root ~output ~roots:[] checked);
+      rejected (fun () -> Site_fixture.write ~base ~asset_root ~output ~roots:[] checked);
       write (Filename.concat path "example.js") "GradedDiagrams.define(document.currentScript, {});";
-      rejected (fun () -> Site_fixture.write ~base ~asset_root:root ~output ~roots:[] checked);
+      rejected (fun () -> Site_fixture.write ~base ~asset_root ~output ~roots:[] checked);
       check "previous site survived" (Sys.file_exists (Filename.concat output "keep.txt"));
       let outside = temporary_directory "graded-figure-outside" in
       write (Filename.concat outside "outside.svg") "<svg/>";
       Unix.symlink (Filename.concat outside "outside.svg") (Filename.concat path "example.svg");
-      rejected (fun () -> Site_fixture.write ~base ~asset_root:root ~output ~roots:[] checked);
+      rejected (fun () -> Site_fixture.write ~base ~asset_root ~output ~roots:[] checked);
       Sys.remove (Filename.concat path "example.svg");
       List.iter (fun active ->
           write (Filename.concat path "example.svg") ("<svg xmlns=\"http://www.w3.org/2000/svg\">" ^ active ^ "</svg>");
-          rejected (fun () -> Site_fixture.write ~base ~asset_root:root ~output ~roots:[] checked))
+          rejected (fun () -> Site_fixture.write ~base ~asset_root ~output ~roots:[] checked))
         ["<script>alert(1)</script>"; "<circle r=\"1\" ONLOAD = \"alert(1)\"/>"; "<a href=\"javascript:alert(1)\">x</a>";
          "<foreignObject><div/></foreignObject>"];
       write (Filename.concat path "example.svg") "<svg xmlns=\"http://www.w3.org/2000/svg\"><desc>The point follows a segment; sliders also select its position.</desc></svg>";
-      let report = Site_fixture.write ~base ~asset_root:root ~output ~roots:[] checked in
+      let report = Site_fixture.write ~base ~asset_root ~output ~roots:[] checked in
       check "no dangling links" (report.dangling = []);
       check "old site replaced" (not (Sys.file_exists (Filename.concat output "keep.txt")));
       check "one script and one preview" (Array.length (Sys.readdir (Filename.concat output "assets/diagrams")) = 2);
@@ -978,6 +1045,47 @@ let () =
       check "the explanatory prose survives publication" (contains page "The point follows a segment; sliders also select its position.");
       let listing = In_channel.with_open_bin (Filename.concat output "source/Nested.Interactive.html") In_channel.input_all in
       check "source remains a comment" (contains listing "/// ~~~interactive" && not (contains listing "class=\"interactive-figure\"")));
+
+  run "a theory's figures are read from the root of the library owning it" (fun () ->
+      let checked = checked ~root:"Shelf.Figured" () in
+      let output = temporary_directory "graded-library-figure-site" in
+      let write path text =
+        Graded_core.File.make_directory (Filename.dirname path);
+        Out_channel.with_open_bin path (fun out -> output_string out text) in
+      let script = "GradedDiagrams.define(document.currentScript, {});"
+      and preview = "<svg xmlns=\"http://www.w3.org/2000/svg\"><desc>A still view.</desc></svg>" in
+      (* The mathematics root holds the figure Nested.Interactive uses; the
+         shelf's own figure lies beneath the shelf's root alone. *)
+      let mathematics = temporary_directory "graded-figure-mathematics" and shelf = temporary_directory "graded-figure-shelf" in
+      List.iter (fun (root, path) ->
+          write (Filename.concat root (path ^ ".js")) script; write (Filename.concat root (path ^ ".svg")) preview)
+        [mathematics, "assets/diagrams/example"; shelf, "assets/diagrams/example"; shelf, "assets/diagrams/shelf/own"];
+      let asset_root name = Some (if Theory_name.to_string name = "Shelf.Figured" then shelf else mathematics) in
+      let report = Site_fixture.write ~base ~asset_root ~output ~roots:[] checked in
+      check "a library's figures publish with no dangling link" (report.dangling = []);
+      let published path = In_channel.with_open_bin (Filename.concat output path) In_channel.input_all in
+      check "the shelf's own figure is read from the shelf's root"
+        (published "assets/diagrams/shelf/own.js" = script && published "assets/diagrams/shelf/own.svg" = preview);
+      check "an identical figure of two libraries is published once"
+        (List.sort String.compare (Array.to_list (Sys.readdir (Filename.concat output "assets/diagrams")))
+         = ["example.js"; "example.svg"; "shelf"]);
+      check "the figure keeps the path its documentation names"
+        (contains (published "Shelf.Figured.html") "data-script=\"assets/diagrams/shelf/own.js\"");
+      (* Resolved against the mathematics root alone, the shelf's figure is missing. *)
+      (match Site_fixture.write ~base ~asset_root:(fun _ -> Some mathematics) ~output ~roots:[] checked with
+       | _ -> check "a figure absent from the root read is refused" false
+       | exception Graded_presentation.Figure_assets.Rejected diagnostic ->
+           check "a figure is not found beneath another library's root"
+             (contains diagnostic.message "assets/diagrams/shelf/own.js"));
+      (* Two libraries' differing files at one path would share one address. *)
+      write (Filename.concat shelf "assets/diagrams/example.svg") "<svg xmlns=\"http://www.w3.org/2000/svg\"><desc>Another view.</desc></svg>";
+      (match Site_fixture.write ~base ~asset_root ~output ~roots:[] checked with
+       | _ -> check "differing figures at one path are refused" false
+       | exception Graded_presentation.Figure_assets.Rejected diagnostic ->
+           check "the refusal names the path and both roots"
+             (contains diagnostic.message "assets/diagrams/example.svg beneath "
+              && contains diagnostic.message shelf && contains diagnostic.message mathematics
+              && Diagnostic.code_name diagnostic.code = "documentation.asset")));
 
   run "a site escapes its sources and resolves every link and popup" (fun () ->
       let checked = checked () in
@@ -1070,7 +1178,18 @@ let () =
       ignore (Site_fixture.write ~base ~catalogue ~output ~roots:[Theory_name.of_string "Gathered"] (checked ~root:"Gathered" ()));
       let page = In_channel.with_open_bin (Filename.concat output "Gathered.html") In_channel.input_all in
       check "a root's page with an overview leaves the theories to it"
-        (contains page "id=\"notable-results\"" && not (contains page "id=\"theories\"")));
+        (contains page "id=\"notable-results\"" && not (contains page "id=\"theories\""));
+      (* graded_cli html writes the roots' pages, and releases their
+         theories, as soon as checking ends: the site is the same. *)
+      let early = temporary_directory "graded-umbrella-early-roots" in
+      ignore (Site_fixture.write ~base ~catalogue ~early_roots:true ~output:early ~roots:[Theory_name.of_string "Gathered"]
+                (checked ~root:"Gathered" ()));
+      let files = Site_fixture.files output and files' = Site_fixture.files early in
+      check_eq "writing the roots' pages first writes the same files" ~show:(String.concat ", ")
+        (List.map fst files) (List.map fst files');
+      let differing = List.filter_map (fun (path, contents) ->
+          if List.assoc_opt path files' = Some contents then None else Some path) files in
+      check_eq "writing the roots' pages first changes no file" ~show:(String.concat ", ") [] differing);
   run "every popup names where its declaration comes from" (fun () ->
       let output = temporary_directory "graded-provenance" in
       let report = Site_fixture.write ~base ~output ~roots:[] (checked ~root:"Later" ()) in
@@ -1111,14 +1230,24 @@ let () =
       let later = Theory.Presentation.of_theory (List.assoc (Theory_name.of_string "Later") unindexed : Theory_document.Presentation.t).theory in
       let cite kind name =
         Entity_card.cite site ~fallback:later {Documentation.kind; name = Ident.of_string name} in
-      cite Fact "Provenance.Flags.swap_again"; cite Constant "Suc"; cite Theory "Provenance";
+      cite Fact "Provenance.Flags.swap_again"; cite Fact "Provenance.Flags.swap"; cite Constant "Suc"; cite Theory "Provenance";
       List.iter (fun (name, (checked : Theory_document.Presentation.t)) ->
           Entity_scope.add scopes index name checked.theory ~imports:[]) unindexed;
       let assets, unattributed = Entity_card.cited site in
       check_eq "only a declaration of a theory the index lacks has no origin to name" ~show:(String.concat ", ")
-        ["fact:Provenance.Flags.swap_again"] (List.map Entity_index.key unattributed);
+        ["fact:Provenance.Flags.swap"; "fact:Provenance.Flags.swap_again"] (List.map Entity_index.key unattributed);
       check_eq "what no page holds has its card in the common asset" ~show:(String.concat ", ")
-        ["assets/cards.js"] (List.map fst assets));
+        ["assets/cards.js"] (List.map fst assets);
+      (* Each cited fact is kept of the citing theory's scope, and both are
+         printed in it. *)
+      let common = List.assoc "assets/cards.js" assets in
+      let statement key =
+        match Text.find common ("[\"" ^ key ^ "\",") with
+        | Some at -> contains (String.sub common at (Option.get (Text.find ~from:at common "</pre>") - at))
+                       "<span class=\\\"f\\\">Provenance.first</span></span> <span class=\\\"v\\\">y</span> <span class=\\\"v\\\">x</span>"
+        | None -> false in
+      check "a card displayed where it is cited shows its statement"
+        (statement "fact:Provenance.Flags.swap_again" && statement "fact:Provenance.Flags.swap"));
   run "a transported declaration is shown where its copy was made, whatever imports it" (fun () ->
       let open Graded_presentation in
       let theories = checked ~root:"Afterwards" () in
@@ -1159,6 +1288,13 @@ let () =
       check "some theory of the fixture needs no scope" (List.length kept < List.length all);
       check "the theory where a transported fact was copied is kept" (List.mem "Later" kept);
       check "a theory that only imports and uses the copy is not" (not (List.mem "Afterwards" kept));
+      let holds theory fact = match Entity_scope.theory scopes (Theory_name.of_string theory) with
+        | Some view -> Option.is_some (Theory.Presentation.find_fact view (Ident.of_string fact))
+        | None -> false in
+      check "the theory of an interpretation keeps the copies it made" (holds "Provenance" "Provenance.Flags.swap");
+      check "a theory keeps a copy it made though its interpretation is beneath" (holds "Later" "Provenance.Flags.swap_again");
+      check "but not a copy it holds through an import, which is displayed beneath"
+        (not (holds "Later" "Provenance.Flags.swap"));
       let first = Option.map (fun view -> Theory_name.to_string (Theory.Presentation.name view)) (Entity_scope.first scopes) in
       check_eq "the first theory by name is kept for what no theory owns" ~show:(Option.fold ~none:"none" ~some:Fun.id)
         (Some (List.hd (List.sort String.compare all))) first;
@@ -1246,7 +1382,7 @@ let () =
       List.iter (fun key -> check ("the site's card assets carry the source popup of " ^ key) (contains cards key))
         (popup_keys listing);
       check "a declaration is headed by its kind and name"
-        (contains page "<div class=\"decl-head\"><span class=\"kind\">data</span><a class=\"name\" href=\"#type%3AFixture.flag\">flag</a>"
+        (contains page "<div class=\"decl-head\"><span class=\"title\" role=\"heading\" aria-level=\"2\"><span class=\"kind\">data</span><a class=\"name\" href=\"#type%3AFixture.flag\">flag</a></span>"
          && contains page "<span class=\"kind\">fun</span><a class=\"name\" href=\"#constant%3AFixture.flip\">flip</a>"
          && contains page "<span class=\"kind\">theorem</span><a class=\"name\" href=\"#fact%3AFixture.twice\">twice</a>");
       check "a declaration's head toggles the list of what uses it, inside its source panel"
@@ -1279,6 +1415,15 @@ let () =
          && not (contains page "fonts.googleapis.com") && not (contains page "fonts.gstatic.com"));
       check "declaration names use ordinary weight"
         (contains css ".decl-head .name {" && contains css "font-weight: 400;");
+      let tokens = String.sub css 0 (Option.get (Text.find css "color-scheme: light dark;")) in
+      let fallback = Option.get (Text.find css "@supports not (color: light-dark(#000, #fff)) {") in
+      let fallback = String.sub css fallback (Option.get (Text.find ~from:fallback css "\n}\n") - fallback) in
+      let themed = List.filter (fun line -> contains line "light-dark(") (String.split_on_char '\n' tokens) in
+      check "a browser without light-dark() is given every colour token at its light value"
+        (themed <> [] && List.for_all (fun line -> contains fallback (light_values line)) themed);
+      check "the declaration popup describes a reference and is not a dialog that never takes the focus"
+        (contains page "<div id=\"graded-popup\" role=\"group\" aria-label=\"Declaration details\" hidden></div>"
+         && not (contains page "role=\"dialog\""));
       );
   run "diagrams are figures: TikZ drawn when the site is written, Mermaid on the page" (fun () ->
       let first = "\\begin{tikzpicture}a&lt;b\\end{tikzpicture}" in
@@ -1317,8 +1462,8 @@ let () =
         ["\\begin{tikzpicture}\n  \\draw (0,0) -- (1,0) node[right] {$x<y$};\n\\end{tikzpicture}"] !seen;
       let page = In_channel.with_open_bin (Filename.concat output "Fixture.html") In_channel.input_all in
       let key = Digest.to_hex (Digest.string (List.hd !seen)) in
-      check "the drawing uses physical pixels and the shared readability scale, shrinking to two thirds of it, and names itself once"
-        (contains page "<svg class=\"tikz\" role=\"img\" aria-label=\"A segment from 0 to 1\" width=\"60\" height=\"30\" style=\"min-width: 40px\"></svg></div><figcaption aria-hidden=\"true\">");
+      check "the drawing uses physical pixels and the shared readability scale, shrinking to two thirds of it, and its caption stays readable"
+        (contains page "<svg class=\"tikz\" role=\"img\" aria-label=\"A segment from 0 to 1\" width=\"60\" height=\"30\" style=\"min-width: 40px\"></svg></div><figcaption>");
       check "a drawing sits in a viewport that the page makes focusable while it overflows"
         (contains page "<figure class=\"diagram\"><div class=\"diagram-viewport\"><svg ");
       check "the drawing is drawn once and kept in the page alone"
@@ -1595,6 +1740,23 @@ Subject: Nowhere
       check_eq "a duplicate row id needs the bounded convergence title" ~show:(fun x -> x)
         "https://example.org/all?length=-1#Q1067156:~:text=Bounded%20convergence%20theorem"
         (Registry.entry_href catalogue ~key:"Q1067156X"));
+  run "a keyless set marks membership, takes no key and needs no external list" (fun () ->
+      let module Registry = Graded_presentation.Tag_registry in
+      let registry = Registry.parse {|## Tags
+
+| Tag | List | Title | Key | Link |
+| --- | --- | --- | --- | --- |
+| `notable-result` | Notable | Notable results | none | - |
+|} in
+      let notable = Option.get (Registry.find registry "notable-result") in
+      check "the kind is keyless and the link empty" (notable.key_kind = Registry.Keyless && notable.link = "");
+      let tag key = {Documentation.set = "notable-result"; key; range = Source.range (Source.make ~uri:"memory:///T" ~version:0 "") 0 0} in
+      check "a bare tag passes" (Registry.check registry (tag None) = None);
+      check "a keyed tag is refused" (match Registry.check registry (tag (Some "25")) with Some (Bad_key _) -> true | _ -> false);
+      check "a keyless row still refuses a non-web link"
+        (match Registry.parse "## Tags\n\n| Tag | List | Title | Key | Link |\n| --- | --- | --- | --- | --- |\n| `odd` | Odd | Odd | none | javascript:alert(1) |\n" with
+         | _ -> false
+         | exception Registry.Malformed _ -> true));
   run "a registry that would silently lose a set is refused" (fun () ->
       (* Refused at the README's line of the row or table at fault. *)
       let refused line rows =
@@ -1617,6 +1779,7 @@ Subject: Nowhere
 | --- | --- | --- | --- | --- |
 | `1000theorems` | 1000+ | 1000+ theorems | catalogue | https://example.org/all |
 | `100theorems` | 100 | Formalizing 100 Theorems | ordinal | https://example.org/100/ |
+| `notable-result` | Notable | Notable results | none | - |
 |} in
       let tags = Graded_presentation.Tag_registry.parse readme in
       let output = temporary_directory "graded-site" in
@@ -1625,7 +1788,7 @@ Subject: Nowhere
       let read path = In_channel.with_open_bin (Filename.concat output path) In_channel.input_all in
       check_eq "every link lands" ~show:(fun dangling -> String.concat ", " (List.map snd dangling)) [] report.dangling;
       check_eq "counts" ~show:(fun counts -> String.concat ", " (List.map (fun (set, count) -> set ^ "=" ^ string_of_int count) counts))
-        ["1000theorems", 2; "100theorems", 2] report.tag_counts;
+        ["1000theorems", 2; "100theorems", 2; "notable-result", 0] report.tag_counts;
       check_eq "an unknown set" ~show:(fun found -> String.concat ", " (List.map (fun (where, tag) -> where ^ " " ^ tag) found))
         ["fact Fixture.Based.base_not_on", "#nolist:7"] report.unknown_tags;
       check "a misshapen key" (List.exists (fun (_, tag, _) -> tag = "#100theorems:Q5") report.invalid_tags);
@@ -1669,6 +1832,9 @@ Subject: Nowhere
       check "the front page lists the sets"
         (contains (read "index.html") "<a href=\"tags/1000theorems.html\">1000+ theorems</a><span class=\"count\">2 declarations</span>"
          && contains (read "index.html") "<a href=\"tags/100theorems.html\">Formalizing 100 Theorems</a><span class=\"count\">2 declarations</span>");
+      check "a keyless set has a page and a front page row, and neither links an external list"
+        (contains (read "index.html") "<a href=\"tags/notable-result.html\">Notable results</a><span class=\"count\">0 declarations</span></li>"
+         && contains (read "tags/notable-result.html") "<p class=\"meta\">0 declarations</p>");
       check "the front page's title is its heading, and names the site"
         (contains (read "index.html") "<title>The Graded library</title>\n"
          && contains (read "index.html") "<h1>The Graded library</h1>");

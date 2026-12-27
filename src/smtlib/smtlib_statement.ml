@@ -634,13 +634,3 @@ let of_script text =
              of the translation, said as such rather than escaping. *)
           | exception Invalid_argument shape ->
               Error ("the translation met a problem of a shape the front end does not produce, a defect of the translation: " ^ shape)
-
-let source ~imports (statement : statement) =
-  let imports = List.map (fun theory -> "open import " ^ theory) imports in
-  let sorts = List.map (fun (variable, written) ->
-      Printf.sprintf "// %s is the declared sort %s" variable written) statement.sorts in
-  let renamed = List.map (fun (name, written) ->
-      Printf.sprintf "// %s is the declared symbol %s" name written) statement.renamed in
-  String.concat "\n\n" (List.filter (fun part -> part <> "") [
-      String.concat "\n" imports; String.concat "\n" (sorts @ renamed); statement.declaration])
-  ^ "\n"

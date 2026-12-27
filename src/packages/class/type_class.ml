@@ -241,7 +241,8 @@ module Make (R : Structure.Package) = struct
       | statements ->
           let member = Rewrite.pure_rewrite_rule folds (Subtype.member_rep carrier d) in
           if not (alpha_equal (conclusion member) expected) then
-            Refusal.refuse "class: a law did not restate itself in terms of the class's methods";
+            Package_diagnostic.mismatch ~syntax:(Environment.syntax environment)
+              "class: a law did not restate itself in terms of the class's methods" ~expected ~reached:(conclusion member);
           List.map2
             (fun (law : Type_class_spec.law) part -> (law.name, generalise d part))
             statements
@@ -300,7 +301,8 @@ module Make (R : Structure.Package) = struct
     let reduced = Conversion.try_conversion (Rewrite.pure_rewrite_conversion class_.operations_record.Structure.simps) target in
     let goal = laws_over class_.presentation head values in
     if not (alpha_equal (right_side (conclusion reduced)) goal) then
-      Refusal.refuse "instance: the laws did not reduce to the operations supplied";
+      Package_diagnostic.mismatch "instance: the laws did not reduce to the operations supplied"
+        ~expected:goal ~reached:(right_side (conclusion reduced));
     bundle, goal, reduced
 
   (* Membership gives a local dictionary without choosing an instance.

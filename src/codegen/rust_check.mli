@@ -56,7 +56,9 @@ val faults : control:Graded.Search_control.t -> ?aliases:Layout.destination list
     of its items; none when it is well formed. [aliases] are the names it
     declares for callable field types. *)
 
-val problems : control:Graded.Search_control.t -> Rust_ir.program -> Problem.t list
+val problems : control:Graded.Search_control.t -> Rust_ir.program -> (Graded.Kernel.term option * Problem.t) list
 (** The faults of a program as refusals of its export, each naming the
     generated item and the source declaration it was generated for, at the
-    declaration's documentation or configured layout when it has one. *)
+    declaration's documentation or configured layout when it has one. A fault
+    of a generated function comes with the constant of that declaration; one
+    of a datatype, or of a function generated for no constant, with none. *)

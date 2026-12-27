@@ -106,7 +106,10 @@ let protect ?step f =
   | result -> Ok result
   | exception (Interrupted _ as interrupted) -> raise interrupted
   | exception Reject (code, message) -> Error {code; message; step}
-  | exception Refusal.Refused message -> Error {code = "kernel.rejected"; message; step}
+  | exception Refusal.Refused {origin = Kernel_condition; reason = message} -> Error {code = "kernel.rejected"; message; step}
+  | exception Refusal.Refused {origin = Grade_exceeded | Not_applicable; reason = message} -> Error {code = "request.refused"; message; step}
+  | exception (Refusal.Refused {origin = Fault; _} as fault) ->
+      Error {code = Internal_error.code; message = Internal_error.describe fault; step}
   | exception Invalid_argument message -> Error {code = "request.invalid"; message; step}
   | exception Work_budget.Exhausted -> Error {code = "request.resource_limit";
       message = "kernel request work budget exhausted"; step}

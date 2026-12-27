@@ -222,7 +222,7 @@ let () =
         (match append_checked ~context:(unknown_scope.ctx @ scope.ctx) prepared
             [checked_clause unknown unknown_proof] with
          | _ -> false
-         | exception Refusal.Refused message ->
+         | exception Refusal.Refused {reason = message; _} ->
              String.equal message
                "smt: a checked initial clause contains an unknown atom"
          | exception _ -> false);

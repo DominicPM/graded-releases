@@ -20,7 +20,7 @@ let () =
       check (Printf.sprintf "at least two workers and fewer than %d, not %d; run with GRADED_CORES=2 on two or more cores"
                Domain_budget.theory_workers limit) enough);
   (* The tests below would wait for a second worker that never comes. *)
-  if not enough then finish ();
+  if not enough then exit 0;
   run "worker startup faults are synchronous and never strand other loads" (fun () ->
       check "startup aborts settle ownership and preserve independent loads" (succeeds_in_child ["graded: a theory task callback failed: "] (fun () ->
              let ensure message condition = if not condition then failwith message in
@@ -638,24 +638,59 @@ let () =
           Domain.join caller;
           check "the queued check started before the helper, which started once no check waited"
             (starts () = ["check 0"; "check 1"; "helper"])));
-  run "under memory pressure a load queued behind another's backlog waits for one of its tasks" (fun () ->
-      (* The loads keep taking turns: the second load's first task waits for
-         one more of the first load's, not for its whole backlog, though
-         every one of those was queued before it. *)
+  run "under memory pressure no queued task is overtaken twice by work queued after it, and none starves" (fun () ->
+      (* Three operations' loads queue interleaved behind the one slot: a
+         backlog of four, then a load of three, and, once the backlog's
+         second task has started, a load of two. Each task holds the slot
+         until the test lets it go. The newcomers still get their first
+         task ahead of the backlog's tail, but every task is overtaken by at
+         most one task queued after it: by turns alone, the backlog's last
+         task, and the second load's, would wait for two of the newcomers'
+         each, and a backlog's tail for every load arriving meanwhile. *)
       under_pressure (fun () ->
-          started := [];
           let control = Search_control.start Search_control.default in
-          let release = Atomic.make false in
-          let backlog = load ~release "first" 4 in
+          let lock = Mutex.create () and begun = ref [] and released = Atomic.make 0 in
+          let started () = Mutex.protect lock (fun () -> List.rev !begun) in
+          let load name tasks = Domain.spawn (fun () ->
+              Theory_scheduler.within (Theory_scheduler.awaited ()) (fun () ->
+                  Theory_scheduler.run ~priority:(fun index -> tasks - index) ~ready:(fun _ -> None) ~independent:false
+                    ~jobs:tasks ~control:(Search_control.start Search_control.default)
+                    ~dependencies:(Array.make tasks [])
+                    ~prepare:(fun index local ->
+                        let position = Mutex.protect lock (fun () ->
+                            begun := Printf.sprintf "%s %d" name index :: !begun; List.length !begun) in
+                        await local (fun () -> Atomic.get released >= position))
+                    ~successful:(fun () -> true) ~complete:(fun _ _ -> ()) ~publish:(fun _ _ -> ()))) in
+          let release () = Atomic.incr released in
+          let first = load "first" 4 in
           await control (fun () -> let use = Theory_scheduler.usage () in use.running = 1 && use.queued = 3);
-          let next = load "second" 2 in
-          await control (fun () -> (Theory_scheduler.usage ()).queued = 5);
+          let second = load "second" 3 in
+          await control (fun () -> (Theory_scheduler.usage ()).queued = 6);
+          release ();
+          await control (fun () -> List.length (started ()) = 2);
+          let third = load "third" 2 in
+          await control (fun () -> (Theory_scheduler.usage ()).queued = 7);
           check "the oldest queued task's age is reported" ((Theory_scheduler.usage ()).oldest_queued_seconds > 0.);
-          Atomic.set release true;
-          Domain.join backlog;
-          Domain.join next;
-          check "the loads took turns, one task at a time"
-            (starts () = ["first 0"; "first 1"; "second 0"; "first 2"; "second 1"; "first 3"])));
+          for _ = 1 to 8 do release () done;
+          List.iter Domain.join [first; second; third];
+          let order = started () in
+          (* The tasks in the order they were queued: each load queues all
+             its tasks at once, most urgent first. *)
+          let queued = ["first 0"; "first 1"; "first 2"; "first 3"; "second 0"; "second 1"; "second 2"; "third 0"; "third 1"] in
+          let rec index_of name position = function
+            | [] -> failwith ("an unknown task " ^ name)
+            | next :: rest -> if next = name then position else index_of name (position + 1) rest in
+          let arrival name = index_of name 0 queued in
+          let overtaken name =
+            let rec before = function [] -> [] | next :: rest -> if next = name then [] else next :: before rest in
+            List.length (List.filter (fun other -> arrival other > arrival name) (before order)) in
+          check_eq "every task ran once" ~show:(String.concat ", ") queued (List.sort_uniq compare order);
+          List.iter (fun name ->
+              check (Printf.sprintf "%s was overtaken by %d tasks queued after it in %s" name (overtaken name)
+                       (String.concat ", " order)) (overtaken name <= 1)) queued;
+          check_eq "a newcomer's first task still precedes the backlog's tail, and the overtaken go next"
+            ~show:(String.concat ", ")
+            ["first 0"; "first 1"; "second 0"; "first 2"; "first 3"; "third 0"; "second 1"; "second 2"; "third 1"] order));
   run "nested blocking waits release a worker only once" (fun () ->
       let entered = Atomic.make 0 and release = Atomic.make false and observed = Atomic.make (-1) in
       let prepare index control =
@@ -1042,4 +1077,83 @@ let () =
         | () -> None
         | exception Failure message -> Some message in
       check "the helper's defect is raised" (raised = Some "helper defect"));
+  run "a load's theories and the helpers they borrow places for share its jobs" (fun () ->
+      let active = Atomic.make 0 and peak = Atomic.make 0 and helped = Atomic.make 0 in
+      let enter () =
+        let n = Atomic.fetch_and_add active 1 + 1 in
+        let rec record () = let old = Atomic.get peak in
+          if old < n && not (Atomic.compare_and_set peak old n) then record () in
+        record () in
+      let leave () = ignore (Atomic.fetch_and_add active (-1)) in
+      let helper ~wanted control =
+        enter ();
+        Atomic.incr helped;
+        (* Busy until its place is wanted, or a while has passed. *)
+        let rec busy count = if count > 0 && wanted () then (Search_control.poll control; Unix.sleepf 0.002; busy (count - 1)) in
+        Control_exception.cleanup_first ~finally:leave (fun () -> busy 10) in
+      let places = Theory_scheduler.places ~jobs:3 in
+      (* Theories of different lengths, the shortest first, so that places
+         fall idle as the last short ones finish while the long ones run. *)
+      let prepare index _ =
+        Theory_scheduler.lend places ~control:(Search_control.start Search_control.default) ~helper (fun ~recruit ->
+            enter ();
+            Control_exception.cleanup_first ~finally:leave (fun () ->
+                for _ = 1 to 5 * (index + 1) do recruit (); Unix.sleepf 0.004 done;
+                (* The last waits, however loaded the machine, for a helper. *)
+                let deadline = Unix.gettimeofday () +. 30. in
+                while index = 5 && Atomic.get helped = 0 && Unix.gettimeofday () < deadline do
+                  recruit (); Unix.sleepf 0.004
+                done)) in
+      Theory_scheduler.run_with_steps ~places ~steps:(fun _ -> Search_control.default.max_steps) ~ready:(fun _ -> None)
+        ~priority:(fun index -> - index) ~independent:false ~control:(Search_control.start Search_control.default)
+        ~dependencies:(Array.make 6 []) ~prepare ~successful:(fun _ -> true) ~complete:(fun _ _ -> ()) ~publish:(fun _ _ -> ());
+      check "theories and helpers never run on more domains than the load's jobs" (Atomic.get peak <= 3);
+      check "helpers ran on the places the finished theories left" (Atomic.get helped > 0);
+      check "every theory and helper has ended" (Atomic.get active = 0));
+  run "a footprint retaining a passed peak drains the pool and compacts before more work starts" (fun () ->
+      (* A host far larger than this process, whose footprint is at the
+         backstop and is nearly all free space a passed peak retains. *)
+      let physical = 1_000_000_000_000 in
+      let without_host () = Runtime_memory.install_host ~physical_bytes:0 ~footprint:(fun () -> 0) ~available:(fun () -> 0) in
+      Fun.protect ~finally:(fun () ->
+          without_host (); Runtime_memory.For_test.serve_in_batch (); Runtime_memory.For_test.forget_compactions ())
+        (fun () ->
+          Runtime_memory.serve_responsively ();
+          Runtime_memory.For_test.forget_compactions ();
+          (* Pauses as long as a large heap's: relief then never compacts
+             beside recent work, and only the drain can. *)
+          Runtime_memory.For_test.predict_long_pauses ();
+          let control = Search_control.start Search_control.default in
+          let entered = Atomic.make false and release = Atomic.make false and quick = Atomic.make false in
+          let load prepare = Theory_scheduler.run ~priority:(fun _ -> 0) ~ready:(fun _ -> None) ~independent:true ~jobs:2
+              ~control:(Search_control.start Search_control.default) ~dependencies:(Array.make 2 []) ~prepare
+              ~successful:(fun _ -> true) ~complete:(fun _ _ -> ()) ~publish:(fun _ _ -> ()) in
+          (* A check under way, started before the footprint grew. *)
+          let first = Domain.spawn (fun () -> load (fun index _ ->
+              if index = 0 then (Atomic.set entered true; while not (Atomic.get release) do Unix.sleepf 0.001 done)
+              else Atomic.set quick true)) in
+          await control (fun () -> Atomic.get entered && Atomic.get quick);
+          Runtime_memory.install_host ~physical_bytes:physical ~footprint:(fun () -> physical / 100 * 90)
+            ~available:(fun () -> physical);
+          check "the fixture's footprint restrains work and retains a passed peak"
+            (Runtime_memory.pressured () && Runtime_memory.retaining ());
+          let before = Runtime_memory.compactions () in
+          let seen = Array.make 2 (-1) in
+          let second = Domain.spawn (fun () -> load (fun index _ -> seen.(index) <- Runtime_memory.compactions ())) in
+          await control (fun () -> let use = Theory_scheduler.usage () in use.draining && use.queued >= 2);
+          let use = Theory_scheduler.usage () in
+          check "while the check under way runs, the pool drains and admits nothing"
+            (use.admitting = 0 && use.running = 1 && Array.for_all (fun compactions -> compactions = -1) seen);
+          Atomic.set release true;
+          Domain.join first;
+          Domain.join second;
+          check "the queued checks started only after a compaction"
+            (Array.for_all (fun compactions -> compactions = before + 1) seen);
+          check "the compaction was the drain's"
+            (match (Runtime_memory.pauses ()).latest with
+             | Some {compaction = true; cause = Runtime_memory.Drained; _} -> true
+             | Some _ | None -> false);
+          let use = Theory_scheduler.usage () in
+          check "after it, within its rest, the pool admits one check at a time again"
+            (not use.draining && use.admitting = 1 && not (Runtime_memory.drain_rested ()))));
   finish ()

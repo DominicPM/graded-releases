@@ -73,7 +73,7 @@ by truth
       check "missing documentation does not fail validation" (report.failures = []));
   run "expected publication sources are fixed before checking" (fun () ->
       with_sources (fun directory _ _ ->
-          let snapshot = Library_validation.snapshot_sources directory in
+          let snapshot = Library_validation.snapshot_sources [directory] in
           Out_channel.with_open_bin (Filename.concat directory "Later.grd") (fun _ -> ());
           let expected = Library_validation.expected_sources snapshot in
           check_eq "later additions do not become unchecked-source coverage failures"
@@ -85,26 +85,43 @@ by truth
                (Library_validation.source_changes snapshot [Library_validation.consumed name checked]))));
   run "source inventory fingerprints are stable content identities" (fun () ->
       with_sources (fun directory path original ->
-          let first = Library_validation.snapshot_sources directory in
+          let first = Library_validation.snapshot_sources [directory] in
           let identity = Library_validation.fingerprint first in
           Unix.utimes path 1. 1.;
           check_eq "timestamps do not enter the source identity" ~show:Fun.id identity
-            (Library_validation.fingerprint (Library_validation.snapshot_sources directory));
+            (Library_validation.fingerprint (Library_validation.snapshot_sources [directory]));
           Out_channel.with_open_bin path (fun channel -> output_string channel (original ^ "\n"));
           check "changed bytes change the source identity"
-            (identity <> Library_validation.fingerprint (Library_validation.snapshot_sources directory));
+            (identity <> Library_validation.fingerprint (Library_validation.snapshot_sources [directory]));
           Out_channel.with_open_bin path (fun channel -> output_string channel original);
           Out_channel.with_open_bin (Filename.concat directory "Later.grd") (fun _ -> ());
           check "changed inventory changes the source identity"
-            (identity <> Library_validation.fingerprint (Library_validation.snapshot_sources directory));
+            (identity <> Library_validation.fingerprint (Library_validation.snapshot_sources [directory]));
           let other = temporary_directory "graded-publication-sources-other" in
           Out_channel.with_open_bin (Filename.concat other "Example.grd")
             (fun channel -> output_string channel original);
           check "the canonical root is part of the source identity"
-            (identity <> Library_validation.fingerprint (Library_validation.snapshot_sources other))));
+            (identity <> Library_validation.fingerprint (Library_validation.snapshot_sources [other]))));
+  run "a site's sources span the roots of its libraries" (fun () ->
+      with_sources (fun directory path original ->
+          let other = temporary_directory "graded-publication-sources-library" in
+          let beside = Filename.concat other "Beside.grd" in
+          Out_channel.with_open_bin beside (fun channel -> output_string channel original);
+          (* A path beneath both roots is the first root's. *)
+          Out_channel.with_open_bin (Filename.concat other "Example.grd") (fun channel -> output_string channel "shadowed");
+          let snapshot = Library_validation.snapshot_sources [directory; other] in
+          check "each root's sources are expected"
+            (List.mem (Theory_name.of_string "Beside") (Library_validation.expected_sources snapshot));
+          check "the first root's source is the one consumed"
+            (Library_validation.source_changes snapshot [Library_validation.consumed name checked] = []);
+          Out_channel.with_open_bin beside (fun channel -> output_string channel (original ^ "\n"));
+          check "a change beneath another root is drift"
+            (List.exists (fun change -> contains change "Beside.grd: source changed")
+               (Library_validation.source_changes snapshot [Library_validation.consumed name checked]));
+          ignore path));
   run "publication detects changed and removed physical sources" (fun () ->
       with_sources (fun directory path original ->
-          let snapshot = Library_validation.snapshot_sources directory in
+          let snapshot = Library_validation.snapshot_sources [directory] in
           Out_channel.with_open_bin path (fun channel -> output_string channel (original ^ "\n"));
           check "changed disk content is reported"
             (List.exists (fun change -> contains change "Example.grd: source changed")
@@ -115,7 +132,7 @@ by truth
                (Library_validation.source_changes snapshot [Library_validation.consumed name checked]))));
   run "a refreshed inventory finds an edit that keeps the size and modification time" (fun () ->
       with_sources (fun directory path original ->
-          let snapshot = Library_validation.snapshot_sources directory in
+          let snapshot = Library_validation.snapshot_sources [directory] in
           let identity = Library_validation.fingerprint snapshot in
           check_eq "an unchanged inventory refreshes to the same identity" ~show:Fun.id identity
             (Library_validation.fingerprint (Library_validation.refresh snapshot));
@@ -132,7 +149,7 @@ by truth
                (Library_validation.source_changes snapshot [Library_validation.consumed name checked]))));
   run "publication detects a transient edit consumed by the checker" (fun () ->
       with_sources (fun directory _ original ->
-          let snapshot = Library_validation.snapshot_sources directory in
+          let snapshot = Library_validation.snapshot_sources [directory] in
           let transient = success (check_document foundation (original ^ "\n// A transient source edit.\n")) in
           check "unchanged filesystem and original checked text agree"
             (Library_validation.source_changes snapshot [Library_validation.consumed name checked] = []);
@@ -141,7 +158,7 @@ by truth
                (Library_validation.source_changes snapshot [Library_validation.consumed name transient]))));
   run "an unreadable publication inventory refuses comparison cleanly" (fun () ->
       with_sources (fun directory path _ ->
-          let snapshot = Library_validation.snapshot_sources directory in
+          let snapshot = Library_validation.snapshot_sources [directory] in
           Sys.remove path;
           Unix.rmdir directory;
           check "a disappearing root becomes an actionable diagnostic"
@@ -149,7 +166,7 @@ by truth
                (Library_validation.source_changes snapshot [Library_validation.consumed name checked]))));
   run "private cache files do not change the physical publication inventory" (fun () ->
       with_sources (fun directory _ _ ->
-          let snapshot = Library_validation.snapshot_sources directory in
+          let snapshot = Library_validation.snapshot_sources [directory] in
           let cache = Filename.concat directory ".graded" in
           Unix.mkdir cache 0o700;
           Out_channel.with_open_bin (Filename.concat cache "Private.grd") (fun _ -> ());

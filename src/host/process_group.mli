@@ -1,7 +1,9 @@
 (** Process groups for subprocesses owned by the host. *)
 val spawn : string -> string array -> Unix.file_descr -> Unix.file_descr -> Unix.file_descr -> int
 (** Start the program with the given standard input, output and error in a new
-    process group whose identifier is the returned child process identifier. *)
+    process group whose identifier is the returned child process identifier.
+    The child starts with every signal at its default action and none
+    blocked, whatever this process ignores or the calling thread blocks. *)
 
 val kill : int -> unit
 (** Send SIGKILL to the child's process group. Descendants that deliberately

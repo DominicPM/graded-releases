@@ -9,11 +9,17 @@ let position (p : Source.position) = Object ["line", integer p.line; "character"
 let read_position json : Source.position =
   {line = as_integer (member "line" json); character = as_integer (member "character" json)}
 
-let range (r : Source.range) = Object [
+(* A range in a theory's source as a client sees it: one held from a
+   check a recheck superseded without changing the interface is shown where
+   it now lies ({!Source_forwarding}). *)
+let forwarded_range (r : Source.range) = Object [
     "start", position (Source.position r.source r.start);
     "end", position (Source.position r.source r.stop)]
 
+let range r = forwarded_range (Source_forwarding.forward r)
+
 let cite (r : Source.range) =
+  let r = Source_forwarding.forward r in
   let path = Workspace.display (Source.uri r.source) in
   let name = match String.rindex_opt path '/' with
     | Some i -> String.sub path (i + 1) (String.length path - i - 1) | None -> path in
@@ -38,7 +44,9 @@ let sentence text =
   if String.contains text '\n' then text else
   match text.[String.length text - 1] with '.' | '?' | '!' -> text | _ -> text ^ "."
 
-let location r = Object ["uri", String (Source.uri r.Source.source); "range", range r]
+let location r =
+  let r = Source_forwarding.forward r in
+  Object ["uri", String (Source.uri r.Source.source); "range", forwarded_range r]
 
 (* Proof observations are bounded at their source, but extension-supplied
    details need not be. Keep protocol messages readable and bounded too,
@@ -73,8 +81,30 @@ let diagnostic ~related (diagnostic : Diagnostic.t) =
 
 let response id result = Object ["jsonrpc", String "2.0"; "id", id; "result", result]
 
+type error_code =
+  | Parse_error
+  | Invalid_request
+  | Method_not_found
+  | Invalid_params
+  | Internal_error
+  | Server_not_initialized
+  | Request_cancelled
+  | Content_modified
+  | Request_failed
+
+let error_number = function
+  | Parse_error -> -32700
+  | Invalid_request -> -32600
+  | Method_not_found -> -32601
+  | Invalid_params -> -32602
+  | Internal_error -> -32603
+  | Server_not_initialized -> -32002
+  | Request_cancelled -> -32800
+  | Content_modified -> -32801
+  | Request_failed -> -32803
+
 let error id code message = Object ["jsonrpc", String "2.0"; "id", id;
-    "error", Object ["code", integer code; "message", String message]]
+    "error", Object ["code", integer (error_number code); "message", String message]]
 
 let notification method_ params = Object ["jsonrpc", String "2.0"; "method", String method_; "params", params]
 

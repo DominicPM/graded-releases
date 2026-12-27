@@ -123,6 +123,71 @@ lemma referenced: shows ⊤ using helper by assumption
       ignore (Theory_document.snapshots (List.hd observed.results).proof);
       check "querying a deferred proof does not reverify its certificate" (List.length !seen = 3));
 
+  run "forked proofs check a theory exactly as an ordered check does" (fun () ->
+      (* Independent lemmas, an unused premise, a lemma citing an earlier
+         one, a rule registered between, and an expensive first proof that
+         gives helpers time to run the later ones. *)
+      let lemmas = List.init 12 (fun index -> Printf.sprintf "/// An independent fact.\nlemma fact%d: fixes p q : prop shows p \u{21D2} q \u{21D2} q \u{2227} p by iprover\n" index) in
+      let text = String.concat "\n" (["theory Example where\n";
+          "/// A slower first proof.\nlemma first: fixes a b c d : prop shows (a \u{2227} b \u{2227} c \u{2227} d) \u{21D2} (d \u{2227} c \u{2227} b \u{2227} a) by iprover\n"]
+          @ lemmas
+          @ ["/// An unused premise.\nlemma unused: fixes p q : prop assumes extra: p shows q \u{21D2} q by iprover\n";
+             "/// A citation of an earlier lemma.\nlemma cited: fixes p q : prop shows p \u{21D2} q \u{21D2} q \u{2227} p by (rule fact3)\n";
+             "/// A registered rule.\nlemma registered [simp]: fixes p : prop shows (p \u{2227} \u{22A4}) = p by auto\n";
+             "/// A proof after the rule.\nlemma after: fixes p : prop shows p \u{2227} \u{22A4} \u{21D2} p by simp\n"]) in
+      let document = parse text in
+      let initial = Theory.import ~name:document.name base [] in
+      (* A check of the theory as the one task of a load of [jobs], forking
+         its proofs onto the load's other places. *)
+      let in_load ~jobs document =
+        let places = Theory_scheduler.places ~jobs and outcome = ref None in
+        Theory_scheduler.run_with_steps ~places ~steps:(fun _ -> Search_control.default.max_steps) ~ready:(fun _ -> None)
+          ~priority:(fun _ -> 0) ~independent:false ~control:(Search_control.start Search_control.default)
+          ~dependencies:[|[]|] ~successful:(fun _ -> true) ~complete:(fun _ _ -> ())
+          ~publish:(fun _ checked -> outcome := Some checked)
+          ~prepare:(fun _ local -> Theory_document.check ~options:{Theory_document.default_check_options with
+                                                                   observe = false; control = Some local;
+                                                                   places = if jobs > 1 then Some places else None}
+                                     initial document);
+        Option.get !outcome in
+      let checked jobs = success (in_load ~jobs document) in
+      let ordered = checked 1 in
+      let summary (checked : Theory_document.checked) = List.map (fun (result : Theory_document.result) ->
+          List.map (fun (warning : Diagnostic.t) -> warning.code, warning.message, warning.primary.start, warning.primary.stop) result.warnings,
+          result.declared, result.provenance, result.source_checked,
+          Option.map (fun (timing : Theory_document.timing) -> timing.methods) result.timing) checked.results in
+      let digest checked = Theory_interface.digest ~imported:(fun _ -> None) checked in
+      check "the ordered check has an interface digest" (Option.is_some (digest ordered));
+      check "the ordered check warns of the unused premise"
+        (List.exists (fun (result : Theory_document.result) -> List.exists (fun (warning : Diagnostic.t) ->
+             warning.code = Diagnostic.Statement_unused_premise) result.warnings) ordered.results);
+      let forked = ref 0 in
+      for _ = 1 to 3 do
+        let parallel = checked 4 in
+        forked := !forked + parallel.forked;
+        check "every command has the ordered check's warnings, declarations, provenance, source checking, methods and engines"
+          (summary parallel = summary ordered);
+        check "every command proves a theorem recorded alike to the ordered check's"
+          (List.for_all2 (fun (left : Theory_document.result) (right : Theory_document.result) ->
+               match left.theorem, right.theorem with
+               | Some left, Some right -> Kernel.Image.recorded_alike left right
+               | None, None -> true
+               | _ -> false) ordered.results parallel.results);
+        check "every command reads the same occurrences"
+          (List.equal (fun (left : Theory_document.result) (right : Theory_document.result) ->
+               List.equal equal_occurrence left.occurrences right.occurrences) ordered.results parallel.results);
+        check "the interface digest is the ordered check's" (digest parallel = digest ordered)
+      done;
+      Check.measure "forked proofs adopted in three checks of %d commands: %d" (List.length ordered.results) !forked;
+      check "an ordered check forks nothing" (ordered.forked = 0);
+      (* A failure the helpers meet first is the ordered check's failure. *)
+      let failing = parse (String.concat "\n" (["theory Example where\n"] @ lemmas
+          @ ["/// Unprovable.\nlemma false_claim: fixes p q : prop shows p \u{21D2} q by iprover\n"] @ lemmas)) in
+      let failure jobs = match in_load ~jobs failing with
+        | Ok _ -> failwith "the unprovable lemma was accepted"
+        | Error (diagnostic : Diagnostic.t) -> diagnostic.code, diagnostic.message, diagnostic.primary.start, diagnostic.exhausted in
+      check "a forked check fails where, and as, the ordered check does" (failure 4 = failure 1));
+
   run "replayed proof observations are kept only for the proofs asked about most recently" (fun () ->
       let count = Theory_document.retained_replays + 1 in
       let document = parse ("theory Example where\n" ^ String.concat ""
@@ -212,7 +277,7 @@ lemma guard_false: shows lazy_list.view (guarded Data.Boolean.Basic.False x) = l
         ["done_view"; "repeat_view"; "prepend_view"; "clone_view"; "map_done"; "map_prepend";
          "guard_true"; "guard_false"]);
   run "copattern argument patterns dispatch their observation" (fun () ->
-      ignore (success (check_document {|theory Example where
+      check_ok "the observations are checked" (check_document {|theory Example where
 codata stream α where head : α, tail : stream α
 cofun countdown : nat → stream nat → stream nat where
   head (countdown n s) = n |
@@ -220,9 +285,9 @@ cofun countdown : nat → stream nat → stream nat where
   tail (countdown (Suc n) s) = countdown n s
 lemma countdown_zero: shows tail (countdown Zero s) = s by simp
 lemma countdown_step: shows tail (countdown (Suc n) s) = countdown n s by simp
-|})));
+|}));
   run "copattern input aliases and Boolean guards retain sequential coverage" (fun () ->
-      ignore (success (check_document {|theory Example where
+      check_ok "the guarded observations are checked" (check_document {|theory Example where
 codata stream α where head : α, tail : stream α
 pattern Small n : nat = (Zero | Suc Zero) as n
 cofun marked : nat → stream nat where
@@ -238,7 +303,7 @@ cofun guarded : (nat → Data.Boolean.Basic.bool) → nat → stream nat where
 lemma fallback:
   shows head (guarded (λn. Data.Boolean.Basic.False) (Suc Zero)) = Zero
 by simp
-|})));
+|}));
   run "omitted proof bounds are constructive" (fun () ->
       let checked = success (check_document
           "theory Example where lemma identity: shows p ⇒ p by auto ") in
@@ -530,6 +595,47 @@ by (simp add: shape.pair.def)
          | Ok document -> Theory_name.components document.name = ["Outer"; "Inner"; "Leaf"; "Deep"]
          | Error _ -> false));
 
+  run "a theory's header read alone is the header a whole reading gives" (fun () ->
+      (* Every theory of a library directory, and sources whose header ends
+         past the first prefixes read, or at their end, or never. *)
+      let rec files directory =
+        Sys.readdir directory |> Array.to_list |> List.sort compare |> List.concat_map (fun name ->
+            let path = Filename.concat directory name in
+            if Sys.is_directory path then files path else if Filename.check_suffix name ".grd" then [path] else []) in
+      let library = List.map (fun path -> path, In_channel.with_open_bin path In_channel.input_all)
+          (files "../src/mathematics/Algebra/Group") in
+      let long_documentation = String.concat "" (List.init 600 (fun index -> Printf.sprintf "/// Line %d of the theory's documentation.\n" index)) in
+      let constructed = [
+        "Long.grd", long_documentation ^ "theory Long where\nimport Data.Boolean.Basic\nopen import Data.Boolean.Decision as B\n/// A definition.\ndef x : prop where x = ⊤\n";
+        "Only.grd", "/// Imports alone.\ntheory Only where\nimport Data.Boolean.Basic public\n";
+        "Bare.grd", "theory Bare where\n";
+        "Linked.grd", "/// See [`theory@Data.Boolean.Basic`].\ntheory Linked where\nimport Data.Boolean.Basic\n";
+        "Broken.grd", "theory Broken where\nimport Data.Boolean.Basic\nimport Data.Boolean.Basic\n" ] in
+      let header_of (document : Theory_syntax.t) =
+        document.name, List.map (fun (import : Theory_syntax.import) -> import.path, import.site.start, import.site.stop, import.public) document.imports,
+        Option.map (fun block -> let span = Documentation.span block in span.Source.start, span.stop) document.documentation, document.theory_links,
+        List.map (fun (pragma : Pragma.t) -> pragma.range.start, pragma.range.stop) document.pragmas in
+      let agreeing = ref 0 in
+      List.iter (fun (path, text) ->
+          let source = Source.make ~uri:("file:///" ^ path) ~version:1 text in
+          match Theory_syntax.parse source, Theory_syntax.parse_header source with
+          | Ok whole, Some header ->
+              let prefix = List.filteri (fun index _ -> index < List.length header.commands) whole.commands in
+              check (path ^ ": the header agrees with the whole reading")
+                (header_of header = header_of whole && header.source == source
+                 && List.map (fun (command : Theory_syntax.command) -> command.range.start, command.range.stop) header.commands
+                    = List.map (fun (command : Theory_syntax.command) -> command.range.start, command.range.stop) prefix
+                 && List.for_all (fun (command : Theory_syntax.command) -> match command.node with
+                     | Theory_syntax.Import _ -> true | _ -> false) header.commands
+                 && (match List.nth_opt whole.commands (List.length header.commands) with
+                     | Some {node = Theory_syntax.Import _; _} -> false
+                     | Some _ | None -> true));
+              incr agreeing
+          | Ok _, None -> check (path ^ ": a header that reads is read alone") false
+          | Error _, header -> check (path ^ ": a header that fails is not read alone") (Option.is_none header)) (library @ constructed);
+      check "every header that reads is read alone, the library's among them"
+        (!agreeing = List.length library + 4 && List.length library > 100));
+
   run "imports belong in the header" (fun () ->
       let read text = Theory_syntax.parse (Source.make ~uri:"file:///Late.grd" ~version:1 text) in
       let refused name text =
@@ -719,6 +825,164 @@ lemma (at grade I) identity: shows p ⇒ p by (intro; assumption)
       let other_initial = Theory.import ~name:old.name base [] in
       let rebuilt = success (Theory_document.check ~options:{Theory_document.default_check_options with previous = Some previous} other_initial document) in
       check "different initial contexts never reuse commands" (rebuilt.reused = 0));
+
+  run "a lemma edited only in its proof keeps the results of the commands after it" (fun () ->
+      let source version first second = Source.make ~uri:"file:///Example.grd" ~version
+          ("theory Example where\ndata flag = Off | On\n" ^ first ^ "\ndata other = Left | Right\n" ^ second ^ "\n") in
+      let document version first second = parse_theory (source version first second) |> success in
+      let second = "lemma second: shows Off = Off using first by assumption" in
+      let old = document 1 "lemma first: shows Off = Off by refl" second in
+      let initial = Theory.import ~name:old.name base [] in
+      let options = {Theory_document.default_check_options with observe = false} in
+      let previous = success (Theory_document.check ~options initial old) in
+      let fact (checked : Theory_document.checked) name = Theory.fact checked.theory (Ident.of_string ("Example." ^ name)) in
+      let original = List.hd (fact previous "second").theorems in
+      let origin (checked : Theory_document.checked) name = match (fact checked name).origins with
+        | [range] when range.source == checked.document.source -> Source.slice range
+        | _ -> "" in
+      let edited = document 2 "lemma first: shows Off = Off\n  by  refl" second in
+      let current = success (Theory_document.check ~options:{options with previous = Some previous} initial edited) in
+      check_eq "the command before the edit is reused" ~show:string_of_int 1 current.reused;
+      check_eq "the commands after the edit are reused" ~show:string_of_int 2 current.reused_suffix;
+      check "a later theorem object is retained" (List.hd (fact current "second").theorems == original);
+      check "the edited lemma ran and the commands around it were kept"
+        (List.map (fun (result : Theory_document.result) -> result.provenance) current.results
+         = Theory_document.[Kept; Ran; Kept; Kept]);
+      check_eq "the edited lemma's fact has its current origin" ~show:Fun.id "lemma first: shows Off = Off\n  by  refl"
+        (origin current "first");
+      check_eq "a later fact moves with its command" ~show:Fun.id second (origin current "second");
+      let observations = Theory_document.snapshots (List.nth current.results 3).proof in
+      check "a kept proof replays at the current source" (observations <> [] && List.for_all (fun (snapshot : Proof_check.snapshot) ->
+          snapshot.range.source == current.document.source) observations);
+      (* A restated lemma changes what the lemma citing it reads, so that
+         lemma is checked again, and fails. *)
+      let failed = ref "" in
+      let restated = document 3 "lemma first: shows On = On by refl" second in
+      check "a restated lemma rechecks the commands after it"
+        (Result.is_error (Theory_document.check ~options:{options with previous = Some current;
+                                                                   on_failure = Some (fun prefix -> failed := Source.slice prefix.failed_command)}
+                            initial restated));
+      check_eq "the citing lemma fails" ~show:Fun.id second !failed);
+
+  run "the lemmas after restated lemmas keep the proofs that read none of their names" (fun () ->
+      let lines ?(other = "data other = Left | Right") first inserted = String.concat "\n"
+          (["theory Example where"; "data flag = Off | On"; first] @ inserted
+           @ ["lemma second: shows On = On by refl"; other; "lemma third: shows Left = Left by refl";
+              "lemma fourth: shows Off = Off using first by assumption"; ""]) in
+      let document ?other version first inserted =
+        parse_theory (Source.make ~uri:"file:///Example.grd" ~version (lines ?other first inserted)) |> success in
+      let old = document 1 "lemma first: shows Off = Off by refl" [] in
+      let initial = Theory.import ~name:old.name base [] in
+      let previous = success (Theory_document.check initial old) in
+      let result (checked : Theory_document.checked) name =
+        let index = Option.get (List.find_index (fun (command : Theory_syntax.command) ->
+            String.starts_with ~prefix:("lemma " ^ name ^ ":") (Source.slice command.range)) checked.document.commands) in
+        List.nth checked.results index in
+      let seconds checked name = Option.map (fun (timing : Theory_document.timing) -> timing.seconds) (result checked name).timing in
+      let theorem checked name = Option.get (result checked name).theorem in
+      let current = success (Theory_document.check ~options:{Theory_document.default_check_options with previous = Some previous}
+                               initial (document 2 "lemma first: shows (Off = Off) by refl" [])) in
+      check_eq "only the lemma reading neither the restated name nor a new declaration keeps its proof" ~show:string_of_int 1
+        current.reused_suffix;
+      check "the kept proof keeps the timing of the check that ran it" (seconds current "second" = seconds previous "second");
+      check "the kept proof counts as checked from source" (result current "second").source_checked;
+      check "the kept proof's theorem is marked kept" ((result current "second").provenance = Theory_document.Theorem_kept);
+      check "the lemmas checked again are marked as run"
+        ((result current "third").provenance = Theory_document.Ran && (result current "fourth").provenance = Theory_document.Ran);
+      check "the kept proof replays when observed" (Theory_document.snapshots (result current "second").proof <> []);
+      check "a theorem about a declaration made afresh is refused by the current signature"
+        (not (Kernel.Signature.admits (Theory.signature current.theory) (theorem previous "third")));
+      let inserted = success (Theory_document.check ~options:{Theory_document.default_check_options with previous = Some current}
+                                initial (document 3 "lemma first: shows (Off = Off) by refl" ["lemma inserted: shows On = On by refl"])) in
+      check_eq "an inserted lemma leaves the lemma citing another its proof" ~show:string_of_int 2 inserted.reused_suffix;
+      check "the citing lemma keeps its timing" (seconds inserted "fourth" = seconds current "fourth");
+      (* A restated lemma that a later lemma cites makes that one fail, as a
+         fresh check would, after the lemma that does not cite it. *)
+      let failed = ref None in
+      check "a restated cited lemma rechecks its citation"
+        (Result.is_error (Theory_document.check ~options:{Theory_document.default_check_options with
+                                                          previous = Some inserted; on_failure = Some (fun prefix -> failed := Some prefix)}
+                            initial (document 4 "lemma first: shows On = On by refl" ["lemma inserted: shows On = On by refl"])));
+      check "the citing lemma fails" (match !failed with
+          | Some prefix -> String.starts_with ~prefix:"lemma fourth:" (Source.slice prefix.failed_command)
+          | None -> false);
+      let registered = success (Theory_document.check initial (document 5 "lemma first [intro]: shows Off = Off by refl" [])) in
+      let restated = success (Theory_document.check ~options:{Theory_document.default_check_options with previous = Some registered}
+                                initial (document 6 "lemma first [intro]: shows (Off = Off) by refl" [])) in
+      check_eq "a restated rule may change any later proof" ~show:string_of_int 0 restated.reused_suffix;
+      let redeclared = success (Theory_document.check ~options:{Theory_document.default_check_options with previous = Some previous}
+                                  initial (document ~other:"data other = Left | Middle | Right" 7 "lemma first: shows Off = Off by refl" [])) in
+      check_eq "an edited declaration may change the goals of every later lemma" ~show:string_of_int 0 redeclared.reused_suffix;
+      check "the lemma whose goal changed is checked again" (seconds redeclared "third" <> seconds previous "third");
+      let traced = Search_control.start {Search_control.default with trace = Some ignore} in
+      let retraced = success (Theory_document.check ~options:{Theory_document.default_check_options with
+                                                              previous = Some previous; control = Some traced}
+                                initial (document 8 "lemma first: shows (Off = Off) by refl" [])) in
+      check_eq "a traced check keeps no later proof" ~show:string_of_int 0 retraced.reused_suffix);
+
+  run "a restated lemma of a locale leaves no later proof in a locale its theorem" (fun () ->
+      let lines again later = String.concat "\n"
+          ["theory Example where"; "locale Holding = fixes p : prop assumes holds: p where"; again;
+           "  lemma other: shows ⊤ by truth"; "end"; later; ""] in
+      let document version again later =
+        parse_theory (Source.make ~uri:"file:///Example.grd" ~version (lines again later)) |> success in
+      let old = document 1 "  lemma again: shows p by (exact holds)" "lemma outside: shows ⊤ by truth" in
+      let initial = Theory.import ~name:old.name base [] in
+      let previous = success (Theory_document.check initial old) in
+      let current = success (Theory_document.check ~options:{Theory_document.default_check_options with previous = Some previous}
+                               initial (document 2 "  lemma again: shows (p) by (exact holds)" "lemma outside: shows ⊤ by truth")) in
+      check_eq "only the lemma outside the locale keeps its proof" ~show:string_of_int 1 current.reused_suffix;
+      check "the lemma in the locale ran and the one outside kept its theorem"
+        (List.map (fun (result : Theory_document.result) -> result.provenance) current.results
+         = Theory_document.[Kept; Ran; Ran; Ran; Theorem_kept]));
+
+  run "a restated lemma leaves no later proof its theorem where a method may find the lemma unnamed" (fun () ->
+      let lines first = String.concat "\n"
+          ["theory Example where"; "data flag = Off | On"; first; "method closing = refl";
+           "lemma split: fixes x : flag shows x = x by (cases x; refl)"; "lemma scripted: shows On = On by closing";
+           "lemma plain: shows Off = Off by refl"; ""] in
+      let document version first = parse_theory (Source.make ~uri:"file:///Example.grd" ~version (lines first)) |> success in
+      let initial = Theory.import ~name:(Theory_name.of_string "Example") base [] in
+      let restate previous version first =
+        success (Theory_document.check ~options:{Theory_document.default_check_options with previous = Some previous}
+                   initial (document version first)) in
+      let provenances (checked : Theory_document.checked) =
+        List.map (fun (result : Theory_document.result) -> result.provenance) checked.results in
+      let previous = success (Theory_document.check initial (document 1 "lemma first: shows Off = Off by refl")) in
+      let current = restate previous 2 "lemma first: shows (Off = Off) by refl" in
+      check_eq "only the lemma that neither splits cases nor calls a script keeps its proof" ~show:string_of_int 1
+        current.reused_suffix;
+      check "the lemmas splitting cases or calling a script ran"
+        (provenances current = Theory_document.[Kept; Ran; Ran; Ran; Ran; Theorem_kept]);
+      (* [compute] reads [c.spec] and [induct] reads [t.induct] by the
+         names they build, which no proof need write. *)
+      let previous = success (Theory_document.check initial (document 3 "lemma flag.extra: shows Off = Off by refl")) in
+      let current = restate previous 4 "lemma flag.extra: shows (Off = Off) by refl" in
+      check_eq "a restated lemma named under a type keeps no later proof" ~show:string_of_int 0 current.reused_suffix);
+
+  run "relocation refuses a range with no place in the current source" (fun () ->
+      let previous = Source.make ~uri:"file:///Example.grd" ~version:1 "lemma a: shows ⊤ by truth\nlemma b: shows ⊤ by truth\n" in
+      let current = Source.make ~uri:"file:///Example.grd" ~version:2 "lemma a: shows ⊤\n  by (truth)\nlemma b: shows ⊤ by truth\n" in
+      let range source start stop = Source.range source start stop in
+      let first_stop = String.index (Source.text previous) '\n' in
+      let statement_stop = String.length "lemma a: shows ⊤" in
+      let current_stop = statement_stop + String.length "\n  by (truth)" in
+      let moves = [Command_relocation.around ~was:(range previous 0 first_stop) ~now:(range current 0 current_stop)
+                     ~edited:(range previous statement_stop first_stop);
+                   Command_relocation.moved ~was:(range previous (first_stop + 1) (Source.text previous |> String.length |> pred))
+                     ~now:(range current (current_stop + 1) (Source.text current |> String.length |> pred))] in
+      let relocate = Command_relocation.relocation previous moves in
+      let refused start stop = match relocate (range previous start stop) with
+        | _ -> false
+        | exception Invalid_argument _ -> true in
+      check_eq "the whole edited command moves to its current text" ~show:Fun.id "lemma a: shows ⊤\n  by (truth)"
+        (Source.slice (relocate (range previous 0 first_stop)));
+      check_eq "its statement keeps its place" ~show:Fun.id "shows ⊤" (Source.slice (relocate (range previous 9 statement_stop)));
+      check "a range starting in the old proof is refused" (refused (statement_stop + 4) first_stop);
+      check "a range ending in the old proof is refused" (refused 0 (statement_stop + 4));
+      check "a range escaping its command is refused" (refused (first_stop - 2) (first_stop + 3));
+      check_eq "a later command moves whole" ~show:Fun.id "lemma b"
+        (Source.slice (relocate (range previous (first_stop + 1) (first_stop + 8)))));
 
   run "deferred prefix reuse releases old documents and replays current locations" (fun () ->
       let initial = Theory.import ~name:(Theory_name.of_string "Example") base [] in
@@ -1219,7 +1483,7 @@ declare fixed [intro]
           "theory Bad where lemma (at grade C) excluded [simp]: shows p ∨ ¬p by blast lemma (at grade I) constructive: shows p ∨ ¬p by (intro; simp) "));
 
   run "lawful operations admit local dictionaries" (fun () ->
-      ignore (check_document {|theory Example where
+      check_ok "the local dictionaries are introduced" (check_document {|theory Example where
 class indexed α where
   index_value : α → nat
 
@@ -1240,7 +1504,7 @@ lemma local_point:
   assumes f x = x
     shows ∃d : pointed α. @point d = x ∧ @step d = f
   by (rule pointed.dictionary_intro; assumption)
-|} |> success));
+|}));
 
   (* Shared by the successful document and the one that must be refused, so
      that the two differ only in the bound the last lemma asks for. *)
@@ -2327,6 +2591,29 @@ lemma (at grade C) decided: fixes a b x : α shows x ∈ [a, b[ ∨ ¬(x ∈ [a,
         ["a substituted letter in a long name", "recolohr";
          "a transposition in a long name", "recoluor"]);
 
+  run "a name that spells a field selector is said to be the selector and no variable" (fun () ->
+      (* A selector is a constant in scope, so a lemma that uses its name
+         without declaring a variable reads the function, and the clash was
+         reported only as a type mismatch. A [fixes] declaration gives the
+         name to a variable, as it does for any constant. *)
+      let structure = "structure setting = Setting\n  /// The step.\n  rate : bool,\n  /// The stabiliser.\n  epsilon : bool\n" in
+      let lemma fixes = Printf.sprintf "theory Example where\nopen import Data.Boolean.Basic\n%s\nlemma stated:\n%s  assumes epsilon = True\n    shows epsilon = True\n\
+                                        using assms\nby simp\n" structure fixes in
+      (match check_document (lemma "") with
+       | Ok _ -> check "an undeclared epsilon is read as the selector" false
+       | Error diagnostic ->
+           check_eq "the failure is the mismatch of the function with a Boolean" ~show:Fun.id "elaboration.application"
+             (Diagnostic.code_name diagnostic.code);
+           check ("the selector is named: " ^ diagnostic.message)
+             (contains diagnostic.message "\u{201C}epsilon\u{201D} is the field selector \u{201C}Example.epsilon\u{201D} of \
+                                           \u{201C}Example.setting\u{201D}, a function in scope, and not a variable"));
+      check_ok "a declared variable shadows the selector" (check_document (lemma "  fixes epsilon : bool\n")));
+  run "a word of a failed text that is no name adds no clause to its diagnostic" (fun () ->
+      (* [x.1] has a component that is no name, so reading it refuses; the
+         note leaves it to the diagnostic that reports it, and reads the
+         text's other words. *)
+      check_eq "no clause for a word that is no name" ~show:Fun.id "" (Theory.hidden_constant_note base "x.1 = x.1");
+      check_eq "nor for a constant in scope" ~show:Fun.id "" (Theory.hidden_constant_note base "x.1 = True"));
   run "a variable named as a constant no import makes visible is a warning naming its theory" (fun () ->
       (* [Lib] declares the constants; [Between] imports it, so that [Lib]
          is in the ancestry of a theory importing [Between] but no import
@@ -2350,6 +2637,14 @@ lemma (at grade C) decided: fixes a b x : α shows x ∈ [a, b[ ∨ ¬(x ∈ [a,
         |> List.filter (fun (warning : Diagnostic.t) -> warning.code = Diagnostic.Term_hidden_constant) in
       let expected = "\u{201C}beacon\u{201D} is bound as a variable here; Lib declares a constant \u{201C}beacon\u{201D}: \
                       import it to use the constant" in
+      (* A proof's local claim that generalises such a name is refused
+         before its proof runs. *)
+      let refused imports body = match checked imports ("theory Root where\n" ^ body ^ "\n") with
+        | Ok _ -> None
+        | Error (diagnostic : Diagnostic.t) when diagnostic.code = Diagnostic.Term_hidden_constant -> Some diagnostic
+        | Error (diagnostic : Diagnostic.t) -> failwith (Diagnostic.code_name diagnostic.code ^ ": " ^ diagnostic.message) in
+      let local_refusal = expected ^ "; a local claim may not generalise a name so read: declare a variable meant to \
+                                      share the name in the claim's for clause" in
       (match warnings [between] "lemma stated: shows beacon \u{22A4} = beacon \u{22A4} by auto" with
        | [warning] ->
            check_eq "a statement's warning names the declaring theory" ~show:Fun.id expected warning.message;
@@ -2366,12 +2661,13 @@ lemma (at grade C) decided: fixes a b x : α shows x ∈ [a, b[ ∨ ¬(x ∈ [a,
            check_eq "a prepared statement carries the warning" ~show:(String.concat "; ") [expected]
              (List.map (fun (warning : Diagnostic.t) -> warning.message) (Theory_document.warnings prepared))
        | _ -> check "one command" false);
-      (match warnings [between] "lemma local: shows \u{22A4}\nproof -\n  have beacon \u{22A4} = beacon \u{22A4} by auto\n\
+      (match refused [between] "lemma local: shows \u{22A4}\nproof -\n  have beacon \u{22A4} = beacon \u{22A4} by auto\n\
                                  show ?thesis by truth\nqed" with
-       | [warning] ->
-           check_eq "a local statement's warning names the declaring theory" ~show:Fun.id expected warning.message;
-           check_eq "it is located in the local statement" ~show:Fun.id "beacon" (Source.slice warning.primary)
-       | warnings -> check (Printf.sprintf "one local warning, not %d" (List.length warnings)) false);
+       | Some diagnostic ->
+           check_eq "a local claim's refusal names the declaring theory" ~show:Fun.id local_refusal diagnostic.message;
+           check_eq "it is located in the local claim" ~show:Fun.id "beacon" (Source.slice diagnostic.primary);
+           check "it is an error" (diagnostic.severity = Diagnostic.Error)
+       | None -> check "the local claim is refused" false);
       List.iter (fun (what, imports, body) -> check what (warnings imports body = []))
         ["a visible constant", [lib], "open import Lib\nlemma visible: shows beacon \u{22A4} = beacon \u{22A4} by auto";
          "a fixed variable", [between], "lemma fixed: fixes beacon : prop \u{2192} prop shows beacon \u{22A4} = beacon \u{22A4} by auto";
@@ -2418,26 +2714,26 @@ lemma (at grade C) decided: fixes a b x : α shows x ∈ [a, b[ ∨ ¬(x ∈ [a,
                 (contains warning.message ("Lib declares a constant \u{201C}" ^ name ^ "\u{201D}"))
           | found -> check (Printf.sprintf "%s has one compatible warning, not %d" name (List.length found)) false)
         ["polymorphic"; "constrained"];
-      (match warnings [between] "open import Data.Boolean.Basic\n\
+      (match refused [between] "open import Data.Boolean.Basic\n\
           lemma mixed: shows \u{22A4}\nproof -\n\
             have beacon True = beacon True by auto\n\
             have beacon \u{22A4} = beacon \u{22A4} by auto\n\
             show ?thesis by truth\nqed" with
-       | [warning] -> check_eq "an incompatible occurrence does not hide a later compatible one"
-           ~show:Fun.id expected warning.message
-       | found -> check (Printf.sprintf "one later compatible warning, not %d" (List.length found)) false);
+       | Some diagnostic -> check_eq "an incompatible occurrence does not hide a later compatible one"
+           ~show:Fun.id local_refusal diagnostic.message
+       | None -> check "the later compatible claim is refused" false);
       (* A word only a hidden theory's notation reads is a variable too, as
          [notb] is where the Booleans are not imported. *)
-      (match warnings [between] "lemma local_notation: shows \u{22A4}\nproof -\n\
+      (match refused [between] "lemma local_notation: shows \u{22A4}\nproof -\n\
                                  have (\u{03BB}x. flipb (x \u{2227} \u{22A4})) = (\u{03BB}x. flipb x) by auto\n\
                                  show ?thesis by truth\nqed" with
-       | [warning] ->
-           check_eq "a hidden notation's word is named with its theory" ~show:Fun.id
-             "\u{201C}flipb\u{201D} is bound as a variable here; Lib declares the notation \u{201C}flipped\u{201D} \
-              that reads it: import it to use the notation"
-             warning.message;
-           check_eq "it is located where the word is first written" ~show:Fun.id "flipb" (Source.slice warning.primary)
-       | found -> check (Printf.sprintf "one hidden-notation warning, not %d" (List.length found)) false);
+       | Some diagnostic ->
+           check ("a hidden notation's word is named with its theory: " ^ diagnostic.message)
+             (String.starts_with ~prefix:"\u{201C}flipb\u{201D} is bound as a variable here; Lib declares the notation \
+                                          \u{201C}flipped\u{201D} that reads it: import it to use the notation"
+                diagnostic.message);
+           check_eq "it is located where the word is first written" ~show:Fun.id "flipb" (Source.slice diagnostic.primary)
+       | None -> check "the local claim is refused" false);
       (* An imported theory that is not opened declares the constant: the
          name alone does not reach it, and is read as a variable. *)
       (match warnings [lib] "import Lib\nlemma unopened: shows beacon \u{22A4} = beacon \u{22A4} by auto" with

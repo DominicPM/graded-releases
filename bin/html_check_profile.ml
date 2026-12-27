@@ -140,9 +140,9 @@ let verifier profile verify (input : Theory_loader.verification_input) =
        observe_proved = (fun obligation ->
            session.observe_proved obligation;
            incr (if obligation.source_checked then authored else certified));
-       install = (fun initial ->
+       install = (fun document initial ->
            mark profile theory "installStartUs";
-           let installed = session.install initial in
+           let installed = session.install document initial in
            let at = now profile in
            update profile theory (fun row ->
                row.installed <- Some (Option.is_some installed);

@@ -21,11 +21,12 @@ let not_identity =
 let separately_identified = [ "trusted" ]
 
 (** Files directly under [src]: re-exports of modules whose sources the
-    digests already cover, the umbrella of the public library, and the
-    digests themselves. *)
+    digests already cover, the umbrella of the public library, the digests
+    themselves, and the release version, which decides no theory's meaning. *)
 let root_files =
   [ "frontend_identity.ml"; "frontend_identity.mli"; "kernel.ml"; "kernel.mli"; "prelude.ml"; "prelude.mli";
-    "text.ml"; "text.mli"; "trusted_identity.ml"; "trusted_identity.mli"; "world.ml"; "world.mli" ]
+    "release.ml"; "release.mli"; "release_identifier.ml"; "release_identifier.mli"; "text.ml"; "text.mli";
+    "trusted_identity.ml"; "trusted_identity.mli"; "world.ml"; "world.mli" ]
 
 let read path = In_channel.with_open_bin path In_channel.input_all
 

@@ -4,25 +4,24 @@ open Graded
 open Graded_presentation
 open Check
 
-let contains text part = Option.is_some (Text.find text part)
 let html = Html.to_string
 
 let () =
   run "a grade is shown in words, with a badge linked to its place on the page of grades" (fun () ->
-      check_eq "the default" ~show:Fun.id "intuitionistic logic" (Grades.words (World.Below (World.I, World.Plain)));
-      check_eq "unrestricted choice" ~show:Fun.id "unrestricted choice, above every other world" (Grades.words World.Ch);
+      check_eq "the default" ~show:Fun.id "intuitionistic logic" (Grades.words World.(make I Plain));
+      check_eq "unrestricted choice" ~show:Fun.id "unrestricted choice, above every other world" (Grades.words World.choice);
       check_eq "a logic and a choice principle" ~show:Fun.id "classical logic and dependent choice"
-        (Grades.words (World.Below (World.C, World.Dc)));
-      let badge = html (Grades.badge (World.Below (World.I, World.Plain))) in
+        (Grades.words World.(make C Dc));
+      let badge = html (Grades.badge World.(make I Plain)) in
       check ("the default is the quiet badge: " ^ badge)
         (contains badge "class=\"grade grade-I\"" && contains badge "href=\"grades.html#grade-I\""
          && contains badge "title=\"Grade I: intuitionistic logic\"" && contains badge "aria-label=\"Grade I: intuitionistic logic\"");
       check "an intermediate logic is marked as such"
-        (contains (html (Grades.badge (World.Below (World.W, World.Plain)))) "class=\"grade grade-intermediate\"");
+        (contains (html (Grades.badge World.(make W Plain))) "class=\"grade grade-intermediate\"");
       check "classical logic with choice carries both marks"
-        (contains (html (Grades.badge (World.Below (World.C, World.Cc)))) "class=\"grade grade-classical grade-choice\"");
+        (contains (html (Grades.badge World.(make C Cc))) "class=\"grade grade-classical grade-choice\"");
       check "unrestricted choice is classical and choice"
-        (contains (html (Grades.badge World.Ch)) "class=\"grade grade-classical grade-choice\""));
+        (contains (html (Grades.badge World.choice)) "class=\"grade grade-classical grade-choice\""));
   run "the table of grades names every world, and so does the page" (fun () ->
       let table = Grades.search_table () in
       check "it defines the map" (String.starts_with ~prefix:"window.gradedGrades=" table && String.ends_with ~suffix:";\n" table);

@@ -210,7 +210,7 @@ let define environment ?control ?simp ~tuple ~fact analysis =
               right_disjunction smaller (conj same (levels rest below)) in
     match levels plan.columns (right_side (conclusion unfolded)) with
     | proof -> generalise_list variables (List.fold_right discharge guards (equality_modus_ponens (sym unfolded) proof))
-    | exception Refusal.Refused reason -> unproved environment analysis ~tuple call reason in
+    | exception Refusal.Refused {reason; _} -> unproved environment analysis ~tuple call reason in
   let calls = Well_founded_definition.calls analysis in
   let certificate obligation =
     let rec strip term = if is_forall term then let v, body = destruct_forall term in let vs, b = strip body in v :: vs, b else [], term in

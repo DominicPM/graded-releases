@@ -104,7 +104,8 @@ const mermaid = () => ({
   assert.equal(drawable.classList.contains('undrawn'), false, 'a drawn diagram is not marked');
   assert.deepEqual([...drawable.svg.attributes], [['role', 'img'], ['aria-label', 'Described: graph LR; draws --> fine']],
     'a drawing is an image named by its description');
-  assert.equal(drawable.caption.attributes.get('aria-hidden'), 'true', 'a drawn diagram\'s caption is not read twice');
+  assert.equal(drawable.caption.attributes.has('aria-hidden'), false,
+    'a drawn diagram\'s caption, which may hold links and mathematics, stays readable');
   assert.equal(broken.classList.contains('undrawn'), true, 'a diagram Mermaid cannot draw is marked undrawn');
   assert.equal(broken.caption.attributes.has('aria-hidden'), false, 'an undrawn diagram keeps its caption');
   assert.equal(reported.length, 1, 'a diagram Mermaid cannot draw is reported');

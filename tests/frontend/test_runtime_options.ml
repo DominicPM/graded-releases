@@ -5,6 +5,7 @@ open Check
    registers an exit handler and interrupts itself. *)
 let () =
   if Array.length Sys.argv = 3 && Sys.argv.(1) = "interrupt-child" then (
+    helper ();
     let marker = Sys.argv.(2) in
     Runtime_options.main ~program:"interrupted" ~workload:Solving ~usage:"interrupted" (fun () ->
         at_exit (fun () -> Out_channel.with_open_bin marker (fun channel -> output_string channel "flushed"));
@@ -126,7 +127,7 @@ let () =
       check "zero disables a previously configured budget"
         ((Graded.Runtime_memory.usage ()).limit_bytes = None
          && not (Graded.Runtime_memory.pressured ()) && not (Graded.Runtime_memory.exhausted ()));
-      invalid_with "a negative budget is refused" "memory limit must be a nonnegative number of MiB" (fun () -> parse ["--memory-limit"; "-1"]);
+      check "a negative budget is a usage error" (refused ["--memory-limit"; "-1"]);
       check "a refused budget leaves the policy unchanged" ((Graded.Runtime_memory.usage ()).limit_bytes = None));
   run "batch commands default to source checking and long-lived engines to the proof cache" (fun () ->
       let options = parse [] in
@@ -221,6 +222,48 @@ let () =
              && J.member "hits" status = J.integer 0 && J.member "writes" status = J.integer 0
              && J.member "fromImage" status = J.integer 0)));
 
+  run "GRADED_SIGNED_IMAGES=off trusts no builder and opens no shared store, whatever the configuration lists" (fun () ->
+      (* A configuration directory that trusts a builder and names a shared store. *)
+      let configuration = temporary_directory "graded-options-configuration-" in
+      let listed = Filename.concat configuration "graded" in
+      Unix.mkdir listed 0o700;
+      let key = Filename.concat configuration "farm" in
+      if Sys.command (Printf.sprintf "ssh-keygen -q -t ed25519 -N '' -C farm -f %s" (Filename.quote key)) <> 0 then
+        failwith "ssh-keygen could not make a key";
+      let builders = Filename.concat listed "trusted-builders" in
+      Out_channel.with_open_bin builders (fun channel ->
+          output_string channel (In_channel.with_open_bin (key ^ ".pub") In_channel.input_all));
+      Unix.chmod builders 0o600;
+      let shared = temporary_directory "graded-options-shared-" in
+      Out_channel.with_open_bin (Filename.concat shared "graded-shared-images") (fun channel ->
+          output_string channel "graded-shared-image-store 1\n");
+      Out_channel.with_open_bin (Filename.concat listed "shared-images") (fun channel -> output_string channel (shared ^ "\n"));
+      let saved = List.map (fun name -> name, Sys.getenv_opt name) ["XDG_CONFIG_HOME"; "GRADED_SIGNED_IMAGES"] in
+      let restore () = List.iter (fun (name, value) -> Unix.putenv name (Option.value value ~default:"")) saved in
+      Fun.protect ~finally:restore (fun () ->
+          Unix.putenv "XDG_CONFIG_HOME" configuration;
+          let status signed =
+            Unix.putenv "GRADED_SIGNED_IMAGES" signed;
+            let directory = Filename.concat (temporary_directory "graded-options-signed-") "cache" in
+            let setup = Runtime_options.setup (parse ["--artefacts"; "cache"; "--artefact-cache"; directory]) in
+            Fun.protect ~finally:(fun () -> close setup) (fun () ->
+                let module J = Graded_wire.Json in
+                let status = Runtime_options.artefact_status setup in
+                J.member "trustedBuilders" status, J.member "sharedStores" status) in
+          let module J = Graded_wire.Json in
+          check "by default the configured builder is trusted and the configured store read"
+            (status "" = (J.integer 1, J.Array [J.String shared]));
+          check "with the switch, neither" (status "off" = (J.integer 0, J.Array []));
+          Unix.putenv "GRADED_SIGNED_IMAGES" "off";
+          List.iter (fun arguments ->
+              let option = List.hd arguments in
+              check (option ^ " is refused with the switch")
+                (try ignore (parse arguments); false
+                 with Runtime_options.Usage reason -> contains reason (option ^ " reads signed images, which GRADED_SIGNED_IMAGES=off forbids")))
+            [["--shared-images"; shared]; ["--trusted-builder"; key ^ ".pub"]; ["--verify-images"]];
+          Unix.putenv "GRADED_SIGNED_IMAGES" "no";
+          check "a value other than off is refused" (refused [])));
+
   run "an interrupt unwinds to the exit handlers and exits 130" (fun () ->
       let marker = Filename.concat (temporary_directory "graded-options-interrupt-") "flushed" in
       (* The program is this one, re-run to interrupt itself: a process that
@@ -232,5 +275,21 @@ let () =
       let _, status = Unix.waitpid [] pid in
       check "the process exits 130, as an interrupted command does" (status = Unix.WEXITED 130);
       check "the exit handlers ran" (Sys.file_exists marker));
+
+  run "a root that cannot be opened is a usage error, found before any work" (fun () ->
+      let missing = Filename.concat (temporary_directory "graded-options-root-") "missing" in
+      check "a missing root is refused while parsing" (refused ["--root"; missing]);
+      let file = Filename.concat (temporary_directory "graded-options-root-") "file" in
+      Out_channel.with_open_bin file (fun channel -> output_string channel "");
+      check "a root that is a file is refused while parsing" (refused ["--root"; file]));
+
+  run "a failure is classified by what it says of the input, not by where it arose" (fun () ->
+      let status exn = fst (Runtime_options.failure exn) in
+      check "an interruption during cleanup is an interruption" (status (Fun.Finally_raised Sys.Break) = 130);
+      check "an exhaustion during cleanup is an exhaustion"
+        (status (Fun.Finally_raised (Graded.Control_exception.limit "the budget")) = 4);
+      check "another failure during cleanup is a defect" (status (Fun.Finally_raised Not_found) = 3);
+      check_eq "a usage error states its reason as a fragment" ~show:snd (2, "no theory was named")
+        (Runtime_options.failure (Runtime_options.Usage "No theory was named.")));
 
   finish ()

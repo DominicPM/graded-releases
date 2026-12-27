@@ -48,7 +48,7 @@ let load text =
   let result = Theory_loader.load !loader ~read (Theory_name.of_string "ArrayMappingExample") in
   (match result with Ok (current, _) -> loader := current | Error _ -> ());
   result
-let chosen = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
+let loaded_entry = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
 let entries theory = List.filter_map P.project (Target_mapping_registry.entries (Theory.environment theory).target_mappings)
 let refused expected text = match load text with
   | Ok _ -> false
@@ -60,7 +60,7 @@ let refused expected text = match load text with
 let name term = fst (Syntax.destruct_constant term)
 let () =
   run "the library presentation binds every law for Rust" (fun () ->
-      let checked = chosen (load "theory ArrayMappingExample where\nimport Language.Extraction.Mappings.Array\n") in
+      let checked = loaded_entry (load "theory ArrayMappingExample where\nimport Language.Extraction.Mappings.Array\n") in
       match entries checked.theory with
       | [entry] ->
           check "it is the library's array presentation"
@@ -87,7 +87,7 @@ let () =
             (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false)
       | _ -> failwith "the library declares one array presentation");
   run "a presentation binds only the laws it lists" (fun () ->
-      let checked = chosen (load (header ^ "native_mapping array : arr α where\n  array Arr\n"
+      let checked = loaded_entry (load (header ^ "native_mapping array : arr α where\n  array Arr\n"
           ^ "  length array_length\n  target rust array\n")) in
       check "a single length law needs no option presentation" (match entries checked.theory with
         | [entry] -> List.length entry.laws = 1 && entry.none = None && entry.some = None

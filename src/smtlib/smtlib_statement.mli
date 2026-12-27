@@ -196,9 +196,3 @@ val of_script : string -> (statement, string) result
     produces. The front end's
     elaboration charges the work hook ([Solver_control]), so a caller's
     deadline can bound it ({!Smt_solve.monitored}). *)
-
-val source : imports:string list -> statement -> string
-(** The statement as the body of a theory read in the vocabulary
-    [imports]: an [open import] line for each, in order; a comment naming the sort that each type variable stands
-    for and the symbol of each renamed variable; and the declaration. The
-    parts are separated by blank lines. *)

@@ -316,6 +316,8 @@ let difference left right =
       Search_control.step control; not (Names.mem name right.names)) left.names in
   Names.fold (fun _ entry state -> register ~control state entry) names empty
 
+let same_names left right = List.equal String.equal (List.map fst (Names.bindings left.names)) (List.map fst (Names.bindings right.names))
+
 let map_origins relocate state =
   let changed = ref false in
   let names = Names.map (fun entry -> Work_budget.step (); match entry.origin with

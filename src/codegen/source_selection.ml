@@ -88,7 +88,7 @@ let resolve selection constant =
         Ok {constant; equations; implementation; origin; context; dictionary_classes; presentation = None;
             instance = None})
   with Refused problem -> Error [problem]
-     | Refusal.Refused message -> Error [Problem.make Problem.Selection message]
+     | Refusal.Refused {reason = message; _} -> Error [Problem.make Problem.Selection message]
 let presentation selection constant =
   let signature = Theory.signature selection.theory and bound = selection.world in
   match declaring selection constant with

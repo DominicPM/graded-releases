@@ -28,7 +28,7 @@ let read input action =
   try Ok (action ()) with
   | Callback_guard.Raised (error, backtrace) -> reraise_callback error backtrace
   | Rejected diagnostic | Diagnostic.Rejected diagnostic | Lexer.Error diagnostic -> Error diagnostic
-  | Refusal.Refused message ->
+  | Refusal.Refused {reason = message; _} ->
       Error (Diagnostic.error ~code:Diagnostic.Parse_input ~phase:Diagnostic.Parsing input message)
 
 let text_input text = Source.whole (Source.make ~uri:"<input>" ~version:0 text)

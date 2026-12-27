@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,8 @@ import weakref
 
 MCP = str(pathlib.Path(sys.argv.pop(1)).resolve())
 LSP = str(pathlib.Path(sys.argv.pop(1)).resolve())
+# The command-line tool built beside the server.
+CLI = str(pathlib.Path(MCP).with_name("graded_cli.exe"))
 
 # Waiting on the servers is bounded only to stop a hung test: no machine load
 # delays a correct run this many seconds, so reaching it means the awaited
@@ -38,9 +41,63 @@ def socket_path(root, suffix=".sock"):
     return directory / (hashlib.md5(str(root.resolve()).encode()).hexdigest() + suffix)
 
 
+JSON_TYPES = {
+    "object": lambda value: isinstance(value, dict),
+    "array": lambda value: isinstance(value, list),
+    "string": lambda value: isinstance(value, str),
+    "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+    "number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+    "boolean": lambda value: isinstance(value, bool),
+    "null": lambda value: value is None,
+}
+
+
+def schema_mismatches(schema, value, path="result"):
+    """Where a value departs from the JSON Schema a tool declares for it.
+    Beyond the schema's own rules, an object whose schema lists its
+    properties may have no member the schema does not declare, unless the
+    schema gives additionalProperties: the declared output must describe
+    what is returned, not merely admit it."""
+    if not isinstance(schema, dict):
+        return []
+    for combinator in ("anyOf", "oneOf"):
+        if combinator in schema:
+            branches = [schema_mismatches(branch, value, path) for branch in schema[combinator]]
+            if all(branches):
+                return [f"{path}: matches none of {combinator}: " + "; ".join(branch[0] for branch in branches)]
+    declared = schema.get("type")
+    if declared is not None:
+        types = declared if isinstance(declared, list) else [declared]
+        if not any(JSON_TYPES[kind](value) for kind in types):
+            return [f"{path}: {json.dumps(value)[:80]} is not of type {declared}"]
+    if "enum" in schema and value not in schema["enum"]:
+        return [f"{path}: {json.dumps(value)[:80]} is not one of {schema['enum']}"]
+    if "const" in schema and value != schema["const"]:
+        return [f"{path}: {json.dumps(value)[:80]} is not {json.dumps(schema['const'])}"]
+    mismatches = []
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        extra = schema.get("additionalProperties")
+        for name in schema.get("required", []):
+            if name not in value:
+                mismatches.append(f"{path}: the required member {name} is missing")
+        for name, member in value.items():
+            if name in properties:
+                mismatches += schema_mismatches(properties[name], member, f"{path}.{name}")
+            elif isinstance(extra, dict):
+                mismatches += schema_mismatches(extra, member, f"{path}.{name}")
+            elif extra is False or ("properties" in schema and extra is None):
+                mismatches.append(f"{path}: the member {name} is not declared")
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for index, item in enumerate(value):
+            mismatches += schema_mismatches(schema["items"], item, f"{path}[{index}]")
+    return mismatches
+
+
 class Client:
     def __init__(self, root, lsp=False, grace=PATIENCE, options=()):
         self.lsp = lsp
+        self.output_schemas = None
         self.serial = 0
         self.responses = queue.Queue()
         self.seen = []
@@ -130,7 +187,21 @@ class Client:
         result = self.request("tools/call", {"name": name, "arguments": arguments})
         if result.get("isError"):
             raise AssertionError(result)
+        self.conforms(name, result["structuredContent"])
         return result["structuredContent"]
+
+    def conforms(self, name, structured):
+        """Check a successful result against the output schema its tool
+        declares, which is built apart from the result."""
+        if self.lsp:
+            return
+        if self.output_schemas is None:
+            self.output_schemas = {tool["name"]: tool["outputSchema"]
+                                   for tool in self.request("tools/list", {})["tools"]}
+        mismatches = schema_mismatches(self.output_schemas[name], structured)
+        if mismatches:
+            raise AssertionError(f"{name} returned what its output schema does not declare:\n  "
+                                 + "\n  ".join(mismatches[:20]))
 
     def failure(self, name, **arguments):
         result = self.request("tools/call", {"name": name, "arguments": arguments})
@@ -558,12 +629,16 @@ class ResearchTests(unittest.TestCase):
 
     def test_failed_proof_profiles_preserve_classification_and_input(self):
         goal = self.goal("lemma unavailable: fixes p : prop shows p")
-        for method, budget in (("assumption", {}), ("iprover", {"maxSteps": 1})):
+        # A method that does not prove its goal is a verdict; one that spends
+        # its steps is not, and says so.
+        for method, budget, code, outcome in (("assumption", {}, "proof.failed", "failed"),
+                                              ("iprover", {"maxSteps": 1}, "proof.resource", "exhausted")):
             quiet = self.client.failure("graded_experiment", branch=goal, method=method, **budget)
             detailed = self.client.failure("graded_experiment", branch=goal, method=method,
                                            trace=True, **budget)
-            self.assertEqual(quiet["code"], detailed["code"])
-            self.assertIn(quiet["code"], ("proof.failed", "proof.resource"))
+            self.assertEqual((quiet["code"], quiet["outcome"]), (code, outcome))
+            self.assertEqual((detailed["code"], detailed["outcome"]), (code, outcome))
+            self.assertEqual(quiet["diagnostic"].get("exhausted", False), outcome == "exhausted")
             self.assertEqual(quiet.get("diagnostic"), detailed.get("diagnostic"))
             self.assertEqual(quiet["error"], detailed["error"])
             self.assertEqual(quiet["usage"]["searchSteps"], detailed["usage"]["searchSteps"])
@@ -580,7 +655,7 @@ class ResearchTests(unittest.TestCase):
             arguments={"branch": goal, "method": "iprover", "trace": True, "maxSteps": 1})["job"]
         terminal = self.client.await_job(job)
         self.assertEqual(terminal["status"], "failed")
-        self.assertEqual(terminal["failure"]["code"], quiet["code"])
+        self.assertEqual((terminal["failure"]["code"], terminal["failure"]["outcome"]), ("proof.resource", "exhausted"))
         self.assertIn("profile", terminal["failure"])
 
     def test_restore_returns_a_compact_receipt_with_state_available_on_demand(self):
@@ -914,6 +989,29 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result["status"], "proved")
         self.assertGreater(result["usage"]["searchSteps"], 0)
 
+    def test_the_command_line_profile_counts_a_theorys_work_as_the_theory_profile_does(self):
+        # Both check the theory from its source with no image store, so
+        # both count every unit of work its commands charge.
+        (self.root / "Counted.grd").write_text(
+            "theory Counted where\nlemma swap: shows p ∧ q ==> q ∧ p by auto\nlemma same: shows p ==> p by (intro; assumption)\n")
+        job = self.client.call("graded_manage", action="submit", tool="graded_context", theoryProfile=True,
+                               arguments={"theory": "Counted"})["job"]
+        self.assertEqual(self.client.await_job(job)["status"], "completed")
+        rows = self.client.call("graded_manage", action="profile", handle=job)["theoryProfile"]["rows"]
+        timing, = [row["timing"] for row in rows if row["theory"] == "Counted"]
+        self.assertEqual(timing["route"], "document")
+        environment = dict(os.environ, XDG_CACHE_HOME=self.client.cache)
+        run = subprocess.run([CLI, "check", "--root", str(self.root), "--cold", "--profile", "Counted"],
+                             capture_output=True, text=True, timeout=PATIENCE, env=environment)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        work = re.search(r"^Checking Counted from its source charged (\d+) work units;", run.stdout, re.MULTILINE)
+        self.assertIsNotNone(work, run.stdout)
+        self.assertEqual(int(work.group(1)), timing["documentSteps"])
+        # The declarations' search steps, which the automation's limits
+        # bound, are a part of that work, not the same count.
+        search = sum(int(steps) for steps in re.findall(r"^ +(\d+) steps ", run.stdout, re.MULTILINE))
+        self.assertLess(search, timing["documentSteps"])
+
     def test_failures_report_their_usage_as_results_do(self):
         fields = {"searchSteps", "theorySteps", "queuedMilliseconds", "elapsedMilliseconds"}
         goal = self.goal("lemma unprovable: shows p")
@@ -927,8 +1025,8 @@ class ResearchTests(unittest.TestCase):
 
     def test_results_and_failures_carry_the_servers_load(self):
         fields = {"pressure", "activeOperations", "operationCapacity", "queuedOperations", "connectionCapacity",
-                  "theoriesChecking", "theoriesDiscovering", "theoriesQueued", "oldestQueuedSeconds", "cores",
-                  "waitingOperations", "abandonedOperations",
+                  "theoriesChecking", "theoriesDiscovering", "theoriesQueued", "theoriesDraining",
+                  "oldestQueuedSeconds", "cores", "waitingOperations", "abandonedOperations",
                   "busyDomains", "estimatedWaitSeconds"}
         goal = self.goal("lemma identity: shows p ==> p")
         proved = self.client.call("graded_experiment", branch=goal, method="intro; assumption")
@@ -951,7 +1049,7 @@ class ResearchTests(unittest.TestCase):
         self.assertIn("graded_experiment", status["typicalSeconds"])
 
     def test_every_failure_has_a_stable_code(self):
-        # Every failure is {code, error, diagnostic?, errors?, retryable?,
+        # Every failure is {code, outcome, error, diagnostic?, errors?, retryable?,
         # retryAfterSeconds?} beside its usage and the server's load,
         # whatever refused it.
         goal = self.goal("lemma unprovable: shows p")
@@ -967,7 +1065,8 @@ class ResearchTests(unittest.TestCase):
             with self.subTest(code=code, tool=tool):
                 failure = self.client.failure(tool, **arguments)
                 self.assertEqual(failure["code"], code)
-                self.assertLessEqual(set(failure), {"code", "error", "diagnostic", "errors", "retryable",
+                self.assertEqual(failure["outcome"], "failed" if code == "proof.failed" else "refused")
+                self.assertLessEqual(set(failure), {"code", "outcome", "error", "diagnostic", "errors", "retryable",
                                                     "retryAfterSeconds", "usage", "load"})
         self.assertIn("maxSteps", self.client.error("graded_experiment", branch=goal, method="auto", maxSteps="many"))
         self.assertIn("maxSteps", self.client.error("graded_experiment", branch=goal, method="auto", maxSteps=0))
@@ -1588,9 +1687,10 @@ class ResearchTests(unittest.TestCase):
         (self.root / "Beneath.grd").write_text("theory Beneath where\nimport First\nlemma own: shows ⊤ by (truth)\n")
         refusal = self.client.error("graded_commit", action="prepare", uri=base.as_uri(),
                                     replacements=[{"old": "lemma fact", "new": "lemma renamed"}])
-        self.assertIn("the edit breaks 2 theories:", refusal)
-        self.assertIn("- the edit breaks the importing theory First: ", refusal)
-        self.assertIn("- the edit breaks the importing theory Second: ", refusal)
+        # The two break with the same message, so are named together.
+        self.assertIn("the edit breaks the importing theory First, and 1 other theories with the same message (Second): ",
+                      refusal)
+        self.assertIn("Unknown fact Base.fact", refusal)
         self.assertNotIn("Fine", refusal)
         self.assertIn("1 importing theory is blocked beneath a broken one, so not checked: Beneath", refusal)
 
@@ -1613,7 +1713,7 @@ class ResearchTests(unittest.TestCase):
                            error["diagnostic"]["location"]["range"]["start"]["line"]) for error in refusal["errors"]],
                          [("failed", [], "fact.unknown", 1), ("unavailable", ["broken"], "declaration.unavailable", 2),
                           ("failed", [], "fact.unknown", 3)])
-        self.assertEqual(refusal["diagnostic"], refusal["errors"][0]["diagnostic"])
+        self.assertNotIn("diagnostic", refusal)
         self.assertEqual([related["location"]["range"]["start"]["line"]
                           for related in refusal["errors"][1]["diagnostic"]["related"]], [1])
         self.assertIn("2 failing commands, 1 command not checked since it needs what failed:", refusal["error"])
@@ -1823,6 +1923,137 @@ class ResearchTests(unittest.TestCase):
             self.client = Client(self.root)
 
 
+class LibraryTests(unittest.TestCase):
+    """A session on a library's root reads the libraries it requires, found
+    beside it, admits imports as the library does, and writes only its own."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="graded-mcp-libraries-")
+        self.shelf = pathlib.Path(self.temp.name).resolve()
+        def write(relative, text):
+            path = self.shelf / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        write("base/library.json", '{"name": "base", "namespaces": ["Base"]}\n')
+        write("base/Base/Fact.grd", "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        write("other/library.json", '{"name": "other", "namespaces": ["Other"]}\n')
+        write("other/Other/Fact.grd", "theory Other.Fact where\n")
+        write("user/library.json", '{"name": "user", "requires": ["base"], "namespaces": ["User"]}\n')
+        write("user/User/User.grd", "/// The library's theories.\ntheory User.User where\n\nimport User.Top public\n")
+        write("user/User/Top.grd", "/// The top.\ntheory User.Top where\n\nimport Base.Fact\n")
+        self.client = Client(self.shelf / "user")
+
+    def tearDown(self):
+        self.client.close()
+        self.temp.cleanup()
+
+    def test_a_session_reads_its_requirements_and_changes_only_its_own_library(self):
+        top = (self.shelf / "user/User/Top.grd").as_uri()
+        context = self.client.call("graded_context", theory="User.Top")["context"]
+        branch = self.client.call("graded_formulate", context=context,
+                                  declaration="lemma top: shows ⊤")["branch"]
+        proved = self.client.call("graded_experiment", branch=branch, method="(exact Base.Fact.fact)")
+        self.assertEqual(proved["status"], "proved")
+        prepared = self.client.call("graded_commit", action="prepare", uri=top,
+                                    text="/// The top.\ntheory User.Top where\n\nimport Base.Fact\n\n"
+                                         "/// The truth, from the base library.\nlemma top: shows ⊤ by (exact Base.Fact.fact)\n")
+        self.assertTrue(prepared["token"])
+        refused = self.client.failure("graded_commit", action="prepare", uri=top,
+                                      text="/// The top.\ntheory User.Top where\n\nimport Other.Fact\n")
+        self.assertEqual(refused["code"], "import.boundary")
+        self.assertIn("library owns the theory Other.Fact", refused["error"])
+        fact = self.shelf / "base/Base/Fact.grd"
+        refused = self.client.failure("graded_commit", action="prepare", uri=fact.as_uri(), text="theory Base.Fact where\n")
+        self.assertEqual(refused["code"], "commit.read_only")
+        self.assertIn("belongs to the library base, not user", refused["error"])
+        self.assertEqual(fact.read_text(), "theory Base.Fact where\nlemma fact: shows ⊤ by (truth)\n")
+        refused = self.client.failure("graded_commit", action="prepare", uri=(self.shelf / "user/User/Extra.grd").as_uri(),
+                                      text="/// Another.\ntheory User.Extra where\n")
+        self.assertEqual(refused["code"], "commit.structure")
+        self.assertIn("User.User: missing public import User.Extra", refused["error"])
+
+
+    def test_the_editor_checks_a_requirement_s_file_and_refuses_an_unrequired_import(self):
+        editor = Client(self.shelf / "user", lsp=True)
+        try:
+            def published(uri):
+                return editor.next(lambda message: message.get("method") == "textDocument/publishDiagnostics"
+                                   and message["params"]["uri"] == uri)["params"]["diagnostics"]
+            fact = self.shelf / "base/Base/Fact.grd"
+            editor.send("textDocument/didOpen", {"textDocument": {
+                "uri": fact.as_uri(), "languageId": "graded", "version": 1, "text": fact.read_text()}})
+            self.assertEqual(published(fact.as_uri()), [])
+            top = self.shelf / "user/User/Top.grd"
+            editor.send("textDocument/didOpen", {"textDocument": {
+                "uri": top.as_uri(), "languageId": "graded", "version": 1, "text": "theory User.Top where\nimport Other.Fact\n"}})
+            codes = [diagnostic.get("code") for diagnostic in published(top.as_uri())]
+            self.assertIn("import.boundary", codes)
+        finally:
+            editor.close()
+
+class LibraryMoveTests(unittest.TestCase):
+    """A session naming other libraries writable moves theories unchanged
+    into a library its batch creates, checked with every library together."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="graded-mcp-move-")
+        self.shelf = pathlib.Path(self.temp.name).resolve()
+        def write(relative, text):
+            path = self.shelf / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        write("math/library.json", '{"name": "math", "namespaces": ["Language", "Prelude"]}\n')
+        write("math/Prelude/Prelude.grd", "theory Prelude.Prelude where\n")
+        write("math/Language/Language.grd",
+              "theory Language.Language where\n\nimport Language.Other public\nimport Language.Sail.Sail public\n")
+        write("math/Language/Other.grd", "theory Language.Other where\nlemma fact: shows ⊤ by (truth)\n")
+        write("math/Language/Sail/Sail.grd", "theory Language.Sail.Sail where\n\nimport Language.Sail.Basic public\n")
+        write("math/Language/Sail/Basic.grd",
+              "theory Language.Sail.Basic where\n\nimport Language.Other\nlemma basic: shows ⊤ by (exact Language.Other.fact)\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def relocation(self, name):
+        relative = name.replace(".", "/") + ".grd"
+        source = self.shelf / "math" / relative
+        return {"uri": (self.shelf / "sail" / relative).as_uri(),
+                "moveFrom": {"uri": source.as_uri(),
+                             "baseDigest": hashlib.blake2b(source.read_bytes(), digest_size=32).hexdigest()}}
+
+    def test_a_batch_creates_a_library_and_moves_theories_into_it(self):
+        client = Client(self.shelf / "math", options=("--standalone", "--writable-library", "sail"))
+        try:
+            manifest = '{"name": "sail", "requires": ["math"], "namespaces": ["Language.Sail"]}\n'
+            umbrella = {"uri": (self.shelf / "math/Language/Language.grd").as_uri(),
+                        "text": "theory Language.Language where\n\nimport Language.Other public\n"}
+            partial = client.failure("graded_commit", action="prepare", edits=[
+                {"uri": (self.shelf / "sail/library.json").as_uri(), "text": manifest},
+                self.relocation("Language.Sail.Basic"), umbrella])
+            self.assertEqual(partial["code"], "commit.structure")
+            self.assertIn("Language.Sail.Sail: the library sail owns it", partial["error"])
+            prepared = client.call("graded_commit", action="prepare", edits=[
+                {"uri": (self.shelf / "sail/library.json").as_uri(), "text": manifest},
+                self.relocation("Language.Sail.Basic"), self.relocation("Language.Sail.Sail"), umbrella])
+            self.assertEqual([edit["kind"] for edit in prepared["edits"]],
+                             ["manifest", "relocation", "relocation", "theory"])
+            receipt = client.call("graded_apply", token=prepared["token"], idempotencyKey="move")
+            self.assertEqual(receipt["status"], "applied")
+            self.assertEqual((self.shelf / "sail/library.json").read_text(), manifest)
+            self.assertEqual(list((self.shelf / "math/Language/Sail").glob("*.grd")), [])
+            self.assertIn("lemma basic", (self.shelf / "sail/Language/Sail/Basic.grd").read_text())
+            # The session reads the moved theory from the library it moved to.
+            context = client.call("graded_context", theory="Language.Sail.Basic")["context"]
+            branch = client.call("graded_formulate", context=context, declaration="lemma again: shows ⊤")["branch"]
+            self.assertEqual(client.call("graded_experiment", branch=branch,
+                                         method="(exact Language.Sail.Basic.basic)")["status"], "proved")
+        finally:
+            client.close()
+
+    def test_only_the_process_serving_research_names_libraries_writable(self):
+        run = subprocess.run([MCP, "--root", str(self.shelf / "math"), "--writable-library", "sail"],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PATIENCE)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("--writable-library applies to the process serving research", run.stderr)
+
 class OptionTests(unittest.TestCase):
     def test_research_waits_must_be_positive_and_finite(self):
         with tempfile.TemporaryDirectory(prefix="graded-options-") as root:
@@ -1833,6 +2064,25 @@ class OptionTests(unittest.TestCase):
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PATIENCE)
                         self.assertEqual(run.returncode, 2, run.stderr)
                         self.assertIn(f"{option} must be positive and finite", run.stderr)
+
+    def test_research_and_editor_servers_check_proofs_in_order(self):
+        # Research never forks proofs across domains, and no server option
+        # asks it to: an agent reads only final results, never a proof
+        # still running.
+        with tempfile.TemporaryDirectory(prefix="graded-options-") as root:
+            for program in (MCP, LSP):
+                run = subprocess.run([program, "--root", root, "--fork-proofs"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=PATIENCE)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn("--fork-proofs", run.stderr)
+            client = Client(pathlib.Path(root))
+            try:
+                tools = client.request("tools/list", {})["tools"]
+                arguments = [name for tool in tools for name in tool["inputSchema"]["properties"]]
+                self.assertTrue(arguments)
+                self.assertFalse([name for name in arguments if "fork" in name.lower()])
+            finally:
+                client.close()
 
 
 if __name__ == "__main__":

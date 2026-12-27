@@ -4,10 +4,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 
 let theory, contexts = Library_fixture.load_export (Foundation.create (Bootstrap.create ())) "SymbolicWord" {|theory SymbolicWord where
 import Arithmetic.Natural.Addition
@@ -100,10 +98,6 @@ let generate backend =
     failwith (String.concat "\n" (List.map Problem.text generated.problems));
   Option.get generated.candidate
 
-let contains text part =
-  let rec loop index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || loop (index + 1)) in
-  loop 0
 
 let () =
   run "a deeply nested ground index type is named once" (fun () ->

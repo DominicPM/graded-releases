@@ -13,9 +13,11 @@ open Rust_ir
     destination; the constants lowered as Rust constants; the type
     variables each definition's item requires to be [Clone] and ['static];
     how each callback parameter, by its index, is received; the positions of
-    the array parameters each definition only reads, which it borrows; for
-    each callback parameter the argument positions at which it receives a
-    reference, the arguments the definition uses again after calling it;
+    the function parameters each definition receives as shared [Rc<dyn Fn>]
+    values rather than as callbacks; the positions of the array parameters
+    each definition only reads, which it borrows; for each callback
+    parameter the argument positions at which it receives a reference, the
+    arguments the definition uses again after calling it;
     each function rebuilding a record with one field replaced, with the
     record's constructor by absolute path, the field's position and those of
     the parameters giving the record and the new field; each straight-line
@@ -35,6 +37,7 @@ type tables = {
   clone_requirements : Names.t Terms.t ref;
   static_requirements : Names.t Terms.t ref;
   callable_requirements : (int * callback) list Terms.t ref;
+  shared_parameters : int list Terms.t ref;
   lent_parameters : int list Terms.t ref;
   lent_callback_arguments : (int * int list) list Terms.t ref;
   updaters : (constructor_ref * int * int * int) Terms.t ref;

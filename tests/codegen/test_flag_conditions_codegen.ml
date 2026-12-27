@@ -3,7 +3,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "FlagConditions" ({|theory FlagConditions where
 open import Data.Boolean.Basic
 open import Data.Boolean.Equality
@@ -41,15 +41,12 @@ roots = [%S]
 profile = %S
 |} root profile))) |> fun configuration -> List.hd configuration.targets
 let client profile candidate =
-  let directory = Filename.temp_file "graded-flag-conditions-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output text) in
-  let execute program arguments =
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
-        ~description:"flag condition native truth table" ~program ~arguments () in
-    if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name))
-      (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-flag-conditions-" (fun directory ->
+    let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output text) in
+    let execute program arguments =
+      let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
+          ~description:"flag condition native truth table" ~program ~arguments () in
+      if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
     List.iter (fun (artifact : Native.artifact) -> write artifact.path artifact.contents) candidate.Native.artifacts;
     let source = List.find (fun (artifact : Native.artifact) -> artifact.role = Source) candidate.artifacts in
     let executable = Filename.concat directory "client" in

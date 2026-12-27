@@ -185,7 +185,7 @@ by evaluate
                       (Evaluation.fold_conversion (environment ()) goal) goal) in
                 check label (closed_constructive theorem && Kernel.alpha_equal (Kernel.conclusion theorem) statement);
                 true
-              with Refusal.Refused message | Search_control.Resource_limit {message; _} ->
+              with Refusal.Refused {reason = message; _} | Search_control.Resource_limit {message; _} ->
                 check (label ^ ": " ^ message) false;
                 false in
             if proved then verify rest in

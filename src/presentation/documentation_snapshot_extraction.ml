@@ -144,6 +144,8 @@ type t = {
   tagged : Tag_index.t;
   site : Entity_card.site;
   uses : Cross_reference.t;
+  asset_root : Theory_name.t -> string option;
+  (** The root of the library owning a theory, beneath which its figures lie. *)
   figures : Figure_assets.collector;
   lock : Mutex.t;
   added : (string, unit) Hashtbl.t;
@@ -155,6 +157,8 @@ type t = {
   mutable introduction : Documentation.t option;
   mutable roots_added : (Theory_name.t * Theory_document.Presentation.t * Source_html.t option) list;
   (** The roots, whose pages may present the whole library, written last. *)
+  mutable roots_written : Catalogue.area list option;
+  (** The catalogue the roots' pages presented, once they are written. *)
 }
 
 (* The source bytes the theories being frozen may have between them.
@@ -177,21 +181,21 @@ let grading catalogue =
   {candidates; basenames; under; copies = Hashtbl.create 64; owned = Hashtbl.create 1024;
    interpreted = Hashtbl.create 64; made = Hashtbl.create 64; holders = Hashtbl.create 64}
 
-let start ?(jobs = 1) ?(catalogue = []) ?(tags = []) ?asset_root ?cache ~bodies ~base ~roots ~diagnostic_source
+let start ?(jobs = 1) ?(catalogue = []) ?(tags = []) ?(asset_root = fun _ -> None) ?cache ?published ~bodies ~base ~roots ~diagnostic_source
     ~source_fingerprint ~documentation_fingerprint () =
   let store = Snapshot.Bodies.create bodies in
   let jobs = max 1 jobs in
   match Parallel.pool ~workers:jobs ~capacity:jobs ~budget:freeze_budget () with
   | exception error -> Snapshot.Bodies.abandon store; raise error
   | pool ->
-      let index = Entity_index.create () and scopes = Entity_scope.create () in
+      let index = Entity_index.create ?published () and scopes = Entity_scope.create () in
       let tagged = Tag_index.create tags in
       {store; pool; cache; keys = Hashtbl.create 1024; tags; roots; diagnostic_source; source_fingerprint; documentation_fingerprint;
        active = Hashtbl.create jobs;
        index; scopes; tagged; site = Entity_card.site index ~base ~tags:tagged ~store ~scopes;
-       uses = Cross_reference.create (); figures = Figure_assets.collector ?asset_root (); lock = Mutex.create ();
+       uses = Cross_reference.create (); asset_root; figures = Figure_assets.collector (); lock = Mutex.create ();
        added = Hashtbl.create 1024; headers = Hashtbl.create 256; frozen = Hashtbl.create 1024;
-       graded = grading catalogue; introduction = None; roots_added = []}
+       graded = grading catalogue; introduction = None; roots_added = []; roots_written = None}
 
 let card_linker index : Documentation_html.linker = {href = Entity_index.href index; referenced = ignore; popups = false; deferred = true}
 
@@ -240,7 +244,7 @@ let freeze_theory extraction ?overview ?prepared ?key name (checked : Theory_doc
       Mutex.protect extraction.lock (fun () -> Hashtbl.remove extraction.active name_string)) @@ fun () ->
   let store = extraction.store in
   let figures = figure_blocks checked in
-  if figures <> [] then Figure_assets.gather extraction.figures figures;
+  if figures <> [] then Figure_assets.gather ?asset_root:(extraction.asset_root name) extraction.figures figures;
   let fragment = fragment extraction ?overview ?prepared ?key name checked in
   let frozen = {
     pages = List.map (page store) fragment.pages; cards = List.map (store_asset store) fragment.cards;
@@ -354,7 +358,18 @@ let add extraction name (checked : Theory_document.Presentation.t) =
   let fresh = Mutex.protect extraction.lock (fun () ->
       let key = Theory_name.to_string name in
       not (Hashtbl.mem extraction.added key) && (Hashtbl.add extraction.added key (); true)) in
-  if fresh then begin
+  match if fresh then Entity_index.published extraction.index name else None with
+  | Some address ->
+      (* Another site publishes the theory's pages: it is indexed, so that
+         what it declares links there, and nothing more is kept of it. Its
+         importers' pages depend on where its declarations lie, which its
+         source decides, and on that site's address. *)
+      Entity_index.declare extraction.index ~summarise:(fun _ _ _ -> Html.empty) name checked;
+      let key = Option.map (fun cache ->
+          let own = Fragment_cache.key cache ~name ~source:checked.document.source ~registry:extraction.tags ~imports:[] in
+          Digest.BLAKE256.to_hex (Digest.BLAKE256.string ("published\000" ^ address ^ "\000" ^ own))) extraction.cache in
+      Mutex.protect extraction.lock (fun () -> Hashtbl.replace extraction.keys (Theory_name.to_string name) key)
+  | None -> if fresh then begin
     let site = extraction.site in
     let scope = Theory.Presentation.of_theory checked.theory in
     let summarise index _ documentation =
@@ -418,36 +433,51 @@ let root_keys extraction theories overview =
         let site = Digest.BLAKE256.to_hex (Digest.BLAKE256.string (Buffer.contents buffer)) in
         Some (fun name -> Digest.BLAKE256.to_hex (Digest.BLAKE256.string (site ^ Theory_name.to_string name))))
 
-(* Once every theory is added: the root pages, the uses spliced into each
-   theory page, the breadcrumbs through the directories above each theory,
-   and everything presenting the whole library. *)
+(* Once every theory is added: the root pages, which may present the whole
+   library, written once every other theory's job has ended, so that what
+   they cite is cited after everything those jobs cite. Their checked
+   theories go with them. *)
+let write_roots ?(catalogue = []) extraction =
+  match extraction.roots_written with
+  | Some written ->
+      if written <> catalogue then invalid_arg "Documentation_snapshot_extraction: the roots were written with another catalogue"
+  | None ->
+      let {index; tagged; roots; _} = extraction in
+      Parallel.finish extraction.pool;
+      let started = Hashtbl.create 1024 in
+      List.iter (fun candidate -> Hashtbl.replace started candidate ()) extraction.graded.candidates;
+      if not (List.for_all (Hashtbl.mem started) (Catalogue.candidates catalogue)) then invalid_arg "Documentation_snapshot_extraction.finish: a catalogue the extraction did not start with";
+      let grade = grade extraction in
+      let roots_added = Mutex.protect extraction.lock (fun () ->
+          let added = extraction.roots_added in extraction.roots_added <- []; added) in
+      let theories = Entity_index.theories index in
+      let overview = if catalogue = [] || roots_added = [] then None
+        else
+          let cited = ref [] in
+          let linker : Documentation_html.linker = {
+            href = Entity_index.href index; popups = true; deferred = true;
+            referenced = (fun entity -> cited := entity :: !cited)} in
+          let rendered, _ = Library_index.overview index ~grades:grade ~tags:tagged ~roots ~catalogue linker in
+          Some (rendered, List.sort_uniq Documentation.compare_entity !cited) in
+      let keys = if roots_added = [] then None else root_keys extraction theories overview in
+      let overview = Option.map (fun (rendered, cited) (linker : Documentation_html.linker) ->
+          List.iter linker.referenced cited;
+          rendered) overview in
+      List.iter (fun (name, checked, prepared) ->
+          let key = Option.map (fun key -> key name) keys in
+          freeze_theory extraction ?overview ?prepared ?key name checked)
+        (List.sort (fun (left, _, _) (right, _, _) ->
+             String.compare (Theory_name.to_string left) (Theory_name.to_string right)) roots_added);
+      extraction.roots_written <- Some catalogue
+
+(* Once the roots are written: the uses spliced into each theory page, the
+   breadcrumbs through the directories above each theory, and everything
+   else presenting the whole library. *)
 let complete extraction ~catalogue =
+  write_roots ~catalogue extraction;
   let {store; index; tagged; site; roots; tags; diagnostic_source; _} = extraction in
-  Parallel.finish extraction.pool;
-  let started = Hashtbl.create 1024 in
-  List.iter (fun candidate -> Hashtbl.replace started candidate ()) extraction.graded.candidates;
-  if not (List.for_all (Hashtbl.mem started) (Catalogue.candidates catalogue)) then invalid_arg "Documentation_snapshot_extraction.finish: a catalogue the extraction did not start with";
   let grade = grade extraction in
-  let roots_added = Mutex.protect extraction.lock (fun () ->
-      let added = extraction.roots_added in extraction.roots_added <- []; added) in
   let theories = Entity_index.theories index in
-  let overview = if catalogue = [] || roots_added = [] then None
-    else
-      let cited = ref [] in
-      let linker : Documentation_html.linker = {
-        href = Entity_index.href index; popups = true; deferred = true;
-        referenced = (fun entity -> cited := entity :: !cited)} in
-      let rendered, _ = Library_index.overview index ~grades:grade ~tags:tagged ~roots ~catalogue linker in
-      Some (rendered, List.sort_uniq Documentation.compare_entity !cited) in
-  let keys = if roots_added = [] then None else root_keys extraction theories overview in
-  let overview = Option.map (fun (rendered, cited) (linker : Documentation_html.linker) ->
-      List.iter linker.referenced cited;
-      rendered) overview in
-  List.iter (fun (name, checked, prepared) ->
-      let key = Option.map (fun key -> key name) keys in
-      freeze_theory extraction ?overview ?prepared ?key name checked)
-    (List.sort (fun (left, _, _) (right, _, _) ->
-         String.compare (Theory_name.to_string left) (Theory_name.to_string right)) roots_added);
   let frozen = List.map (fun (theory : Entity_index.theory) ->
       let name = theory.name in
       let frozen = Hashtbl.find extraction.frozen (Theory_name.to_string name) in
@@ -509,12 +539,9 @@ let finish ?(catalogue = []) extraction =
       snapshot
   | exception error -> abandon extraction; raise error
 
-let freeze ?jobs ?catalogue ?tags ?asset_root ?cache ~bodies ~base ~roots ~diagnostic_source
-    ~source_fingerprint ~documentation_fingerprint presentations =
-  let extraction = start ?jobs ?catalogue ?tags ?asset_root ?cache ~bodies ~base ~roots ~diagnostic_source
-      ~source_fingerprint ~documentation_fingerprint () in
-  (* Every import before its importers, as checking finishes them; of
-     theories that could come in either order, the first by name. *)
+(* Every import before its importers, as checking finishes them; of
+   theories that could come in either order, the first by name. *)
+let order presentations =
   let by_name = Hashtbl.create 64 in
   List.iter (fun ((name, _) as entry) ->
       let key = Theory_name.to_string name in
@@ -529,6 +556,12 @@ let freeze ?jobs ?catalogue ?tags ?asset_root ?cache ~bodies ~base ~roots ~diagn
           ordered := (name, checked) :: !ordered) (Hashtbl.find_opt by_name key)
     end in
   List.iter visit (List.sort_uniq String.compare (List.map (fun (name, _) -> Theory_name.to_string name) presentations));
-  match List.iter (fun (name, checked) -> add extraction name checked) (List.rev !ordered) with
+  List.rev !ordered
+
+let freeze ?jobs ?catalogue ?tags ?asset_root ?cache ?published ~bodies ~base ~roots ~diagnostic_source
+    ~source_fingerprint ~documentation_fingerprint presentations =
+  let extraction = start ?jobs ?catalogue ?tags ?asset_root ?cache ?published ~bodies ~base ~roots ~diagnostic_source
+      ~source_fingerprint ~documentation_fingerprint () in
+  match List.iter (fun (name, checked) -> add extraction name checked) (order presentations) with
   | () -> finish ?catalogue extraction
   | exception error -> abandon extraction; raise error

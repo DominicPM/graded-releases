@@ -113,7 +113,7 @@ let declare (callbacks : callbacks) (spec : Datatype_spec.t) =
               let body = substitute_types [ hole, alpha_variable ] ty in
               let nesting =
                 try callbacks.resolve ~name:(internal ("field_" ^ string_of_int i ^ "_" ^ string_of_int a)) ~hole body
-                with Refusal.Refused reason ->
+                with Refusal.Refused {reason; _} ->
                   Refusal.refuse ("data: constructor " ^ Ident.basename constructor.name ^ " of the nonuniform type "
                                   ^ basename ^ " has a field of type " ^ show_type ty ^ ", which must store "
                                   ^ show_type alpha ^ " in a certified container: " ^ reason) in

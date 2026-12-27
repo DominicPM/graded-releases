@@ -13,17 +13,19 @@ module By_name = Stdlib.Map.Make (String)
 
 type lifecycle = Starting | Running | Shutdown | Exited of int
 
-type imports = { checked : int; total : int; current : Theory_name.t list }
+type imports = Checking_notification.imports = { checked : int; total : int; current : Theory_name.t list }
 
-type discovery = { read : int; found : int; latest : Theory_name.t }
+type discovery = Checking_notification.discovery = { read : int; found : int; latest : Theory_name.t }
 
-type loading = Discovering of discovery | Importing of imports
+type loading = Checking_notification.loading = Discovering of discovery | Importing of imports
 
-(* What [graded/theories] last said of a theory: its state, the URIs of its
-   imports and, once its retained outcome is [outdated], that outcome's
-   verdict and the URI of the import whose change outdated it, if not its
-   own file's. *)
-type theory = { state : string; imports : string list; verdict : string option; changed : string option }
+type standing = Checking_notification.standing =
+  | Decided of Checking_state.document
+  | Outdated of { verdict : Checking_state.verdict; changed : string option }
+  | Unchecked
+
+(* What [graded/theories] last said of a theory. *)
+type theory = Checking_notification.theory = { state : standing; imports : string list }
 
 (* What [graded/theories] says of the theories the shared cache retains,
    apart from those open documents decide, and what it was computed from:
@@ -50,8 +52,10 @@ type library = {
 type currency = Current | File_changed | Import_changed of Theory_name.t
 
 (* Per-version derived data. Entries are replaced when the URI's source
-   changes, so the table only ever saves recomputation. *)
-type features = { text : Document_text.t; folding : Graded_wire.Json.t Lazy.t; header : Uris.t Lazy.t }
+   changes, so the table only ever saves recomputation. Both the protocol loop
+   and the domain answering a replayed request use it, so its parts are
+   computed with {!Shared_lazy}. *)
+type features = { text : Document_text.t; folding : Graded_wire.Json.t Shared_lazy.t; header : Uris.t Shared_lazy.t }
 
 (* The closed theories asked to be checked, in order, with their URIs; [names]
    are their theory names, so that asking again is noticed at once. A theory
@@ -105,9 +109,11 @@ type views = {
       so that hover, definition and completion can answer while typing. *)
   imported : (Source.t * Diagnostic.t) By_uri.t;
   (** Failures in an import, relocated to the importing document's clause. *)
-  features : (string, features) Hashtbl.t;
+  features : features By_uri.t Atomic.t;
   (** Tokens and folds of each open document's current version, computed on
-      first use. Only the main domain reads it. *)
+      first use. The protocol loop and the domain answering a replayed
+      request, which shares this table through the session it was given,
+      both read and add to it, each change replacing the whole map at once. *)
   held : held By_uri.t;
   (** Open documents that are never checked, by URI. They receive
       syntax-only features while their text is known. *)
@@ -198,7 +204,7 @@ type outcome = {
       failure in an import can be traced back to an import clause. *)
 }
 
-exception Request_error of int * string
+exception Request_error of Lsp_json.error_code * string
 
 (* The closed-theory queue: appended to, taken from the front, and pushed
    back onto the front when a check must be retried one theory at a time. *)
@@ -229,7 +235,7 @@ let create ?authority ?read ?(dependants = fun ~poll:_ _ -> []) ?(search_work = 
    active = None;
    loading = None;
    client = {related = false; semantic_refresh = false; refresh_serial = 0; refresh_pending = None};
-   views = {crashed = By_uri.empty; last_checked = By_uri.empty; imported = By_uri.empty; held = By_uri.empty; features = Hashtbl.create 16};
+   views = {crashed = By_uri.empty; last_checked = By_uri.empty; imported = By_uri.empty; held = By_uri.empty; features = Atomic.make By_uri.empty};
    search = {renderings = Proof_tools.renderings (); search_work};
    closed = {authority; read; dependants; queued = empty_queue; background = []; withdrawn = false; asked = 0; finished = 0};
    reports = {stale = By_name.empty; reported = By_uri.empty; library = None; documented = Uris.empty};
@@ -239,37 +245,13 @@ let stopping state = match state.lifecycle with Shutdown | Exited _ -> true | St
 
 let exit_code state = match state.lifecycle with Exited code -> Some code | Starting | Running | Shutdown -> None
 
-(* How many of the theories a tally's check is checking a status names:
-   the earliest begun, which have run longest, and then only how many more
-   there are, so that a status stays small however many processors check. *)
-let named_theories = 3
-
-let imports_json {checked; total; current} =
-  let rec first count = function
-    | name :: rest when count < named_theories -> String (Theory_name.to_string name) :: first (count + 1) rest
-    | _ -> [] in
-  let named = first 0 current in
-  Object ["checked", integer checked; "total", integer total; "current", Array named;
-          "more", integer (List.length current - List.length named)]
-
-let discovery_json {read; found; latest} =
-  Object ["read", integer read; "found", integer found; "latest", String (Theory_name.to_string latest)]
-
-(* A [failed] document that was never checked says why: it is [held], as
-   when it has no theory name, or checking it [crashed]. A [pending] document
+(* A [failed] document that was never checked says why: it is held, as
+   when it has no theory name, or checking it crashed. A [pending] document
    names the document whose check it waits behind, and a [checking] one, or
    a [pending] one whose superseded check still loads its imports, may say
    how far they have been discovered or loaded. *)
 let status_of ?reason ?behind ?imports source generation state =
-  Lsp_json.notification "graded/status" (Object (["uri", String (Source.uri source);
-      "version", integer (Source.version source); "generation", integer generation; "state", String state]
-      @ Option.fold ~none:[] ~some:(fun (kind, (diagnostic : Diagnostic.t)) ->
-          ["reason", Object ["kind", String kind; "message", String (Lsp_json.sentence diagnostic.message)]]) reason
-      @ Option.fold ~none:[] ~some:(fun uri -> ["queuedBehind", String uri]) behind
-      @ (match imports with
-          | Some (Discovering discovery) -> ["discovery", discovery_json discovery]
-          | Some (Importing imports) -> ["imports", imports_json imports]
-          | None -> [])))
+  Checking_notification.encode (Status {source; generation; state; reason; queued_behind = behind; loading = imports})
 
 let crash state (document : Document_engine.document) =
   match By_uri.find_opt (Source.uri document.source) state.views.crashed with
@@ -321,8 +303,8 @@ let loading state (document : Document_engine.document) =
 let status state (document : Document_engine.document) =
   let paused = Uris.mem (Source.uri document.source) state.paused in
   let name = match document.status with
-    | (Pending | Checking) when paused -> "paused"
-    | Pending -> "pending" | Checking -> "checking" | Checked _ -> "checked" | Failed _ -> "failed" in
+    | (Pending | Checking) when paused -> `Paused
+    | Pending -> `Pending | Checking -> `Checking | Checked _ -> `Checked | Failed _ -> `Failed in
   let behind = if document.status = Pending && not paused
     then Option.map (fun (other : Document_engine.document) -> Source.uri other.source) (running state)
     else None in
@@ -330,12 +312,8 @@ let status state (document : Document_engine.document) =
   status_of ?behind ?imports document.buffer state.generation name
 
 (* How far checking has reached, as the state of each command in source
-   order: [checked], [checking], [pending] or [failed]. *)
-let progress_of source generation commands =
-  Lsp_json.notification "graded/progress" (Object ["uri", String (Source.uri source);
-      "version", integer (Source.version source); "generation", integer generation;
-      "commands", Array (List.map (fun (range, state) ->
-          Object ["range", Lsp_json.range range; "state", String state]) commands)])
+   order: [checked], [checking], [ahead], [pending] or [failed]. *)
+let progress_of source generation commands = Checking_notification.encode (Progress {source; generation; commands})
 
 let same_version a b = Source.uri a = Source.uri b && Source.version a = Source.version b
 
@@ -344,18 +322,18 @@ let same_version a b = Source.uri a = Source.uri b && Source.version a = Source.
    document that failed before its commands ran, as in an import, fails
    throughout. *)
 let settled (document : Document_engine.document) = match document.status with
-  | Checked {checked = Some checked; _} ->
-      Some (List.map (fun command -> Theory_syntax.extent command, "checked") checked.document.commands)
-  | Checked {checked = None; _} -> Some [Source.whole document.source, "checked"]
+  | Checked {held = Whole checked | Without_results checked; _} ->
+      Some (List.map (fun command -> Theory_syntax.extent command, `Checked) checked.document.commands)
+  | Checked {held = Base | Released; _} -> Some [Source.whole document.source, `Checked]
   | Failed {prefix = Some prefix; _} when same_version prefix.failed_command.source document.source ->
       let failed = prefix.failed_command in
       Some (List.filter_map (fun command ->
           let range = Theory_syntax.extent command in
-          if range.stop <= failed.start then Some (range, "checked")
-          else if range.start >= failed.stop then Some (range, "pending")
-          else None) prefix.document.commands @ [failed, "failed"]
+          if range.stop <= failed.start then Some (range, `Checked)
+          else if range.start >= failed.stop then Some (range, `Pending)
+          else None) prefix.document.commands @ [failed, `Failed]
             |> List.stable_sort (fun ((a : Source.range), _) ((b : Source.range), _) -> compare a.start b.start))
-  | Failed _ -> Some [Source.whole document.source, "failed"]
+  | Failed _ -> Some [Source.whole document.source, `Failed]
   | Pending | Checking -> None
 
 let diagnostics source values = Lsp_json.notification "textDocument/publishDiagnostics" (Object [
@@ -413,11 +391,11 @@ let observe_files state read names =
 
 (* The state [graded/theories] reports for an open document, as
    [graded/status] names it. *)
-let document_state state (document : Document_engine.document) =
-  if Option.is_some (crash state document) then "failed" else
+let document_state state (document : Document_engine.document) : Checking_state.document =
+  if Option.is_some (crash state document) then `Failed else
   match document.status with
-  | (Pending | Checking) when Uris.mem (Source.uri document.source) state.paused -> "paused"
-  | Pending -> "pending" | Checking -> "checking" | Checked _ -> "checked" | Failed _ -> "failed"
+  | (Pending | Checking) when Uris.mem (Source.uri document.source) state.paused -> `Paused
+  | Pending -> `Pending | Checking -> `Checking | Checked _ -> `Checked | Failed _ -> `Failed
 
 (* The URI of a theory: its retained outcome's, or else its open document's. *)
 let uri_of state (index : (string, retained_observation) Hashtbl.t) name =
@@ -451,12 +429,12 @@ let retained_theories state (index : (string, retained_observation) Hashtbl.t) o
   let uri_of = uri_of state index in
   let imports dependencies = List.filter_map uri_of dependencies in
   List.fold_left (fun known (observation : retained_observation) ->
-      let verdict = if observation.passed then "checked" else "failed" in
-      let imports = imports observation.imports in
-      let theory = match currency (Theory_name.to_string observation.name) with
-        | Current -> {state = verdict; imports; verdict = None; changed = None}
-        | File_changed -> {state = "outdated"; imports; verdict = Some verdict; changed = None}
-        | Import_changed name -> {state = "outdated"; imports; verdict = Some verdict; changed = uri_of name} in
+      let verdict : Checking_state.verdict = if observation.passed then `Checked else `Failed in
+      let state = match currency (Theory_name.to_string observation.name) with
+        | Current -> Decided (verdict :> Checking_state.document)
+        | File_changed -> Outdated {verdict; changed = None}
+        | Import_changed name -> Outdated {verdict; changed = uri_of name} in
+      let theory = {state; imports = imports observation.imports} in
       By_uri.add (Source.uri observation.source) theory known) By_uri.empty observed
 
 (* The open documents' theories, by name, with their URIs. *)
@@ -471,7 +449,7 @@ let revision state = Option.fold ~none:0 ~some:Theory_loader.revision state.clos
    marks whose theory has since been checked again are dropped. Unless
    [follow], what the shared cache has published since is left for a later
    report: reading its observations is the costly part, and the transport
-   asks for it at its own pace ({!refresh}). *)
+   has it read off its request loop, at its own pace ({!survey}). *)
 let library ~follow state =
   match state.reports.library with
   | Some library when (not follow || library.revision = revision state) && library.stale == state.reports.stale
@@ -502,7 +480,7 @@ let documented state library =
   let documents = Document_engine.documents state.engine in
   let uri_of = uri_of state library.index in
   let imports dependencies = List.filter_map (fun (name, _) -> uri_of name) dependencies in
-  let settled state imports = {state; imports; verdict = None; changed = None} in
+  let settled state imports = {state = Decided state; imports} in
   let is_open uri = List.exists (fun (document : Document_engine.document) -> Source.uri document.source = uri) documents
                     || By_uri.mem uri state.views.held in
   let find uri known = match By_uri.find_opt uri known with
@@ -514,7 +492,7 @@ let documented state library =
                                     && not (is_open (Source.uri diagnostic.primary.source)) ->
           let uri = Source.uri diagnostic.primary.source in
           let imports = Option.fold ~none:[] ~some:(fun (theory : theory) -> theory.imports) (find uri known) in
-          By_uri.add uri (settled "failed" imports) known
+          By_uri.add uri (settled `Failed imports) known
       | _ -> known) By_uri.empty documents in
   let known = List.fold_left (fun known (document : Document_engine.document) ->
       let uri = Source.uri document.source in
@@ -522,22 +500,22 @@ let documented state library =
         | Some entry -> imports entry.dependencies
         | None -> Option.fold ~none:[] ~some:(fun (theory : theory) -> theory.imports) (find uri known) in
       By_uri.add uri (settled (document_state state document) imports) known) known documents in
-  let known = By_uri.fold (fun uri _ known -> By_uri.add uri (settled "failed" []) known) state.views.held known in
+  let known = By_uri.fold (fun uri _ known -> By_uri.add uri (settled `Failed []) known) state.views.held known in
   (* A closed theory asked to be checked waits, and then is checked, unless
      it has since been opened. *)
   let closed state known {uri; _} =
     if By_uri.mem uri known then known
     else By_uri.add uri (settled state (Option.fold ~none:[] ~some:(fun (theory : theory) -> theory.imports) (find uri known))) known in
-  let known = List.fold_left (closed "pending") known (queued_requests state.closed.queued) in
-  if state.closed.withdrawn then known else List.fold_left (closed "checking") known state.closed.background
+  let known = List.fold_left (closed `Pending) known (queued_requests state.closed.queued) in
+  if state.closed.withdrawn then known else List.fold_left (closed `Checking) known state.closed.background
 
 (* The [graded/theories] notifications carrying these changes, as (URI,
-   state now, JSON) triples, with the changes they carry. A notification
+   state now, report) triples, with the changes they carry. A notification
    too large to send is split; a theory too large to describe alone within
    the protocol's limits is left out, unreported, and said in a log. *)
 let theories_notifications generation changes =
-  let notification changes = Lsp_json.notification "graded/theories" (Object [
-      "generation", integer generation; "theories", Array (List.map (fun (_, _, json) -> json) changes)]) in
+  let notification changes = Checking_notification.encode
+      (Theories {generation; theories = List.map (fun (uri, _, report) -> uri, report) changes}) in
   let rec split changes =
     if changes = [] then [], []
     else
@@ -561,24 +539,23 @@ let theories_notifications generation changes =
    retained theories are unchanged, only the theories open documents decide,
    now or at the last report, can have changed, so only they are compared.
    A theory counts as reported only once a notification that can be sent
-   carries it. *)
-let report_theories ?(follow = true) (state, messages) =
+   carries it. A [surveyed] library, read elsewhere ({!survey}), replaces the
+   one held. *)
+let report_theories ?(follow = true) ?surveyed (state, messages) =
   if state.lifecycle <> Running then state, messages
   else
     let previous = state.reports.library in
-    let state, library = library ~follow state in
+    let state, library = match surveyed with
+      | Some (surveyed : library) -> {state with reports = {state.reports with stale = surveyed.stale; library = Some surveyed}}, surveyed
+      | None -> library ~follow state in
     let documented = documented state library in
-    let json uri theory = Object (["uri", String uri; "state", String theory.state;
-                                   "imports", Array (List.map (fun uri -> String uri) theory.imports)]
-                                  @ Option.fold ~none:[] ~some:(fun verdict -> ["verdict", String verdict]) theory.verdict
-                                  @ Option.fold ~none:[] ~some:(fun uri -> ["changed", String uri]) theory.changed) in
-    let compare uri before after = match before, after with
-      | _, Some after when before <> Some after -> Some (json uri after)
-      | Some _, None -> Some (json uri {state = "unchecked"; imports = []; verdict = None; changed = None})
+    let compare before after = match before, after with
+      | _, Some after when before <> Some after -> Some after
+      | Some _, None -> Some {state = Unchecked; imports = []}
       | _ -> None in
-    let change uri after changes = match compare uri (By_uri.find_opt uri state.reports.reported) after with
+    let change uri after changes = match compare (By_uri.find_opt uri state.reports.reported) after with
       | None -> changes
-      | Some json -> (uri, after, json) :: changes in
+      | Some report -> (uri, after, report) :: changes in
     let candidates = match previous with
       | Some previous when previous == library ->
           By_uri.fold (fun uri _ uris -> Uris.add uri uris) documented state.reports.documented
@@ -600,18 +577,26 @@ let report_theories ?(follow = true) (state, messages) =
 let header source =
   List.fold_left (fun names (name, _) -> Uris.add (Theory_name.to_string name) names) Uris.empty (Import_failure.imports source)
 
+let rec update_features state change =
+  let before = Atomic.get state.views.features in
+  if not (Atomic.compare_and_set state.views.features before (change before)) then update_features state change
+
 let features state source =
-  match Hashtbl.find_opt state.views.features (Source.uri source) with
+  let uri = Source.uri source in
+  match By_uri.find_opt uri (Atomic.get state.views.features) with
   | Some features when Document_text.source features.text == source -> features
   | _ ->
       let text = Document_text.make source in
-      let features = {text; folding = lazy (Source_features.folding text); header = lazy (header source)} in
-      Hashtbl.replace state.views.features (Source.uri source) features;
+      let features = {text; folding = Shared_lazy.make (fun () -> Source_features.folding text);
+                      header = Shared_lazy.make (fun () -> header source)} in
+      update_features state (By_uri.add uri features);
       features
 
 let text state source = (features state source).text
 
-let folding state source = Lazy.force (features state source).folding
+let folding state source = Shared_lazy.force (features state source).folding
+
+let imported_by state source = Shared_lazy.force (features state source).header
 
 let held_diagnostic ~code source explanation =
   let first_line = String.length (Source.line source 0) in
@@ -619,8 +604,8 @@ let held_diagnostic ~code source explanation =
 
 let publish_held state (held : held) =
   [diagnostics held.source [Lsp_json.diagnostic ~related:state.client.related held.diagnostic];
-   status_of ~reason:("held", held.diagnostic) held.source state.generation "failed";
-   progress_of held.source state.generation [Source.whole held.source, "failed"]]
+   status_of ~reason:(Held held.diagnostic) held.source state.generation `Failed;
+   progress_of held.source state.generation [Source.whole held.source, `Failed]]
 
 (* A held document answers without a checked view and without reading the
    request's parameters: proof queries report its explanation, and syntax-only
@@ -630,10 +615,8 @@ let held_answer : type parameters reply. t -> held -> (parameters, reply) Lsp_re
   let source = held.source and diagnostic = held.diagnostic in
   match request with
   | Lsp_request.Goals ->
-      Object ["uri", String (Source.uri source); "version", integer (Source.version source);
-              "generation", integer state.generation; "state", String "failed";
-              "diagnostic", Lsp_json.diagnostic ~related:true diagnostic; "message", String (Lsp_json.sentence diagnostic.message);
-              "goals", Array []; "observations", Array []]
+      {Goals_reply.source; generation = state.generation; state = `Failed; diagnostic = Some diagnostic;
+       message = Some (Lsp_json.sentence diagnostic.message); proof = Unavailable}
   | Lsp_request.Hover -> None
   | Lsp_request.Definition -> []
   | Lsp_request.References -> []
@@ -646,7 +629,8 @@ let held_answer : type parameters reply. t -> held -> (parameters, reply) Lsp_re
       if held.synced then Source_features.semantic_tokens (text state source) else Object ["data", Array []]
   | Lsp_request.ResolveCompletion | Lsp_request.WorkspaceSymbols | Lsp_request.Syntax | Lsp_request.EntityDefinition
   | Lsp_request.PrepareRename | Lsp_request.Rename | Lsp_request.EntityDocumentation | Lsp_request.Search | Lsp_request.Checking | Lsp_request.Check
-  | Lsp_request.CheckCancel -> raise (Request_error (-32602, diagnostic.message))
+  | Lsp_request.CheckCancel -> raise (Request_error (Lsp_json.Invalid_params, diagnostic.message))
+  | Lsp_request.Ping -> ()
 
 let held_document state params =
   (* A request without a text document item names none. *)
@@ -660,7 +644,7 @@ let held_document state params =
 let document state uri =
   match Document_engine.find state.engine (state.name_of_uri uri) with
   | Some document when Source.uri document.source = uri -> document
-  | _ -> raise (Request_error (-32602, "This document is not open."))
+  | _ -> raise (Request_error (Lsp_json.Invalid_params, "This document is not open."))
 
 let text_document params = member "textDocument" params
 
@@ -686,13 +670,13 @@ let query_view ?(recent = false) state uri =
   match current_view document, By_uri.find_opt uri state.views.last_checked with
   | Some view, _ -> document, view
   | None, Some view when recent -> document, view
-  | None, _ -> raise (Request_error (-32801, "This version of the document has not been checked yet."))
+  | None, _ -> raise (Request_error (Lsp_json.Content_modified, "This version of the document has not been checked yet."))
 
 (* A declaration a client names by kind and canonical name. *)
 let entity kind name : Documentation.entity =
   match Documentation.kind_of_name kind, (try Some (Ident.of_string name) with Refusal.Refused _ -> None) with
   | Some kind, Some name -> {kind; name}
-  | _ -> raise (Request_error (-32602, "Expected a declaration kind and a canonical name."))
+  | _ -> raise (Request_error (Lsp_json.Invalid_params, "Expected a declaration kind and a canonical name."))
 
 (* The request's UTF-16 [position] as a byte cursor in the document's source. *)
 let cursor state (document : Document_engine.document) position =
@@ -711,13 +695,21 @@ let replay_steps = Search_control.default.max_steps
    [replay_steps] steps, stopped once the client cancels the request, which
    is then answered as cancelled. Cancellation is read at most every 50 ms,
    since reading it polls the input. *)
+let cancellation = "The request was cancelled."
+
+let cancelled_request () = Request_error (Lsp_json.Request_cancelled, cancellation)
+
+(* A request that reads document after document, rather than replaying a
+   proof under a control, asks before each whether it has been cancelled. *)
+let poll cancelled = if cancelled () then raise (cancelled_request ())
+
 let replaying cancelled answer =
   let read = ref (Unix.gettimeofday ()) and known = ref false in
   let stopped () =
     !known || (let now = Unix.gettimeofday () in
                now -. !read >= 0.05 && (read := now; known := cancelled (); !known)) in
   try answer (Search_control.start {Search_control.default with max_steps = replay_steps; cancelled = stopped})
-  with Control_exception.Cancelled when !known -> raise (Request_error (-32800, "The request was cancelled."))
+  with Control_exception.Cancelled when !known -> raise (cancelled_request ())
 
 let nested_bool path json =
   try
@@ -726,7 +718,7 @@ let nested_bool path json =
   with Graded_wire.Json.Schema _ -> false
 
 let initialize state params =
-  if state.lifecycle <> Starting then raise (Request_error (-32600, "The server is already initialised."));
+  if state.lifecycle <> Starting then raise (Request_error (Lsp_json.Invalid_request, "The server is already initialised."));
   let related = nested_bool ["capabilities"; "textDocument"; "publishDiagnostics"; "relatedInformation"] params in
   let result = Object [
       "capabilities", Object [
@@ -854,12 +846,14 @@ let code_actions ~control state params =
 
 (* The declaration under the cursor in each open document that has been
    checked, with the document's sites naming it. *)
-let references state ({location; include_declaration} : Lsp_request.references) =
+let references ~cancelled state ({location; include_declaration} : Lsp_request.references) =
+  poll cancelled;
   let document, view = query_view ~recent:true state location.uri in
   match References.target view (cursor state document location.position) with
   | None -> []
   | Some entity ->
       let sites = List.concat_map (fun (other : Document_engine.document) ->
+          poll cancelled;
           match query_view ~recent:true state (Source.uri other.source) with
           | _, view -> References.sites view other.source entity
           | exception Request_error _ -> []) (Document_engine.documents state.engine) in
@@ -870,7 +864,7 @@ let references state ({location; include_declaration} : Lsp_request.references) 
 
 (* A rename the client cannot be given: the request is well formed, so the
    protocol's code for one that failed carries the reason to its user. *)
-let rename_failed message = raise (Request_error (-32803, message))
+let rename_failed message = raise (Request_error (Lsp_json.Request_failed, message))
 
 (* A rename reads every theory that could name the declaration: an open one
    from its check, which must be of its current text, and a closed one's
@@ -888,13 +882,13 @@ let rename ~cancelled state ({location; new_name} : Lsp_request.rename) =
   match List.find_opt declares documents with
   | None -> rename_failed (Printf.sprintf "Open the theory that declares %s, and wait for its check, to rename it." (Ident.to_string entity.name))
   | Some declaring ->
-      let poll () = if cancelled () then raise (Request_error (-32800, "The request was cancelled.")) in
+      let poll () = poll cancelled in
       let affected = declaring.name :: state.closed.dependants ~poll declaring.name |> List.sort_uniq Theory_name.compare in
       let names = Uris.of_list (List.map Theory_name.to_string affected) in
       (* A buffer may import what its file does not yet. *)
       let opened = List.filter (fun (other : Document_engine.document) ->
           Uris.mem (Theory_name.to_string other.name) names || Theory_name.equal other.name document.name
-          || not (Uris.disjoint (Lazy.force (features state other.source).header) names)) documents in
+          || not (Uris.disjoint (imported_by state other.source) names)) documents in
       let ready = List.map (fun (other : Document_engine.document) -> match checked other with
           | Some ready -> ready
           | None -> rename_failed (Printf.sprintf "%s may name %s but has not been checked without errors, so it cannot be renamed yet."
@@ -919,8 +913,9 @@ let answer : type parameters reply.
   match request with
   | Lsp_request.Hover -> state, replaying cancelled (fun control -> at state parameters (Queries.hover ~control))
   | Lsp_request.Definition -> state, replaying cancelled (fun control -> at state parameters (Queries.definition ~control))
-  | Lsp_request.References -> state, references state parameters
+  | Lsp_request.References -> state, references ~cancelled state parameters
   | Lsp_request.DocumentHighlight ->
+      poll cancelled;
       let document, view = query_view ~recent:true state parameters.uri in
       state, Option.fold ~none:[] ~some:(References.sites view document.source)
         (References.target view (cursor state document parameters.position))
@@ -952,7 +947,7 @@ let answer : type parameters reply.
   | Lsp_request.EntityDocumentation ->
       let _, entry = query_view ~recent:true state parameters.uri in
       let markdown = try Queries.entity_markdown ~cancelled entry (entity parameters.kind parameters.name)
-        with Control_exception.Cancelled -> raise (Request_error (-32800, "The request was cancelled.")) in
+        with Control_exception.Cancelled -> raise (cancelled_request ()) in
       state, markdown
   | Lsp_request.ResolveCompletion ->
       (match member_opt "data" parameters with
@@ -968,16 +963,16 @@ let answer : type parameters reply.
   | Lsp_request.Search ->
       let document, entry = query_view state parameters.location.uri in
       if parameters.generation <> state.generation || parameters.version <> Source.version document.buffer then
-        raise (Request_error (-32801, "The proof changed. Refresh the proof state and try again."));
+        raise (Request_error (Lsp_json.Content_modified, "The proof changed. Refresh the proof state and try again."));
       let at = cursor state document parameters.location.position in
       let result = try replaying cancelled (fun control ->
           Proof_tools.search ~control ~cancelled ~work:state.search.search_work state.search.renderings entry at parameters.arguments)
         with
-        | Proof_tools.Cancelled -> raise (Request_error (-32800, "The search was cancelled."))
+        | Proof_tools.Cancelled -> raise (Request_error (Lsp_json.Request_cancelled, "The search was cancelled."))
         | Diagnostic.Rejected diagnostic ->
             (* The search refuses only its pattern so; its message ends with how to write one. *)
             let message = as_string (member "message" (Lsp_json.diagnostic ~related:false diagnostic)) in
-            raise (Request_error (-32602, "The conclusion pattern could not be read: " ^ message)) in
+            raise (Request_error (Lsp_json.Invalid_params, "The conclusion pattern could not be read: " ^ message)) in
       state, Object (("generation", integer state.generation) :: ("version", integer (Source.version document.buffer)) :: as_object result)
   | Lsp_request.Checking ->
       let doc = document state parameters.uri in
@@ -994,7 +989,7 @@ let answer : type parameters reply.
   | Lsp_request.Check ->
       let read = match state.closed.authority, state.closed.read with
         | Some _, Some read -> read
-        | _ -> raise (Request_error (-32601, "This server keeps no shared cache, so it cannot check closed theories.")) in
+        | _ -> raise (Request_error (Lsp_json.Method_not_found, "This server keeps no shared cache, so it cannot check closed theories.")) in
       let ask (state, refused) written =
         let refuse message = state, (written, message) :: refused in
         match Theory_name.of_string written with
@@ -1012,6 +1007,7 @@ let answer : type parameters reply.
                 | Error message -> refuse (Printf.sprintf "The theory %s cannot be read: %s" written (Lsp_json.sentence message))) in
       let state, refused = List.fold_left ask (state, []) parameters in
       state, List.rev refused
+  | Lsp_request.Ping -> state, ()
   | Lsp_request.CheckCancel ->
       (* What the cancelled theories were before they were asked for is
          their state again; theories their checks finished keep what they
@@ -1022,51 +1018,44 @@ let answer : type parameters reply.
       let at = cursor state document parameters.location.position in
       let observation = parameters.observation in
       Option.iter (fun generation ->
-          if generation <> state.generation then raise (Request_error (-32801, "This proof observation is out of date. Refresh the proof state.")))
+          if generation <> state.generation then raise (Request_error (Lsp_json.Content_modified, "This proof observation is out of date. Refresh the proof state.")))
         parameters.expected_generation;
-      let fields = ["uri", String (Source.uri document.buffer); "version", integer (Source.version document.buffer);
-                    "generation", integer state.generation] in
       replaying cancelled @@ fun control ->
-      let data = match document.status with
-        | Checked entry ->
-            ("state", String "checked") :: as_object (Query_result.proof_state_json (Queries.goals ~control ?observation (Queries.checked entry) at))
-        | Failed {diagnostic; prefix} when diagnostic.primary.source == document.source ->
-            let data = match prefix with
-              | Some prefix ->
-                  let data = as_object (Query_result.proof_state_json (Queries.goals ~control ?observation (Queries.prefix prefix) at)) in
-                  if at.offset < prefix.failed_command.start then
-                    ("message", String "This part of the theory checked; a later command failed.") :: List.remove_assoc "message" data
-                  else data
-              | None -> ["goals", Array []; "observations", Array []] in
-            ["state", String "failed"; "diagnostic", Lsp_json.diagnostic ~related:true diagnostic] @ data
+      let reply ?diagnostic ?message ?(proof = Goals_reply.Unavailable) document_state =
+        {Goals_reply.source = document.buffer; generation = state.generation; state = document_state; diagnostic;
+         message; proof} in
+      let goals view = Goals_reply.Selected (Queries.goals ~control ?observation view at) in
+      let reply = match document.status with
+        | Checked entry -> reply ~proof:(goals (Queries.checked entry)) `Checked
+        | Failed {diagnostic; prefix = Some prefix} when diagnostic.primary.source == document.source ->
+            let message = if at.offset < prefix.failed_command.start
+              then Some "This part of the theory checked; a later command failed." else None in
+            reply ~diagnostic ?message ~proof:(goals (Queries.prefix prefix)) `Failed
+        | Failed {diagnostic; prefix = None} when diagnostic.primary.source == document.source -> reply ~diagnostic `Failed
         | Failed _ when (match By_uri.find_opt (Source.uri document.source) state.views.imported with
             | Some (source, _) -> source == document.source | None -> false) ->
             let _, diagnostic = By_uri.find (Source.uri document.source) state.views.imported in
-            ["state", String "failed"; "diagnostic", Lsp_json.diagnostic ~related:true diagnostic;
-             "message", String (Lsp_json.sentence diagnostic.message); "goals", Array []; "observations", Array []]
-        | Checking when Option.is_some (crash state document) ->
-            ["state", String "failed"; "diagnostic", Lsp_json.diagnostic ~related:true (Option.get (crash state document));
-             "goals", Array []; "observations", Array []]
+            reply ~diagnostic ~message:(Lsp_json.sentence diagnostic.message) `Failed
+        | Checking when Option.is_some (crash state document) -> reply ?diagnostic:(crash state document) `Failed
         | (Pending | Checking | Failed _) as status ->
-            let name = if Uris.mem (Source.uri document.source) state.paused then "paused" else
-              match status with Failed _ -> "failed" | Checking -> "checking" | Pending | Checked _ -> "pending" in
-            ["state", String name; "goals", Array []; "observations", Array []] in
-      {state with active = (if parameters.background then state.active else Some (Source.uri document.source))}, Object (fields @ data)
+            reply (if Uris.mem (Source.uri document.source) state.paused then `Paused else
+                     match status with Failed _ -> `Failed | Checking -> `Checking | Pending | Checked _ -> `Pending) in
+      {state with active = (if parameters.background then state.active else Some (Source.uri document.source))}, reply
 
 let request ~cancelled state method_ params =
   match method_ with
   | "initialize" -> initialize state params
-  | _ when state.lifecycle = Starting -> raise (Request_error (-32002, "The server is not initialised yet."))
-  | _ when stopping state -> raise (Request_error (-32600, "The server has shut down."))
+  | _ when state.lifecycle = Starting -> raise (Request_error (Lsp_json.Server_not_initialized, "The server is not initialised yet."))
+  | _ when stopping state -> raise (Request_error (Lsp_json.Invalid_request, "The server has shut down."))
   | "shutdown" -> {state with lifecycle = Shutdown}, Null
   | _ ->
       match held_document state params, Lsp_request.of_method method_ with
       | Some held, Some (Request request) -> state, Lsp_request.encode request (held_answer state held request)
-      | Some held, None -> raise (Request_error (-32602, held.diagnostic.message))
+      | Some held, None -> raise (Request_error (Lsp_json.Invalid_params, held.diagnostic.message))
       | None, Some (Request request) ->
           let state, reply = answer ~cancelled state request (Lsp_request.decode request params) in
           state, Lsp_request.encode request reply
-      | None, None -> raise (Request_error (-32601, "The server does not support " ^ method_ ^ "."))
+      | None, None -> raise (Request_error (Lsp_json.Method_not_found, "The server does not support " ^ method_ ^ "."))
 
 let limit = Document_engine.default_limits.max_document_bytes
 
@@ -1164,7 +1153,7 @@ let notify state method_ params =
         invalid_arg "This document is already open.";
       (match Source.make ~uri ~version (member "text" item |> as_string) with
        | source -> admit state source
-       | exception Refusal.Refused message ->
+       | exception Refusal.Refused {reason = message; _} ->
            hold state ~code:Diagnostic.Document_encoding ~synced:false (Source.make ~uri ~version "")
              ("This document's text cannot be read (" ^ reason message ^ "), so it is not checked. \
                Reopen it once it is valid UTF-8."))
@@ -1182,13 +1171,13 @@ let notify state method_ params =
        with
        | Some source -> admit state source
        | None -> state, []
-       | exception (Invalid_argument message | Refusal.Refused message | Graded_wire.Json.Schema {message; _}) ->
+       | exception (Invalid_argument message | Refusal.Refused {reason = message; _} | Graded_wire.Json.Schema {message; _}) ->
            hold state ~code:Diagnostic.Document_sync ~synced:false current
              ("An edit could not be applied (" ^ reason message ^ "), so the server no longer has this document's \
                text and does not check it. Close and reopen the document to check it again."))
   | "textDocument/didClose" ->
       let uri = uri params in
-      Hashtbl.remove state.views.features uri;
+      update_features state (By_uri.remove uri);
       (match By_uri.find_opt uri state.views.held with
        | Some held ->
            {state with paused = Uris.remove uri state.paused; views = {state.views with held = By_uri.remove uri state.views.held}}, [diagnostics held.source []]
@@ -1246,11 +1235,11 @@ let rejected error = match error with
   | _ -> None
 
 let confined method_ error = match Control_exception.exhaustion error, rejected error with
-  | Some {message; _}, _ -> -32803, Printf.sprintf "Handling %s stopped: %s." method_ message
+  | Some {message; _}, _ -> Lsp_json.Request_failed, Printf.sprintf "Handling %s stopped: %s." method_ message
   | None, Some diagnostic when diagnostic.exhausted ->
-      -32803, Printf.sprintf "Handling %s stopped: %s" method_ diagnostic.message
-  | None, Some diagnostic -> -32603, Printf.sprintf "Handling %s failed: %s" method_ diagnostic.message
-  | None, None -> -32603, Printf.sprintf "Internal error while handling %s: %s." method_ (Internal_error.describe error)
+      Lsp_json.Request_failed, Printf.sprintf "Handling %s stopped: %s" method_ diagnostic.message
+  | None, Some diagnostic -> Lsp_json.Internal_error, Printf.sprintf "Handling %s failed: %s" method_ diagnostic.message
+  | None, None -> Lsp_json.Internal_error, Printf.sprintf "Internal error while handling %s: %s." method_ (Internal_error.describe error)
 
 let stopped error = match Control_exception.exhaustion error, rejected error with
   | Some exhaustion, _ -> Exhausted exhaustion
@@ -1260,7 +1249,7 @@ let stopped error = match Control_exception.exhaustion error, rejected error wit
   | None, None -> Fault (Internal_error.describe error)
 
 (* How far the closed theories asked for have been checked. *)
-let checks state = Lsp_json.notification "graded/checks" (Object ["done", integer state.closed.finished; "total", integer state.closed.asked])
+let checks state = Checking_notification.encode (Checks {finished = state.closed.finished; total = state.closed.asked})
 
 (* More closed theories asked for have been checked; once every one has,
    the count starts afresh. *)
@@ -1298,9 +1287,9 @@ let receive_message ~cancelled state message =
         && state.client.refresh_pending = Some id -> Some id
     | _ -> None in
   if Option.is_some refresh_reply then {state with client = {state.client with refresh_pending = None}}, []
-  else if not envelope then state, [Lsp_json.error Null (-32600) "This is not a valid JSON-RPC message."]
+  else if not envelope then state, [Lsp_json.error Null Lsp_json.Invalid_request "This is not a valid JSON-RPC message."]
   else try
-    if member "jsonrpc" message <> String "2.0" then raise (Request_error (-32600, "Only JSON-RPC 2.0 is supported."));
+    if member "jsonrpc" message <> String "2.0" then raise (Request_error (Lsp_json.Invalid_request, "Only JSON-RPC 2.0 is supported."));
     let method_ = member "method" message |> as_string in
     let params = match member_opt "params" message with Some params -> params | None -> Object [] in
     (* Only a request with an identifier gets an answer. *)
@@ -1311,17 +1300,17 @@ let receive_message ~cancelled state message =
             | "graded/checking" -> checking_messages state params
             | "graded/check" | "graded/checkCancel" -> [checks state]
             | _ -> [])
-    | Some _ -> state, [Lsp_json.error Null (-32600) "A request id must be a string or a number."]
+    | Some _ -> state, [Lsp_json.error Null Lsp_json.Invalid_request "A request id must be a string or a number."]
     | None ->
         (try notify state method_ params with
-         | Invalid_argument message | Request_error (_, message) -> failure (-32602) message
+         | Invalid_argument message | Request_error (_, message) -> failure Lsp_json.Invalid_params message
          | Graded_wire.Json.Schema {path; message} ->
-             failure (-32602) ("The notification is malformed: " ^ schema_message ("params" :: path) message)
+             failure Lsp_json.Invalid_params ("The notification is malformed: " ^ schema_message ("params" :: path) message)
          | error when Control_exception.confined error -> let code, text = confined method_ error in failure code text)
   with
   | Request_error (code, message) -> failure code message
-  | Invalid_argument message -> failure (-32602) message
-  | Graded_wire.Json.Schema {path; message} -> failure (-32602) ("The request is malformed: " ^ schema_message ("params" :: path) message)
+  | Invalid_argument message -> failure Lsp_json.Invalid_params message
+  | Graded_wire.Json.Schema {path; message} -> failure Lsp_json.Invalid_params ("The request is malformed: " ^ schema_message ("params" :: path) message)
   | error when Control_exception.confined error ->
       let method_ = try member "method" message |> as_string with Graded_wire.Json.Schema _ -> "a message" in
       let code, text = confined method_ error in
@@ -1329,17 +1318,17 @@ let receive_message ~cancelled state message =
 
 let receive ?(cancelled = fun _ -> false) state message = report_theories ~follow:false (receive_message ~cancelled state message)
 
-(* The requests that replay proofs or read many documents, and whose answers change nothing in the
-   session but, for the proof state, the document in view. *)
-let replays = ["textDocument/hover"; "textDocument/definition"; "textDocument/completion"; "textDocument/codeAction";
-               "textDocument/references"; "textDocument/documentHighlight"; "textDocument/prepareRename"; "textDocument/rename";
-               "graded/syntax"; "graded/search"; "graded/goals"]
+let cancelled id = Lsp_json.error id Lsp_json.Request_cancelled cancellation
+
+let replays method_ = match Lsp_request.of_method method_ with
+  | Some (Lsp_request.Request request) -> Lsp_request.replays request
+  | None -> false
 
 let deferred state message =
   let field name = try member_opt name message with Graded_wire.Json.Schema _ -> None in
   match[@warning "-4"] field "id", field "method" with
   | Some (String _ | Number _), Some (String method_)
-    when List.mem method_ replays && state.lifecycle = Running && not (stopping state) ->
+    when replays method_ && state.lifecycle = Running && not (stopping state) ->
       (* Asking for the proof state brings its document into view now, as
          answering it would. *)
       let state =
@@ -1356,7 +1345,8 @@ let deferred state message =
 
 let dropped state reason =
   let explanation = "A message from the editor could not be read (" ^ reason ^ "), so the server may no longer have \
-                     this document's text and does not check it. Close and reopen the document to check it again." in
+                     this document's text and does not check it. Close and reopen the document, or run Graded: Restart Server, \
+                     to check it again." in
   let unsync (state, messages) source =
     let state, more = hold state ~code:Diagnostic.Document_sync ~synced:false source explanation in
     state, messages @ more in
@@ -1394,7 +1384,7 @@ let next_check state =
           state, Some job, status state checking :: waiting
     with error when Control_exception.confined error -> state, None, [Lsp_json.log Lsp_json.Error (snd (confined "the next check" error))]
 
-(* What the shared cache has published is followed by {!refresh}, which the
+(* What the shared cache has published is followed by {!survey}, which the
    server throttles; the next check reports only what the documents decide. *)
 let next state =
   let state, job, messages = next_check state in
@@ -1424,15 +1414,18 @@ let current state job =
 let relevance state job =
   if current state job then Relevant
   else match superseded state job with
-    | Some document when Uris.subset (Lazy.force job.header) (Lazy.force (features state document.source).header) ->
+    | Some document when Uris.subset (Lazy.force job.header) (imported_by state document.source) ->
         Imports_relevant
     | Some _ | None -> Irrelevant
 
-let progress state job ({document; checked} : Theory_document.progress) =
+let progress state job ({document; checked; ahead; _} : Theory_document.progress) =
   if not (current state job && same_version document.source job.basis) then []
-  else [progress_of job.source state.generation (List.mapi (fun index command ->
-      Theory_syntax.extent command,
-      if index < checked then "checked" else if index = checked then "checking" else "pending") document.commands)]
+  else
+    let ahead = List.map (fun (range : Source.range) -> range.start) ahead in
+    [progress_of job.source state.generation (List.mapi (fun index (command : Theory_syntax.command) ->
+        Theory_syntax.extent command,
+        if index < checked then `Checked else if index = checked then `Checking
+        else if List.mem command.range.start ahead then `Ahead else `Pending) document.commands)]
 
 (* A superseded check is reported before edits pause, when {!relevance}
    would read the new text's header: until the transport decides, it is
@@ -1519,8 +1512,8 @@ let crashed state job reason =
   let state = {state with views = {state.views with crashed = By_uri.add uri (job.source, diagnostic) state.views.crashed}} in
   match Document_engine.find state.engine job.name with
   | Some document -> state, [diagnostics job.source [Lsp_json.diagnostic ~related:state.client.related diagnostic];
-                             status_of ~reason:("crashed", diagnostic) document.buffer state.generation "failed";
-                             progress_of document.buffer state.generation [Source.whole document.buffer, "failed"]]
+                             status_of ~reason:(Crashed diagnostic) document.buffer state.generation `Failed;
+                             progress_of document.buffer state.generation [Source.whole document.buffer, `Failed]]
   | None -> state, []
 
 let publish state outcome result =
@@ -1571,7 +1564,22 @@ let finish state outcome =
     | _ -> state in
   report_theories (finish_check state outcome)
 
-let refresh state = report_theories (state, [])
+(* A survey is the library computed from a snapshot of the session, which
+   is immutable, and of the shared cache, whose observations are read
+   without its lock. It is adopted only while the snapshot's stale marks and
+   open documents are still the session's, and only if it is newer than the
+   library the session holds. *)
+type survey = { basis : t; surveyed : library }
+
+let survey state = {basis = state; surveyed = snd (library ~follow:true state)}
+
+let adopt state {basis; surveyed} =
+  let newer = match state.reports.library with
+    | Some held -> surveyed.revision > held.revision
+    | None -> true in
+  if newer && basis.reports.stale == state.reports.stale && surveyed.opened = opened state then
+    report_theories ~surveyed (state, [])
+  else state, []
 
 let documents state = Document_engine.documents state.engine
 
@@ -1636,7 +1644,7 @@ let run_background ?jobs ?control ?backend check ~read =
     | None -> read name in
   let roots = List.map (fun request -> request.theory) check.theories in
   let ended = match Theory_loader.shared_check ?jobs ?control ?backend ~requester:"the editor's check of closed theories"
-                      ~proposals:[] check.authority ~read roots with
+                      ~root_results:false ~proposals:[] check.authority ~read roots with
     | Ok results -> Verdicts (List.map (fun (name, result) -> name, match result with
         | Ok _ -> None
         | Error (diagnostic, _) -> Some diagnostic) results)

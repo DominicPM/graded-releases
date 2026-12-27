@@ -10,7 +10,7 @@ type entry = {
   state : state;
   commands : int;
   command : (int * string) option;  (* The line, from zero, and the first line of the command being checked. *)
-  warning : Diagnostic.t option;
+  warnings : Diagnostic.t list;  (* What the theory's check has warned about so far, latest first. *)
   since : Deadline.timer;  (* When the theory entered its state. *)
   latest : Deadline.timer;  (* When it last reported anything. *)
 }
@@ -30,6 +30,33 @@ let create () =
   {lock = Mutex.create (); theories = Hashtbl.create 16; checked = 0; closure = 0; failed = []; holder = None;
    discovery = None; recorded = false}
 
+(* The warnings kept for each theory: a check that warns more says so
+   once it has finished. *)
+let kept_warnings = 5
+
+(* A warning is kept once, the first time it is given. Once as many are
+   kept as reported, a misread name displaces the earliest warning of
+   another kind, since it says first why a check is slow. *)
+let warned entry (warning : Diagnostic.t) =
+  let same (kept : Diagnostic.t) =
+    kept.code = warning.code && kept.message = warning.message
+    && Source.uri kept.primary.source = Source.uri warning.primary.source
+    && kept.primary.start = warning.primary.start && kept.primary.stop = warning.primary.stop in
+  let rec without_earliest_other = function
+    | [] -> None
+    | kept :: rest -> match without_earliest_other rest with
+      | Some rest -> Some (kept :: rest)
+      | None -> if Research_diagnostic.misreading kept then None else Some rest in
+  if List.exists same entry.warnings then entry
+  else if List.length entry.warnings < kept_warnings then {entry with warnings = warning :: entry.warnings}
+  else if not (Research_diagnostic.misreading warning) then entry
+  else match without_earliest_other entry.warnings with
+    | Some rest -> {entry with warnings = warning :: rest}
+    | None -> entry
+
+(* What a theory has warned about, those saying that a name was misread first. *)
+let warnings entry = Research_diagnostic.misreadings_first (List.rev entry.warnings)
+
 (* Longer first lines of a command are cut, as a heading says no more than it needs. *)
 let heading_bytes = 100
 
@@ -46,13 +73,14 @@ let record progress (activity : Theory_loader.activity) =
   Mutex.protect progress.lock (fun () ->
       progress.recorded <- true;
       let fresh state =
-        {state; commands = 0; command = None; warning = None; since = Deadline.start (); latest = Deadline.start ()} in
+        {state; commands = 0; command = None; warnings = []; since = Deadline.start (); latest = Deadline.start ()} in
       (* A theory reports from the processor it is checked on; one found in
-         another state, or not at all, is taken to be checking. *)
+         another state, or not at all, is taken to be checking. A theory
+         surveyed past its failures goes on reporting while surveyed. *)
       let update theory change =
         let key = Theory_name.to_string theory in
               let entry = match Hashtbl.find_opt progress.theories key with
-              | Some entry when entry.state = Checking -> {entry with latest = Deadline.start ()}
+              | Some entry when entry.state = Checking || entry.state = Surveying -> {entry with latest = Deadline.start ()}
               | _ -> fresh Checking in
         Hashtbl.replace progress.theories key (change entry) in
       match activity with
@@ -62,7 +90,7 @@ let record progress (activity : Theory_loader.activity) =
       | Checking theory -> Hashtbl.replace progress.theories (Theory_name.to_string theory) (fresh Checking)
       | Commands (theory, commands, next) ->
           update theory (fun entry -> {entry with commands; command = Option.map locate next})
-      | Warned (theory, warning) -> update theory (fun entry -> {entry with warning = Some warning})
+      | Warned (theory, warning) -> update theory (fun entry -> warned entry warning)
       | Awaiting (theory, requester) ->
           Hashtbl.replace progress.theories (Theory_name.to_string theory) (fresh (Awaiting requester))
       | Finished theory -> Hashtbl.remove progress.theories (Theory_name.to_string theory)
@@ -70,9 +98,11 @@ let record progress (activity : Theory_loader.activity) =
       | Check_failed theory -> progress.failed <- Theory_name.to_string theory :: progress.failed
       | Surveying (theory, commands, next) ->
           let key = Theory_name.to_string theory in
+          (* What the theory warned about while checked stays reported. *)
           let entry = match Hashtbl.find_opt progress.theories key with
             | Some entry when entry.state = Surveying -> {entry with latest = Deadline.start ()}
-            | _ -> fresh Surveying in
+            | Some entry -> {(fresh Surveying) with warnings = entry.warnings}
+            | None -> fresh Surveying in
           Hashtbl.replace progress.theories key {entry with commands; command = Option.map locate next}
       | Waiting holder -> progress.holder <- Some holder
       | Acquired _ -> progress.holder <- None)
@@ -103,12 +133,13 @@ let json progress = Mutex.protect progress.lock (fun () ->
         @ (match entry.command with
             | Some (line, heading) -> ["line", J.integer line; "command", J.String heading]
             | None -> []) in
+      let warned entry = match warnings entry with
+        | [] -> []
+        | warnings -> ["warnings", J.Array (List.map Research_diagnostic.render warnings)] in
       let describe (name, entry) =
         let state, fields = match entry.state with
-          | Checking ->
-              "checking",
-              at entry @ (match entry.warning with Some warning -> ["warning", Research_diagnostic.render warning] | None -> [])
-          | Surveying -> "surveying", at entry
+          | Checking -> "checking", at entry @ warned entry
+          | Surveying -> "surveying", at entry @ warned entry
           | Queued -> "queued", ["for", J.String (Option.get (waits_for name Queued))]
           | Awaiting requester ->
               "awaiting", ["for", J.String (Option.get (waits_for name entry.state)); "holder", J.String requester] in
@@ -159,6 +190,17 @@ let text progress = Mutex.protect progress.lock (fun () ->
             | None -> [])
         @ (if checking = [] then [] else ["checking " ^ shown checking])
         @ (if surveying = [] then [] else ["checking past their failures " ^ shown surveying])
+        (* A warning of a theory on a processor, a misread name before
+           anything else, may say why its check is slow. *)
+        @ (let warned = List.filter_map (fun (name, entry) -> match warnings entry with
+            | warning :: _ -> Some (name, warning)
+            | [] -> None) (in_state Checking @ in_state Surveying) in
+           let first = match List.find_opt (fun (_, warning) -> Research_diagnostic.misreading warning) warned with
+             | Some found -> Some found
+             | None -> List.nth_opt warned 0 in
+           match first with
+           | Some (name, warning) -> [name ^ " warned: " ^ Research_diagnostic.text warning]
+           | None -> [])
         @ (if waiting = [] then [] else ["waiting for " ^ shown waiting])
         @ (if progress.checked = 0 then []
            else if progress.closure > 0 then [Printf.sprintf "%d of %d theories checked" progress.checked progress.closure]

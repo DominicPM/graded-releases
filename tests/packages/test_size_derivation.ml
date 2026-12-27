@@ -79,13 +79,20 @@ by (rule tree.size_child(1))
       states theory "Example.pair_of.size.simps" [ "∀x1 x2. pair_of.size (Both x1 x2) = Suc Zero" ];
       check "no child fact is published" (fact theory "Example.pair_of.size_child" = None));
   run "the size measures a recursion that descends two levels" (fun () ->
-      ignore (success (checked (tree ^ {|fun left_spine : tree α → ℕ where
+      let theory = (success (checked (tree ^ {|fun left_spine : tree α → ℕ where
   left_spine Leaf = Zero |
   left_spine (Node Leaf x r) = Suc Zero |
   left_spine (Node (Node l y m) x r) = Suc (Suc (left_spine l))
 termination relation (Arithmetic.Natural.WellFounded.measure tree.size)
 by (auto intro: Prelude.Order.less_trans tree.size_child)
-|}))));
+|}))).theory in
+      (* The equations are one closed theorem, a conjunction of the three
+         clauses: the recursion through the grandchild was accepted. *)
+      check "the three equations are proved, closed and intuitionistic"
+        (match fact theory "Example.left_spine.simps" with
+         | Some [theorem] ->
+             closed_constructive theorem && List.length (Syntax.strip_conjunctions (Kernel.conclusion theorem)) = 3
+         | Some _ | None -> false));
   run "an adopted size is refused" (fun () ->
       fails_reporting "adoption" "deriving size for tree α: the size is defined by the derivation, not adopted"
         (fun () -> success (declared ("data tree α = Leaf | Node (tree α) α (tree α)\n\nfun count : tree α → ℕ where\n"

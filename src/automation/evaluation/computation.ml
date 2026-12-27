@@ -34,7 +34,15 @@ let visible_only ?(exported = fun _ -> []) environment =
   {environment with explicit = true;
      visible_definitions = (fun key -> match visible key with [] -> exported key | theorems -> theorems)}
 
-let fail fmt = Printf.ksprintf (fun message -> Refusal.refuse ("compute: " ^ message)) fmt
+(* The refusal of this module itself, where a computation cannot go on.  A
+   step that it tries and that is refused leaves the step's rule unused; this
+   refusal is its own exception, so that those handlers let it pass, and every
+   entry point refuses with its reason. *)
+exception Halted of string
+
+let fail fmt = Printf.ksprintf (fun message -> raise (Halted ("compute: " ^ message))) fmt
+
+let refusing action = try action () with Halted reason -> Refusal.refuse reason
 
 let ( >> ) = transitivity
 
@@ -88,6 +96,24 @@ module Transient_memo = Term_memo.Make (Memo_key)
    entries each. *)
 let head_recent = 1 lsl 12
 
+(* A result is retained, for the whole invocation, when its own cost, the
+   rewrites certified while computing it other than those of results already
+   retained within it, is at least the node pairs one lookup may compare:
+   each rewrite is at least a step of work, so finding such a result again by
+   an equal key built apart costs less than computing it again. Each result
+   retained so claims rewrites that no other claims, so at most the rewrite
+   limit over [retained_cost] are retained, in all the memos of an evaluator
+   together, and none ever gives way. A result not retained cost fewer than
+   [retained_cost] rewrites of its own, so computing an equal term again
+   costs fewer than that before it meets results retained, as a certificate
+   check that rebuilds a closed table at each of its leaves, from far more
+   terms than the recent entries hold between them, computes the table once.
+   Which results are retained depends only on the rewrites counted, so what a
+   memo answers still depends only on the terms met in order. *)
+let retained_cost = memo_comparison
+
+let retained_count limit = max 1 (limit / retained_cost)
+
 (** {1 Chains of equations}
 
     A step that changes nothing is [None], so that no reflexivity theorem is
@@ -108,17 +134,38 @@ let chain first second =
 
 let result t = function None -> t | Some th -> right_side (conclusion th)
 
+(** [⊢ u = r] from [⊢ u' = r] with [u'] the term [u] up to alpha
+    equivalence, or [⊢ u = u] for [None]: an equation about the very node
+    [u].  Where the equation is about [u] already, as nearly every one the
+    evaluator builds is, it is returned as it is. *)
+let about u = function
+  | None -> reflexive u
+  | Some th when left_side (conclusion th) == u -> th
+  | Some th -> reflexive u >> th
+
+(** [⊢ f a = g b] from [⊢ f = g] and [⊢ a = b], either [None] where that
+    side is unchanged, with the application node [t] of [f a] itself as its
+    left side.  The equations the evaluator builds keep the terms they are about as
+    their left sides, physically, so that a congruence over the result of
+    another rebuilds no copy of its arguments.  A copy rebuilt at every
+    level of a deep argument, from the left side of the equation one level
+    down, as an equation instance's or a memo's may be, would be walked
+    whole by every later transitivity that meets the original; it is put
+    back to the original once, where it is first met. *)
+let congruent t p q =
+  match t with
+  | Application (g, a, _) -> application_congruence_at t (about g p) (about a q)
+  | Variable _ | Constant _ | Abstraction _ -> invalid_arg "compute: congruence at a term that is not an application"
+
 (** [⊢ t = t'] where [t = h a1 … an] and [ths] holds, last argument first,
     the equation for each argument that changed: the application congruence
     over the spine of [t], which reuses the prefixes [t] already has. *)
 let rec congruence t ths =
   match t, ths with
-  | Application (g, a, _), th :: rest ->
+  | Application (g, _, _), th :: rest ->
       (match congruence g rest, th with
        | None, None -> None
-       | Some p, None -> Some (apply_to_theorem p a)
-       | None, Some q -> Some (apply_to_term g q)
-       | Some p, Some q -> Some (application_congruence p q))
+       | p, q -> Some (congruent t p q))
   | _, [] -> None
   | (Variable _ | Constant _ | Abstraction _), _ :: _ -> invalid_arg "compute: congruence over a spine too short"
 
@@ -193,6 +240,9 @@ type state = {
   simplifier_work : int option;
   started : float;
   mutable rewrites : int;
+  mutable claimed : int;
+      (** The rewrites claimed by the results retained so far: each claims
+          its own cost, which no other result claims. *)
   mutable betas : int;
   mutable numeral_operations : int;
   mutable hits : int;
@@ -282,17 +332,20 @@ let nested_repeat patterns =
 
 (** The own equations of a constant, under the suffix naming their kind:
     [.simps], [.def], [.spec] or [.unfoldings].  Explicit evaluation reads
-    only those the imports make visible, and remembers a constant whose
-    equations are declared in the ancestry but hidden, so that a computation
-    stuck on it names what its evidence lacks. *)
+    only those the imports make visible. *)
 let own_equations st name suffix =
-  if not st.env.explicit then st.env.definitions (name ^ suffix)
-  else match st.env.visible_definitions (name ^ suffix) with
-    | [] ->
-        if st.env.definitions (name ^ suffix) <> [] && not (List.mem name st.hidden) then
-          st.hidden <- name :: st.hidden;
-        []
-    | theorems -> theorems
+  (if st.env.explicit then st.env.visible_definitions else st.env.definitions) (name ^ suffix)
+
+(** In explicit evaluation, remember a constant the computation meets whose
+    own equations of one of the [suffixes] are declared in the ancestry but
+    hidden, so that a computation stuck on it names what its evidence lacks.
+    Only a constant met is remembered: one that a simplifier rule's pattern
+    mentions, and that is asked only whether it is defined, is not. *)
+let note_hidden st name suffixes =
+  if st.env.explicit && not (List.mem name st.hidden)
+     && List.exists (fun suffix ->
+         st.env.visible_definitions (name ^ suffix) = [] && st.env.definitions (name ^ suffix) <> []) suffixes
+  then st.hidden <- name :: st.hidden
 
 (** The rules a theorem yields: each conjunct, with its variables free, that is
     an equation whose left side is a constant applied to patterns and
@@ -303,7 +356,7 @@ let own_equations st name suffix =
     [0 ≤ x ⇒ abs x = x]; the rule applies where they compute to [⊤]. *)
 let rec verdict st ?named ?(conditional = false) ~filter part =
   match Logic.specialise_all_preview [] part with
-  | exception Refusal.Refused message -> Refused ("it cannot be specialised: " ^ message)
+  | exception Refusal.Refused {reason = message; _} -> Refused ("it cannot be specialised: " ^ message)
   | parameters, statement ->
       let premises, equation = match as_equation statement with
         | Some _ -> [], statement
@@ -436,6 +489,7 @@ let load_specification st name =
     let parts th = match Logic.specialise_all th with
       | exception Refusal.Refused _ -> []
       | th -> Logic.conjuncts th in
+    note_hidden st name [".spec"];
     List.iter (add_rule st)
       (rules_from st ~conditional:true ~filter:false ~origin:Simplifier (List.concat_map parts (own_equations st name ".spec")))
   end
@@ -447,7 +501,9 @@ let load_specification st name =
 let rules_for st name =
   if not (Hashtbl.mem st.loaded name) then begin
     Hashtbl.add st.loaded name ();
-    List.iter (add_rule st) (definitional_rules st name);
+    (match definitional_rules st name with
+     | [] -> note_hidden st name [".simps"; ".def"]
+     | rules -> List.iter (add_rule st) rules);
     List.iter (add_rule st) (rules_from st ~named:name ~filter:true ~origin:Simplifier (Simp.rules_for st.env.simplifier name));
     load_specification st name
   end;
@@ -491,6 +547,7 @@ let rec register_dictionary st t =
      | Some grounded -> register_dictionary st (right_side (conclusion grounded)));
     match strip_applications t with
     | Constant ({ name; _ }, _), args ->
+        note_hidden st name [".unfoldings"];
         let unfoldings = own_equations st name ".unfoldings" in
         List.iter (add_rule st) (rules_from st ~filter:false ~origin:Definition unfoldings);
         List.iter (fun a -> if st.env.algebra.is_class (type_of a) then register_dictionary st a) args
@@ -624,46 +681,114 @@ let register_dictionaries st nodes =
   List.iter (fun (_, a) ->
       if not (cutpoint st a) && st.env.algebra.is_class (type_of a) then register_dictionary st a) nodes
 
-let rec whnf ?until st t : thm option =
-  match t with
-  | _ when cutpoint st t || requested_head until t -> None
-  | Variable _ | Abstraction _ -> None
-  | _ when literal st t -> None
-  | _ when Option.is_some until ->
-      let head = Internal_error.expected "a recursion head" until in
-      let memo = match Pattern_heads.find_opt st.exposed head with
-        | Some memo -> memo
-        | None ->
-            let memo = Transient_memo.create ~recent:head_recent () in
-            Pattern_heads.add st.exposed head memo;
-            memo in
-      (match Transient_memo.find_opt memo t with
-       | Some r -> st.hits <- st.hits + 1; r
-       | None ->
-           let r = reduce ?until st t in
-           Transient_memo.replace memo t r;
-           r)
-  | Constant _ | Application _ ->
-      match Transient_memo.find_opt st.weak t with
-      | Some r -> st.hits <- st.hits + 1; r
-      | None ->
-          let r = reduce st t in
-          Transient_memo.replace st.weak t r;
-          r
+(* The rewrites certified and claimed when a computation began. *)
+type mark = { certified : int; claimed : int }
 
-and reduce ?until st t =
-  match spine t with
-  | Abstraction (_, _, _) as head, ((_ :: _) as nodes) -> beta ?until st head nodes
-  | Constant _, nodes ->
-      let reduced = match st.numerals with
-        | Some numerals when Evaluation.numeral_operation numerals t -> numeric ?until st numerals t
-        | Some numerals ->
-            (match grounded st numerals nodes t with
-             | Some th -> chain (Some th) (numeric ?until st numerals (result t (Some th)))
-             | None -> by_rules ?until st t)
-        | None -> by_rules ?until st t in
-      if Option.is_some reduced then reduced else closed_equation st t
-  | (Variable _ | Application _ | Abstraction _), _ -> None
+let mark st = { certified = st.rewrites; claimed = st.claimed }
+
+(* Record the result of [t], computed since [mark], in [memo], retaining it
+   if its own cost is [retained_cost] rewrites: it then claims that cost. *)
+let record st memo t mark r =
+  let own = st.rewrites - mark.certified - (st.claimed - mark.claimed) in
+  if own >= retained_cost then begin
+    st.claimed <- st.claimed + own;
+    Transient_memo.retain memo t r
+  end
+  else Transient_memo.replace memo t r
+
+(* What remains of a reduction once the term it reached is evaluated: the
+   reduction of [t] to weak head normal form is a sequence of steps, each
+   evaluated further, and its equation is built as the sequence unwinds.
+   The evaluator keeps the frames of that sequence on a list of its own
+   rather than on the stack, so that a computation of many steps needs no
+   more stack than one of a few. *)
+type frame =
+  | Remember of thm option Transient_memo.t * term * mark
+      (** Record the equation for the term in the memo, retaining it there
+          if computing it since the mark cost enough rewrites of its own. *)
+  | Then of thm  (** Prefix the step [⊢ t = t'] to the equation for [t']. *)
+  | Operands of thm option
+      (** Prefix the operands' evaluation to an operation's own step, or
+          give the operands' alone where it has none ({!numeric}). *)
+  | Or_closed of term
+      (** Decide the term as a closed equation where nothing reduced it. *)
+
+(* What the evaluator does next: put a term in weak head normal form,
+   reduce it by a step, compute an operation on numerals, or apply the
+   first rule of the constant a call calls. *)
+and task =
+  | Whnf of term
+  | Reduce of term
+  | Numeric of Evaluation.numerals * term
+  | By_rules of term
+
+let rec whnf ?until st t : thm option = evaluate until st [] (Whnf t)
+
+and by_rules ?until st t = evaluate until st [] (By_rules t)
+
+(* Each task either ends in an equation, which the frames then complete,
+   or pushes frames and goes on with the next task. *)
+and evaluate until st frames task =
+  match task with
+  | Whnf t ->
+      (match t with
+       | _ when cutpoint st t || requested_head until t -> unwind st frames None
+       | Variable _ | Abstraction _ -> unwind st frames None
+       | _ when literal st t -> unwind st frames None
+       | Constant _ | Application _ ->
+           let memo = match until with
+             | Some head ->
+                 (match Pattern_heads.find_opt st.exposed head with
+                  | Some memo -> memo
+                  | None ->
+                      let memo = Transient_memo.create ~recent:head_recent ~retained:(retained_count st.limit) () in
+                      Pattern_heads.add st.exposed head memo;
+                      memo)
+             | None -> st.weak in
+           match Transient_memo.find_opt memo t with
+           | Some r -> st.hits <- st.hits + 1; unwind st frames r
+           | None -> evaluate until st (Remember (memo, t, mark st) :: frames) (Reduce t))
+  | Reduce t ->
+      (match spine t with
+       | Abstraction (_, _, _) as head, ((_ :: _) as nodes) ->
+           (* A beta redex, with as many arguments as the abstraction has
+              binders. *)
+           let binders = List.length (fst (strip_abstractions head)) in
+           let k = min binders (List.length nodes) in
+           let redex = fst (List.nth nodes (k - 1)) in
+           charge st;
+           st.betas <- st.betas + 1;
+           let th = list_beta_conversion redex in
+           let th = List.fold_left (fun th (node, _) -> congruent node (Some th) None)
+               th (List.filteri (fun i _ -> i >= k) nodes) in
+           evaluate until st (Then th :: frames) (Whnf (result redex (Some th)))
+       | Constant _, nodes ->
+           let frames = Or_closed t :: frames in
+           (match st.numerals with
+            | Some numerals when Evaluation.numeral_operation numerals t -> evaluate until st frames (Numeric (numerals, t))
+            | Some numerals ->
+                (match grounded st numerals nodes t with
+                 | Some th -> evaluate until st (Then th :: frames) (Numeric (numerals, result t (Some th)))
+                 | None -> evaluate until st frames (By_rules t))
+            | None -> evaluate until st frames (By_rules t))
+       | (Variable _ | Application _ | Abstraction _), _ -> unwind st frames None)
+  | Numeric (numerals, t) ->
+      (match numeric until st numerals t with
+       | `Value r -> unwind st frames r
+       | `Rules (operands, t') -> evaluate until st (Operands operands :: frames) (By_rules t'))
+  | By_rules t ->
+      (match rule_step ?until st t with
+       | None -> unwind st frames None
+       | Some step -> evaluate until st (Then step :: frames) (Whnf (result t (Some step))))
+
+and unwind st frames r =
+  match frames with
+  | [] -> r
+  | Remember (memo, t, since) :: frames -> record st memo t since r; unwind st frames r
+  | Then th :: frames -> unwind st frames (chain (Some th) r)
+  | Operands operands :: frames ->
+      unwind st frames (match r with Some step -> chain operands (Some step) | None -> operands)
+  | Or_closed t :: frames -> unwind st frames (if Option.is_some r then r else closed_equation st t)
 
 (** An equation between closed values at a type with a registered test of
     decidable equality, decided by the test: [l == r] is computed, and where
@@ -723,26 +848,16 @@ and grounded st numerals nodes t =
       if not (Evaluation.numeral_operation numerals t') then None
       else chain (Some own) (grounded_operands st t')
 
-(** A beta redex, with as many arguments as the abstraction has binders. *)
-and beta ?until st head nodes =
-  let binders = List.length (fst (strip_abstractions head)) in
-  let k = min binders (List.length nodes) in
-  let redex = fst (List.nth nodes (k - 1)) in
-  charge st;
-  st.betas <- st.betas + 1;
-  let th = list_beta_conversion redex in
-  let th = List.fold_left (fun th (_, a) -> apply_to_theorem th a)
-      th (List.filteri (fun i _ -> i >= k) nodes) in
-  chain (Some th) (whnf ?until st (result redex (Some th)))
-
 (** An operation on numerals: the operands are evaluated here, and the
     operation on their values by the numeral evaluator.  The evaluator
     answers only with the laws the imports give it, such as the order laws a
     comparison or a Boolean test is decided by; where it cannot certify the
     operation, the equations of the constant decide it, as they do a call the
     evaluator does not know, so that [m == n] at ℕ is the test's own recursion
-    wherever the laws of its evaluation are not visible. *)
-and numeric ?until st numerals t =
+    wherever the laws of its evaluation are not visible: [`Rules] with the
+    operands' equation and the operation on their values, which the caller
+    goes on to reduce by its rules, and otherwise the equation, [`Value]. *)
+and numeric until st numerals t =
   let operands = descend st t in
   (* A numeral that is meeting [Zero] or [Suc m] is unfolded towards a
      successor; folding the operation back into a literal would only give
@@ -761,20 +876,18 @@ and numeric ?until st numerals t =
   | Some value when not (alpha_equal (right_side (conclusion value)) t') ->
       st.numeral_operations <- st.numeral_operations + 1;
       charge st;
-      chain operands (Some value)
-  | Some _ -> operands
+      `Value (chain operands (Some value))
+  | Some _ -> `Value operands
   | None ->
       let head, nodes = spine t' in
       let name = match head with Constant (c, _) -> c.name | Variable _ | Application _ | Abstraction _ -> "" in
       (* The equations of a class operation, as [x ≤? y], come with the
          instance its dictionary is built from. *)
       register_dictionaries st nodes;
-      if rules_for st name = [] then operands
+      if rules_for st name = [] then `Value operands
       else begin
         if not (requested_head until successor_probe) then uncertified st name nodes;
-        match by_rules ?until st t' with
-        | Some step -> chain operands (Some step)
-        | None -> operands
+        `Rules (operands, t')
       end
 
 (* An operation that the numeral evaluator could not certify on closed
@@ -788,11 +901,6 @@ and uncertified st name nodes =
         let label = name ^ " at " ^ st.env.algebra.show_type (type_of first) in
         if not (List.mem label st.uncertified) then st.uncertified <- label :: st.uncertified
     | _ -> ()
-
-and by_rules ?until st t =
-  match rule_step ?until st t with
-  | None -> None
-  | Some step -> chain (Some step) (whnf ?until st (result t (Some step)))
 
 (** [⊢ t = r] by the first rule of the constant [t] calls that applies, with
     [r] its instance, not yet evaluated. *)
@@ -866,14 +974,15 @@ and unfold_literal ?until st value =
   let memo = match Pattern_heads.find_opt st.unfolded heads with
     | Some memo -> memo
     | None ->
-        let memo = Transient_memo.create ~recent:head_recent () in
+        let memo = Transient_memo.create ~recent:head_recent ~retained:(retained_count st.limit) () in
         Pattern_heads.add st.unfolded heads memo;
         memo in
   match Transient_memo.find_opt memo value with
   | Some r -> st.hits <- st.hits + 1; r
   | None ->
+      let since = mark st in
       let r = unfold_literal_once ?until st value in
-      Transient_memo.replace memo value r;
+      record st memo value since r;
       r
 
 and unfold_literal_once ?until st value =
@@ -899,23 +1008,22 @@ and apply st ~expose ~alternatives rule head nodes =
     match instance_of rule head with
     | None -> None
     | Some instance ->
-        (* A step the kernel refuses, as a rule whose instance does not fit the
-           call, leaves the rule unused; the failures of this module itself
-           are not the kernel's, and go on. *)
-        let kernel_refusal message = not (String.starts_with ~prefix:"compute: " message) in
+        (* A step that is refused, as a rule whose instance does not fit the
+           call, leaves the rule unused; the refusals of this module itself
+           ({!Halted}) and faults go on. *)
         match match_patterns st ~expose ~alternatives instance.patterns (List.filteri (fun i _ -> i < n) (List.map snd nodes)) with
         | exception Mismatch -> None
-        | exception Refusal.Refused message when kernel_refusal message -> None
+        | exception Refusal.Refused {origin = Kernel_condition | Not_applicable | Grade_exceeded; _} -> None
         | ths, substitution ->
             let call = if n = 0 then head else fst (List.nth nodes (n - 1)) in
             match
               let equation = discharge st (instantiate_variables substitution instance.equation) in
               let rewritten = Internal_error.expected "a chained equation" (chain (congruence call (List.rev ths)) (Some equation)) in
-              List.fold_left (fun th (_, a) -> apply_to_theorem th a)
+              List.fold_left (fun th (node, _) -> congruent node (Some th) None)
                 rewritten (List.filteri (fun i _ -> i >= n) nodes)
             with
             | exception Unmet -> None
-            | exception Refusal.Refused message when kernel_refusal message -> None
+            | exception Refusal.Refused {origin = Kernel_condition | Not_applicable | Grade_exceeded; _} -> None
             | step -> charge st; Some step
 
 (** The equation of a conditional rule's instance with its premises
@@ -1096,8 +1204,9 @@ and nf st t : thm option =
       match Transient_memo.find_opt st.strong t with
       | Some r -> st.hits <- st.hits + 1; r
       | None ->
+          let since = mark st in
           let r = normalise st t in
-          Transient_memo.replace st.strong t r;
+          record st st.strong t since r;
           r
 
 and normalise st t =
@@ -1136,9 +1245,7 @@ and descend st t =
       let argument = if st.env.algebra.is_class (type_of a) then ground_dictionary st a else nf st a in
       (match rest, argument with
        | None, None -> None
-       | Some p, None -> Some (apply_to_theorem p a)
-       | None, Some q -> Some (apply_to_term g q)
-       | Some p, Some q -> Some (application_congruence p q))
+       | p, q -> Some (congruent t p q))
   | Variable _ | Constant _ | Abstraction _ -> None
 
 (** {1 Entry points} *)
@@ -1166,11 +1273,11 @@ let make ?(limit = default_limit) ?simplifier_work ?(opaque = []) env goal facts
     constructors = Hashtbl.create 64;
     exposed = Pattern_heads.create 16;
     unfolded = Pattern_heads.create 4;
-    weak = Transient_memo.create ();
-    strong = Transient_memo.create ();
+    weak = Transient_memo.create ~retained:(retained_count limit) ();
+    strong = Transient_memo.create ~retained:(retained_count limit) ();
     cutpoints;
     limit; simplifier_work; started = Unix.gettimeofday ();
-    rewrites = 0; betas = 0; numeral_operations = 0; hits = 0;
+    rewrites = 0; claimed = 0; betas = 0; numeral_operations = 0; hits = 0;
     opaque = []; stronger = []; hidden = []; successor_numerals = false; uncertified = []; deciding = [] } in
   List.iter (add_rule st) (rules_from st ~filter:false ~origin:Added facts);
   Hashtbl.iter (Hashtbl.replace st.supplied) st.rules;
@@ -1181,10 +1288,13 @@ let summary st =
   Printf.sprintf "%d certified rewrites (%d beta reductions, %d numeral operations), %d remembered terms reused, %.3fs, %.0f rewrites/s"
     st.rewrites st.betas st.numeral_operations st.hits seconds (float_of_int st.rewrites /. Float.max seconds 1e-6)
 
+(* Nodes by identity: a structural hash would put the copies of one
+   structure, which a value built afresh at each occurrence has many of, at
+   one place. *)
 module Physical_terms = Hashtbl.Make (struct
   type t = term
   let equal = ( == )
-  let hash = term_hash
+  let hash = node_hash
 end)
 
 (* A dictionary can have been observed before explicit supplied equations
@@ -1278,7 +1388,7 @@ let explaining_exhaustion st f =
             Printf.sprintf "; the numeral evaluator could not certify %s on closed operands with the laws in reach, \
                             so their own equations computed them" (String.concat ", " (List.rev labels)) in
       blocked ^ numerals ^ uncertified
-    with Search_control.Resource_limit _ | Search_control.Cancelled | Refusal.Refused _ -> "" in
+    with Search_control.Resource_limit _ | Search_control.Cancelled | Refusal.Refused _ | Halted _ -> "" in
   try f () with
   | Search_control.Resource_limit limit when limit.Control_exception.cause <> Control_exception.Memory ->
       raise (Search_control.Resource_limit (Control_exception.extend limit (notes ())))
@@ -1336,10 +1446,11 @@ let conversion ?(allow_unchanged = false) st t =
       th
 
 let compute_conversion ?limit ?opaque env goal facts =
-  conversion (make ?limit ?opaque env goal facts)
+  let st = refusing (fun () -> make ?limit ?opaque env goal facts) in
+  fun t -> Mechanism_usage.(note_engine Computation); refusing (fun () -> conversion st t)
 
 let evaluator ?limit ?simplifier_work ?opaque env goal facts =
-  {state = make ?limit ?simplifier_work ?opaque env goal facts;
+  {state = refusing (fun () -> make ?limit ?simplifier_work ?opaque env goal facts);
    completed = Memo.create memo_limit; recent = Array.make memo_limit None; next_recent = 0;
    promoted = Memo.create memo_limit; promotion_count = 0; promotion_usage = Quotation_bounds.empty_usage}
 
@@ -1350,7 +1461,8 @@ let numerals evaluator =
 let exhausted evaluator = evaluator.state.rewrites > evaluator.state.limit
 
 let evaluate ?(allow_unchanged = false) evaluator input =
-  let proof = conversion ~allow_unchanged evaluator.state input in
+  Mechanism_usage.(note_engine Computation);
+  let proof = refusing (fun () -> conversion ~allow_unchanged evaluator.state input) in
   let saved = Some input in
   if Memo.mem evaluator.completed input then
     Memo.replace evaluator.completed input proof
@@ -1364,12 +1476,15 @@ let evaluate ?(allow_unchanged = false) evaluator input =
   proof
 
 let decide_equation evaluator (test : Literal_equality.t) left right =
+  Mechanism_usage.(note_engine Computation);
   let st = evaluator.state in
   Search_control.poll st.env.algebra.control;
   if free_variables left <> [] || free_variables right <> [] || not (World.leq (grade test.law) st.goal.bound) then None
-  else decided_equation st test left right
+  else refusing (fun () -> decided_equation st test left right)
 
 let evaluate_head ?(allow_unchanged = false) evaluator input =
+  Mechanism_usage.(note_engine Computation);
+  refusing @@ fun () ->
   let st = evaluator.state in
   Search_control.step st.env.algebra.control;
   (* A step polls only on a cadence, and a cached head does no further work
@@ -1404,6 +1519,7 @@ let evaluate_head ?(allow_unchanged = false) evaluator input =
   proof
 
 let remember evaluator input =
+  refusing @@ fun () ->
   let st = evaluator.state in
   let control = st.env.algebra.control in
   Search_control.poll control;
@@ -1448,6 +1564,8 @@ let remember evaluator input =
 
 let compute_tactic ?limit ?opaque env facts goal =
   Proof_trace.span Proof_trace.Engine "compute" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->
+  (* A kernel refusal that reaches the method is a defect of the evaluator,
+     not an answer about the goal, and says so under the method's name. *)
   try Tactics.conv_as "compute" (compute_conversion ?limit ?opaque env goal facts) goal with
-  | Refusal.Refused message when not (String.starts_with ~prefix:"compute: " message) ->
-      fail "internal inference failed: %s" message
+  | Refusal.Refused {origin = Kernel_condition; reason} ->
+      Refusal.refuse_as Fault ("compute: internal inference failed: " ^ reason)

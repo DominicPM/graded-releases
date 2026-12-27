@@ -23,7 +23,7 @@ const document = {
   querySelector() { return null; },
   querySelectorAll() { return []; },
   createElement(name) {
-    if (name === 'template') return { content: { firstElementChild: { cloneNode() { return {}; } } } };
+    if (name === 'template') return { content: { firstElementChild: { cloneNode() { return card; } } } };
     if (name === 'script') return { remove() {} };
     throw new Error(`Unexpected element: ${name}`);
   },
@@ -35,6 +35,15 @@ const document = {
     queueMicrotask(() => (failing ? script.onerror() : script.onload()));
   } },
 };
+
+// Every card has a kind and place, and a summary.
+const card = {
+  querySelector(selector) {
+    return { '.where': { textContent: 'theorem  in Example' }, '.summary': { textContent: '\n The identity.' } }[selector] ?? null;
+  },
+};
+// What the page announces.
+const status = { textContent: '' };
 
 // A reference's bare data-e leaves its target to name its card.
 const focusable = (reference = false) => ({
@@ -74,7 +83,7 @@ const popup = {
   contains(element) { return element === popupLink; },
   querySelectorAll() { return [popupLink]; },
 };
-document.getElementById = id => id === 'graded-popup' ? popup : null;
+document.getElementById = id => ({ 'graded-popup': popup, 'graded-status': status })[id] ?? null;
 const window = {
   innerWidth: 800, innerHeight: 600,
   gradedCards: new Map([['fact:Example.identity', '<div class="card"></div>']]),
@@ -92,11 +101,15 @@ listeners.clear();
 run(location);
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
+const spoken = () => new Promise(resolve => setTimeout(() => resolve(status.textContent), 40));
 (async () => {
   anchor.focus();
   await settle();
   assert.equal(popup.hidden, false, 'focusing a reference opens its card');
   assert.deepEqual(loaded, ['assets/cards/Example.js'], 'from the asset of the page it links to');
+  assert.equal(anchor.attributes.get('aria-describedby'), 'graded-popup', 'the card describes its reference');
+  assert.equal(await spoken(), 'theorem in Example. The identity.',
+    'a card that arrives after its reference took the focus is announced, its kind, place and summary');
   let prevented = false;
   const press = (key, modifiers = {}) => dispatch('keydown', { key, ...modifiers, preventDefault() { prevented = true; } });
   press('Tab');
@@ -127,9 +140,11 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(popup.hidden, true, 'restoring focus must not reopen the dismissed popup');
   assert.equal(anchor.attributes.has('aria-describedby'), false);
   elsewhere.focus();
+  status.textContent = '';
   anchor.focus();
   await settle();
   assert.equal(popup.hidden, false, 'a later independent focus opens the card normally');
+  assert.equal(await spoken(), '', 'a card already loaded is read as its reference\'s description, not announced');
   dispatch('keydown', { key: 'Escape' });
   assert.equal(popup.hidden, true, 'Escape from the reference also dismisses its card');
   // An asset that cannot be loaded is reported, and asked for again next time.

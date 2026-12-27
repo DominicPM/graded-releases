@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 
@@ -162,7 +164,7 @@ let rec binders = function
    anything else; [Unknown] is not known yet, as the result of a call that
    is still being shown to return something. *)
 type identity = Unknown | Parameter of int | Components of identity list | Other
-let rec meet first second = match first, second with
+let rec meet first second = match[@warning "-4"] first, second with
   | Unknown, value | value, Unknown -> value
   | Parameter first, Parameter second when first = second -> Parameter first
   | Components first, Components second when List.length first = List.length second ->
@@ -171,21 +173,21 @@ let rec meet first second = match first, second with
 let component index = function
   | Components values when index < List.length values -> Internal_error.nth values index
   | Unknown -> Unknown
-  | _ -> Other
+  | Parameter _ | Components _ | Other -> Other
 (* The locals that a tuple binds, given the identity of the tuple. *)
 let bind_components environment names value =
   let components = match value with
     | Components values when List.length values = List.length names -> values
     | Unknown -> List.map (fun _ -> Unknown) names
-    | _ -> List.map (fun _ -> Other) names in
+    | Parameter _ | Components _ | Other -> List.map (fun _ -> Other) names in
   List.fold_left2 (fun environment name component -> Native_names.add name component environment) environment names components
 (* The identity of a value, given those of the locals in scope, the calls
    that return the array they are given, and what each definition returns,
    by its qualified name, with its number of parameters. *)
 let rec identity_of ~updates ~returned environment value =
   let identity = identity_of ~updates ~returned in
-  let rec spine value arguments = match value with Apply (f, x) -> spine f (x :: arguments) | f -> f, arguments in
-  match value with
+  let rec spine value arguments = match value with Apply (f, x) -> spine f (x :: arguments) | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as f -> f, arguments in
+  match[@warning "-4"] value with
   | Local name -> Option.value ~default:Other (Native_names.find_opt name environment)
   | External_call (path, array :: _) when List.mem path updates -> identity environment array
   | External_call (["Stdlib"; "fst"], [pair]) -> component 0 (identity environment pair)
@@ -208,14 +210,16 @@ let rec identity_of ~updates ~returned environment value =
   | Conditional (_, yes, no) -> meet (identity environment yes) (identity environment no)
   | Match (_, branches) -> List.fold_left (fun found (_, fields, body) ->
       meet found (identity (bind_components environment fields Other) body)) Unknown branches
-  | _ -> Other
+  | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _
+  | Construct _ | Project _ | Force _ | Delay _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _
+  | Word _ -> Other
 let unit_name file = String.capitalize_ascii (Filename.remove_extension (Filename.basename file))
 let module_scope multiple (destination : Layout.destination) =
   (if multiple then [unit_name destination.file] else []) @ destination.modules
 let qualified multiple destination =
   Layout.qualified ~separator:"." {destination with modules = module_scope multiple destination}
 
-let conditional condition yes no = match yes, no with
+let conditional condition yes no = match[@warning "-4"] yes, no with
   | Construct (Boolean_literal true, []), Construct (Boolean_literal false, []) -> condition
   | Construct (Boolean_literal false, []), Construct (Boolean_literal true, []) -> Negate condition
   | _, Construct (Boolean_literal false, []) -> Conjoin (condition, yes)

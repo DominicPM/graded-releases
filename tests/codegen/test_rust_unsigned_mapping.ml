@@ -2,11 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec search index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || search (index + 1)) in search 0
+open Codegen_check
 let occurrences text part =
   let rec count index found =
     if index + String.length part > String.length text then found else
@@ -102,13 +98,8 @@ parameters = ['first_raw', 'second_raw']
 let generate input = chosen (Rust_functional.serialize Rust_backend.defaults ~linker:(fun _ -> None) (chosen (Rust_functional.lower Rust_backend.defaults input)))
 let source_text candidate = String.concat "\n" (List.filter_map (fun (artifact : Native.artifact) ->
     if artifact.role = Source then Some artifact.contents else None) candidate.Native.artifacts)
-let rec remove path = match (Unix.lstat path).st_kind with
-  | Unix.S_DIR -> Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path
-  | _ -> Unix.unlink path
 let native ?client candidate =
-  let directory = Filename.temp_file "graded-rust-unsigned-mapping-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  Fun.protect ~finally:(fun () -> remove directory) (fun () ->
+  Scratch.within "graded-rust-unsigned-mapping-" (fun directory ->
       let artifact = List.find (fun (artifact : Native.artifact) -> artifact.path = "lib.rs") candidate.Native.artifacts in
       let file = Filename.concat directory "client.rs" and executable = Filename.concat directory "client" in
       (* This native client probe observes ordinary argument scheduling; it

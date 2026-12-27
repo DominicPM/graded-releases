@@ -72,7 +72,7 @@ let () =
       let files = ["Tools", source "Tools" tools; "Example", source "Example" (example "Tools")] in
       let cache, entry = load files "Example" |> success in
       ignore (proved entry "Example.identity");
-      let document = Option.get entry.checked in
+      let document = Option.get (Theory_loader.checked entry) in
       check "private state prevents prefix caching" (not document.reusable && document.reused = 0);
       let files = ("Example", source ~version:2 "Example" (example "Tools" ^ "\n// edited")) :: List.remove_assoc "Example" files in
       let _, edited = load ~state:cache files "Example" |> success in
@@ -333,8 +333,8 @@ ML Check : {} = {
       let files = ["Core", core; branch "A"; branch "B"; branch "C"; "Group", group] in
       (* Root names Core's module, so it imports Core: its imports import
          Core privately. *)
-      ignore (load (("Root", root "A B C Core") :: files) "Root" |> success);
-      ignore (load (("Root", root "Group B Core") :: files) "Root" |> success));
+      check_ok "imported directly, A, B and C initialise in canonical order" (load (("Root", root "A B C Core") :: files) "Root");
+      check_ok "through an empty grouping theory, the order is the same" (load (("Root", root "Group B Core") :: files) "Root"));
 
   run "OCaml modules respect namespace aliases" (fun () ->
       let text = {|theory Example where import Tools as Imported
@@ -349,7 +349,8 @@ method selected = LocalAlias.prove
 
 lemma identity: shows p ⇒ p by (intro; selected)
 |} in
-      ignore (load ["Tools", source "Tools" tools; "Example", source "Example" text] "Example" |> success));
+      check_ok "the method reached through both aliases proves the lemma"
+        (load ["Tools", source "Tools" tools; "Example", source "Example" text] "Example"));
   run "isolated ML initialisers overlap across siblings" (fun () ->
       let directory = temporary_directory "graded-ml-parallel-" in
       let a = Filename.concat directory "A" and b = Filename.concat directory "B" in
@@ -423,13 +424,16 @@ lemma (at grade I) used: shows pure_mark ⇒ pure_mark by (intro; use)
       let entry loader name = List.assoc (Theory_name.of_string name) (Theory_loader.entries loader) in
       check "the pure ancestor of a theory a host checks keeps its document, for the host"
         (let pure = entry documents "Pure" in
-         pure.released && Option.fold ~none:false ~some:(fun (checked : Theory_document.checked) -> checked.results = []) pure.checked);
-      check "the ancestor running OCaml keeps its document and results" (not (entry documents "Tools").released);
+         match pure.held with Without_results checked -> checked.results = [] | Base | Whole _ | Released -> false);
+      check "the ancestor running OCaml keeps its document and results"
+        (match (entry documents "Tools").held with Whole _ -> true | Base | Without_results _ | Released -> false);
       let released = check_root ~release:Results (Theory_loader.create base) 1 in
       let pure_entry = List.assoc (Theory_name.of_string "Pure") (Theory_loader.entries released) in
-      check "the pure ancestor's results were released" (pure_entry.released && (Option.get pure_entry.checked).results = []);
+      check "the pure ancestor's results were released"
+        (match pure_entry.held with Without_results checked -> checked.results = [] | Base | Whole _ | Released -> false);
       let tools_entry = List.assoc (Theory_name.of_string "Tools") (Theory_loader.entries released) in
-      check "the ancestor running OCaml keeps its results" (not tools_entry.released);
+      check "the ancestor running OCaml keeps its results"
+        (match tools_entry.held with Whole _ -> true | Base | Without_results _ | Released -> false);
       (* An edited Root over the released entries starts a host again, replaying
          Tools's declarations, while Pure is taken as it was. *)
       ignore (check_root released 2);

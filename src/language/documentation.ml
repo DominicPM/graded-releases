@@ -20,9 +20,17 @@ let theory_entity name = { kind = Theory; name = Theory_name.to_ident name }
 
 let named_theory entity = if entity.kind = Theory then Some (Theory_name.of_ident entity.name) else None
 
+(* Kinds in the order of their declaration, as [compare] orders them. *)
+let kind_rank = function
+  | Theory -> 0 | Constant -> 1 | Type -> 2 | Class -> 3 | Fact -> 4 | Notation -> 5 | Bundle -> 6 | Locale -> 7
+  | Interpretation -> 8 | Module -> 9 | Method -> 10 | Mapping -> 11 | Derivation -> 12 | Registration -> 13
+  | Reflection -> 14 | Rule_set -> 15
+
+(* By kind, then by the name's spelling, comparing without writing either:
+   entities key the documentation and keyword maps every import joins. *)
 let compare_entity a b =
-  match compare a.kind b.kind with
-  | 0 -> String.compare (Ident.to_string a.name) (Ident.to_string b.name)
+  match Int.compare (kind_rank a.kind) (kind_rank b.kind) with
+  | 0 -> Ident.compare_spelling a.name b.name
   | order -> order
 
 module Entities = Map.Make (struct type t = entity let compare = compare_entity end)

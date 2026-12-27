@@ -34,8 +34,10 @@ let overview index ~grades ~tags ~roots ~catalogue linker =
             element "li" (element "a" ~attributes:["href", Tag_registry.page set] (text set.title)
                           ++ element "span" ~attributes:["class", "count"]
                             (text (Printf.sprintf "%d declaration%s" count (if count = 1 then "" else "s")))
-                          ++ element "a" ~attributes:["class", "external"; "href", set.link; "rel", "noopener"]
-                            (text "the list itself"))
+                          ++ (* A keyless set has no external list to link. *)
+                          if set.link = "" then empty
+                          else element "a" ~attributes:["class", "external"; "href", set.link; "rel", "noopener"]
+                              (text "the list itself"))
             ++ markup "\n") registry) ++ markup "</ul>\n") in
   {results; outline = Catalogue.outline catalogue; lists;
    subjects = Subject_page.rows subjects}, report

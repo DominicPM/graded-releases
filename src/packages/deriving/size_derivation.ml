@@ -194,7 +194,7 @@ let derive (vocabulary : Vocabulary.t) (context : Derivation_handler.context) : 
       innermost (List.rev (List.init index Fun.id)) in
   let compared what statement tactic =
     try Tactics.prove ~bound:context.bound statement tactic
-    with Refusal.Refused message -> refuse ("the size of " ^ what ^ " could not be compared: " ^ message) in
+    with Refusal.Refused {reason = message; _} -> refuse ("the size of " ^ what ^ " could not be compared: " ^ message) in
   (* Each recursive field is below its value, and so is each value stored
      in a nested field: [size t < size (C … ts …)] where [member t ts]. *)
   let child_facts, member_facts = List.split (List.map (fun (constructor : Datatype.constructor) ->

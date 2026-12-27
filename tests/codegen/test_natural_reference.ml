@@ -2,6 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 open Kernel
 open Syntax
 module M = Native_natural_model
@@ -19,7 +20,6 @@ let evaluation theory =
 let certificate = Theory.fact theory (Ident.of_string "Language.Extraction.BitVector.natural_arithmetic_model")
 let model = M.make ~evaluation:(evaluation theory) (Theory.signature theory)
     {fact=certificate.name;theorem=List.hd certificate.theorems;origin=List.nth_opt certificate.origins 0}
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 let () =
   run "finite addition exposes an actual generic rule and named proof anchors" (fun () ->
       let receipt = chosen (A.create theory ~model) in

@@ -2,7 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Names" ({|theory Names where
 open import Data.Boolean.Basic
 open import Data.Maybe.Basic
@@ -72,9 +72,6 @@ modules = [%S]
 let lines source = List.map String.trim (String.split_on_char '\n' source)
 let expect source expected = List.for_all (fun prefix ->
     List.exists (String.starts_with ~prefix) (lines source)) expected
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let () =
   run "Rust keeps the source binder names" (fun () ->
       let source = generate "rust" in

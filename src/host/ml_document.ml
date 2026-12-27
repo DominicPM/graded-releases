@@ -23,7 +23,7 @@ exception Unfollowable
 
 (** Failures while resolving an OCaml module or method are its own errors. *)
 let declaring range action =
-  try action () with Refusal.Refused message -> reject range message
+  try action () with Refusal.Refused {reason = message; _} -> reject range message
 
 (** Failures in other scope commands belong to the checker. *)
 let following action =
@@ -159,7 +159,7 @@ let methods runtime theory =
               try Extension_worker.prove ~cancelled:runtime.cancelled ~deadline:(deadline runtime) ~arguments runtime.worker name goal
               with
               | Extension_worker.Method_failed message -> Refusal.refuse message
-              | Extension_worker.Error message | Worker_process.Error message | Refusal.Refused message ->
+              | Extension_worker.Error message | Worker_process.Error message | Refusal.Refused {reason = message; _} ->
                   raise (Proof_method.Extension_error message) in
             Tactics.accept_as ("method " ^ Ident.to_string name) theorem goal))
 

@@ -2,8 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module J = Graded_wire.Json
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 let theory = (Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "GeneralMappingExample" {|theory GeneralMappingExample where
 open import Data.Boolean.Basic
 import Language.Extraction.BooleanOperators

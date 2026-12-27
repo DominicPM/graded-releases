@@ -34,7 +34,7 @@ type 'value state = {
   serial : int;
 }
 
-type pending_session = {session_id : int; table : unit ref; mutable activated : bool}
+type pending_session = {session_id : Research_owner.t; table : unit ref; mutable activated : bool}
 
 type 'value t = {
   kind : 'value -> string;
@@ -51,7 +51,6 @@ type 'value t = {
   nonce : string;
   lock : Mutex.t;
   identity : unit ref;
-  next_owner : int Atomic.t;
 }
 
 let limit = 2048
@@ -65,9 +64,9 @@ let create ?(weight = fun _ -> 0) ?(retains = fun _ -> []) ?(kind_limit = fun _ 
    state = {shared = Numbers.empty; owned_shares = Owners.empty; bytes = Numbers.empty; total_bytes = 0;
             objects = Names.empty; total_objects = 0; counts = Numbers.empty; lives = Numbers.empty; owner_objects = Numbers.empty; created = Numbers.empty; serial = 0};
    nonce = Printf.sprintf "%x-%x" (Unix.getpid ()) (Random.State.bits (Random.State.make_self_init ()));
-   lock = Mutex.create (); identity = ref (); next_owner = Atomic.make 0}
+   lock = Mutex.create (); identity = ref ()}
 
-let current_session = Domain.DLS.new_key (fun () -> None)
+let current_session : Research_owner.t option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
 let current () = Domain.DLS.get current_session
 let set_current session = Domain.DLS.set current_session session
 
@@ -105,13 +104,7 @@ let owned_count key map = Option.value ~default:0 (Owners.find_opt key map)
 
 (* Reserving an ID retains no live connection entry. Construction may fail
    afterwards without requiring an allocating session rollback. *)
-let rec reserve_session table =
-  let previous = Atomic.get table.next_owner in
-  if previous = max_int then invalid_arg "research session IDs exhausted";
-  let owner = previous + 1 in
-  let pending = {session_id = owner; table = table.identity; activated = false} in
-  if Atomic.compare_and_set table.next_owner previous owner then pending
-  else reserve_session table
+let reserve_session table = {session_id = Research_owner.fresh (); table = table.identity; activated = false}
 
 let pending_owner pending = pending.session_id
 
@@ -245,10 +238,11 @@ let activate_session table pending = Mutex.protect table.lock (fun () ->
     if pending.table != table.identity || pending.activated then
       invalid_arg "research pending session does not belong to this unopened connection";
     compact_locked table;
-    let life = make_life table pending.session_id in
+    let owner = (pending.session_id :> int) in
+    let life = make_life table owner in
     let state = table.state in
-    let next = {state with counts = Numbers.add pending.session_id 0 state.counts;
-                           lives = Numbers.add pending.session_id life state.lives} in
+    let next = {state with counts = Numbers.add owner 0 state.counts;
+                           lives = Numbers.add owner life state.lives} in
     table.state <- next;
     pending.activated <- true)
 
@@ -260,7 +254,7 @@ let open_session table =
 let remove table id = Mutex.protect table.lock (fun () -> compact_locked table; table.state <- remove_state table.state id)
 
 let add table value =
-  let owner = session () in
+  let owner = (session () :> int) in
   let kind = table.kind value and size = max 0 (table.weight value) in
   let shares = List.map (fun share -> share.key, share.bytes) (table.retains value)
                |> List.sort_uniq (fun (left, _) (right, _) -> Int.compare left right) in
@@ -282,8 +276,8 @@ let add table value =
           Tool_failure.fail Handle_limit (Printf.sprintf
             "this connection holds %d %s handles, the most it may; release unused ones, or reuse or extend one already open" held kind))
       kind_limit;
-    let attempt = Research_scheduler.current () in
-    if Option.fold ~none:false ~some:Research_scheduler.abandoned attempt then raise Graded.Search_control.Cancelled;
+    let attempt = Research_attempt.current () in
+    if Option.fold ~none:false ~some:Research_attempt.abandoned attempt then raise Graded.Search_control.Cancelled;
     if held_state state owner >= limit then
       Tool_failure.fail Handle_limit "research object limit reached; release unused handles";
     let serial = state.serial + 1 in
@@ -294,7 +288,7 @@ let add table value =
         (state.shared, state.owned_shares) shares in
     let created = match attempt with
       | None -> state.created
-      | Some attempt -> let key = Research_scheduler.identity attempt in
+      | Some attempt -> let key = Research_attempt.identity attempt in
           let scope = match Numbers.find_opt key state.created with
             | Some scope -> scope | None -> make_attempt_scope table key in
           Numbers.add key {scope with ids = id :: scope.ids} state.created in
@@ -328,9 +322,13 @@ let unknown table id =
   Tool_failure.fail Handle_unknown
     ("unknown or released research handle; handles belong to the connection that created them, so " ^ advice)
 
+type id = string
+
+let id table text = if issued table text then text else unknown table text
+
 let resize table id ~weight =
   if weight < 0 then invalid_arg "handle weight must be nonnegative";
-  let owner = session () in
+  let owner = (session () :> int) in
   Mutex.protect table.lock (fun () ->
       compact_locked table;
       let state = table.state in
@@ -348,7 +346,7 @@ let resize table id ~weight =
       table.state <- next)
 
 let get table id =
-  let owner = session () and client = current_client () in
+  let owner = (session () :> int) and client = current_client () in
   Mutex.protect table.lock (fun () ->
     check_active table.state owner;
     match Names.find_opt id table.state.objects with
@@ -369,13 +367,13 @@ let owned_state ~client state owner =
   |> List.rev
 
 let owned table =
-  let owner = session () and client = current_client () in
+  let owner = (session () :> int) and client = current_client () in
   Mutex.protect table.lock (fun () ->
       check_active table.state owner;
       List.map (fun (id, _, value) -> id, value) (owned_state ~client table.state owner))
 
 let release table plan =
-  let owner = session () and client = current_client () in
+  let owner = (session () :> int) and client = current_client () in
   Mutex.protect table.lock (fun () ->
     compact_locked table;
     let state = table.state in
@@ -393,6 +391,7 @@ let release table plan =
     released)
 
 let end_session table owner =
+  let owner = (owner : Research_owner.t :> int) in
   (* The cleanup callbacks were prepared at activation. Unlike a fresh
      [Mutex.protect ... (fun () -> ...)], this entry point allocates no guard
      closure before it can dispatch to the owner's retirement scope. *)
@@ -415,7 +414,7 @@ let discard table attempt =
   (* The cleanup scope is allocated before its first handle is published.
      Clear value graphs before allocating replacement accounting maps. *)
   Mutex.lock table.lock;
-  match Numbers.find (Research_scheduler.identity attempt) table.state.created with
+  match Numbers.find (Research_attempt.identity attempt) table.state.created with
   | scope ->
       (match scope.discard_locked () with
        | () -> Mutex.unlock table.lock
@@ -432,14 +431,16 @@ let discard table attempt =
 let complete table attempt = Mutex.protect table.lock (fun () ->
     compact_locked table;
     let state = table.state in
-    let next = {state with created = Numbers.remove (Research_scheduler.identity attempt) state.created} in
+    let next = {state with created = Numbers.remove (Research_attempt.identity attempt) state.created} in
     table.state <- next)
 
 let held_live state owner =
   if not (active_state state owner) then 0 else
     Names.fold (fun _ entry count -> match !(entry.value) with None -> count | Some _ -> count + 1)
       (owner_objects state owner) 0
-let held table owner = Mutex.protect table.lock (fun () ->
+let held table owner =
+  let owner = (owner : Research_owner.t :> int) in
+  Mutex.protect table.lock (fun () ->
     if table.dirty then held_live table.state owner
     else if active_state table.state owner then held_state table.state owner else 0)
 let total table = Mutex.protect table.lock (fun () ->

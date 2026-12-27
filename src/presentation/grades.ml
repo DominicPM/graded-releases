@@ -22,16 +22,16 @@ let choice_words = function
   | Cc -> Some "countable choice"
   | Dc -> Some "dependent choice"
 
-let words = function
-  | World.Ch -> "unrestricted choice, above every other world"
-  | Below (level, choice) ->
+let words world = match World.coordinates world with
+  | None -> "unrestricted choice, above every other world"
+  | Some (level, choice) ->
       level_words level ^ Option.fold ~none:"" ~some:(fun choice -> " and " ^ choice) (choice_words choice)
 
 (* The named worlds have fixed classes; the rest are computed. *)
-let[@warning "-4"] classes = function
-  | World.Ch -> "grade grade-classical grade-choice"
-  | Below (World.I, Plain) -> "grade grade-I"
-  | Below (level, choice) ->
+let[@warning "-4"] classes world = match World.coordinates world with
+  | None -> "grade grade-classical grade-choice"
+  | Some (World.I, Plain) -> "grade grade-I"
+  | Some (level, choice) ->
       "grade" ^ (match level with World.I -> "" | C | C_bpi -> " grade-classical" | Kp | W | D | Sm -> " grade-intermediate")
       ^ (if choice = World.Plain then "" else " grade-choice")
 
@@ -72,9 +72,9 @@ let content () =
     put (Html.element "tr" Html.(element "th" ~attributes:["scope", "row"] (text heading) ++ concat cells));
     add "\n" in
   List.iter (fun level ->
-      row (String.capitalize_ascii (level_words level)) (List.map (fun choice -> cell (World.Below (level, choice))) choices))
+      row (String.capitalize_ascii (level_words level)) (List.map (fun choice -> cell (World.make level choice)) choices))
     levels;
-  row "Unrestricted choice" [cell ~attributes:["colspan", "3"] World.Ch];
+  row "Unrestricted choice" [cell ~attributes:["colspan", "3"] World.choice];
   add "</tbody>\n</table></div>\n</div>\n";
   {Page_content.path; title = "Grades";
    description = "The logical worlds a theorem's grade names, and their order.";

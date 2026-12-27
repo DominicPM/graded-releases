@@ -53,6 +53,15 @@ test('launch and setup diagnostics resolve settings the same way', () => {
   assert.deepEqual(serverArguments({ ...defaults, command: 'graded_lsp', artefacts: 'off' }), ['--root', path.resolve('/work'), '--artefacts', 'off']);
 });
 
+test('the library path is passed in order, each entry resolved against the workspace', () => {
+  const values = { libraryPath: ['${workspaceFolder}/../shelf', '/opt/graded/mathematics', ''] };
+  const settings = serverSettings((name, fallback) => values[name] ?? fallback, '/work');
+  assert.deepEqual(settings.libraryPath, [path.resolve('/shelf'), path.resolve('/opt/graded/mathematics')]);
+  const args = serverArguments(settings);
+  assert.deepEqual(args.slice(2, 6), ['--library-path', path.resolve('/shelf'), '--library-path', path.resolve('/opt/graded/mathematics')]);
+  assert.throws(() => serverSettings((name, fallback) => name === 'libraryPath' ? 'shelf' : fallback, '/work'), /must be a list of directories/);
+});
+
 test('a protocol mismatch names both versions and the remedy for the older side', () => {
   const older = protocolMismatch('/work/server', 3, 4);
   assert.match(older, /speaks proof protocol 3, but this extension requires proof protocol 4/);

@@ -1,9 +1,8 @@
 (** Backend-only unsigned storage normalizes raw inputs and large literals. *)
 open Graded_codegen
 open Check
+open Codegen_check
 module Word = Rust_word
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let storage logical physical narrowing = chosen (Word.storage
     ~logical_bits:logical ~storage_bits:physical ~narrowing)
 let input storage = chosen (Word.input storage ~name:"raw") |> Word.render
@@ -19,10 +18,7 @@ let execute program arguments =
       ~description:"Rust unsigned backend storage check" ~program ~arguments () in
   if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output)
 let native () =
-  let directory = Filename.temp_file "graded-rust-word-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  Fun.protect ~finally:(fun () -> Array.iter (fun name ->
-      Sys.remove (Filename.concat directory name)) (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-rust-word-" (fun directory ->
     let body = Buffer.create 4096 in
     Buffer.add_string body "#![allow(non_camel_case_types, dead_code)]\ntype u32 = bool;\ntype u64 = bool;\nfn main() {\n";
     List.iter (fun (logical, physical) ->
@@ -114,5 +110,6 @@ let () =
         (Result.is_error (Word.binary Add_modulo (duplicate 9 small) small));
       check "predicate root contributes to expanded size"
         (Result.is_error (Word.compare Equal (duplicate 9 small) small)));
-  run "Rust unsigned operations compile and execute in checked and optimized builds" native;
+  run "Rust unsigned operations compile and execute in checked and optimized builds" (fun () ->
+      succeeds "the clients' assertions hold" native);
   finish ()

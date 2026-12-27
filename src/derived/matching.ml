@@ -121,7 +121,7 @@ exception Match_miss of string
 let miss message = raise (Match_miss message)
 
 let match_type a b theta =
-  try type_match a b theta with Refusal.Refused message -> miss message
+  try type_match a b theta with Refusal.Refused {reason = message; _} -> miss message
 
 (** The type instantiation a match starts from. A local constant keeps its
     type, and so do the type variables in [fixed]: instantiating either

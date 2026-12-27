@@ -1,7 +1,7 @@
 [@@@warning "+4"]
 
 open Match_spec
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 
 type entry = {
   name : Ident.t;
@@ -68,5 +68,5 @@ let add signature entry table =
 
 let merge tables =
   List.fold_left (Names.union (fun n a b -> Some (agree (Context_merge.refuse "pattern alias") n a b))) empty tables
-let difference left right = Names.filter (fun n _ -> not (Names.mem n right)) left
+let difference left right = if left == right then Names.empty else Names.filter (fun n _ -> not (Names.mem n right)) left
 let map_origins relocate table = Names.map (fun entry -> { entry with range = relocate entry.range }) table

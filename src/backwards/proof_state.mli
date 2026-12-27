@@ -37,6 +37,8 @@ val refinement : t -> Tactics.goalstate
 (** Pending subgoals and their untrusted reconstruction. Callers embedding a
     partial proof must validate the reconstruction against the original goal;
     this accessor does not certify either the goals or the justification.
+    The reconstruction takes one theorem for each goal, in order; another
+    number is a defect of its caller and raises {!Internal_error.Violated}.
     Reconstruction charges the active work budget for each refinement. *)
 
 val name_goals : Proof_case.t list -> t -> t

@@ -7,13 +7,16 @@ open Graded
 exception Rejected of Diagnostic.t
 
 type collector = {
-  asset_root : string option;
   files : (string, string) Hashtbl.t;
+  origins : (string, string * string) Hashtbl.t;
+  (** The asset root each figure script was read beneath, as named, with
+      its asset directory resolved: a site publishes the figures of every
+      library at their paths in one directory. *)
   mutable total : int;
   lock : Mutex.t;
 }
 
-let collector ?asset_root () = {asset_root; files = Hashtbl.create 16; total = 0; lock = Mutex.create ()}
+let collector () = {files = Hashtbl.create 16; origins = Hashtbl.create 16; total = 0; lock = Mutex.create ()}
 
 (* What in an SVG a browser would run when the SVG is part of a page: a
    script, foreign HTML, an event handler attribute or a javascript: link,
@@ -38,16 +41,27 @@ let active_content svg =
   | Some (_, found) -> Some found
   | None -> handler 0
 
-let add collector blocks =
-  let asset_root = collector.asset_root and files = collector.files in
+let add ?asset_root collector blocks =
+  let files = collector.files in
   let references = List.concat_map Documentation.external_figures blocks in
   let reject (reference : Documentation.external_figure) message =
     raise (Rejected (Diagnostic.error ~code:Diagnostic.Documentation_asset ~phase:Declaration reference.range message)) in
   List.iter (fun (reference : Documentation.external_figure) ->
-      if not (Hashtbl.mem files reference.path) then begin
-        let root = match asset_root with Some root -> root
-          | None -> reject reference "An interactive figure needs an asset root; pass ~asset_root." in
-        let directory = Filename.concat root "assets/diagrams" in
+      let root = match asset_root with Some root -> root
+        | None -> reject reference "No asset root holds this documentation's interactive figures." in
+      let directory = Filename.concat root "assets/diagrams" in
+      (* Also refuse a symlink replacing the whole asset directory. *)
+      let resolved_directory =
+        try
+          let resolved_root = Unix.realpath root and resolved = Unix.realpath directory in
+          if not (String.starts_with ~prefix:(resolved_root ^ "/") resolved) then
+            reject reference "The figure asset directory escapes the asset root.";
+          resolved
+        with Unix.Unix_error (error, _, _) -> reject reference (directory ^ ": " ^ Unix.error_message error) in
+      let origin = Hashtbl.find_opt collector.origins reference.path in
+      match origin with
+      | Some (_, resolved) when resolved = resolved_directory -> ()
+      | None | Some _ -> begin
         let read path =
           try
             let directory = Unix.realpath directory in
@@ -80,12 +94,7 @@ let add collector blocks =
           | End_of_file -> reject reference (path ^ " changed while reading.")
           | Sys_error message -> reject reference (path ^ ": " ^ message)
           | Unix.Unix_error (error, _, _) -> reject reference (path ^ ": " ^ Unix.error_message error) in
-        (* Also refuse a symlink replacing the whole asset directory. *)
-        (try
-           let root = Unix.realpath root and directory = Unix.realpath directory in
-           if not (String.starts_with ~prefix:(root ^ "/") directory) then
-             reject reference "The figure asset directory escapes the asset root."
-         with Unix.Unix_error (error, _, _) -> reject reference (directory ^ ": " ^ Unix.error_message error));
+        let before = collector.total in
         let script = read reference.path in
         let preview = Diagram.preview_path reference.path in
         let svg = read preview in
@@ -93,17 +102,30 @@ let add collector blocks =
         Option.iter (fun found -> reject reference (preview ^ " has " ^ found
             ^ ", which the page would run where the preview is shown inline; a preview is a still picture."))
           (active_content svg);
-        Hashtbl.add files reference.path script;
-        Hashtbl.add files preview svg
+        match origin with
+        | Some (first, _) ->
+            (* Another asset root's figure at the same path: the site has
+               one file there, which both may share only if they agree. *)
+            List.iter (fun (path, text) ->
+                if Hashtbl.find files path <> text then
+                  reject reference (Printf.sprintf
+                      "%s beneath %s differs from the file at the same path beneath %s; a site publishes the \
+                       figures of every library it spans at their paths in one assets/diagrams, so give one \
+                       of them a path of its own." path root first)) [reference.path, script; preview, svg];
+            collector.total <- before
+        | None ->
+            Hashtbl.add collector.origins reference.path (root, resolved_directory);
+            Hashtbl.add files reference.path script;
+            Hashtbl.add files preview svg
       end) references
 
-let gather collector blocks = Mutex.protect collector.lock (fun () -> add collector blocks)
+let gather ?asset_root collector blocks = Mutex.protect collector.lock (fun () -> add ?asset_root collector blocks)
 
 let collected collector =
   Mutex.protect collector.lock (fun () -> Hashtbl.to_seq collector.files |> List.of_seq)
   |> List.sort (fun (a, _) (b, _) -> String.compare a b)
 
 let collect_blocks ?asset_root blocks =
-  let collector = collector ?asset_root () in
-  gather collector blocks;
+  let collector = collector () in
+  gather ?asset_root collector blocks;
   collected collector

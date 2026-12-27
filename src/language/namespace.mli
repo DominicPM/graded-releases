@@ -178,13 +178,17 @@ val inherit_exports : t list -> t -> t
 (** Add the public imports recorded in the given scopes, those of imported
     theories, so that opening an imported theory follows its re-exports, and
     the nested declarations they record ({!nest_members}). Nothing else of
-    those scopes, such as their opens or aliases, is taken. *)
+    those scopes, such as their opens or aliases, is taken. A scope keeps
+    each theory's public imports, and each declaration's nested
+    declarations, in increasing order without repetition, so that these
+    unions merge them in one pass. *)
 
 val write : Image_codec.writer -> t -> unit
 (** Record a scope in a theory image. *)
 
 val read : Image_codec.reader -> t
-(** The scope {!write} recorded. *)
+(** The scope {!write} recorded. A list of public imports or nested
+    declarations out of increasing order is refused as malformed. *)
 
 val write_since : previous:t option -> Image_codec.writer -> t -> unit
 (** Record a scope in a theory image, each of its parts only where it is not

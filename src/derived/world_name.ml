@@ -2,9 +2,9 @@
 
 (** Stable names of the named worlds; see the interface. *)
 
-let name = function
-  | World.Ch -> "Ch"
-  | Below (level, choice) ->
+let name world = match World.coordinates world with
+  | None -> "Ch"
+  | Some (level, choice) ->
       let base = match level with
         | World.I -> "I" | Kp -> "Kp" | W -> "W" | D -> "D" | Sm -> "Sm" | C | C_bpi -> "C" in
       let choice = match choice with World.Plain -> "" | Cc -> "+Cc" | Dc -> "+Dc" in

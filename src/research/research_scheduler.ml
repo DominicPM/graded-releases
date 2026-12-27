@@ -13,10 +13,11 @@ let attempt_pool = Research_pool.create ~size:Graded.Domain_budget.operations
 let job_pool = Research_pool.create ~size:Graded.Domain_budget.jobs
 
 (* Fairness matters only between connections that may want capacity: a
-   lone connection may use every slot, and once another is attached or has
-   operations running or queued, each has at most half of them, so that
-   none holds them all, and one that submits finds half free rather than
-   waiting behind the other's long operations. *)
+   lone connection may use every slot, and once another has operations
+   running or queued, or is attached and had one recently, each has at most
+   half of them, so that none holds them all, and one that pauses between
+   calls finds half free rather than waiting behind the other's long
+   operations. *)
 let connection_capacity capacity ~competitors = if competitors = 0 then capacity else max 1 (capacity / 2)
 
 module For_test = struct
@@ -51,7 +52,7 @@ let tally () = {queued = 0; running = 0; abandoned = 0}
 (* A bounded operation from its submission to its end: queued until admitted,
    then running. *)
 type operation = {
-  owner : int;
+  owner : Research_owner.t;
   tool : string;
   steps : int;
   job : bool;  (* Whether its limit counts from admission rather than submission. *)
@@ -73,22 +74,34 @@ type operation = {
   mutable tally : tally;  (* Its owner's, once queued. *)
 }
 
-(* What an operation has waited for, other than capacity. Several waits may
-   be under way at once, as a load checks theories in parallel, so the time
-   the operation was blocked is the time some wait was under way, not the sum
-   of the waits. Guarded by [lock]. *)
+(* What an operation has waited for, other than capacity, of each kind of
+   wait. Several waits may be under way at once, as a load checks theories
+   in parallel, so the time the operation waited is the time some wait was
+   under way, not the sum of the waits. Guarded by [lock]. *)
 and account = {
   lock : Mutex.t;
-  mutable waiting : (string * string * Deadline.timer) list;
+  mutable waiting : (string * wait * string * Deadline.timer) list;
       (* The waits under way: for the theory lock, under the key [""], for
          another load's check of a theory, or for a processor to check a
-         theory, under its name; each with what it waits for and since when. *)
-  mutable waited : float;  (* Seconds in which some wait was under way, those still under way aside. *)
-  mutable blocked_since : Deadline.timer option;  (* When the waits under way began, as one. *)
-  mutable by_reason : (string * float) list;  (* Seconds spent in each wait that has ended, by what it waited for. *)
+         theory, under its name; each with its kind, what it waits for and
+         since when. *)
+  processor : span;  (* Waits for processors. *)
+  work : span;  (* Waits for other work. *)
+  mutable by_reason : ((wait * string) * float) list;  (* Seconds spent in each wait that has ended, by what it waited for. *)
 }
 
-let new_account () = {lock = Mutex.create (); waiting = []; waited = 0.; blocked_since = None; by_reason = []}
+and span = {
+  mutable waited : float;  (* Seconds in which some wait of the kind was under way, those still under way aside. *)
+  mutable since : Deadline.timer option;  (* When the waits of the kind under way began, as one. *)
+}
+
+(* Whether a wait is for a processor, a theory queued in the theory pool, or
+   for other work. *)
+and wait = Processor | Work
+
+let new_account () =
+  {lock = Mutex.create (); waiting = []; processor = {waited = 0.; since = None}; work = {waited = 0.; since = None};
+   by_reason = []}
 
 (* Intrusive ownership links allow retirement without allocating replacement
    list prefixes. The self-link is prepared before the node is observable. *)
@@ -130,6 +143,17 @@ let unlink chain operation =
   operation.next <- None;
   operation.position <- Unlinked
 
+(* When an attached connection was last present: when it attached, or when
+   its latest operation ended. A float-only record, so that setting it
+   allocates nothing. *)
+type presence = { mutable last : float }
+
+(* How long an attached connection with nothing under way still competes
+   for capacity: long enough for an agent to read a result and send its next
+   call, short enough that a connection left open and idle, as an editor's
+   or a finished agent's, does not halve another's capacity for long. *)
+let idle_seconds = 120.
+
 type t = {
   grace : float;
   capacity : int;
@@ -138,13 +162,13 @@ type t = {
   lock : Mutex.t;
   mutable active : int;
   mutable reserved : int;
-  mutable owners : (int, tally) Hashtbl.t;  (* By owner: what it has under way, while it is live. *)
+  mutable owners : (Research_owner.t, tally) Hashtbl.t;  (* By owner: what it has under way, while it is live. *)
   mutable jobs : int;
   queue : chain;  (* In order of submission. *)
   running : chain;
   mutable admissions : int;
-  mutable served : (int, int) Hashtbl.t;  (* By owner: when it last had an operation admitted. *)
-  mutable attached : (int, unit) Hashtbl.t;  (* The owners whose connections are open. *)
+  mutable served : (Research_owner.t, int) Hashtbl.t;  (* By owner: when it last had an operation admitted. *)
+  mutable attached : (Research_owner.t, presence) Hashtbl.t;  (* The owners whose connections are open. *)
   durations : (string, float list) Hashtbl.t;
       (* By tool: how long its latest operations ran once admitted, newest
          first, at most [remembered] of them. *)
@@ -240,14 +264,16 @@ let abandoned_of scheduler owner = match tally_of scheduler owner with Some tall
 
 let abandoned_total scheduler = Hashtbl.fold (fun _ tally total -> total + tally.abandoned) scheduler.owners 0
 
-(* The owners other than this one that are attached or have operations
-   running or queued, which compete with it for capacity. The caller holds
-   the lock. *)
+(* The owners other than this one that have operations running or queued,
+   or are attached and were active in the last [idle_seconds], which
+   compete with it for capacity. The caller holds the lock. *)
 let competitors scheduler owner =
   let wants other tally = other <> owner && tally.queued + tally.running > 0 in
   let wanting = Hashtbl.fold (fun other tally count -> if wants other tally then count + 1 else count) scheduler.owners 0 in
-  Hashtbl.fold (fun other () count ->
-      if other = owner || Option.fold ~none:false ~some:(wants other) (tally_of scheduler other) then count
+  let now = scheduler.clock () in
+  Hashtbl.fold (fun other presence count ->
+      if other = owner || Option.fold ~none:false ~some:(wants other) (tally_of scheduler other)
+         || now -. presence.last >= idle_seconds then count
       else count + 1) scheduler.attached wanting
 
 (* The operations an owner may run at once now. The caller holds the lock. *)
@@ -483,7 +509,7 @@ let attach ?(admit = fun () -> ()) scheduler owner = locked scheduler (fun () ->
     (* The replacement and its new bucket exist before admitting another
        owner. No allocation follows a successful external publication. *)
     let attached = Hashtbl.copy scheduler.attached in
-    Hashtbl.replace attached owner ();
+    Hashtbl.replace attached owner {last = scheduler.clock ()};
     admit ();
     scheduler.attached <- attached)
 
@@ -509,6 +535,7 @@ let withdraw scheduler operation =
     retire_locked scheduler operation;
     if linked then (
       checkpoint For_test.Retired;
+      Option.iter (fun presence -> presence.last <- scheduler.clock ()) (Hashtbl.find_opt scheduler.attached operation.owner);
       if admitted then observe_locked scheduler ~tool:operation.tool (running_time operation);
       forget_idle scheduler operation.owner;
       admit_ready scheduler)
@@ -522,7 +549,7 @@ let withdraw scheduler operation =
 
 (* What an operation waits for now, other than capacity. *)
 let waits_now operation =
-  Mutex.protect operation.account.lock (fun () -> List.map (fun (_, description, _) -> description) operation.account.waiting)
+  Mutex.protect operation.account.lock (fun () -> List.map (fun (_, _, description, _) -> description) operation.account.waiting)
 
 (* What the scheduler's lock guards of an operation, read under it; what it
    waits for and its progress, which take locks of their own and can be
@@ -599,14 +626,10 @@ let idle scheduler = locked scheduler (fun () ->
 
 let available scheduler = locked scheduler (fun () -> abandoned_total scheduler < Graded.Domain_budget.abandoned)
 
-type attempt = { id : int; stop : bool Atomic.t; abandoned_flag : bool Atomic.t; operation : operation }
-let attempts = Atomic.make 0
+type attempt = { scope : Research_attempt.t; stop : bool Atomic.t; operation : operation }
 
-let running_attempt = Domain.DLS.new_key (fun () -> None)
-let current () = Domain.DLS.get running_attempt
 let stopping attempt = Atomic.get attempt.stop
-let abandoned attempt = Atomic.get attempt.abandoned_flag
-let identity attempt = attempt.id
+let abandoned attempt = Research_attempt.abandoned attempt.scope
 
 (* How a job ended: the terminal status it reached, decided once, when its
    result is published, from the result itself. *)
@@ -649,29 +672,32 @@ let set_progress attempt report =
         if not (Atomic.compare_and_set progress previous value) then install () in
   install ()
 
-(* A wait of [seconds] for [description] has ended. The caller holds the
-   account's lock. *)
-let credit account description seconds =
-  account.by_reason <- (description, seconds +. Option.value ~default:0. (List.assoc_opt description account.by_reason))
-                       :: List.remove_assoc description account.by_reason
+let span account = function Processor -> account.processor | Work -> account.work
+
+(* A wait of [seconds] for [reason], its kind and what it waited for, has
+   ended. The caller holds the account's lock. *)
+let credit account reason seconds =
+  account.by_reason <- (reason, seconds +. Option.value ~default:0. (List.assoc_opt reason account.by_reason))
+                       :: List.remove_assoc reason account.by_reason
 
 (* The wait under [key], if any, ends. The caller holds the account's lock. *)
 let end_wait account ~key =
-  Option.iter (fun (_, description, since) ->
-      credit account description (Deadline.elapsed since);
-      account.waiting <- List.filter (fun (other, _, _) -> other <> key) account.waiting)
-    (List.find_opt (fun (other, _, _) -> other = key) account.waiting);
-  if account.waiting = [] then
-    Option.iter (fun blocked -> account.waited <- account.waited +. Deadline.elapsed blocked;
-                  account.blocked_since <- None) account.blocked_since
+  Option.iter (fun (_, kind, description, since) ->
+      credit account (kind, description) (Deadline.elapsed since);
+      account.waiting <- List.filter (fun (other, _, _, _) -> other <> key) account.waiting;
+      if not (List.exists (fun (_, other, _, _) -> other = kind) account.waiting) then (
+        let span = span account kind in
+        Option.iter (fun began -> span.waited <- span.waited +. Deadline.elapsed began; span.since <- None) span.since))
+    (List.find_opt (fun (other, _, _, _) -> other = key) account.waiting)
 
-let waiting_for attempt ~key description =
+let waiting_for attempt ~key kind description =
   let account = attempt.operation.account in
   Mutex.protect account.lock (fun () ->
       (* A wait begun under the key of one under way replaces it. *)
       end_wait account ~key;
-      account.waiting <- (key, description, Deadline.start ()) :: account.waiting;
-      if Option.is_none account.blocked_since then account.blocked_since <- Some (Deadline.start ()))
+      account.waiting <- (key, kind, description, Deadline.start ()) :: account.waiting;
+      let span = span account kind in
+      if Option.is_none span.since then span.since <- Some (Deadline.start ()))
 
 let stopped_waiting attempt ~key =
   let account = attempt.operation.account in
@@ -686,29 +712,38 @@ let describe_waits waits =
   String.concat ", " shown ^ (if more > 0 then Printf.sprintf " and %d more" more else "")
 
 (* How much of an operation's time went to waiting, for a timeout's message:
-   for capacity, unless it is a job's, whose limit counts from admission,
-   and then, for the time some wait on other work was under way, the wait
-   that took longest and the waits still under way. *)
+   for capacity, unless it is a job's, whose limit counts from admission;
+   then, for each kind of wait, for the time some wait of the kind was under
+   way, and the wait of the kind that took longest; and the waits still
+   under way. A theory queued for a processor waits in the theory pool,
+   behind other work, not on other work: an operation that spent its limit
+   there is told so apart from one blocked on other loads' checks. *)
 let waits operation =
-  let queued = if operation.job then 0. else queued_time operation in
+  let capacity = if operation.job then 0. else queued_time operation in
   let account = operation.account in
-  let blocked, longest, now = Mutex.protect account.lock (fun () ->
-      let blocked = account.waited +. (match account.blocked_since with Some since -> Deadline.elapsed since | None -> 0.) in
-      let totals = List.fold_left (fun totals (_, description, since) ->
-          (description, Deadline.elapsed since +. Option.value ~default:0. (List.assoc_opt description totals))
-          :: List.remove_assoc description totals) account.by_reason account.waiting in
-      let longest = List.fold_left (fun best ((_, seconds) as total) -> match best with
-          | Some (_, most) when most >= seconds -> best
-          | _ -> Some total) None totals in
-      let now = List.sort (fun (_, _, a) (_, _, b) -> Float.compare (Deadline.elapsed b) (Deadline.elapsed a)) account.waiting in
-      blocked, longest, List.map (fun (_, description, _) -> description) now) in
-  let parts = (if queued >= 0.1 then [Printf.sprintf "%.1f s waiting for capacity" queued] else [])
-              @ (if blocked >= 0.1 then
-                   [Printf.sprintf "%.1f s blocked on other work%s" blocked
-                      (match longest with
-                       | Some (description, seconds) -> Printf.sprintf ", the longest wait %.1f s for %s" seconds description
-                       | None -> "")]
-                 else [])
+  let kinds, now = Mutex.protect account.lock (fun () ->
+      let totals = List.fold_left (fun totals (_, kind, description, since) ->
+          let reason = kind, description in
+          (reason, Deadline.elapsed since +. Option.value ~default:0. (List.assoc_opt reason totals))
+          :: List.remove_assoc reason totals) account.by_reason account.waiting in
+      let summary kind =
+        let span = span account kind in
+        let waited = span.waited +. (match span.since with Some since -> Deadline.elapsed since | None -> 0.) in
+        let longest = List.fold_left (fun best ((other, description), seconds) ->
+            if other <> kind then best else match best with
+              | Some (_, most) when most >= seconds -> best
+              | Some _ | None -> Some (description, seconds)) None totals in
+        waited, longest in
+      let now = List.sort (fun (_, _, _, a) (_, _, _, b) -> Float.compare (Deadline.elapsed b) (Deadline.elapsed a)) account.waiting in
+      [summary Processor, "with checks queued for a processor"; summary Work, "blocked on other work"],
+      List.map (fun (_, _, description, _) -> description) now) in
+  let spent ((waited, longest), what) =
+    if waited < 0.1 then [] else
+      [Printf.sprintf "%.1f s %s%s" waited what (match longest with
+           | Some (description, seconds) -> Printf.sprintf ", the longest wait %.1f s for %s" seconds description
+           | None -> "")] in
+  let parts = (if capacity >= 0.1 then [Printf.sprintf "%.1f s waiting for capacity" capacity] else [])
+              @ List.concat_map spent kinds
               @ (if now = [] then [] else ["now waiting for " ^ describe_waits now]) in
   if parts = [] then "" else " (" ^ String.concat "; " parts ^ ")"
 
@@ -817,7 +852,10 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
   with_pipe checkpoint (fun pipe wake_read ->
     let notify () = notify_pipe pipe in
     let readable = [wake_read] and drained = Bytes.create 64 and eof = ref false in
-    let wait until =
+    (* The caller's wait for its operation is parked
+       ({!Graded.Runtime_memory.parked}): it computes nothing while the operation
+       runs on another domain or waits for its place. *)
+    let wait until = Graded.Runtime_memory.parked (fun () ->
       let duration = Float.max 0.001 (Float.min queued_poll (Deadline.remaining until)) in
       (* Writer EOF can precede final rollback/completion. It must not turn
          that finite cleanup interval into an always-readable busy loop. *)
@@ -826,7 +864,7 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
       | [], _, _ -> ()
       | _ -> (try if Unix.read wake_read drained 0 (Bytes.length drained) = 0 then eof := true
               with Unix.Unix_error _ -> ())
-      | exception Unix.Unix_error (Unix.EINTR, _, _) -> () in
+      | exception Unix.Unix_error (Unix.EINTR, _, _) -> ()) in
     let operation = {owner; tool; steps; job; seconds = float_of_int seconds; grace;
                      submitted = scheduler.clock (); clock = scheduler.clock; admission = Awaiting_place;
                      notify; progress = Atomic.make Quiet; account = new_account (); previous = None; next = None;
@@ -841,8 +879,7 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
        and its domain leaves the pool, to end with it, so that no one waits
        on it. The caller holds the lock. *)
     let abandon_locked attempt =
-      if not (Atomic.get attempt.abandoned_flag) then (
-        Atomic.set attempt.abandoned_flag true;
+      if Research_attempt.abandon attempt.scope then (
         count_abandoned operation 1;
         Option.iter Research_pool.retire !worker_owned) in
     let classify_locked () =
@@ -870,7 +907,7 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
       let error = match withdraw scheduler operation with
         | () -> error | exception failure -> prefer error failure in
       let error = match !attempt_owned with
-        | None -> error | Some attempt -> (match discard attempt with
+        | None -> error | Some attempt -> (match discard attempt.scope with
             | () -> error | exception failure -> prefer error failure) in
       raise_notrace error in
     let execute () =
@@ -928,9 +965,9 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
       (* A job's limit counts from the moment it was admitted, which its
          polls report, not from when this domain next looked. *)
       if job then limit := Deadline.after (float_of_int seconds -. (since_submission operation -. admitted_at));
-      let attempt = {id = Atomic.fetch_and_add attempts 1; stop = Atomic.make false; abandoned_flag = Atomic.make false; operation} in
-      let installed = Some attempt in
-      attempt_owned := installed;
+      let attempt = {scope = Research_attempt.create (); stop = Atomic.make false; operation} in
+      let installed = Some attempt.scope in
+      attempt_owned := Some attempt;
       Option.iter (fun job -> match Atomic.get job.activity with
           | Queued_operation {operation = queued; queued_at} when queued == operation ->
               Atomic.set job.activity (Admitted_operation {operation; queued_at; attempt})
@@ -948,11 +985,11 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
       let replace error = match !result with
         | Some (Error primary) -> result := packet (prefer primary error)
         | None | Some (Ok _) -> result := packet error in
-      let restore () = if !owns_dls then (owns_dls := false; Domain.DLS.set running_attempt !previous) in
+      let restore () = if !owns_dls then (owns_dls := false; Research_attempt.set_current !previous) in
       let finish_locked () =
-        if Atomic.get attempt.abandoned_flag && not !discarded then false
+        if Research_attempt.abandoned attempt.scope && not !discarded then false
         else (
-          let abandoned = Atomic.get attempt.abandoned_flag in
+          let abandoned = Research_attempt.abandoned attempt.scope in
           if abandoned then count_abandoned operation (-1)
           else Atomic.set outcome !result;
           Atomic.set worker_done true;
@@ -962,13 +999,13 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
       let rec finish () =
         if not (locked scheduler finish_locked) then (
           discarded := true;
-          (match discard attempt with () -> () | exception error -> replace error);
+          (match discard attempt.scope with () -> () | exception error -> replace error);
           finish ()) in
       let run_worker () =
         (match
-           previous := Domain.DLS.get running_attempt;
+           previous := Research_attempt.current ();
            owns_dls := true;
-           Domain.DLS.set running_attempt installed;
+           Research_attempt.set_current installed;
            checkpoint For_test.Worker_started;
            result := Some (Ok (work attempt))
          with
@@ -1037,7 +1074,7 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
                   locked scheduler (fun () -> operation_timing ~queued_at operation)
               | Working timing -> timing in
             Atomic.set job.activity (Working timing)) reporting;
-        (match withdraw scheduler operation; Option.iter complete !attempt_owned with
+        (match withdraw scheduler operation; Option.iter (fun attempt -> complete attempt.scope) !attempt_owned with
          | () ->
              (* The duration withdrawal recorded persists, or a later one's save takes it. *)
              (try save_history scheduler with exn when not (Graded.Control_exception.is_control exn) -> ());
@@ -1050,10 +1087,14 @@ let run ?(on_stop = ignore) ?(heartbeat = fun ~admitted:_ ~counted:_ -> ()) ?(co
    for, so a job that timed out before a late cancel stays failed. *)
 let outcome_of = function
   | Ok value -> Completed value
-  | Error failure ->
-      match[@warning "-4"] J.member_opt "code" failure with
-      | Some (J.String code) when Tool_failure.Code.of_string code = Research_cancelled -> Cancelled failure
-      | _ -> Failed failure
+  | Error (failure : Tool_failure.t) ->
+      let json = Tool_failure.to_json failure in
+      if failure.code = Research_cancelled then Cancelled json else Failed json
+
+(* The value a terminal outcome publishes. *)
+let payload = function
+  | Completed value | Failed value | Cancelled value -> value
+  | Unfinished -> J.Null
 
 let job_running job = match Atomic.get job.outcome with
   | Unfinished -> true
@@ -1065,14 +1106,14 @@ let start_job ?(admit = fun _ -> ()) ?(retain = fun _ -> ()) ?(before_start_comm
              ended = Atomic.make None; watch = Mutex.create (); watchers = []} in
   (* These small fallback values exist before ownership or work begins. An
      exhausted allocator need not construct a second terminal option. *)
-  let terminal_failure code message = outcome_of (Error (Tool_failure.to_json (Tool_failure.make code message))) in
+  let terminal_failure code message = outcome_of (Error (Tool_failure.make code message)) in
   let aborted = terminal_failure Research_aborted "the job stopped before producing a result"
   and cancelled = terminal_failure Research_cancelled "operation cancelled; input handles are preserved"
-  and unencodable_failure = Tool_failure.to_json (Tool_failure.make Response_unencodable
-                                                     "the completed job result exceeds its retention allowance; ask for less in one job, such as fewer edits in a batch. A job that applied edits did apply them: apply the same token again with the same idempotency key to replay the record of the application") in
-  let unencodable = Failed unencodable_failure in
+  and unencodable_failure = Tool_failure.make Response_unencodable
+                                                     "the completed job result exceeds its retention allowance; ask for less in one job, such as fewer edits in a batch. A job that applied edits did apply them: apply the same token again with the same idempotency key to replay the record of the application" in
+  let unencodable = outcome_of (Error unencodable_failure) in
   let exhausted exn = match Tool_failure.of_exception exn with
-    | Some value -> Failed (Tool_failure.to_json value)
+    | Some value -> outcome_of (Error value)
     | None -> assert false in
   let memory = exhausted Out_of_memory and stack = exhausted Stack_overflow in
   (* Each poll waiting for the job owns a pipe whose writing end it lends
@@ -1089,10 +1130,11 @@ let start_job ?(admit = fun _ -> ()) ?(retain = fun _ -> ()) ?(before_start_comm
     match wake_locked () with
     | () -> Mutex.unlock job.watch
     | exception exn -> Mutex.unlock job.watch; raise exn in
-  let value = function Ok value | Error value -> value in
+  (* The outcome a result publishes, once its value is known to fit. *)
   let bounded result =
-    try ignore (J.encoded_size ~max_bytes:(1024 * 1024) (value result)); result
-    with J.Unencodable _ -> Error unencodable_failure in
+    let prepared = outcome_of result in
+    try ignore (J.encoded_size ~max_bytes:(1024 * 1024) (payload prepared)); prepared
+    with J.Unencodable _ -> unencodable in
   let recover exn = match exn with
     | Out_of_memory -> publish memory
     | Stack_overflow -> publish stack
@@ -1101,11 +1143,10 @@ let start_job ?(admit = fun _ -> ()) ?(retain = fun _ -> ()) ?(before_start_comm
     | _ ->
         (try match Tool_failure.of_exception exn with
          | Some failure ->
-             let result = bounded (Error (Tool_failure.to_json failure)) in
+             let prepared = bounded (Error failure) in
              (* Refused retention cannot recursively invoke its callback.
                 Its error must fit the existing small job reservation. *)
-             ignore (J.retained_bytes ~max_bytes:(64 * 1024) (value result));
-             let prepared = outcome_of result in
+             ignore (J.retained_bytes ~max_bytes:(64 * 1024) (payload prepared));
              publish prepared
          | None -> publish aborted; raise exn
          with
@@ -1126,11 +1167,10 @@ let start_job ?(admit = fun _ -> ()) ?(retain = fun _ -> ()) ?(before_start_comm
   let execute () =
     try
       if Atomic.get job.cancelled then raise Graded.Search_control.Cancelled;
-      let result = bounded (work job) in
-      let prepared = outcome_of result in
+      let prepared = bounded (work job) in
       (* No scheduler lock is held: this may atomically resize an owning
          handle's reservation. Only an accepted payload is published. *)
-      retain (value result);
+      retain (payload prepared);
       publish prepared
     with exn -> recover exn in
   let run () =
@@ -1219,7 +1259,10 @@ let join_all workers =
           | Some _ -> report exn; raised) None workers in
   Option.iter (fun (exn, backtrace) -> Printexc.raise_with_backtrace exn backtrace) raised
 
-let await_job job ~seconds ~cancelled =
+(* A poll's wait computes nothing, so it is parked ({!Graded.Runtime_memory.parked}):
+   agents polling their jobs must not keep a drained theory pool's
+   compaction away from the checks those jobs wait for. *)
+let await_job job ~seconds ~cancelled = Graded.Runtime_memory.parked @@ fun () ->
   let deadline = Deadline.after seconds in
   let waiting () = job_running job && not (Deadline.expired deadline) && not (cancelled ()) in
   let interval () = Float.max 0.001 (Float.min await_interval (Deadline.remaining deadline)) in
@@ -1266,7 +1309,7 @@ let describe_activity job =
     | Queued_operation {operation; queued_at} | Admitted_operation {operation; queued_at; _} as activity ->
         let admitted = operation_timing ~queued_at operation in
         let state = match activity, operation.admission with
-          | Admitted_operation {attempt; _}, _ when Atomic.get attempt.abandoned_flag -> State.Abandoned
+          | Admitted_operation {attempt; _}, _ when Research_attempt.abandoned attempt.scope -> State.Abandoned
           | Admitted_operation {attempt; _}, _ when Atomic.get attempt.stop -> State.Stopping
           | (Queued_operation _ | Admitted_operation _ | Working _), Admitted _ -> State.Running
           | (Queued_operation _ | Admitted_operation _ | Working _), Awaiting_place -> State.Queued in

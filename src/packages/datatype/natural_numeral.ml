@@ -87,7 +87,7 @@ let resolve (snapshot : Environment.snapshot) =
       let successors = Constructor_distinctness.successor_form ~laws:(Constructor_distinctness.computing laws) in
       match List.iter (fun k -> ignore (successors (numeral_at numerals k))) [ 0; 1; 2; 3 ] with
       | () -> Ok numerals
-      | exception Refusal.Refused reason -> Error ("the natural numerals do not compute to successors: " ^ reason)
+      | exception Refusal.Refused {reason; _} -> Error ("the natural numerals do not compute to successors: " ^ reason)
 
 let numeral = numeral_at
 

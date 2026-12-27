@@ -65,10 +65,30 @@ Failed and blocked theories have separate outcomes.
 
 Each row reports the checking route and its elapsed times. Warm entries and
 whole images can bypass document execution. Document execution may still reuse
-proof certificates. `slowCommands` lists up to five commands in descending
-elapsed time, with their zero-based source lines and outcomes. This includes
+proof certificates. `documentSteps` counts the work units the theory's
+commands charged, zero when none ran. Unlike the times it does not depend on
+the machine or its load, so it compares one theory's checking cost across two
+builds, as the [canary runner](contributing.md#prover-changes) does.
+`documentUnchargedSteps` counts beside it the work units the commands did
+within sections that charge no proof, such as computing a deferred value or
+a theory's cached tables. Which theory computes a shared value first
+depends on what was checked before it, so this count moves with the order
+of a closure's checks, but a markedly larger count across builds shows work
+that `documentSteps` leaves out.
+A work unit is charged by the kernel's inferences and by elaboration as
+well as by proof search, so this count is larger than the search steps a
+trace reports for the same declarations: those are the automation's own
+count, which its step limits bound. `graded_cli check --profile` prints the
+theory's work units above its search steps. `slowCommands` lists up to five commands in descending
+elapsed time, with their zero-based source lines and outcomes. A command's
+time leaves out the full collections and compactions that stopped every
+domain while it ran ([slow declarations](mcp.md#slow-declarations-and-theories)). This includes
 rejected or interrupted commands. `slowestCommand` gives the first entry, or
 null when the check collected no command timings.
+`methods` names, sorted, the proof methods the command's proofs called and
+the automation engines they entered, as theory images record them
+([What proofs used](checking.md#trusted-theory-images)), including calls that
+failed; it is empty for an interrupted command.
 For a successful command, `sourceChecked` is false if a stored
 certificate supplied any of its proofs. The field is null when the
 command failed or was interrupted. For lemmas and interpretations, `phaseSeconds`
@@ -146,7 +166,7 @@ graded_cli check --root my-theories --trace=spans --lemma Example.target Example
 | `--lemma NAME` | One fully qualified declaration |
 | `--lemma-basename NAME` | Matching final name in the requested theories |
 | `--at THEORY:LINE` | The declaration covering a source line |
-| `--json FILE` | Machine-readable report array |
+| `--trace-json FILE` | Machine-readable report array |
 | `--trace-nodes N` | Recording bound per declaration |
 | `--live SECONDS` | Periodic snapshot of active spans and hot rules |
 | `--timeout SECONDS` | Snapshot and cancel after the wall limit |

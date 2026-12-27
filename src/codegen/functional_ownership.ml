@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 
@@ -97,7 +99,7 @@ type shared = Field_of of term * int | Argument of simple_type | Result of simpl
 
 let shared_compare left right =
   let rank = function Field_of _ -> 0 | Argument _ -> 1 | Result _ -> 2 | Observed _ -> 3 in
-  match left, right with
+  match[@warning "-4"] left, right with
   | Field_of (c, i), Field_of (d, j) -> let order = Int.compare i j in if order <> 0 then order else term_compare c d
   | Argument t, Argument u | Result t, Result u | Observed t, Observed u -> type_compare t u
   | _ -> Int.compare (rank left) (rank right)
@@ -115,7 +117,7 @@ module Sites = Hashtbl.Make (struct
 type t = {copies : copy list; entries : int list Terms.t; holds : simple_type -> bool; obstacles : string list;
           closed_data : simple_type -> bool; owned : string list; owns : unit Sites.t; claims : unit Sites.t}
 
-let same_step left right = match left, right with
+let same_step left right = match[@warning "-4"] left, right with
   | Field (c, i), Field (d, j) -> i = j && term_equal c d
   | Entry, Entry -> true
   | _ -> false
@@ -146,7 +148,7 @@ let within place steps = List.fold_left (fun place step -> extend step place) pl
    passed through. A value built by a constructor gives its field; a field
    of another constructor is never reached, so the whole value stands for
    it. *)
-let rec navigate value steps = match steps, value.fields with
+let rec navigate value steps = match[@warning "-4"] steps, value.fields with
   | [], _ -> [], value
   | Field (constructor, index) :: rest, Some (built, fields)
     when term_equal constructor built && index < List.length fields ->
@@ -217,21 +219,22 @@ let owned accesses = List.exists (fun (kind, _) -> kind = Consumes) accesses
 
 let rec leading parameters (body : Functional_ir.expression) = match body.node with
   | Lambda (binding, body) -> leading (parameters @ [binding]) body
-  | _ -> parameters, body
+  | Local _ | Global _ | Apply _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _
+  | Measure _ | Present _ | Construct _ | Erased _ -> parameters, body
 
 let function_type ty = match ty with
   | Type_application (symbol, [_; _], _) -> symbol_equal symbol Syntax.function_symbol
-  | _ -> false
+  | Type_variable _ | Type_application _ -> false
 
 (* The parameter types of a curried function type, and its final result. *)
 let rec domains ty = match ty with
   | Type_application (_, [domain; codomain], _) when function_type ty ->
       let rest, result = domains codomain in domain :: rest, result
-  | _ -> [], ty
+  | Type_variable _ | Type_application _ -> [], ty
 
 let element ty = match ty with
   | Type_application (_, [entry], _) -> Some entry
-  | _ -> None
+  | Type_variable _ | Type_application _ -> None
 
 (* Whether an operation is a list scan, which calls its test on the list's
    entries while it runs. *)
@@ -256,13 +259,14 @@ let free (expression : Functional_ir.expression) =
     | Construct fields -> List.iter (fun (field : Functional_ir.codata_field) ->
         go (List.fold_left (fun bound (index : Functional_ir.binding) -> Id_set.add index.id bound) bound field.arguments)
           field.result) fields
-    | _ -> List.iter (go bound) (Functional_ir.children expression) in
+    | Global _ | Apply _ | Operation _ | Represent _ | Restrict _ | Observe _ | Measure _ | Present _ | Erased _ -> List.iter (go bound) (Functional_ir.children expression) in
   go Id_set.empty expression;
   !found
 
 let rec spine arguments (expression : Functional_ir.expression) = match expression.node with
   | Apply (f, x) -> spine (x :: arguments) f
-  | _ -> expression, arguments
+  | Local _ | Global _ | Lambda _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _
+  | Measure _ | Present _ | Construct _ | Erased _ -> expression, arguments
 
 (* The definitions that run: those given, and each shared instance they call,
    which runs its generic definition's code at its own types, at which its
@@ -332,7 +336,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
          | Some constructors -> List.exists (fun (constructor : Functional_ir.constructor) ->
              List.exists (calls_back (ty :: seen)) constructor.fields) constructors
          | None -> List.exists (calls_back (ty :: seen)) arguments)
-    | _ -> false in
+    | Type_variable _ -> false in
   let summaries = ref (List.fold_left (fun found (definition : Functional_program.definition) ->
       let parameters, _ = leading definition.code.parameters definition.code.body in
       let arity = List.length parameters in
@@ -368,12 +372,14 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                     let saturated = List.length arguments >= callee.arity in
                     List.mapi (fun index _ -> saturated && index < callee.arity && callee.sync.(index)) arguments
                 | _ -> List.map (fun _ -> false) arguments)
-            | _ -> List.map (fun _ -> false) arguments in
+            | Local _ | Apply _ | Lambda _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _
+            | Observe _ | Measure _ | Present _ | Construct _ | Erased _ -> List.map (fun _ -> false) arguments in
           (match head.node with
            | Local _ -> walk ~running ~held:true head
            | Lambda _ -> let _, body = leading [] head in walk ~running ~held:false body
            | Global _ -> ()
-           | _ -> walk ~running ~held:false head);
+           | Apply _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _ | Measure _
+           | Present _ | Construct _ | Erased _ -> walk ~running ~held:false head);
           List.iter2 (fun argument held -> walk ~running ~held argument) arguments positions
       | Operation (operation, operands) ->
           (* A fold's combiner and a scan's test are called while it runs. *)
@@ -389,7 +395,8 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
       | Let definition -> walk ~running ~held:false definition.bound; walk ~running ~held definition.within
       | Construct fields -> List.iter (fun (field : Functional_ir.codata_field) ->
           walk ~running:false ~held:false field.result) fields
-      | _ -> List.iter (walk ~running ~held:false) (Functional_ir.children expression) in
+      | Global _ | Observe _ | Measure _ | Present _ | Erased _ ->
+          List.iter (walk ~running ~held:false) (Functional_ir.children expression) in
     walk ~running:true ~held:false body;
     List.iter (fun index -> summary.sync.(index) <- false) !escapes;
     !escapes <> [] in
@@ -408,7 +415,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
      field, from the first field such a call leaves out. *)
   let heads = List.map (fun (datatype : Functional_ir.datatype) -> match datatype.ty with
       | Type_application (symbol, _, _) -> Some symbol
-      | _ -> None) program.datatypes in
+      | Type_variable _ -> None) program.datatypes in
   let mentioned = ref [] and visited = ref Types.empty in
   let rec mention ty =
     Search_control.step control;
@@ -420,7 +427,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
         List.iter mention arguments;
         Option.iter (List.iter (fun (constructor : Functional_ir.constructor) -> List.iter mention constructor.fields))
           (Types.find_opt ty datatypes)
-    | _ -> () in
+    | Type_variable _ | Type_application _ -> () in
   List.iter (fun (definition : Functional_program.definition) ->
       if external_ definition.code.source || List.exists (term_equal definition.code.source) program.roots then begin
         List.iter (fun (binding : Functional_ir.binding) -> mention binding.ty) definition.code.parameters;
@@ -445,10 +452,12 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
          | Global constant when Terms.mem constant constructors ->
              let supplied = List.length arguments in
              if supplied < List.length (Terms.find constant constructors) then leave_out constant supplied
-         | _ -> named head);
+         | Local _ | Global _ | Apply _ | Lambda _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _
+         | Observe _ | Measure _ | Present _ | Construct _ | Erased _ -> named head);
         List.iter named arguments
     | Global constant when Terms.mem constant constructors -> leave_out constant 0
-    | _ -> List.iter named (Functional_ir.children expression) in
+    | Local _ | Global _ | Lambda _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _
+    | Measure _ | Present _ | Construct _ | Erased _ -> List.iter named (Functional_ir.children expression) in
   List.iter (fun (definition : Functional_program.definition) -> named definition.code.body) definitions;
   (* The definitions to analyse again, by position, and the one being
      analysed, which becomes a reader of each summary and flow it reads. *)
@@ -699,7 +708,8 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                Ids.add index.id (bound index fresh) inner) inner field.arguments in
            let result = eval inner field.result in
            frame [consuming result]; consumed := []) fields
-       | _ ->
+       | Local _ | Global _ | Apply _ | Lambda _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _
+       | Observe _ | Measure _ | Present _ | Erased _ ->
            let parameters, body = leading [] expression in
            let inner = List.fold_left (fun inner (binding : Functional_ir.binding) ->
                Ids.add binding.id (bound binding fresh) inner) inner parameters in
@@ -719,11 +729,12 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
       copies := made;
       match expression.node with
       | Construct _ -> copies := pending @ !copies; {fresh with captures = captured}
-      | _ -> {fresh with captures = captured; code = Some (Abstraction (env, expression, pending))}
+      | Local _ | Global _ | Apply _ | Lambda _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _
+      | Observe _ | Measure _ | Present _ | Erased _ -> {fresh with captures = captured; code = Some (Abstraction (env, expression, pending))}
     (* A call of a closure whose code is known is analysed as its body, at
        the arguments, with what it captures as it is now. *)
     and invoke invoked values ty =
-      match invoked.code with
+      match[@warning "-4"] invoked.code with
       | Some (Named constant) -> apply constant values ty
       | Some (Stored (constructor, index)) when not (read constructor index).opened ->
           (* The call does to each argument what a closure stored in the
@@ -834,7 +845,8 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
           (* An abstraction applied at once runs now. *)
           let applied = closure env head in
           invoke applied (evaluated ()) ty
-      | _ ->
+      | Local _ | Apply _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _ | Measure _
+      | Present _ | Construct _ | Erased _ ->
           let invoked = eval env head in
           invoke invoked (evaluated ()) ty
     and apply constant typed ty =
@@ -904,7 +916,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                     summary.accesses.(index) in
                 let captures = {fresh with captures = if holds [] then [] else value.captures} in
                 replay accesses value @ (if summary.sync.(index) then borrowing captures else consuming captures)) values in
-          (match summary.shape with
+          (match[@warning "-4"] summary.shape with
            | Some shape when supplied = summary.arity ->
                (* The result holds the parts of the arguments it rearranges. *)
                frame (uses ~handed:(handed shape) values);
@@ -958,7 +970,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
           let entry = element (Array_operation.array array_operation) in
           let entry_linear = match entry with Some entry -> linear entry | None -> true in
           let entry_type = Option.value ~default:(Array_operation.array array_operation) entry in
-          match Array_operation.kind array_operation, values with
+          match[@warning "-4"] Array_operation.kind array_operation, values with
           | Index, [array; index] ->
               frame [borrowing array; borrowing index];
               if entry_linear && linear ty then
@@ -1032,7 +1044,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                     extend (Field (constructor.constant, index)) place) scrutinee.places}) constructor.fields in
       (* A handler's leading abstractions take its fields; any it does not
          open is applied to the rest. *)
-      let rec opened env values (handler : Functional_ir.expression) = match values, handler.node with
+      let rec opened env values (handler : Functional_ir.expression) = match[@warning "-4"] values, handler.node with
         | [], _ -> eval env handler
         | (_, value) :: rest, Lambda (binding, body) -> opened (Ids.add binding.id (bound binding value) env) rest body
         | _ :: _, _ -> invoke (eval env handler) values ty in
@@ -1068,13 +1080,13 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
     let result = eval env body in
     let rec described value = match value.fields with
       | Some (constructor, fields) -> Built (constructor, List.map described fields)
-      | None -> match value.places, value.captures, value.code with
+      | None -> match[@warning "-4"] value.places, value.captures, value.code with
         | [{path; consumable = true; branches = []}], [], _ when Hashtbl.mem parameter_roots path.root ->
             Part (Hashtbl.find parameter_roots path.root, path.steps)
         | [], [], Some (Stored (constructor, index)) -> Field_closure (constructor, index)
         | _ -> Other in
     frame [consuming result];
-    !wanted, List.rev !copies, (match described result with Other -> None | shape -> Some shape) in
+    !wanted, List.rev !copies, (match[@warning "-4"] described result with Other -> None | shape -> Some shape) in
   (* What a nonrecursive result holds depends only on what its callees'
      results hold, so one pass in the program's order finds it. *)
   Array.iteri (fun position (definition : Functional_program.definition) ->
@@ -1172,7 +1184,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
   (* A call of a closure of a function type with these arguments: each
      joins the argument of its layer, and the result the result of the
      last. *)
-  let rec through ty actuals result = match actuals, ty with
+  let rec through ty actuals result = match[@warning "-4"] actuals, ty with
     | actual :: rest, Type_application (_, [domain; codomain], _) when function_type ty ->
         joining actual (positioned (Argument ty) domain);
         if rest = [] then joining result (positioned (Result ty) codomain) else through codomain rest result
@@ -1184,7 +1196,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
         let argument = positioned (Argument ty) domain in
         if count = 1 then [argument], positioned (Result ty) codomain
         else let rest, result = layers codomain (count - 1) in argument :: rest, result
-    | _ -> [], None in
+    | Type_variable _ | Type_application _ -> [], None in
   (* A call of a definition: its arguments and result join as its
      parameters and result are joined, and each joins the shared positions
      those reach. *)
@@ -1258,13 +1270,15 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
           let env = Ids.add binding.id (positioned (Argument ty) binding.ty) env in
           (match inner.node with
            | Lambda _ -> abstraction env inner.ty inner
-           | _ -> joining (flow env inner) (positioned (Result ty) inner.ty))
-      | _ -> ()
+           | Local _ | Global _ | Apply _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _
+           | Measure _ | Present _ | Construct _ | Erased _ -> joining (flow env inner) (positioned (Result ty) inner.ty))
+      | Local _ | Global _ | Apply _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _
+      | Measure _ | Present _ | Construct _ | Erased _ -> ()
     and call env application (head : Functional_ir.expression) arguments ty = match head.node with
       | Global constant -> applied env ~application constant arguments ty
       | Lambda _ ->
           (* An abstraction applied at once takes its arguments. *)
-          let rec opened env (expression : Functional_ir.expression) actuals = match expression.node, actuals with
+          let rec opened env (expression : Functional_ir.expression) actuals = match[@warning "-4"] expression.node, actuals with
             | Lambda (binding, inner), actual :: actuals -> opened (Ids.add binding.id (bound binding actual) env) inner actuals
             | _, [] -> flow env expression
             | _, actuals ->
@@ -1273,7 +1287,8 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                 through expression.ty actuals result;
                 result in
           opened env head (List.map (flow env) arguments)
-      | _ ->
+      | Local _ | Apply _ | Match _ | Operation _ | Represent _ | Restrict _ | Let _ | Observe _ | Measure _
+      | Present _ | Construct _ | Erased _ ->
           ignore (flow env head);
           let actuals = List.map (flow env) arguments in
           let result = fresh ty in
@@ -1335,7 +1350,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
       | Some array_operation ->
           entry_of (Array_operation.array array_operation);
           let result = fresh ty in
-          (match Array_operation.kind array_operation, values, operands with
+          (match[@warning "-4"] Array_operation.kind array_operation, values, operands with
            | (Update | Push), array :: _, _ -> joining array result; site updated expression result
            | Make, _, _ -> site built expression result
            | Fold, [_; initial; _], (combine : Functional_ir.expression) :: _ ->
@@ -1355,7 +1370,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
                 List.mapi (fun index field -> positioned (Field_of (constructor.constant, index)) field) constructor.fields in
           (* A handler's leading abstractions take its fields; any it does
              not open is applied to the rest. *)
-          let rec opened env fields (handler : Functional_ir.expression) = match fields, handler.node with
+          let rec opened env fields (handler : Functional_ir.expression) = match[@warning "-4"] fields, handler.node with
             | [], _ -> flow env handler
             | field :: rest, Lambda (binding, body) -> opened (Ids.add binding.id (bound binding field) env) rest body
             | _ :: _, _ ->
@@ -1417,7 +1432,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
         List.iter demote (Option.value ~default:[] (Types.find_opt ty placed));
         Option.iter (demote_type seen) (element ty)
       end
-      else match Types.find_opt ty datatypes, ty with
+      else match[@warning "-4"] Types.find_opt ty datatypes, ty with
         | Some constructors, _ -> List.iter (fun (constructor : Functional_ir.constructor) ->
             List.iteri (fun index field ->
                 if is_array field then Option.iter demote (Shared.find_opt (Field_of (constructor.constant, index)) !positions)
@@ -1483,14 +1498,14 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
     match ty with
     | Type_application (symbol, [domain; codomain], _) when symbol_equal symbol Syntax.function_symbol ->
         outward seen domain || linear codomain || inward seen codomain
-    | _ -> within inward seen ty
+    | Type_variable _ | Type_application _ -> within inward seen ty
   and outward seen ty =
     Search_control.step control;
     let ty = presented ty in
     match ty with
     | Type_application (symbol, [domain; codomain], _) when symbol_equal symbol Syntax.function_symbol ->
         linear domain || inward seen domain || outward seen codomain
-    | _ -> within outward seen ty
+    | Type_variable _ | Type_application _ -> within outward seen ty
   and within direction seen ty = match ty with
     | Type_application (_, arguments, _) ->
         if List.exists (type_equal ty) seen then false else
@@ -1498,7 +1513,7 @@ let analyse ?control ~array ~carrier ~external_ ~matched (program : Functional_p
          | Some constructors -> List.exists (fun (constructor : Functional_ir.constructor) ->
              List.exists (direction (ty :: seen)) constructor.fields) constructors
          | None -> List.exists (direction (ty :: seen)) arguments)
-    | _ -> false in
+    | Type_variable _ -> false in
   (* A definition another one calls, or that runs as or for a shared
      instance, may be entered other than from its caller. *)
   let shared = List.fold_left (fun found (instance, generic) -> Terms.add instance () (Terms.add generic () found))

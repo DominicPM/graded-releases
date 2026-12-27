@@ -903,12 +903,12 @@ module Combinatorics = struct
             | [] -> Some []
             | r :: rest -> (
                 match
-                  (let operand =
-                     Prelude.Product.uncurry (fun _ d ->
-                         Data.Boolean.Basic.negate
-                           (keyed_member_list_nat_nat code t d))
-                   in
-                   Data.List.Basic.find operand (propose r))
+                  let operand =
+                    Prelude.Product.uncurry (fun _ d ->
+                        Data.Boolean.Basic.negate
+                          (keyed_member_list_nat_nat code t d))
+                  in
+                  Data.List.Basic.find operand (propose r)
                 with
                 | None -> None
                 | Some p ->
@@ -934,9 +934,9 @@ module Combinatorics = struct
             | [] -> None
             | j :: rest -> (
                 match
-                  (let operand = propose c j in
-                   keyed_escape_witnesses_list_nat_nat operand code t
-                     (listed c j))
+                  let operand = propose c j in
+                  keyed_escape_witnesses_list_nat_nat operand code t
+                    (listed c j)
                 with
                 | None ->
                     witnessed_escaping_challenge_list_nat_nat listed propose

@@ -299,7 +299,7 @@ let exercise () =
     let descriptor = descriptor ~entry:(clone ~facts ()) control goal in
     check "a classical operation law cannot be admitted to an intuitionistic goal"
       (match Reflective_bitvectors.quote (environment control) descriptor goal with
-       | _ -> false | exception Refusal.Refused message -> Tactics.is_grade_refusal message));
+       | _ -> false | exception Refusal.Refused {origin = Refusal.Grade_exceeded; _} -> true));
   run "foreign signatures and missing vocabulary fail before quotation" (fun () ->
     let other = Foundation.create (Bootstrap.create ()) |> Theory.signature in
     let control = Search_control.start Search_control.default in
@@ -344,7 +344,7 @@ let exercise () =
     let terms = ("valuation_atom", wrong_atom) :: List.remove_assoc "valuation_atom" entry.terms in
     check "a same-typed reversed semantic atom cannot change CNF polarity"
       (match descriptor ~entry:(clone ~terms ()) control goal with
-       | _ -> false | exception Refusal.Refused message -> contains message "semantic equation"));
+       | _ -> false | exception Refusal.Refused {reason = message; _} -> contains message "semantic equation"));
   run "arithmetic reductions are admitted at their actual source operations" (fun () ->
     let control = Search_control.start Search_control.default in
     let wrong = List.hd (Theory.fact theory (Ident.of_string "Data.Word.Bitwise.subtract_complement")).theorems in

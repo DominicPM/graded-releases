@@ -1,0 +1,327 @@
+/// Reservoir sampling: a uniform sample of a stream of unknown length in one pass.
+///
+/// A reservoir of `size` items is filled with the first `size` items of a stream. Each later
+/// item, the $m$-th, draws a slot uniformly below $m$ ([`try_below`]) and, when the slot is
+/// below `size`, replaces the reservoir entry in that slot ([`try_reservoir_from`]); this is
+/// Algorithm R. Every draw is a rejection sampler, so it can give up with `fuel` rounds
+/// spent, and the whole sampler then returns `Nothing`.
+///
+/// The law is exact for every number of rounds ([`expectation_try_reservoir`]): for any
+/// weight on the items, the expected total weight of the reservoir is $s\cdot k/n$ times the
+/// total weight of the stream of $n$ items, for a reservoir of size $k$, plus the value of
+/// the payoff on `Nothing` weighted by $1-s$. Here $s$ is [`reservoir_survival`], the product
+/// of the probabilities $1-r_m^{\text{fuel}}$ that the draw for the $m$-th item does not give
+/// up, with $r_m$ the rejection probability [`rejected`]. Taking the weight to be one on the
+/// items satisfying a predicate gives the expected number of reservoir entries satisfying it,
+/// so each occurrence of an item in the stream is expected to fill $s\cdot k/n$ reservoir
+/// entries; a stream of at most `size` items is kept whole
+/// ([`expectation_try_reservoir_short`]).
+theory Data.Random.Sampler.Reservoir where
+
+open import Algebra.BigOperators.Interval
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.NaturalCast
+open import Algebra.BigOperators.Threshold
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast as NaturalCast
+open import Arithmetic.Natural.Cast.Order
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Subtraction
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Slice
+open import Data.Maybe.Basic as Maybe
+open import Data.Prompt.Basic as Prompt
+open import Data.Random.Monad.Basic
+open import Data.Random.Monad.Law
+open import Data.Random.Sampler.Uniform
+open import Order.Linear
+
+/// Streaming through the items.
+section Sampling
+
+/// Process the rest of a stream with a reservoir of `size` items, given that `seen` items
+/// have been read so far. Each further item, when it is the $(\mathrm{seen}+1)$-th, draws a
+/// slot uniformly below $\mathrm{seen}+1$ ([`try_below`], with `fuel` rounds) and replaces the
+/// reservoir entry in that slot when the slot is below `size`. It returns `Nothing` when a
+/// draw gives up.
+fun try_reservoir_from : ℕ → ℕ → ℕ → list α → list α → random (maybe (list α)) where
+  try_reservoir_from fuel size seen reservoir [] = pure (Just reservoir) |
+  try_reservoir_from fuel size seen reservoir (item # others) =
+    let pick ← try_below fuel (Suc seen) in
+    maybe.case (pure Nothing)
+      (λslot. try_reservoir_from fuel size (Suc seen)
+        (if slot <? size then replace reservoir slot item else reservoir) others)
+      pick
+
+/// The probability that none of the draws made while reading `steps` further items gives up,
+/// after `seen` items: the product, over the numbers $m$ of items read at each draw, of the
+/// probability $1-r_m^{\text{fuel}}$ that a draw below $m$ does not give up.
+fun reservoir_survival : field γ ⇒ ℕ → ℕ → ℕ → γ where
+  reservoir_survival fuel seen Zero = 1 |
+  reservoir_survival fuel seen (Suc steps) =
+    (1 - rejected (Suc seen) ^ fuel) ⋅ reservoir_survival fuel (Suc seen) steps
+
+/// Reservoir sampling of `size` items from a stream: fill the reservoir with the first `size`
+/// items, then process the others by [`try_reservoir_from`]. A stream of at most `size` items
+/// is returned whole.
+def try_reservoir : ℕ → ℕ → list α → random (maybe (list α)) where
+  try_reservoir fuel size stream =
+    try_reservoir_from fuel size size (take size stream) (drop size stream)
+
+/// Sums and counts used by the law.
+section Helpers
+
+context includes NaturalCast.Notation where
+
+  /// A sum whose terms are affine in a function of the index.
+  lemma sum_affine_interval:
+    fixes γ : {semiring}
+      and value : ℕ → γ
+      and factor offset : γ
+    shows (Σj < bound. value j ⋅ factor + offset) =
+      (Σj < bound. value j) ⋅ factor + ↑bound ⋅ offset
+  proof (induct bound)
+    case Zero
+    show ?case
+      by simp
+  next
+    case (Suc previous)
+    show ?case
+      by (simp only: sum_suc Suc.IH cast_successor; ring)
+  qed
+
+  /// Replacing each position of a list in turn by one entry changes the total weight, summed
+  /// over the positions, by the weight of the entry times the length, less the total weight of
+  /// the list once.
+  lemma sum_replace_over:
+    fixes γ : {ring}
+      and weight : α → γ
+    shows (Σj < length xs. Σx ← replace xs j y. weight x) =
+      (↑(length xs) - 1) ⋅ (Σx ← xs. weight x) + ↑(length xs) ⋅ weight y
+  proof (induct xs)
+    case Nil
+    show ?case
+      by simp
+  next
+    case (Cons first others)
+    have shifted: (Σj < length others. weight first + Σx ← replace others j y. weight x) =
+        ↑(length others) ⋅ weight first + (Σj < length others. Σx ← replace others j y. weight x)
+      by (simp only: sum_add sum_interval_constant)
+    have (Σj ≤ length others. Σx ← replace (first # others) j y. weight x) =
+        (weight y + Σx ← others. weight x) +
+          (Σj < length others. weight first + Σx ← replace others j y. weight x)
+      by (simp only: sum_suc_front; simp)
+    then show ?case
+      by (simp add: shifted Cons.IH; ring)
+  qed
+end
+
+/// A list that is no longer than the count taken is taken whole and leaves nothing to drop.
+lemma drop_short:
+  assumes length xs ≤ n
+    shows drop n xs = []
+proof -
+  have remaining: length (drop n xs) = length xs - n
+    by simp
+  have length (drop n xs) = 0
+    using assms remaining
+    by omega
+  then show ?thesis
+    by (cases (drop n xs)) auto
+qed
+
+/// The law of the reservoir.
+section Law
+
+context includes NaturalCast.Notation where
+
+  /// **The exact expected weight of a reservoir.** Reading the rest of a stream into a
+  /// reservoir of `size` entries, after `seen` items, the expected total weight of the
+  /// final reservoir is the survival probability times $(\mathrm{seen}\cdot T +
+  /// \mathrm{size}\cdot W)/(\mathrm{seen}+n)$, where $T$ is the weight of the reservoir, $W$ the
+  /// weight of the $n$ remaining items, plus the payoff on `Nothing` weighted by the
+  /// probability of giving up. It is proved by induction on the stream: the draw of a slot
+  /// gives each of the $\mathrm{seen}+1$ slots the same probability, and a slot below `size`
+  /// replaces one reservoir entry by the new item, so the weights of the reservoirs after
+  /// the $\mathrm{size}$ replacing slots sum to $(\mathrm{size}-1)\,T+\mathrm{size}\cdot w$
+  /// ([`sum_replace_over`]), and those of the other slots to $T$ each.
+  theorem expectation_try_reservoir_from:
+      fixes γ : {linear_ordered_field}
+        and weight : α → γ
+    assumes positive: 0 < size
+        and filled: size ≤ seen
+        and full: length reservoir = size
+        and total: ∀res. payoff (Just res) = Σx ← res. weight x
+      shows expectation (try_reservoir_from fuel size seen reservoir stream) payoff =
+        reservoir_survival fuel seen (length stream) ⋅
+          ((↑seen ⋅ (Σx ← reservoir. weight x) + ↑size ⋅ (Σx ← stream. weight x)) ⋅
+            (↑(seen + length stream) : γ)⁻¹) +
+        (1 - reservoir_survival fuel seen (length stream)) ⋅ payoff Nothing
+  using positive filled full
+  proof (induct stream arbitrary: seen reservoir)
+    case (Nil passed held)
+    have passed_positive: 0 < passed
+      using Nil.prems
+      by omega
+    have passed_nonzero: (↑passed : γ) ≠ 0
+      by (rule cast_nonzero[OF passed_positive])
+    show ?case
+      using passed_nonzero
+      by (simp add: try_reservoir_from.simps reservoir_survival.simps total; field)
+  next
+    case (Cons item others passed held)
+    have size_positive: 0 < size and filled_size: size ≤ passed and held_size: length held = size
+      using Cons.prems
+      by auto
+    have bound: 0 < Suc passed
+      by simp
+    let ?continue = λpick. expectation (maybe.case (pure Nothing)
+      (λslot. try_reservoir_from fuel size (Suc passed)
+        (if slot <? size then replace held slot item else held) others) pick) payoff
+    have step: expectation (try_reservoir_from fuel size passed held (item # others)) payoff =
+        expectation (try_below fuel (Suc passed)) ?continue
+      by (simp only: try_reservoir_from.simps expectation_bind)
+    have law: expectation (try_below fuel (Suc passed)) ?continue =
+        (Σj ≤ passed. ?continue (Just j)) ⋅ (↑(Suc passed) : γ)⁻¹ ⋅
+          (1 - rejected (Suc passed) ^ fuel) +
+        rejected (Suc passed) ^ fuel ⋅ ?continue Nothing
+      by (rule expectation_try_below[OF bound])
+    have none: ?continue Nothing = payoff Nothing
+      by simp
+    let ?survive = reservoir_survival fuel (Suc passed) (length others)
+    let ?scale = (↑(Suc passed + length others) : γ)⁻¹
+    let ?factor = ?survive ⋅ (↑(Suc passed) ⋅ ?scale)
+    let ?offset = ?survive ⋅ (↑size ⋅ (Σx ← others. weight x) ⋅ ?scale) +
+      (1 - ?survive) ⋅ payoff Nothing
+    have within: size ≤ Suc passed
+      using filled_size
+      by arith
+    have each: ∀j. ?continue (Just j) =
+        (if j <? size then (Σx ← replace held j item. weight x) ⋅ ?factor + ?offset
+          else (Σx ← held. weight x) ⋅ ?factor + ?offset)
+    proof intro
+      fix j : ℕ
+      have replaced_size: length (replace held j item) = size
+        by (simp add: held_size)
+      note taken = Cons.IH[OF size_positive within replaced_size]
+      note kept = Cons.IH[OF size_positive within held_size]
+      show ?continue (Just j) =
+          (if j <? size then (Σx ← replace held j item. weight x) ⋅ ?factor + ?offset
+            else (Σx ← held. weight x) ⋅ ?factor + ?offset)
+        by (cases (j <? size); simp add: taken kept; ring)
+    qed
+    have sums: (Σj ≤ passed. ?continue (Just j)) =
+        (Σj ≤ passed. if j <? size then
+          (Σx ← replace held j item. weight x) ⋅ ?factor + ?offset
+          else (Σx ← held. weight x) ⋅ ?factor + ?offset)
+      by (simp only: each)
+    have threshold: (Σj ≤ passed. if j <? size then
+          (Σx ← replace held j item. weight x) ⋅ ?factor + ?offset
+          else (Σx ← held. weight x) ⋅ ?factor + ?offset) =
+        (Σj < size. (Σx ← replace held j item. weight x) ⋅ ?factor + ?offset) +
+          (Σi < Suc passed - size. (Σx ← held. weight x) ⋅ ?factor + ?offset)
+      by (rule sum_threshold[OF within])
+    have head: (Σj < size. (Σx ← replace held j item. weight x) ⋅ ?factor + ?offset) =
+        (↑size - 1) ⋅ (Σx ← held. weight x) ⋅ ?factor +
+          ↑size ⋅ weight item ⋅ ?factor + ↑size ⋅ ?offset
+      by (simp only: sum_affine_interval held_size[symmetric] sum_replace_over; ring)
+    have tail: (Σi < Suc passed - size. (Σx ← held. weight x) ⋅ ?factor + ?offset) =
+        ↑(Suc passed - size) ⋅ ((Σx ← held. weight x) ⋅ ?factor + ?offset)
+      by (rule sum_interval_constant)
+    have caster: (↑(Suc passed - size) : γ) = ↑passed + 1 - ↑size
+      by (simp only: cast_subtract[OF within] cast_successor)
+    have lengths: length (item # others) = Suc (length others)
+      by simp
+    have sizes: passed + Suc (length others) = Suc passed + length others
+      by simp
+    have passed_nonzero: (↑(Suc passed) : γ) ≠ 0
+      by (rule cast_nonzero[OF bound])
+    have scale_nonzero: (↑(Suc passed + length others) : γ) ≠ 0
+      by (rule cast_nonzero; simp)
+    have combined: (Σj ≤ passed. ?continue (Just j)) =
+        (↑size - 1) ⋅ (Σx ← held. weight x) ⋅ ?factor + ↑size ⋅ weight item ⋅ ?factor +
+          ↑size ⋅ ?offset +
+          ↑(Suc passed - size) ⋅ ((Σx ← held. weight x) ⋅ ?factor + ?offset)
+      by (simp only: sums threshold head tail)
+    have reduced: expectation (try_reservoir_from fuel size passed held (item # others)) payoff =
+        ((↑size - 1) ⋅ (Σx ← held. weight x) ⋅ ?factor + ↑size ⋅ weight item ⋅ ?factor +
+          ↑size ⋅ ?offset +
+          ↑(Suc passed - size) ⋅ ((Σx ← held. weight x) ⋅ ?factor + ?offset)) ⋅
+          (↑(Suc passed) : γ)⁻¹ ⋅ (1 - rejected (Suc passed) ^ fuel) +
+        rejected (Suc passed) ^ fuel ⋅ payoff Nothing
+      by (simp only: step law none combined)
+    show ?case
+      using reduced caster passed_nonzero scale_nonzero
+      by (simp only: lengths sizes reservoir_survival.simps sum_cons cast_successor; field)
+  qed
+
+  /// **The exact expected weight of a reservoir sample.** For a stream of at least `size`
+  /// items, reservoir sampling has expected total weight $s\cdot k/n$ times the weight of
+  /// the stream, for a reservoir of size $k$ and a stream of $n$ items, where $s$ is
+  /// [`reservoir_survival`] after the first `size` items, plus the payoff on `Nothing`
+  /// weighted by $1-s$. With the weight the indicator of a predicate, this is the expected
+  /// number of reservoir entries satisfying it.
+  theorem expectation_try_reservoir:
+      fixes γ : {linear_ordered_field}
+        and weight : α → γ
+    assumes positive: 0 < size
+        and enough: size ≤ length stream
+        and total: ∀res. payoff (Just res) = Σx ← res. weight x
+      shows expectation (try_reservoir fuel size stream) payoff =
+        reservoir_survival fuel size (length stream - size) ⋅
+          (↑size ⋅ (Σx ← stream. weight x) ⋅ (↑(length stream) : γ)⁻¹) +
+        (1 - reservoir_survival fuel size (length stream - size)) ⋅ payoff Nothing
+  proof -
+    have prefix_size: length (take size stream) = size
+      using length_take enough
+      by auto
+    have rest_size: length (drop size stream) = length stream - size
+      by simp
+    have lengths: size + (length stream - size) = length stream
+      using enough
+      by omega
+    have parts: (Σx ← take size stream. weight x) + (Σx ← drop size stream. weight x) =
+        (Σx ← stream. weight x)
+      by (simp only: sum_append[symmetric] take_drop)
+    have filled: size ≤ size
+      by simp
+    have expectation (try_reservoir_from fuel size size (take size stream) (drop size stream))
+        payoff =
+        reservoir_survival fuel size (length (drop size stream)) ⋅
+          ((↑size ⋅ (Σx ← take size stream. weight x) +
+              ↑size ⋅ (Σx ← drop size stream. weight x)) ⋅
+            (↑(size + length (drop size stream)) : γ)⁻¹) +
+        (1 - reservoir_survival fuel size (length (drop size stream))) ⋅ payoff Nothing
+      by (rule expectation_try_reservoir_from[OF positive filled prefix_size total])
+    then show ?thesis
+      by (simp only: try_reservoir.def rest_size lengths;
+        simp only: parts semiring.left_distrib[symmetric])
+  qed
+end
+
+/// A stream of at most `size` items fits in the reservoir, which is returned whole with no
+/// draw made.
+theorem expectation_try_reservoir_short:
+    fixes γ : {linear_ordered_field}
+      and payoff : maybe (list α) → γ
+  assumes short: length stream ≤ size
+    shows expectation (try_reservoir fuel size stream) payoff = payoff (Just stream)
+proof -
+  have take size stream = stream and drop size stream = []
+    using take_whole drop_short short
+    by auto
+  then show ?thesis
+    by (simp add: try_reservoir.def try_reservoir_from.simps)
+qed

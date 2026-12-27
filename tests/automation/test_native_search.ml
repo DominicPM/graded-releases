@@ -4,8 +4,9 @@
     certificate the kernel checks, a stale provider whose certificate is not
     accepted fails the claim at once as an out-of-date build, naming its
     export, and the kernel's search never replaces a current provider's, nor
-    stands in for a missing provider of a search that expects one, without a
-    [proof.fallback] warning; a kernel search is the kernel's by design. *)
+    stands in for a missing provider of a search that expects one, unless
+    [GRADED_NATIVE=fallback] allows it, and then with a [proof.fallback]
+    warning; a kernel search is the kernel's by design. *)
 open Graded
 open Check
 
@@ -91,11 +92,19 @@ let refuses name expected text = match check_text text with
   | Ok _ -> Check.check (name ^ ": the proof was accepted") false
   | Error diagnostic ->
       Check.check (name ^ ": " ^ diagnostic.Diagnostic.message) (contains diagnostic.Diagnostic.message expected)
-let unwarned name text = match proves name text with
-  | [], [] -> ()
-  | reported, early ->
-      Check.check (name ^ ": no fallback is reported: "
-                   ^ String.concat "; " (List.map (fun (w : Diagnostic.t) -> w.message) (reported @ early))) false
+let unwarned name text =
+  let reported, early = proves name text in
+  Check.check (name ^ ": no fallback is reported: "
+               ^ String.concat "; " (List.map (fun (w : Diagnostic.t) -> w.message) (reported @ early)))
+    (reported = [] && early = [])
+
+(* Run an action with [GRADED_NATIVE] set to a value, and unset after it. *)
+let native value action =
+  Unix.putenv "GRADED_NATIVE" value;
+  Fun.protect ~finally:(fun () -> Unix.putenv "GRADED_NATIVE" "") action
+
+(* What a refusal of the kernel's fallback says. *)
+let strict_refusal = "only where GRADED_NATIVE=fallback allows it"
 
 let true_holds = {|
 /// The truth of true.
@@ -142,7 +151,9 @@ let () =
       check "a digest charges no work budget" (charges = 0 && again = digest));
 
   run "a current provider proposes the certificate the checker accepts" (fun () ->
-      refuses "without a provider the misleading kernel search is refused" "computes to false" true_holds;
+      refuses "without a provider the claim is refused, not computed by the kernel" strict_refusal true_holds;
+      native "fallback" (fun () ->
+          refuses "without a provider the misleading kernel search is refused when allowed" "computes to false" true_holds);
       provide true;
       unwarned "the native certificate is accepted" true_holds;
       Native_search.unregister "NativeSearchFixture.mislead");
@@ -164,10 +175,14 @@ let () =
       unwarned "the stale provider's certificate is checked after the current one's is refused" true_holds;
       Native_search.unregister "NativeSearchFixture.mislead");
 
-  run "a provider's runtime fault falls back to the kernel's search with a diagnostic" (fun () ->
+  run "a provider's runtime fault refuses the claim, or, where allowed, falls back to the kernel's search" (fun () ->
       register "NativeSearchFixture.mislead" (fun ~allowance:_ _ _ _ -> invalid_arg "index out of bounds");
-      refuses "the kernel's misleading search is used, and the provider's fault is named"
-        "failed: Invalid_argument" true_holds;
+      refuses "the provider's fault is named" "failed: Invalid_argument" true_holds;
+      refuses "the kernel's search is not run in its place" strict_refusal true_holds;
+      native "fallback" (fun () ->
+          refuses "the kernel's misleading search is used, and the provider's fault is named"
+            "failed: Invalid_argument" true_holds;
+          refuses "the kernel computed the search" "computes to false" true_holds);
       Native_search.unregister "NativeSearchFixture.mislead");
 
   run "a provider's refusals and recoverable faults are its reasons, and its other faults escape" (fun () ->
@@ -353,7 +368,8 @@ lemma true_holds:
 by (certify (limit 0) booleans)
 |});
 
-  run "a search that expects a native provider warns when none is registered" (fun () ->
+  run "where allowed, a search that expects a native provider warns when none is registered" (fun () ->
+      native "fallback" @@ fun () ->
       let reported, early = proves "the kernel's search still proves the claim" {|
 /// The truth of true, by a search whose provider is missing.
 lemma true_holds:
@@ -373,33 +389,39 @@ lemma true_holds:
 by (certify (limit 0) expected)
 |});
 
-  run "GRADED_NATIVE=strict refuses the kernel's silent routes to a slow search" (fun () ->
-      let expected = "GRADED_NATIVE=strict forbids the kernel computing the search" in
-      let strict action =
-        Unix.putenv "GRADED_NATIVE" "strict";
-        Fun.protect ~finally:(fun () -> Unix.putenv "GRADED_NATIVE" "") action in
-      strict (fun () ->
-          refuses "a search without a provider is refused" expected {|
+  run "by default the kernel's routes to a slow search are refused, naming the remedies" (fun () ->
+      let missing = {|
 /// The truth of true, by a search whose provider is missing.
 lemma true_holds:
   shows lift True
 by (certify expected)
-|};
-          register "NativeSearchFixture.mislead" (fun ~allowance:_ _ _ _ -> invalid_arg "index out of bounds");
-          refuses "a provider that could not run is refused" expected true_holds;
-          Native_search.unregister "NativeSearchFixture.mislead";
-          unwarned "a kernel search that is the registration's route is still run" {|
+|} in
+      let refused name text =
+        match check_text text with
+        | Ok _ -> check (name ^ ": the proof was accepted") false
+        | Error diagnostic ->
+            List.iter (fun expected ->
+                check (name ^ " says " ^ expected ^ ": " ^ diagnostic.message) (contains diagnostic.message expected))
+              [strict_refusal; "set GRADED_NATIVE=fallback"] in
+      List.iter (fun setting ->
+          native setting (fun () ->
+              refused ("a search without a provider, GRADED_NATIVE=" ^ setting) missing;
+              refuses "the refusal names the missing provider"
+                "NativeSearchFixture.propose since no native provider of it is registered" missing;
+              refuses "the refusal says to export the search or declare a kernel search" "kernel_search" missing;
+              register "NativeSearchFixture.mislead" (fun ~allowance:_ _ _ _ -> invalid_arg "index out of bounds");
+              refused ("a provider that could not run, GRADED_NATIVE=" ^ setting) true_holds;
+              Native_search.unregister "NativeSearchFixture.mislead";
+              unwarned "a kernel search that is the registration's route is still run" {|
 /// The truth of true, by the kernel's search.
 lemma true_holds:
   shows lift True
 by (certify booleans)
-|});
-      ignore (proves "without it the kernel's search still proves the claim" {|
-/// The truth of true, by a search whose provider is missing.
-lemma true_holds:
-  shows lift True
-by (certify expected)
-|}));
+|}))
+        [""; "strict"];
+      native "fallback" (fun () -> ignore (proves "GRADED_NATIVE=fallback lets the kernel prove the claim" missing));
+      native "fallbak" (fun () ->
+          refuses "another setting is refused, naming the ones there are" "GRADED_NATIVE must be strict or fallback" missing));
 
   run "a registration declares one search" (fun () ->
       refuses "a search and a kernel search together are refused" "declares both a search and a kernel search" {|

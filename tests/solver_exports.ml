@@ -3,10 +3,6 @@
 open Graded
 open Graded_codegen
 
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
-
 (* Retain the exact checked source inventory for a monitored solver export.
    The generated header records its digest, so a checked-in native artifact
    names the source snapshots from which it was regenerated. *)
@@ -244,9 +240,9 @@ index = ["graded_rational", "natural_index"]
 of_index = ["graded_rational", "natural_of_index"]
 contract = "Exact unbounded naturals under the documented runtime contract"
 |} (String.concat ", " (List.map (Printf.sprintf "%S") roots)) profile forbid_clones in
-  let config = chosen (Profile.parse (Source.make ~uri:"memory:///sat-solver.toml" ~version:0 text)) in
-  let mappings, target = chosen (Mapping_configuration.assemble ~backend:"rust" theory (List.hd config.targets)) in
-  let implementations = chosen (Profile.implementation_selection theory config (List.hd config.targets)) in
+  let config = Codegen_check.chosen (Profile.parse (Source.make ~uri:"memory:///sat-solver.toml" ~version:0 text)) in
+  let mappings, target = Codegen_check.chosen (Mapping_configuration.assemble ~backend:"rust" theory (List.hd config.targets)) in
+  let implementations = Codegen_check.chosen (Profile.implementation_selection theory config (List.hd config.targets)) in
   (* Give each phase the same budget as the production CDCL export. *)
   let control () = Search_control.start {Search_control.default with max_steps = config.max_steps} in
   let plan = Plan.build ~control:(control ()) ~implementations ~inputs ~mappings ~registry:Backend.defaults ~profile ~contexts theory roots in
@@ -293,13 +289,13 @@ of_index = [%s, "natural_of_index"]
 %s|} name (String.concat ", " (List.map (Printf.sprintf "%S") roots)) profile options runtime
       natural operations operations operations operations operations operations operations operations operations
       operations operations operations (slot backend operations) tables in
-  let config = chosen (Profile.parse (Source.make ~uri:"memory:///smt-solver.toml" ~version:0 text)) in
+  let config = Codegen_check.chosen (Profile.parse (Source.make ~uri:"memory:///smt-solver.toml" ~version:0 text)) in
   (* Use the profile's budget when checking the native mappings and
      quotient laws as well as when planning and generating the code. *)
   let control () = Search_control.start {Search_control.default with max_steps = config.max_steps} in
-  let mappings, target = chosen (Mapping_configuration.assemble ~control:(control ()) ~backend theory (List.hd config.targets)) in
-  let implementations = chosen (Profile.implementation_selection theory config (List.hd config.targets)) in
-  let operations, target = chosen (Quotient_configuration.assemble ~control:(control ()) ~implementations ~contexts theory ~mappings target) in
+  let mappings, target = Codegen_check.chosen (Mapping_configuration.assemble ~control:(control ()) ~backend theory (List.hd config.targets)) in
+  let implementations = Codegen_check.chosen (Profile.implementation_selection theory config (List.hd config.targets)) in
+  let operations, target = Codegen_check.chosen (Quotient_configuration.assemble ~control:(control ()) ~implementations ~contexts theory ~mappings target) in
   let plan = Plan.build ?inputs ~implementations ~control:(control ()) ~mappings ~operations ~registry:Backend.defaults ~profile ~contexts theory roots in
   if not (Plan.successful plan) then failwith (Plan.text plan);
   Generation.build ~control:(control ()) ~registry:Backend.defaults ~target theory plan
@@ -336,16 +332,11 @@ let compare_checked_in ~test role candidate =
 
 let compare_checked_generation ~test role (generated : Generation.t) =
   let candidate = Option.get generated.candidate in
-  let contains text part =
-    let rec find index =
-      index + String.length part <= String.length text &&
-      (String.sub text index (String.length part) = part || find (index + 1)) in
-    find 0 in
   let artifact kind = (List.find (fun (artifact : Native.artifact) -> artifact.role = kind) candidate.artifacts).contents in
   Check.check (Printf.sprintf "%s was generated from captured checked inputs" role)
     (Option.is_some generated.plan.inputs);
   List.iter (fun (kind, contents) ->
       Check.check (Printf.sprintf "%s %s records the digest of what it implements" role kind)
-        (contains contents "BLAKE2b-256 digest of the checked definitions and laws it implements:"))
+        (Check.contains contents "BLAKE2b-256 digest of the checked definitions and laws it implements:"))
     ["implementation", artifact Source; "interface", artifact Interface];
   compare_candidate ~test role candidate

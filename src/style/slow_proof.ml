@@ -20,7 +20,7 @@ let limits () = limits_of ~lookup:Sys.getenv_opt
 
 type kind = Heading of Theory_syntax.section_level * string | Other
 
-type command = { kind : kind; range : Source.range; seconds : float; calls : Proof_method.timed_calls }
+type command = { kind : kind; range : Source.range; seconds : float; calls : Proof_method.timed_calls; methods : string list }
 
 let no_calls = {Proof_method.slowest = []; seconds = 0.; count = 0}
 
@@ -28,15 +28,15 @@ let commands (document : Theory_syntax.t) (results : Theory_document.result list
   (* Commands after the last result were not checked, and have none. *)
   let rec pair commands results = match commands, results with
     | (command : Theory_syntax.command) :: commands, (result : Theory_document.result) :: results ->
-        let seconds, calls = match result.timing with
-          | Some {seconds; calls} -> seconds, calls
-          | None -> 0., no_calls in
+        let seconds, calls, methods = match result.timing with
+          | Some {seconds; calls; methods} -> seconds, calls, methods
+          | None -> 0., no_calls, [] in
         let kind = match command.node with
           | Heading (level, title) -> Heading (level, title)
           | Declaration _ | Scope _ | Import _ | Lemma _ | Notepad _ | Lemmas _ | Locale _ | Context _ | Bundle _
           | Interpretation _ | Specification _ | Instance _ | Quotient _ | Proved_deriving _ | Recursive_function _
           | Corecursive_function _ | ML _ | Method _ | Macro _ -> Other in
-        {kind; range = command.range; seconds; calls} :: pair commands results
+        {kind; range = command.range; seconds; calls; methods} :: pair commands results
     | [], _ | _, [] -> [] in
   pair document.commands results
 
@@ -54,6 +54,7 @@ let advice_code = function
 
 type declaration = {
   range : Source.range; line : int; heading : string; seconds : float; share : float; severity : severity; advice : advice;
+  methods : string list;
 }
 
 type section = { title : string; first_line : int; last_line : int; seconds : float }
@@ -127,7 +128,7 @@ let analyse (limits : limits) (commands : command list) =
        heading = heading_of command.range; seconds = command.seconds;
        share = (if total > 0. then command.seconds /. total else 0.);
        severity = (if command.seconds >= limits.strong then Very_slow else Slow);
-       advice = advise command}) slow
+       advice = advise command; methods = command.methods}) slow
     |> List.stable_sort (fun (first : declaration) second -> Float.compare second.seconds first.seconds) in
   let theory =
     if total >= limits.theory || List.length slow >= limits.many then (
@@ -159,9 +160,22 @@ let budget_note (call : Proof_method.timed_call) =
 let trace_note = " To see where the search goes, repeat that step in graded_experiment with trace: true; docs/profiling.md \
                   explains the report."
 
+(* What the declaration's proofs used, as a sentence: the methods called,
+   then the engines entered. *)
+let used_note names =
+  let engines = List.map Mechanism_usage.engine_name Mechanism_usage.engines in
+  let entered, called = List.partition (fun name -> List.mem name engines) names in
+  let listed names = String.concat ", " (List.map (fun name -> "`" ^ name ^ "`") names) in
+  match called, entered with
+  | [], [] -> ""
+  | called, [] -> Printf.sprintf " Its proofs called %s." (listed called)
+  | [], entered -> Printf.sprintf " Its proofs entered the engines %s." (listed entered)
+  | called, entered -> Printf.sprintf " Its proofs called %s, which entered the engines %s." (listed called) (listed entered)
+
 let declaration_message (report : report) (declaration : declaration) =
-  let head = Printf.sprintf "Checking this declaration took %s, %s of the theory's %s."
-      (seconds_text declaration.seconds) (percent declaration.share) (seconds_text report.total) in
+  let head = Printf.sprintf "Checking this declaration took %s, %s of the theory's %s.%s"
+      (seconds_text declaration.seconds) (percent declaration.share) (seconds_text report.total)
+      (used_note declaration.methods) in
   match declaration.advice with
   | Closing_call {call; share} ->
       Printf.sprintf "%s %s of it (%s) was one `%s` at line %d.%s Split the goal around it with `consider`, `obtain` or \

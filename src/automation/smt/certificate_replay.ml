@@ -162,7 +162,7 @@ let extend ?(witness = fun _ -> None) quotation added =
             | None ->
                 match Smt_terms.denote ~differences:difference quotation term node with
                 | denoted -> Some denoted
-                | exception Refusal.Refused reason
+                | exception Refusal.Refused {reason; _}
                   when arithmetic_sort node.sort && not (Smt_terms.owned quotation node.sort) ->
                     Hashtbl.add extended.unowned position reason; None in
       Dynarray.add_last extended.terms denoted;
@@ -274,7 +274,7 @@ let arithmetic_consequence ~what ~environment ~context ~bound statement facts =
   match Linear_arithmetic.arithmetic_method_tactic environment facts goal with
   | [], justify -> justify []
   | _ :: _, _ -> refuse (what ^ " is not closed by its carrier's laws")
-  | exception Refusal.Refused message -> refuse (what ^ " is not closed by its carrier's laws: " ^ message)
+  | exception Refusal.Refused {reason = message; _} -> refuse (what ^ " is not closed by its carrier's laws: " ^ message)
 
 (* Falsity from a congruence explanation of a clause over node literals.
    Given a [target], a positive literal's atom, the explanation proves the
@@ -472,7 +472,7 @@ let propositional ?rewrite ?(facts = []) ~control ~context ~bound ~target what l
         match Iprover.iprover ~depth:propositional_depth ~control reversed goal with
         | [], justify -> Ok (justify [])
         | _ :: _, _ -> Error ""
-        | exception Refusal.Refused message -> Error (": " ^ message) in
+        | exception Refusal.Refused {reason = message; _} -> Error (": " ^ message) in
   match search goal with
   | Ok proof -> recover proof
   | Error reason ->
@@ -687,7 +687,7 @@ let arithmetic_proof ?(facts = []) ~what ~arithmetic ~context ~bound statement l
   match Linear_arithmetic.arithmetic_method_tactic arithmetic (List.map snd goal.asl @ facts) goal with
   | [], justify -> justify []
   | _ :: _, _ -> refuse (what ^ " is not refuted by its carrier's laws")
-  | exception Refusal.Refused message -> refuse (what ^ " is not refuted: " ^ message)
+  | exception Refusal.Refused {reason = message; _} -> refuse (what ^ " is not refuted: " ^ message)
 
 let arithmetic_refutation ?facts ~what ~arithmetic ~context ~bound literals =
   arithmetic_proof ?facts ~what ~arithmetic ~context ~bound Syntax.falsity_term literals
@@ -2873,10 +2873,10 @@ let replayer ?arithmetic ?(strings = fun _ -> Some "a string lemma needs the str
                        ~context:s.context ~bound:s.bound ~target:s.target s.quotation s.extended clause r r'
                        steps with
                | proof -> proof
-               | exception Refusal.Refused reason ->
+               | exception Refusal.Refused {reason; _} ->
                    (match whole () with
                     | proof -> proof
-                    | exception Refusal.Refused whole_reason -> Refusal.refuse (reason ^ "; as a whole, " ^ whole_reason)))
+                    | exception Refusal.Refused {origin; reason = whole_reason} -> Refusal.refuse_as origin (reason ^ "; as a whole, " ^ whole_reason)))
           | Some _ -> whole ())
   | Basic.Rewrite (SMT.Preprocess.Certificate.Definition (at, _)) ->
       (match node at with
@@ -3878,7 +3878,7 @@ let propagate ?settled ~decide session network goal known seeds =
           | None ->
               let outcome = match lemma.replay {s with target} lemma.clause lemma.literals with
                 | theorem -> Ok theorem
-                | exception Refusal.Refused message -> Error (refusal message) in
+                | exception Refusal.Refused {reason = message; _} -> Error (refusal message) in
               lemma.replays <- (target, outcome) :: lemma.replays;
               outcome in
         Result.map_error (fun message -> Blocked message) outcome in

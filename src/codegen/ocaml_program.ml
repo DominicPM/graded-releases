@@ -80,10 +80,11 @@ let check_operation program (operation : Mapping.operation) =
      | Operation (selected, _) -> term_equal (Functional_operation.source selected) operation.source
      | Local _ | Global _ | Apply _ | Lambda _ | Match _ | Represent _ | Restrict _ | Let _ | Observe _
      | Measure _ | Present _ | Construct _ | Erased _ -> false) || List.exists contains (Functional_ir.children expression) in
-  let callers = match Layout.find input.values operation.source with
+  let destination = Layout.destinations input.values in
+  let callers = match destination operation.source with
     | Some caller -> [caller]
     | None -> List.filter_map (fun (definition : Functional_program.definition) ->
-        if contains definition.code.body then Layout.find input.values definition.code.source else None)
+        if contains definition.code.body then destination definition.code.source else None)
         input.source.order in
   let rec prefixes prefix = function
     | [] -> [prefix]

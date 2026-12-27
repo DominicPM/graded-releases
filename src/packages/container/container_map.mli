@@ -9,6 +9,10 @@ type t = private {
 }
 val define : Environment.t -> name:Ident.t -> Container.t -> t
 
+val instantiate : (Kernel.simple_type * Kernel.type_variable) list -> t -> t
+(** The map at other types: the substitution applied to its target
+    parameter, its operation and its computation law. *)
+
 val certify : Kernel.signature -> Container.t -> target_parameter:Kernel.simple_type ->
   constant:Kernel.term -> computation:Kernel.thm -> t
 (** Reuse an existing operation by checking its exact shape-and-transported-graph

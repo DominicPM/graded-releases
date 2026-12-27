@@ -24,7 +24,7 @@ let world_code (world : World.t) =
   let level = function
     | World.I -> "I" | Kp -> "Kp" | W -> "W" | D -> "D" | Sm -> "Sm" | C -> "C" | C_bpi -> "Cb" in
   let choice = function World.Plain -> "" | Cc -> "_Cc" | Dc -> "_Dc" in
-  match world with World.Ch -> "Ch" | Below (l, c) -> level l ^ choice c
+  match World.coordinates world with None -> "Ch" | Some (l, c) -> level l ^ choice c
 
 let x = Kernel.make_variable ("x", Kernel.prop_type)
 
@@ -73,28 +73,28 @@ let scenario () =
   (* A specification at each world, with a constructive witness. *)
   List.iter (fun world -> specify ("s_" ^ world_code world) Syntax.truth_term world) World.all;
   (* Specifications whose witness has a support below, equal to and incomparable with the grade. *)
-  specify "sp_below" (s (World.Below (World.Kp, World.Plain))) (World.Below (World.Sm, World.Cc));
-  specify "sp_equal" (s (World.Below (World.I, World.Cc))) (World.Below (World.I, World.Cc));
-  specify "sp_join" (s (World.Below (World.I, World.Dc))) (World.Below (World.C, World.Dc));
-  specify "sp_top" (s World.Ch) World.Ch;
+  specify "sp_below" (s World.(make Kp Plain)) World.(make Sm Cc);
+  specify "sp_equal" (s World.(make I Cc)) World.(make I Cc);
+  specify "sp_join" (s World.(make I Dc)) World.(make C Dc);
+  specify "sp_top" (s World.choice) World.choice;
   (* Comprehension types of several worlds, with no parameter. *)
   let carved =
-    [ World.Below (World.C, World.Plain); Below (I, Cc); Below (I, Dc); Ch; Below (Kp, Cc); Below (Sm, Dc) ] in
+    World.[ make C Plain; make I Cc; make I Dc; choice; make Kp Cc; make Sm Dc ] in
   List.iter (fun world ->
       define_type ("ty_" ^ world_code world) []
         (Kernel.make_abstraction (x, Syntax.make_equation (x, s world)))) carved;
   (* Comprehension types with parameters, in both orders. *)
   let on_alpha = Kernel.make_variable ("x", Kernel.alpha_type) in
   define_type "pt_kp" [ Kernel.alpha_type ]
-    (Kernel.make_abstraction (on_alpha, Syntax.make_equation (s (World.Below (World.Kp, World.Plain)), s (World.Below (World.Kp, World.Plain)))));
+    (Kernel.make_abstraction (on_alpha, Syntax.make_equation (s World.(make Kp Plain), s World.(make Kp Plain))));
   let on_map = Kernel.make_variable ("f", function_type Kernel.alpha_type Kernel.beta_type) in
   let map_predicate =
-    Kernel.make_abstraction (on_map, Syntax.make_equation (s (World.Below (World.I, World.Cc)), s (World.Below (World.I, World.Cc)))) in
+    Kernel.make_abstraction (on_map, Syntax.make_equation (s World.(make I Cc), s World.(make I Cc))) in
   define_type "pt2" [ Kernel.alpha_type; Kernel.beta_type ] map_predicate;
   define_type "pt2r" [ Kernel.beta_type; Kernel.alpha_type ] map_predicate;
   (* Definitions whose supports come from constants, binder types and type instances. *)
-  let kp = World.Below (World.Kp, World.Plain) and cc = World.Below (World.I, World.Cc)
-  and dc = World.Below (World.I, World.Dc) and c = World.Below (World.C, World.Plain) in
+  let kp = World.(make Kp Plain) and cc = World.(make I Cc)
+  and dc = World.(make I Dc) and c = World.(make C Plain) in
   define "d_and" Kernel.prop_type (Syntax.make_conjunction (s kp, s cc));
   define "d_lam" (function_type Kernel.prop_type Kernel.prop_type)
     (Kernel.make_abstraction (x, Syntax.make_conjunction (x, s dc)));

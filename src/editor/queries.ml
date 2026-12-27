@@ -56,7 +56,7 @@ let document (checked : Theory_document.checked) =
    warnings = checked.warnings @ List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
               @ slow_checking checked.document.source (Slow_proof.of_checked checked)}
 
-let checked (entry : Theory_loader.entry) = match entry.checked with
+let checked (entry : Theory_loader.entry) = match Theory_loader.checked entry with
   | None -> {initial = entry.theory; theory = entry.theory; commands = []; results = []; failed_proof = Theory_document.no_observations;
              failed_occurrences = []; checked_source = None; imports = []; completion_index = None; warnings = []}
   | Some checked -> document checked
@@ -626,8 +626,7 @@ let documentation_of theory (entity : Documentation.entity) =
   (* A hidden theory can document only a class, a type or a constant. *)
   match[@warning "-4"] Theory.documentation theory entity, entity.kind with
   | Some documentation, _ -> Some documentation
-  | None, (Class | Type | Constant) ->
-      List.find_map (fun (_, declared) -> Theory.documentation declared entity) (Theory.hidden theory)
+  | None, (Class | Type | Constant) -> Theory.hidden_documentation theory entity
   | None, _ -> None
 
 (* Where a declaration was written; failing that, where it was documented,

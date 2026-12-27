@@ -142,6 +142,16 @@ let () =
       check "the choice schema keeps its world and dependency"
         (World.equal (grade (Image.theorem authority signature image 4)) World.choice
          && List.mem "choice" (axiom_dependencies (Image.theorem authority signature image 4))));
+  run "a theorem at every world round-trips, its grade stored as the world's position" (fun () ->
+      let lifted = List.map (fun world -> lift world (Kernel.reflexivity c)) World.all in
+      let bytes = Image.encode signature lifted in
+      let image = Image.decode bytes and raw = Raw.parse bytes in
+      List.iteri (fun position world ->
+          let name = World_name.name world in
+          check ("the theorem at " ^ name ^ " keeps its grade")
+            (World.equal (grade (Image.theorem authority signature image position)) world);
+          check ("the grade " ^ name ^ " is stored as " ^ string_of_int position)
+            ((List.nth raw.theorems position).grade = position)) World.all);
   run "whole images encode shared defining bodies" (fun () ->
       let rec grow depth body =
         if depth = 0 then body else grow (depth - 1) (make_conjunction (body, body)) in
@@ -233,7 +243,7 @@ let () =
       check "every proper prefix is refused as a malformed image"
         (List.for_all (fun length -> match Image.decode (String.sub bytes 0 length) with
              | _ -> false
-             | exception Kernel.Refused message -> String.starts_with ~prefix:"image: " message)
+             | exception Kernel.Refused {reason = message; _} -> String.starts_with ~prefix:"image: " message)
             (List.init (String.length bytes) Fun.id)));
   run "mutated images are refused or admit only what the kernel checks, and raise nothing else" (fun () ->
       let random = Random.State.make [|20261222|] in
@@ -248,7 +258,7 @@ let () =
               | exception Kernel.Refused _ -> ()
             done;
             outcomes := (fst !outcomes + 1, snd !outcomes)
-        | exception Kernel.Refused message ->
+        | exception Kernel.Refused {reason = message; _} ->
             check "a refusal says it concerns the image" (String.starts_with ~prefix:"image: " message);
             outcomes := (fst !outcomes, snd !outcomes + 1) in
       let length = String.length bytes in
@@ -282,7 +292,7 @@ let () =
       check "the roots are counted" (Image.types image = 1 && Image.terms image = 1);
       let before = Image.admitted () in
       check "the term is rebuilt exactly" (alpha_compare term (Image.term signature image 0) = 0);
-      check "the type is rebuilt exactly" (type_of c = Image.type_ signature image 0);
+      check "the type is rebuilt exactly" (type_equal (type_of c) (Image.type_ signature image 0));
       check "a root admits no theorem" (Image.admitted () = before);
       let other, _ = defined "c" falsity_term in
       refused_by_kernel "a term mentioning a redefined constant" "image: constant c no longer means what it meant" (fun () -> Image.term other (Image.decode roots) 0);
@@ -336,7 +346,65 @@ let () =
       check "a fresh theorem over the original constant reports the axiom" (List.mem "eta_ax" (axiom_dependencies original));
       let replayed = Image.declare authority Signature.initial (Image.decode (Image.encode ~origin:Signature.initial declared [])) in
       check "a fresh theorem over the replayed constant reports it too"
-        (List.mem "eta_ax" (axiom_dependencies (Kernel.reflexivity (make_constant replayed ("via_eta", []))))));
+        (List.mem "eta_ax" (axiom_dependencies (Kernel.reflexivity (make_constant replayed ("via_eta", [])))));
+      (* A basic definition over via_eta records the axiom as its only use;
+         it is replayed as a basic definition, so that a theorem over it has
+         the certificate it had. *)
+      let defined, _ = new_basic_definition declared
+          (make_equation (make_variable ("over_eta", prop_type), make_constant declared ("via_eta", []))) in
+      let over = Kernel.reflexivity (make_constant defined ("over_eta", [])) in
+      let bytes = Image.encode ~origin:Signature.initial defined [over] in
+      let image = Image.decode bytes in
+      let before = Image.admitted () in
+      let replayed = Image.declare authority Signature.initial image in
+      check "only the specification is admitted" (Image.admitted () = before + 1);
+      let admitted = Image.theorem authority replayed image 0 in
+      check "a theorem over the replayed definition is recorded as the original was"
+        (String.equal (Image.encode replayed [admitted]) (Image.encode defined [over])
+         && axiom_dependencies admitted = axiom_dependencies over);
+      let forgetful = Raw.with_declared 1 (function
+          | Raw.Constant (name, predicate, support, _, print) -> Raw.Constant (name, predicate, support, [], print)
+          | Type _ as declared -> declared) (Raw.parse bytes) in
+      refused_by_kernel "a definition whose record lost the axiom its body uses"
+        "image: the replayed definition of over_eta does not depend on its recorded uses"
+        (fun () -> Image.declare authority Signature.initial (Image.decode (Raw.unparse forgetful))));
+  run "a theorem over replayed definitions has the certificate it had" (fun () ->
+      (* d is λq. q and e is T ∧ T, both basic definitions; [d p = d p] is
+         proved through a statement mentioning e, so its certificate holds
+         e, T and ∧ beyond what it states. *)
+      let q = make_variable ("q", prop_type) in
+      let declared, _ = new_basic_definition Signature.initial
+          (make_equation (make_variable ("d", make_type Signature.initial ("fun", [prop_type; prop_type])),
+                          make_abstraction (q, q))) in
+      let declared, _ = new_basic_definition declared
+          (make_equation (make_variable ("e", prop_type), make_conjunction (truth_term, truth_term))) in
+      let applied = make_application (make_constant declared ("d", []), p) in
+      let through = Conversion.beta_conversion (make_application (make_abstraction (q, applied), make_constant declared ("e", []))) in
+      let detour = Kernel.transitivity (Conversion.sym through) through in
+      let image = Image.decode (Image.encode ~origin:Signature.initial declared [detour]) in
+      let before = Image.admitted () in
+      let replayed = Image.declare authority Signature.initial image in
+      check "replaying basic definitions admits nothing" (Image.admitted () = before);
+      let admitted = Image.theorem authority replayed image 0 in
+      check "the admitted theorem is recorded as the checked one was"
+        (String.equal (Image.encode replayed [admitted]) (Image.encode declared [detour])));
+  run "an axiom a proof used without stating it survives the round trip" (fun () ->
+      let open Conversion in
+      let open Logic in
+      let x = make_variable ("x", prop_type) and y = make_variable ("y", prop_type) in
+      let e = exists (make_exists (x, make_equation (x, truth_term))) truth_term (reflexive truth_term) in
+      let both = make_conjunction (make_equation (x, truth_term), make_equation (y, truth_term)) in
+      let a, b = conjunct_pair (assumption both) in
+      let unique = uexists_intro e (generalise_list [x; y] (discharge both (transitivity a (sym b)))) in
+      (* ⊢ ∃! x. x = T, through η, which the statement does not mention. *)
+      let hidden = equality_modus_ponens (deduction_antisymmetry (Option.get (axiom Signature.initial "eta_ax")) unique)
+          (Option.get (axiom Signature.initial "eta_ax")) in
+      check "the theorem depends on the axiom it does not state" (List.mem "eta_ax" (axiom_dependencies hidden));
+      let image = Image.decode (Image.encode Signature.initial [hidden]) in
+      let admitted = Image.theorem authority Signature.initial image 0 in
+      check "the admitted theorem reports the axiom" (axiom_dependencies admitted = axiom_dependencies hidden);
+      check "and is recorded as the checked one was"
+        (String.equal (Image.encode Signature.initial [admitted]) (Image.encode Signature.initial [hidden])));
   run "a crafted theorem is refused with the condition it breaks" (fun () ->
       let raw = Raw.parse bytes in
       check "the bytes read back as written" (Raw.unparse raw = bytes);
@@ -394,6 +462,28 @@ let () =
       let body predicate = List.nth (List.nth raw.terms predicate) 2 in
       refused_by_kernel "a predicate that is no abstraction" "image: the recorded predicate of dd is not an abstraction"
         (replay (craft (fun name predicate support uses print -> Raw.Constant (name, body predicate, support, uses, print))));
+      (* The predicate is λx. x = cc. Appended entries refer only to earlier
+         ones, as the format requires, so the crafted image still decodes. *)
+      let appended entries = {raw with terms = raw.terms @ entries} in
+      let with_predicate crafted index =
+        Raw.with_declared 1 (function
+            | Raw.Constant (name, _, support, uses, print) -> Raw.Constant (name, index, support, uses, print)
+            | Raw.Type _ as declared -> declared) crafted in
+      let predicate = match List.nth raw.declared 1 with
+        | Raw.Constant (_, predicate, _, _, _) -> predicate
+        | Raw.Type _ -> invalid_arg "dd is a constant" in
+      let bound = List.nth (List.nth raw.terms predicate) 1 in
+      let next = List.length raw.terms in
+      (* λx. (=) x, whose body is a function and not a proposition. *)
+      let operator = List.nth (List.nth raw.terms (body predicate)) 1 in
+      refused_by_kernel "a predicate whose body is no proposition" "image: the recorded predicate of dd is not a predicate"
+        (replay (with_predicate (appended [[3; bound; operator]]) next));
+      (* λz. x = cc, in which x is free. *)
+      let bound_type = List.nth (List.nth raw.terms bound) 2 in
+      let fresh = {(appended [[0; List.length raw.strings; bound_type]; [3; next; body predicate]]) with
+                   strings = raw.strings @ ["z"]} in
+      refused_by_kernel "a predicate with a free variable" "image: the recorded predicate of dd has free variables"
+        (replay (with_predicate fresh (next + 1)));
       check "the uncrafted declarations replay"
         (Signature.declared_since ~origin:Signature.initial (replay raw ())
          = Signature.declared_since ~origin:Signature.initial declared));
@@ -449,6 +539,20 @@ let () =
       check "every conclusion, on every domain, is physically the one canonical node"
         (List.for_all (List.for_all (fun conclusion -> conclusion == reference)) results);
       check "and it is the structure that was built" (term_equal reference (conclusion (Kernel.reflexivity (build ())))));
+  run "terms read back from an image record their free variables as when built" (fun () ->
+      let open Random_terms in
+      let state = random_state [| 2026; 12; 28 |] in
+      let wide = Array.init 12 (fun index -> make_variable ("w" ^ string_of_int index, prop_type)) in
+      let wide_term () =
+        let drawn = List.init (1 + Random.State.int state 13) (fun _ -> wide.(Random.State.int state 12)) in
+        List.fold_left (fun body variable -> if Random.State.int state 3 = 0 then make_abstraction (variable, body) else body)
+          (Syntax.make_conjunctions drawn) drawn in
+      let terms = List.init 200 (fun _ -> term state (1 + Random.State.int state 5) prop_type)
+                  @ List.init 200 (fun _ -> wide_term ()) in
+      let theorems = List.map (fun tm -> Kernel.reflexivity tm) terms in
+      let image = Image.decode (Image.encode Signature.initial theorems) in
+      let admitted = List.init (List.length theorems) (Image.theorem authority Signature.initial image) in
+      check "every admitted conclusion agrees with the reference" (List.for_all (fun th -> summary_agrees (conclusion th)) admitted));
   run "the authority to admit stored theorems is claimed once" (fun () ->
       fails_with "a second claim" "image: the authority to admit stored theorems is already held" Image.claim);
   run "disabling images refuses every later admission" (fun () ->

@@ -21,8 +21,10 @@ val entry : Graded.Kernel.signature -> constant:Graded.Kernel.term ->
 val presentation : ?control:Graded.Search_control.t -> ?context:Graded.Ident.t list ->
   Graded.Syntax_context.t -> entry -> (Graded.Match_spec.t, Problem.t list) result
 (** Recover a typed variable/constructor presentation from the actual selected
-    equations, retaining their order. Arbitrary applications and nonlinear
-    patterns are refused. The presentation is a proposal, not coverage,
+    equations, retaining their order. A constructor pattern is a datatype
+    constructor or a codata view's constructor ({!Graded.Codata_view}), which
+    the pattern compiler analyses through the view's case combinator.
+    Arbitrary applications and nonlinear patterns are refused. The presentation is a proposal, not coverage,
     termination or source correspondence evidence; [Functional_lower] must
     reconstruct the latter. No original declaration body is substituted for
     the selected implementation. *)

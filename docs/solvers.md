@@ -203,7 +203,7 @@ The timing of this step matters. In a rectified linear unit (ReLU),
 `positive_part x` unfolds to `max x 0`. If the `max` occurs only after
 unfolding, it misses the automatic case split. Supply the laws of
 `positive_part` explicitly.
-[`MachineLearning.Network.Verification`](../src/mathematics/MachineLearning/Network/Verification.grd)
+[`MachineLearning.Network.Verification`](../src/libraries/machine-learning/MachineLearning/Network/Verification.grd)
 verifies a small ReLU network this way. It cites the two phase laws of each
 unit, `positive_part x = x ⇔ 0 ≤ x` and `positive_part x = 0 ⇔ x ≤ 0`, whose
 clauses contain the split on the unit's phase:
@@ -431,10 +431,14 @@ from the original text as well, use `--certify` as described below.
 
 A separately exported checker uses persistent arrays to check the
 certificate again, with its own 60-second processor-time limit after
-solving. If the independent checker rejects the certificate, the command
-prints `unknown`. If that checker times out, the command prints
-`unsat` and warns on standard error. For `sat`, the runner checks the
-model to the extent its representation allows.
+solving. The command prints `unsat` only when both checkers accept the
+certificate. If the independent checker rejects it, cannot read it, times
+out, or cannot run because the two exports are out of date, the command
+prints `unknown` and gives the reason on standard error. For `sat`, the
+runner checks the model to the extent its representation allows. The
+command prints `sat` only when that check is complete, and `unknown`,
+with the reason, when it takes some of the model's values on trust or
+cannot evaluate a formula.
 
 ### Request a kernel check
 

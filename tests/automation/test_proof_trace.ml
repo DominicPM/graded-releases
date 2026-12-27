@@ -280,7 +280,7 @@ let () =
         let control = control 100_000 in
         let goals = match Reasoner.auto ~control ~ss:Simp.basic_ss [] goal with
           | goals, _ -> List.map (fun (g : Tactics.goal) -> Printer.string_of_term (Printer.options (Environment.syntax environment)) g.w) goals
-          | exception Refusal.Refused message -> ["failed: " ^ message] in
+          | exception Refusal.Refused {reason = message; _} -> ["failed: " ^ message] in
         goals, Search_control.used control in
       let plain = auto () in
       let traced, report = recorded auto in
@@ -395,5 +395,37 @@ let () =
       check "the report keeps the stack at cancellation"
         (shows report.hang "method test" && shows report.hang "conversion simp");
       check "nothing is traced once the recording ends" (Proof_trace.snapshot () = ["no automation is being traced"]));
+
+  run "a cancellation snapshot bounds the work of printing what it shows" (fun () ->
+      (* A printer that never finishes, as printing a term too large to
+         print would not: nothing observes a cancellation while the
+         snapshot renders, so only the snapshot's own bound stops it. *)
+      let endless _ = Work_budget.uncharged (fun () -> while true do Work_budget.step () done; "") in
+      let polls = ref 0 in
+      let cancelled () = incr polls; !polls > 500 in
+      let (outcome, _), report = recorded ~level:Proof_trace.Spans (fun () ->
+          Proof_trace.use_printer endless;
+          run_loop ~cancelled ~steps:100_000 ()) in
+      check_eq "the run was cancelled" ~show:Fun.id "cancelled" outcome;
+      let shows fragment = List.exists (fun line -> contains line fragment) report.hang in
+      check "the report keeps the stack and says the rest was omitted"
+        (shows "method test" && shows "text omitted"));
+
+  run "a warning given with no collector installed is written on the standard error" (fun () ->
+      let message = "certify: the kernel is computing the search s" in
+      let (), lines = captured (fun () -> Proof_trace.warn Proof_trace.Fallback message) in
+      check_eq "one line names the concern and the message" ~show:(String.concat " | ")
+        ["warning [proof.fallback]: " ^ message] lines;
+      let location = Trace_location.of_range ~theory:traced (Source.whole (Source.make ~uri:"memory:///warned" ~version:0 "x")) in
+      let (), lines = captured (fun () -> Proof_trace.warn ~at:location Proof_trace.Variable_conclusion message) in
+      check "a given location is named"
+        (match lines with
+         | [line] -> contains line "warning [proof.variable_conclusion] at " && contains line (location.display ())
+         | _ -> false);
+      let delivered = ref [] in
+      let (), lines = captured (fun () ->
+          Proof_trace.collect_warnings (fun warning -> delivered := warning.Proof_trace.message :: !delivered)
+            (fun () -> Proof_trace.warn Proof_trace.Fallback message)) in
+      check "a collector takes the warning in place of the standard error" (lines = [] && !delivered = [message]));
 
   finish ()

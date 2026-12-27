@@ -198,6 +198,17 @@ let stop_silent authority =
 
 (* Two requests the silent authority leaves unanswered: the first needs a
    standalone service when replayed, and the second is then served there. *)
+(* The stable code of a refused request, in the shape a tool's failure has:
+   a failed tool result's value, or a JSON-RPC error's data. *)
+let failure_code answer =
+  let value = match J.member_opt "error" answer, J.member_opt "result" answer with
+    | Some error, _ -> J.member_opt "data" error
+    | None, Some result when J.member_opt "isError" result = Some (J.Bool true) -> J.member_opt "structuredContent" result
+    | None, (Some _ | None) -> None in
+  match Option.bind value (J.member_opt "code") with
+  | Some (J.String code) -> Some code
+  | Some _ | None -> None
+
 let unanswered_requests client =
   send client.fd "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n";
   send client.fd "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}\n";
@@ -209,11 +220,6 @@ let await flag message =
     if Deadline.expired deadline then failwith message;
     Unix.sleepf 0.001
   done
-
-let contains ~sub text =
-  let length = String.length sub in
-  let rec at index = index + length <= String.length text && (String.sub text index length = sub || at (index + 1)) in
-  at 0
 
 (* One handshake line from a connected descriptor. *)
 let answer_line fd =
@@ -270,7 +276,7 @@ let () =
       let faults = [Out_of_memory; Stack_overflow; Graded.Search_control.Cancelled; Failure "attachment fault"; Sys.Break] in
       let phases = [Research_endpoint.For_test.Attach_connected; Attach_sent; Attach_answered; Buffers_connected; Buffers_sent; Buffers_answered] in
       let sources = Weak.create 30 and before = descriptors () in
-      let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+      let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
       let server = S.listen ~root ~build ~unsaved:(fun uris -> uris) session in
       Fun.protect ~finally:(fun () -> S.close server) (fun () ->
           let idle = descriptors () in
@@ -317,7 +323,7 @@ let () =
       let root = temporary_directory "graded-windows-" in
       let window pid = Filename.concat (Filename.dirname (Research_endpoint.path ~root))
           (Printf.sprintf "%s.window-%d.sock" (Digest.to_hex (Digest.string (Unix.realpath root))) pid) in
-      let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+      let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
       check "without editors nothing answers" (Research_buffers.unsaved ~root ["file:///a.grd"] = Research_buffers.No_editor);
       (* This process's own window is never asked. *)
       let own = Research_buffers.open_window ~root ~unsaved:(fun uris -> uris) () in
@@ -332,7 +338,7 @@ let () =
                   send fd "{\"graded\":\"unsaved\",\"uris\":[\"file:///a.grd\"]}\n";
                   answer_line fd)) in
           check "the window's own domain answers while the caller waits"
-            (contains ~sub:"file:///a.grd" (J.encode (Domain.join asker))));
+            (contains (J.encode (Domain.join asker)) "file:///a.grd"));
       (* A window of another live process, standing in for a second editor
          window, which waits while the first holds the editor endpoint. *)
       let other = window 1 in
@@ -380,7 +386,7 @@ let () =
       let faults = [Out_of_memory; Stack_overflow; Graded.Search_control.Cancelled; Failure "bridge fault"; Sys.Break] in
       let phases = [Some Research_endpoint.For_test.Before_bridge_spawn; Some After_bridge_spawn; Some Before_bridge_channel; Some Bridge_channel_opened; None] in
       let sources = Weak.create 25 and before = descriptors () in
-      let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+      let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
       let server = S.listen ~root ~build ~unsaved:Fun.id session in
       Fun.protect ~finally:(fun () -> S.close server) (fun () ->
           let idle = descriptors () in
@@ -475,7 +481,7 @@ let () =
             client.serial <- 4;
             check "a tool list from the departed authority is not announced as changed"
               (not (List.mem "notifications/tools/list_changed" client.notices));
-            remote := Some (S.listen ~root ~build ~unsaved:Fun.id (fun () ->
+            remote := Some (S.listen ~root ~build ~unsaved:Fun.id (fun _peer ->
                 {Mcp_server.tools = [tool (fun _ -> Atomic.incr remote_calls; J.Object [])];
                  load = (fun () -> J.Object []); finish = ignore}));
             ignore (relay_request client "ping" (J.Object []));
@@ -544,9 +550,10 @@ let () =
                        List.length (List.filter (fun value -> J.member_opt "id" value = Some (J.integer id)) answers) = 1) [2; 3]);
                 let answer id = List.find (fun value -> J.member_opt "id" value = Some (J.integer id)) answers in
                 let failed value = J.member_opt "error" value <> None
-                                   && J.member "code" (J.member "error" value) = J.integer (-32603) in
+                                   && J.member "code" (J.member "error" value) = J.integer (-32603)
+                                   && failure_code value <> None in
                 if confined then (
-                  check "a confined replay failure answers only its own request" (failed (answer 2));
+                  check "a confined replay failure answers only its own request, with its stable code" (failed (answer 2));
                   check "routing continues past a confined replay failure" (J.member_opt "result" (answer 3) <> None))
                 else if stage = Research_endpoint.For_test.Local_before_publish then
                   check "a control fault in a drain fails its requests" (List.for_all failed answers)
@@ -574,7 +581,7 @@ let () =
           input_schema = J.Object []; output_schema = J.Object []; read_only = true;
           destructive = false; idempotent = true; prompt = (fun _ -> false); call} in
       let session call = {Mcp_server.tools = [tool call]; load = (fun () -> J.Object []); finish = ignore} in
-      let server = S.listen ~root ~build ~unsaved:Fun.id (fun () -> session (fun _ ->
+      let server = S.listen ~root ~build ~unsaved:Fun.id (fun _peer -> session (fun _ ->
           Atomic.set acknowledged true; J.Object ["owner", J.String "remote"])) in
       let checkpoint = function
         | Research_endpoint.For_test.Bridge_after_reply when Atomic.compare_and_set first true false ->
@@ -615,7 +622,7 @@ let () =
               let cancelled = Mcp_server.request_cancellation () in
               while not (Atomic.get release) && not (cancelled ()) do Unix.sleepf 0.001 done;
               J.Object [])} in
-      let session () = {Mcp_server.tools = [tool]; load = (fun () -> J.Object []); finish = ignore} in
+      let session _peer = {Mcp_server.tools = [tool]; load = (fun () -> J.Object []); finish = ignore} in
       let server = S.listen ~root ~build ~unsaved:Fun.id session in
       let client = relay ~piped:true ~root ~build (fun () -> failwith "closed output must not replay locally") in
       Fun.protect ~finally:(fun () -> Atomic.set release true; ignore (stop_relay client); S.close server) (fun () ->
@@ -651,7 +658,7 @@ let () =
           input_schema = J.Object []; output_schema = J.Object []; read_only = false;
           destructive = true; idempotent = false; prompt = (fun _ -> false); call} in
       let session call = {Mcp_server.tools = [tool call]; load = (fun () -> J.Object []); finish = ignore} in
-      let server = S.listen ~root ~build ~unsaved:Fun.id (fun () -> session (fun _ ->
+      let server = S.listen ~root ~build ~unsaved:Fun.id (fun _peer -> session (fun _ ->
           Atomic.incr remote_calls; Atomic.set entered true;
           let cancelled = Mcp_server.request_cancellation () in
           while not (cancelled ()) do Unix.sleepf 0.001 done;
@@ -675,8 +682,9 @@ let () =
           ignore (relay_request client "ping" (J.Object []));
           Atomic.set armed true;
           let answer = relay_request client "tools/call" (J.Object ["name", J.String "effect"; "arguments", J.Object []]) in
-          check "a possibly executed write gets unknown-outcome protocol failure"
-            (J.member "code" (J.member "error" answer) = J.integer (-32603));
+          check "a possibly executed write gets an unknown-outcome tool failure"
+            (failure_code answer = Some "research.authority_lost"
+             && J.member "isError" (J.member "result" answer) = J.Bool true);
           check "the non-idempotent tool executes only at its original authority"
             (Atomic.get injected && Atomic.get remote_calls = 1 && Atomic.get local_calls = 0 && Atomic.get local_created = 0);
           Unix.shutdown client.fd Unix.SHUTDOWN_SEND;
@@ -711,7 +719,7 @@ let () =
           let tool = {Mcp_server.name = "hold"; description = "fatal reader fixture";
               input_schema = J.Object []; output_schema = J.Object []; read_only = true;
               destructive = false; idempotent = true; prompt = (fun _ -> false); call} in
-          let session () = {Mcp_server.tools = [tool]; load = (fun () -> J.Object []); finish = ignore} in
+          let session _peer = {Mcp_server.tools = [tool]; load = (fun () -> J.Object []); finish = ignore} in
           let server = S.listen ~root ~build ~unsaved:Fun.id session in
           let standalone () = failwith "a fatal reader must not replay tools locally" in
           let client = relay ~root ~build ~checkpoint standalone in
@@ -736,11 +744,13 @@ let () =
                 check "each accepted call receives exactly one terminal answer" (List.length answers = count);
                 List.iter (fun id -> check "no pending ID is lost or duplicated"
                     (List.length (List.filter (fun answer -> J.member_opt "id" answer = Some (J.integer id)) answers) = 1)) (if count = 1 then [2] else [2; 3]);
-                let successes = List.filter (fun answer -> J.member_opt "result" answer <> None) answers in
+                let successes = List.filter (fun answer -> failure_code answer = None) answers in
                 check "a reply sent before failure is preserved without a duplicate error"
                   (List.length successes = if phase = Research_endpoint.For_test.Bridge_after_reply then 1 else 0);
-                List.iter (fun answer -> match J.member_opt "error" answer with
-                    | None -> () | Some error -> check "fatal failures keep the protocol error code" (J.member "code" error = J.integer (-32603))) answers)
+                List.iter (fun answer -> match failure_code answer with
+                    | None -> ()
+                    | Some code -> check "fatal failures are tool failures of a lost authority" (code = "research.authority_lost"))
+                  answers)
               else check "failed terminal output still produces EOF" (answers = []);
               let result = stop_relay client in
               check "cleanup preserves the original control or foreign reader fault"
@@ -849,7 +859,7 @@ let () =
         match
           initialize_relay client;
           ignore (relay_request client "tools/list" (J.Object []));
-          let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+          let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
           remote := Some (S.listen ~root ~build ~unsaved:Fun.id session);
           let reply = relay_request client "ping" (J.Object []) in
           check "the fallback session answers after the concurrent bridge departure" (J.member_opt "result" reply <> None);
@@ -894,7 +904,7 @@ let () =
             if Deadline.expired deadline then failwith "the local tool never started";
             Unix.sleepf 0.001
           done;
-          let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+          let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
           remote := Some (S.listen ~root ~build ~unsaved:Fun.id session);
           check "the attached authority answers while the local operation is still running"
             (J.member_opt "result" (relay_request client "ping" (J.Object [])) <> None);
@@ -909,6 +919,44 @@ let () =
             (J.member "owner" (J.member "structuredContent" (J.member "result" reply)) = J.String "local"));
       check "the active owner is cleaned up only at final shutdown" (Atomic.get finished = 1 && Atomic.get closed = 1);
       check "the active-call retirement fixture restores all descriptors" (descriptors () = before));
+
+  run "a standalone service is closed once an authority serves the session and its last handle is released" (fun () ->
+      let module S = Research_socket in
+      let root = temporary_directory "graded-retirement-release-" and build = "release" in
+      let holds = Atomic.make false and finished = Atomic.make 0 and closed = Atomic.make 0 in
+      let remote = ref None and before = descriptors () in
+      let tool name call = {Mcp_server.name; description = "retirement fixture";
+          input_schema = J.Object []; output_schema = J.Object []; read_only = false;
+          destructive = false; idempotent = true; prompt = (fun _ -> false); call} in
+      let standalone () =
+        {Research_bridge.session = {Mcp_server.tools =
+             [tool "open" (fun _ -> Atomic.set holds true; J.Object ["handle", J.String "local:held"]);
+              tool "release" (fun _ -> Atomic.set holds false; J.Object ["owner", J.String "local"])];
+           load = (fun () -> J.Object []); finish = (fun () -> Atomic.incr finished)};
+         issued = (fun value -> value = "local:held" && Atomic.get holds); marker = "local:";
+         empty = (fun () -> not (Atomic.get holds)); close = (fun () -> Atomic.incr closed)} in
+      let client = relay ~root ~build standalone in
+      Fun.protect ~finally:(fun () -> ignore (stop_relay client); Option.iter S.close !remote) (fun () ->
+          initialize_relay client;
+          ignore (relay_request client "tools/call" (J.Object ["name", J.String "open"; "arguments", J.Object []]));
+          let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+          remote := Some (S.listen ~root ~build ~unsaved:Fun.id session);
+          ignore (relay_request client "ping" (J.Object []));
+          check "a standalone service holding a handle survives the authority's return, and the client is told why"
+            (Atomic.get closed = 0 && List.mem "notifications/message" client.notices);
+          let released = relay_request client "tools/call" (J.Object ["name", J.String "release";
+              "arguments", J.Object ["handle", J.String "local:held"]]) in
+          check "its handle is still served where it was issued"
+            (J.member "owner" (J.member "structuredContent" (J.member "result" released)) = J.String "local");
+          (* The release's call ends just after its answer is sent. *)
+          let deadline = patient_deadline () in
+          while Atomic.get closed = 0 && not (Deadline.expired deadline) do
+            ignore (relay_request client "ping" (J.Object []))
+          done;
+          check "once it holds no handle and runs no call, a later message closes it before the session ends"
+            (Atomic.get finished = 1 && Atomic.get closed = 1));
+      check "it is closed only once" (Atomic.get finished = 1 && Atomic.get closed = 1);
+      check "the release retirement fixture restores all descriptors" (descriptors () = before));
 
   run "retirement finish and close callbacks run outside the routing lock and drain after faults" (fun () ->
       let module S = Research_socket in
@@ -940,7 +988,7 @@ let () =
             match
               initialize_relay client;
               ignore (relay_request client "tools/list" (J.Object []));
-              let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+              let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
               remote := Some (S.listen ~root ~build ~unsaved:Fun.id session);
               send client.fd "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}\n";
               drain client.fd;
@@ -971,7 +1019,7 @@ let () =
         let checkpoint current =
           ignore (Sys.opaque_identity source);
           if current = phase then raise error in
-        let session () =
+        let session _peer =
           Atomic.incr started;
           {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
         let caught = try
@@ -1002,7 +1050,7 @@ let () =
             if current = phase && Atomic.get armed then (
               if current <> Research_endpoint.For_test.Listener_poll || Atomic.compare_and_set injected false true then
                 raise error) in
-          let session () =
+          let session _peer =
             let index = Atomic.fetch_and_add created 1 in
             let source = Graded.Source.make ~uri:"memory:///listener-drain" ~version:index (String.make 65536 'd') in
             Weak.set sources index (Some source);
@@ -1054,7 +1102,7 @@ let () =
       let checkpoint phase = match Atomic.get fault with
         | Some (expected, error) when phase = expected -> raise error
         | _ -> () in
-      let session () =
+      let session _peer =
         let index = Atomic.fetch_and_add created 1 in
         let source = Graded.Source.make ~uri:"memory:///socket-session" ~version:index (String.make 65536 's') in
         Weak.set sources index (Some source);
@@ -1143,12 +1191,30 @@ let () =
   run "attachment depends on the bridge protocol, never the build" (fun () ->
       let module S = Research_socket in
       let root = temporary_directory "graded-bridge-protocol-" and before = descriptors () in
-      let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+      let peers = Atomic.make [] in
+      let session peer =
+        let rec record () = let seen = Atomic.get peers in
+          if not (Atomic.compare_and_set peers seen (peer :: seen)) then record () in
+        record ();
+        {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
       let server = S.listen ~root ~build:"authority-build" ~unsaved:Fun.id session in
+      (* A session is created once its connection is served, after the reply. *)
+      let served count =
+        let deadline = patient_deadline () in
+        while List.length (Atomic.get peers) < count && not (Deadline.expired deadline) do Unix.sleepf 0.001 done;
+        Atomic.get peers in
       Fun.protect ~finally:(fun () -> S.close server) (fun () ->
           check "a bridge of another build speaking the protocol attaches"
             (match S.attach ~root ~build:"bridge-build" with
              | S.Attached {descriptor = fd; _} -> Unix.close fd; true
+             | S.Refused _ | S.Unavailable _ | S.Absent -> false);
+          check "its session is told its build, and that it accepts no edits across builds"
+            (served 1 = [{Research_wire.build = "bridge-build"; allow_build_mismatch = false}]);
+          check "a bridge that accepts edits across builds says so in its handshake"
+            (match S.attach_to ~allow_build_mismatch:true Research_endpoint.Editor ~root ~build:"lenient-build" with
+             | S.Attached {descriptor = fd; _} ->
+                 Unix.close fd;
+                 List.hd (served 2) = {Research_wire.build = "lenient-build"; allow_build_mismatch = true}
              | S.Refused _ | S.Unavailable _ | S.Absent -> false);
           let refused_for_good fields =
             let answer = handshake ~root fields in
@@ -1163,7 +1229,7 @@ let () =
   run "a bridge tells its client of an authority of another build, and may refuse one" (fun () ->
       let module S = Research_socket in
       let root = temporary_directory "graded-build-mismatch-" in
-      let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+      let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
       let server = S.listen ~root ~build:"authority-build" ~unsaved:Fun.id session in
       Fun.protect ~finally:(fun () -> S.close server) (fun () ->
           let reasons = ref [] in
@@ -1182,7 +1248,7 @@ let () =
               initialize_relay strict;
               ignore (relay_request strict "tools/list" (J.Object []));
               check "an authority of another build is refused when a match is required"
-                (match !reasons with [reason] -> contains ~sub:"--require-build-match" reason | _ -> false);
+                (match !reasons with [reason] -> contains reason "--require-build-match" | _ -> false);
               check "and the client is not told of an attachment" (not (List.mem "notifications/message" strict.notices)))));
 
   run "only a capacity refusal or an unfinished handshake is transient" (fun () ->
@@ -1219,7 +1285,7 @@ let () =
       let module S = Research_socket in
       let root = temporary_directory "graded-listener-release-" and build = "release" in
       let release = Atomic.make false and finishing = Atomic.make false and closed = Atomic.make false in
-      let draining () = {Mcp_server.tools = []; load = (fun () -> J.Object []);
+      let draining _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []);
                          finish = (fun () -> Atomic.set finishing true; await release "the draining session was never released")} in
       let server = S.listen ~root ~build ~unsaved:Fun.id draining in
       let fd = match S.attach ~root ~build with S.Attached {descriptor = fd; _} -> fd | _ -> failwith "the listener refused its client" in
@@ -1227,7 +1293,7 @@ let () =
       Fun.protect ~finally:(fun () -> Atomic.set release true; Domain.join closer; Unix.close fd) (fun () ->
           await finishing "the client was never drained";
           check "the socket is gone while a client still drains" (not (Sys.file_exists (Research_endpoint.path ~root)));
-          let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+          let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
           let successor = S.listen ~root ~build ~unsaved:Fun.id session in
           Fun.protect ~finally:(fun () -> S.close successor) (fun () ->
               check "a successor listens at once while its predecessor drains" (not (Atomic.get closed));
@@ -1237,7 +1303,7 @@ let () =
   run "a claim keeps trying for the root until its holder releases it" (fun () ->
       let module S = Research_socket in
       let root = temporary_directory "graded-listener-claim-" and build = "claim" in
-      let session () = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
+      let session _peer = {Mcp_server.tools = []; load = (fun () -> J.Object []); finish = ignore} in
       let holder = S.listen ~root ~build ~unsaved:Fun.id session in
       let reports = ref [] in
       let claim = S.claim ~interval:0.05 ~report:(fun report -> reports := report :: !reports) ~root ~build ~unsaved:Fun.id session in
@@ -1277,10 +1343,11 @@ let () =
           check "a ping is answered" (J.member_opt "result" (relay_request client "ping" (J.Object [])) <> None);
           check "initialize and ping create no standalone service" (Atomic.get attempts = 0);
           let failed = relay_request client "tools/list" (J.Object []) in
-          check "a request whose service cannot start is answered with the reason"
+          check "a request whose service cannot start is answered with the reason and its stable code"
             (J.member "code" (J.member "error" failed) = J.integer (-32603)
+             && failure_code failed = Some "internal.exception"
              && (match J.member "message" (J.member "error" failed) with
-                 | J.String message -> contains ~sub:"could not start" message
+                 | J.String message -> contains message "could not start"
                  | _ -> false));
           let listed = relay_request client "tools/list" (J.Object []) in
           check "the next request is routed to a standalone service that starts"
@@ -1288,7 +1355,7 @@ let () =
              | Some result -> List.length (J.as_array (J.member "tools" result)) = 1
              | None -> false);
           check "the service learns why it serves the session"
-            (List.for_all (fun reason -> contains ~sub:"serves this root" reason) !reasons && List.length !reasons = 2);
+            (List.for_all (fun reason -> contains reason "serves this root") !reasons && List.length !reasons = 2);
           check "a confined failure does not end the session" (stop_relay client = None));
       check "the service that started is finished once" (Atomic.get finished = 1 && Atomic.get closed = 1)));
   finish ()

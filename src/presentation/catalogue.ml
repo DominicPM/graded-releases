@@ -66,12 +66,13 @@ let filter ~include_name areas =
       | [] -> None
       | entries -> Some {area with entries}) areas
 
-let within ~root ~theories areas =
+let within ~roots ~theories areas =
   let loaded = Hashtbl.create (List.length theories) in
   List.iter (fun name -> Hashtbl.replace loaded name ()) theories;
   let theory_file parts =
-    List.for_all local parts && Sys.file_exists (Filename.concat root (String.concat Filename.dir_sep parts ^ ".grd")) in
-  (* The longest prefix of a name that is a theory under the root. *)
+    List.for_all local parts
+    && List.exists (fun root -> Sys.file_exists (Filename.concat root (String.concat Filename.dir_sep parts ^ ".grd"))) roots in
+  (* The longest prefix of a name that is a theory under a root. *)
   let rec owner = function
     | [] -> None
     | _ :: shorter as reversed ->
@@ -89,11 +90,12 @@ let within ~root ~theories areas =
         included in
   filter ~include_name areas
 
-let unknown_subjects ~root areas =
+let unknown_subjects ~roots areas =
   List.filter (fun area -> match area.subject with
       | Some subject ->
-          let directory = Filename.concat root subject in
-          not (local subject && Sys.file_exists directory && Sys.is_directory directory)
+          not (local subject && List.exists (fun root ->
+              let directory = Filename.concat root subject in
+              Sys.file_exists directory && Sys.is_directory directory) roots)
       | None -> false) areas
 
 type names = {

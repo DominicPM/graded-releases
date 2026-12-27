@@ -8,6 +8,21 @@
 open Graded
 open Check
 
+module Field = Fixture.Make (struct let theories =
+    ["Algebra.Field.Basic"; "Algebra.Field.Ordered"; "Algebra.Group.Basic"; "Algebra.Monoid"; "Algebra.OrderedSemiring";
+     "Algebra.Ring.Basic"; "Algebra.Ring.Ordered"; "Algebra.Semiring"] end)
+
+let field_header = {|theory FieldNumerals where
+open Algebra.Field.Basic
+open Algebra.Field.Ordered
+open Algebra.Group.Basic
+open Algebra.Monoid
+open Algebra.OrderedSemiring
+open Algebra.Ring.Basic
+open Algebra.Ring.Ordered
+open Algebra.Semiring
+|}
+
 (* The integers' order and ring laws, and not the naturals'
    multiplication. *)
 let text = {|theory IntegerComparison where
@@ -97,4 +112,34 @@ let () =
         [ "(n : ℕ) < 4611686018427387904 ⇒ n < 4611686018427387904 ∧ ⊤";
           "(f : ℕ → ℕ) 4611686018427387904 = f (4611686018427387903 + 1)";
           "(n : ℕ) < 2 ^ 62 ⇒ n + 1 ≤ 2 ^ 62" ]);
+  run "a fact stating a numeral of a carrier rewrites a goal in which the simplifier has unfolded it" (fun () ->
+      (* The goal's [2] is written [1 + 1] before the fact is tried, so the
+         fact's left side is prepared as the goal has been. *)
+      let accepted name body =
+        check_ok name (check_document Field.theory (field_header ^ body)) in
+      accepted "cited fact" {|
+lemma cited_fact:
+    fixes α : {linear_ordered_field}
+      and c l k : α
+  assumes h: c ⋅ l ⋅ l / 2 = k
+    shows c ⋅ l ⋅ l / 2 + 0 = k
+by (simp add: h)
+|};
+      accepted "cited fact under a binder and a context" {|
+lemma cited_fact_context:
+    fixes α : {linear_ordered_field}
+      and c l k : α
+      and f : α → α
+  assumes h: c ⋅ l ⋅ l / 2 = k
+    shows f (c ⋅ l ⋅ l / 2) = f k
+by (simp add: h)
+|};
+      accepted "numerals kept whole" {|
+lemma cited_fact_whole:
+    fixes α : {linear_ordered_field}
+      and c l k : α
+  assumes h: c ⋅ l ⋅ l / 2 = k
+    shows c ⋅ l ⋅ l / 2 + 0 = k
+by (simp del: numeral.simps add: h)
+|});
   finish ()

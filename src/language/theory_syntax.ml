@@ -1241,6 +1241,55 @@ let parse_uncached ?(cancelled = fun () -> false) ?on_failure source =
   with Rejected diagnostic -> Error (earliest reader diagnostic, [])
 
 
+(* The header alone, from the tokens of a prefix of the source, doubling the
+   prefix until the header ends within it. A token is taken as the whole
+   source would lex it only when another token follows it in the prefix, and
+   whether a command is an import is decided by its first two tokens, so the
+   header is accepted only once the first command after the imports has two
+   tokens after its first; anything that fails within a prefix shorter than
+   the source is read again from a longer one. *)
+let parse_header source =
+  let text = Source.text source and linked = has_theory_links source in
+  let length = String.length text in
+  (* A prefix ends before a character, not within one. *)
+  let rec boundary stop = if stop < length && Char.code text.[stop] land 0xc0 = 0x80 then boundary (stop - 1) else stop in
+  let rec attempt limit =
+    let complete = limit >= length in
+    let prefix = ref [||] and failed = ref false in
+    let tokens =
+      try Lexer.scan_theory ~on_failure:(fun tokens -> prefix := tokens) (Source.range source 0 (boundary (min limit length)))
+      with Lexer.Error _ -> failed := true; !prefix in
+    let reader = {source; cancelled = (fun () -> false); tokens; count = Array.length tokens; cursor = 0;
+                  eof = Source.range source length length; lexical_error = None; unclosed_proof = None} in
+    let importing index = word reader index "import" || (word reader index "open" && word reader (index + 1) "import") in
+    let header =
+      try
+        let documentation, pragmas = annotations reader in
+        expect reader "theory";
+        let name = namespace_name "theory" (read_name reader) in
+        expect reader "where";
+        let theory = {
+          theory_name = name; theory_documentation = documentation; theory_pragmas = pragmas; imports_read = [];
+          imported = Hashtbl.create 32; namespaces = []; namespace_paths = [Ident.components name];
+          local_namespaces = []; commands_read = []; header = true; failures = []; failed_prefix = None;
+        } in
+        let rec imports () =
+          let next = significant reader reader.cursor in
+          if next >= reader.count then complete
+          else if importing next then (read_command reader theory; imports ())
+          else complete || next + 2 < reader.count in
+        if imports () && theory.failures = [] && not (complete && !failed) then
+          let document = snapshot reader theory in
+          Some (if linked then {document with theory_links = Documentation.theory_links tokens} else document)
+        else None
+      with Rejected _ -> None in
+    match header with
+    | Some _ -> header
+    | None -> if complete then None else attempt (2 * limit) in
+  (* The links a theory's documentation writes are found among all of its
+     tokens, so a source writing one is lexed whole. *)
+  attempt (if linked then length else 4096)
+
 (* Concurrent loads share immutable parses of the exact same source, for as
    long as one of them holds its parse: the cell holds the parse weakly, so
    that a parse every reader has released is collected although its source

@@ -73,8 +73,15 @@ let merge tables =
   | least :: _ -> Context_merge.refuse "notation" least
 
 let difference left right =
+  if left == right then with_tables left Declared.empty Names.empty else
   with_tables left (Declared.filter (fun name _ -> not (Declared.mem name right.declared)) left.declared)
     (Names.filter (fun name () -> not (Names.mem name right.activated)) left.activated)
+
+let same_declarations left right =
+  List.equal (fun (name, mixfix) (name', mixfix') -> String.equal name name' && Mixfix.equal mixfix mixfix')
+    (Declared.bindings left.declared) (Declared.bindings right.declared)
+  && List.equal (fun (name, ()) (name', ()) -> String.equal name name')
+    (Names.bindings left.activated) (Names.bindings right.activated)
 
 (** The declarations of a table in name order, which the printer and the
     elaborator read several times for each display. *)

@@ -81,7 +81,9 @@ val admit : ?control:Search_control.t -> bound:World.t -> Kernel.signature -> en
     {!Refusal.Refused}. *)
 
 val find : entry -> role -> law
-(** The law of a role, which every entry has. *)
+(** The law of a role the entry has: return, recur, calls, the two results
+    roles, and bind when it has a [Bind] constructor. Asking for any other
+    role breaks the caller's precondition and raises [Invalid_argument]. *)
 
 val pack : entry -> Target_mapping_package.t
 val project : Target_mapping_package.t -> entry option
@@ -100,7 +102,8 @@ val admit_branching : ?control:Search_control.t -> bound:World.t -> Kernel.signa
 (** Recheck a branching model as {!validate} and {!admit} recheck an entry. *)
 
 val find_branching : branching -> role -> law
-(** The [settle] or [branch] law of a branching model. *)
+(** The [settle] or [branch] law of a branching model. Any other role
+    raises [Invalid_argument]. *)
 
 val pack_branching : branching -> Target_mapping_package.t
 val project_branching : Target_mapping_package.t -> branching option

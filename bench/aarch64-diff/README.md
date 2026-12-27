@@ -230,7 +230,7 @@ Neither `make check` nor `check.sh` runs Graded. The committed results come
 from hardware. The proposed third runner would use private Graded MCP proofs
 to compare the translated specification with those results.
 
-The [generated specification](../../src/mathematics/Language/AArch64/Specification/Functions)
+The [generated specification](../../src/libraries/aarch64/Language/AArch64/Specification/Functions)
 already defines instruction fetch (`Other.fetch_instr`), branch decoders
 (`Branch.decode_b_condition` and `Branch.decode_ret`), loads and stores
 (`LoadStore.decode_ldr_immediate_unsigned` and
@@ -246,7 +246,7 @@ move-wide instructions and multiply-add. For each case the runner would need to
 1. recover the typed instructions from the corpus and prove that
    `encode_instruction` reproduces each word,
 2. establish the dispatch assumptions of
-   [`Fetch.Execute`](../../src/mathematics/Language/AArch64/ProgramLogic/Fetch/Execute.grd)
+   [`Fetch.Execute`](../../src/libraries/aarch64-logic/Language/AArch64/ProgramLogic/Fetch/Execute.grd)
    for those words and relate the initial machine state to the case,
 3. show that execution reaches the expected exception within the step bound
    and compare the observable state, including memory, under the hardware masks.

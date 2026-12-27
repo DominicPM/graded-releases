@@ -54,6 +54,17 @@ let is_constructor name =
 
 let pure term = library "pure" [term]
 
+let truth_role value = if value then "true" else "false"
+
+let truth value = use (truth_role value); G.Name (Library.name (truth_role value))
+
+let truth_value = function
+  | G.Name name when name = Library.name "true" -> Some true
+  | G.Name name when name = Library.name "false" -> Some false
+  | _ -> None
+
+let truth_pattern value = use (truth_role value); G.Literal_pattern (Library.name (truth_role value))
+
 let negated term = library "notb" [term]
 
 let both a b = infix "and" G.conjunction a b

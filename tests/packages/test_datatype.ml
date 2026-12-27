@@ -121,6 +121,34 @@ let () =
         (match Syntax.destruct_implication (conclusion (Datatype.inhabited isolated record)) with
          | premise, _ -> type_equal (type_of (fst (Syntax.destruct_exists premise))) (make_type (Environment.signature isolated) ("empty", []))
          | exception Failure _ -> false));
+  run "inhabitance depends on the declaration's dependencies, not on other declarations visible" (fun () ->
+      (* A comprehension of every natural number, declared in its own
+         namespace, with no element defined beside it. *)
+      let base = Environment.create (Environment.snapshot environment) in
+      let secret = Environment.declare base (fun signature -> Subtype.define signature
+          {Subtype_spec.name = Ident.of_string "Hidden.secret"; representation = Ident.of_string "Hidden.secret_rep";
+           parameters = []; predicate = make_abstraction (make_variable ("n", Syntax.nat_type),
+                                                           Syntax.make_equation (make_variable ("n", Syntax.nat_type),
+                                                                                 make_variable ("n", Syntax.nat_type)))}) in
+      (* An element of it, defined in the namespace given. *)
+      let with_element name =
+        let isolated = Environment.create (Environment.snapshot base) in
+        let membership = Conversion.reflexive Syntax.zero_term in
+        ignore (Environment.declare isolated (fun signature ->
+            Kernel.new_specification signature name (Subtype.unique_element secret Syntax.zero_term membership)));
+        isolated in
+      let elsewhere = with_element "Elsewhere.known" and beside = with_element "Hidden.known" in
+      let premises environment =
+        let spec = { Datatype_spec.parameters = [];
+                     sorts = [ { name = Ident.of_string "keeper";
+                                 constructors = [ { Datatype_spec.name = Ident.of_string "Keeper"; arguments = [ Field secret.ty ] };
+                                                  { name = Ident.of_string "Spare"; arguments = [ Field secret.ty ] } ] } ] } in
+        let theorem = List.hd (Package.define_group environment spec).inhabited in
+        check "the theorem is closed and constructive" (closed_constructive theorem);
+        List.length (fst (Syntax.strip_implications (conclusion theorem))) in
+      check_eq "with no element the type is a premise" ~show:string_of_int 1 (premises base);
+      check_eq "an element defined in another namespace is not used" ~show:string_of_int 1 (premises elsewhere);
+      check_eq "an element defined beside the type is" ~show:string_of_int 0 (premises beside));
   run "a datatype's own constructors do not weaken its inhabitance" (fun () ->
       ignore (Package.define_types environment (Parser.parse_datatype (Environment.syntax environment) "data token = Token"));
       let group = Package.define_group environment (Parser.parse_datatype (Environment.syntax environment)
@@ -266,7 +294,7 @@ let () =
       check "a case analysis is not declared as notation"
         (match Parser.parse_command (syntax ()) "notation tone_cases : cases Low High = tone_case" with
          | _ -> false
-         | exception Refusal.Refused message -> Text.contains message "case analysis is not declared as notation");
+         | exception Refusal.Refused {reason = message; _} -> Text.contains message "case analysis is not declared as notation");
       (* [ABC] and [Abc] both want [if_abc], and [Abc1] wants [if_abc1]:
          numbering the first two from 1 regardless would give [Abc1]'s name
          twice, and one variable for two constructors. *)
@@ -534,7 +562,7 @@ by (induct c; simp add: next.simps colour.distinct)
       let refused name expected f =
         check name (match f () with
             | _ -> false
-            | exception Refusal.Refused reason -> reason = expected || (prerr_endline reason; false)) in
+            | exception Refusal.Refused {reason; _} -> reason = expected || (prerr_endline reason; false)) in
       refused "a number no law computes is refused"
         "constructor distinctness: no equation of Test.three computes a number to successors"
         (fun () -> Constructor_distinctness.differ (basis numeral_laws) 3 1);

@@ -165,6 +165,39 @@ let () =
       check "merging in either order declares the same"
         (Signature.same_declarations merged (Signature.merge right left)));
 
+  run "a merge copies the side declaring less beyond the other into it, in either order" (fun () ->
+      let shared = declare_proposition base "core" in
+      let large = List.fold_left (fun signature index -> declare_proposition signature ("many_" ^ string_of_int index))
+          shared (List.init 256 Fun.id) in
+      let small = declare_proposition shared "few" in
+      let merge left right =
+        let before = Gc.minor_words () in
+        let merged = Signature.merge left right in
+        merged, Gc.minor_words () -. before in
+      let forward, forward_words = merge small large and backward, backward_words = merge large small in
+      let holds signature = List.for_all (fun (name, theorem) -> Option.equal ( == ) (definition signature name) (Some theorem)) in
+      check "either order holds every definition of both sides"
+        (List.for_all (fun merged -> holds merged (definitions large) && holds merged (definitions small)) [forward; backward]);
+      check "either order declares the same" (Signature.same_declarations forward backward);
+      (* Copying the 256 definitions of [large] into [small] would build
+         some 30,000 words of index nodes; the two differences cost under
+         3,000. *)
+      check (Printf.sprintf "neither order copies the larger side (%.0f and %.0f words)" forward_words backward_words)
+        (forward_words < 8000. && backward_words < 8000.));
+
+  run "a signature counts its declarations, and a merge keeps the larger side when it holds the smaller" (fun () ->
+      let counted signature = List.length (types signature) + List.length (constants signature) + List.length (axioms signature) in
+      let shared = declare_proposition base "core" in
+      let large = List.fold_left (fun signature index -> declare_proposition signature ("many_" ^ string_of_int index))
+          shared (List.init 64 Fun.id) in
+      let typed = empty_type shared ("Counted", 1) and small = declare_proposition shared "few" in
+      let merged = Signature.merge (Signature.merge small typed) large in
+      List.iter (fun (what, signature) ->
+          check_eq ("the declarations of " ^ what) ~show:string_of_int (counted signature) (Signature.declarations signature))
+        ["the initial signature", base; "an extension", large; "a type declaration", typed; "a merge", merged];
+      check "a merge with a signature it holds is itself, in either order"
+        (Signature.merge large shared == large && Signature.merge shared large == large));
+
   run "keyed lookups and declarations since an origin" (fun () ->
       let typed = empty_type base ("Keyed", 0) in
       let keyed = make_type typed ("Keyed", []) in

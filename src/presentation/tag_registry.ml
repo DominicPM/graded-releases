@@ -3,7 +3,7 @@
 (** The registry of tag sets; see the interface. *)
 open Graded
 
-type key_kind = Wikidata | Catalogue | Ordinal
+type key_kind = Wikidata | Catalogue | Ordinal | Keyless
 
 type set = { name : string; list : string; title : string; key_kind : key_kind; link : string }
 
@@ -15,6 +15,7 @@ let key_kind_of_name = function
   | "wikidata" -> Some Wikidata
   | "catalogue" -> Some Catalogue
   | "ordinal" -> Some Ordinal
+  | "none" -> Some Keyless
   | _ -> None
 
 exception Malformed of { line : int; message : string }
@@ -45,12 +46,15 @@ let parse text =
                    | `Data [(name, _); (list, _); (title, _); (kind, _); (link, _)], meta ->
                        let name = plain name and kind = plain kind in
                        let link = plain link in
-                       if not (String.starts_with ~prefix:"https://" link || String.starts_with ~prefix:"http://" link) then
-                         malformed meta (Printf.sprintf "the Tags table links %s to %s, which is no http or https address" name link);
+                       let web = String.starts_with ~prefix:"https://" link || String.starts_with ~prefix:"http://" link in
                        (match key_kind_of_name kind with
-                        | Some key_kind -> Some {name; list = plain list; title = plain title; key_kind; link}
+                        | Some key_kind ->
+                            let internal = link = "-" && key_kind = Keyless in
+                            if not (web || internal) then
+                              malformed meta (Printf.sprintf "the Tags table links %s to %s, which is no http or https address" name link);
+                            Some {name; list = plain list; title = plain title; key_kind; link = if internal then "" else link}
                         | None -> malformed meta (Printf.sprintf
-                            "the Tags table gives %s the key kind %s, which is not wikidata, catalogue or ordinal" name kind))
+                            "the Tags table gives %s the key kind %s, which is not wikidata, catalogue, ordinal or none" name kind))
                    | `Data cells, meta -> malformed meta (Printf.sprintf
                        "a row of the Tags table has %d cells, not the five of Tag, List, Title, Key and Link" (List.length cells))
                    | (`Header _ | `Sep _), _ -> None) rows in
@@ -84,6 +88,7 @@ let key_error kind key = match kind with
           "%s is not a catalogue key, which is a Wikidata identifier and an optional uppercase-letter suffix" key)
   | Ordinal ->
       if digits key then None else Some (Printf.sprintf "%s is not an ordinal, which is digits" key)
+  | Keyless -> Some (Printf.sprintf "the set takes no key, but the tag gives %s" key)
 
 let check registry (tag : Documentation.tag) =
   match find registry tag.set with
@@ -103,7 +108,7 @@ let catalogue_anchor = function
 let entry_href set ~key = match set.key_kind with
   | Catalogue -> set.link ^ "?length=-1#" ^ catalogue_anchor key
   | Wikidata -> set.link ^ "?length=-1#" ^ key
-  | Ordinal -> set.link
+  | Ordinal | Keyless -> set.link
 
 let page set = "tags/" ^ set.name ^ ".html"
 

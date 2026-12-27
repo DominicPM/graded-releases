@@ -81,9 +81,27 @@ val validation_imports : string list
     ambiguous; a sat certificate opens them, for its tables' literals. *)
 
 type certificate = {
-  source : string;  (** The certificate as theory source, with its imports. *)
+  source : string;
+      (** The certificate as theory source: its imports, the statement's
+          {!statement_comments}, and then exactly the text that the kernel
+          checked. *)
   account : string;  (** The grade, hypotheses and foundational axioms of its last theorem, as comments. *)
 }
+
+val statement_comments : Smtlib_statement.statement -> string list
+(** A line comment naming the sort that each type variable stands for, and
+    then one naming the symbol of each renamed variable. Each sort and
+    symbol is written as the string literal of its name in the script
+    ({!Graded.Lexer.quote}), so a name that contains a line break, which a
+    quoted SMT-LIB symbol may, cannot end its comment and add text that
+    nothing checked, and one with an invisible or direction-changing
+    character shows it as an escape. *)
+
+val statement_source : imports:string list -> Smtlib_statement.statement -> string
+(** The statement as the body of a theory read in the vocabulary
+    [imports]: an [open import] line for each, in order; its
+    {!statement_comments}; and the declaration. The parts are separated by
+    blank lines. *)
 
 val shallow_proof : work:int -> string list -> string
 (** The proof of the proposer's lemma: its assumptions and the cited laws,

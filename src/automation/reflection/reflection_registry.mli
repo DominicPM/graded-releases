@@ -76,6 +76,9 @@ val map_origins : (Source.range -> Source.range) -> t -> t
 (** Relocate only provenance, preserving identity when nothing changes. No
     old origin is retained by a changed registry. *)
 
+val same_names : t -> t -> bool
+(** Whether two registries hold interfaces of the same names. *)
+
 val reserved_bytes : t -> int
 (** Conservative reservation for metadata and evidence syntax, excluding
     source snapshots and shared kernel certificate/proof graphs; this is not

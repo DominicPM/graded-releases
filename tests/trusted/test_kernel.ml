@@ -49,6 +49,132 @@ let ct =
   assert (World.equal (grade inj) classical && World.equal (grade range) classical);
   make_type (Environment.signature environment) ("ct", [])
 
+(* The rule the work budget's countdown implements: every charge walks every
+   active scope, innermost first, polling one whose cadence or allowance
+   falls due and raising Exhausted at one that has run out. *)
+module Walking = struct
+  type scope = { mutable remaining : int; mutable until_poll : int; every : int; poll : unit -> unit;
+                 observe : (unit -> unit) option; observing : bool }
+
+  let scopes = ref []
+
+  let rec charge = function
+    | [] -> ()
+    | scope :: parents ->
+        scope.until_poll <- scope.until_poll - 1;
+        if scope.until_poll <= 0 || scope.remaining = 0 then (scope.until_poll <- scope.every; scope.poll ());
+        if scope.remaining = 0 then raise Work_budget.Exhausted;
+        scope.remaining <- scope.remaining - 1;
+        charge parents
+
+  let step () = charge !scopes
+
+  let within active action =
+    let saved = !scopes in
+    scopes := active;
+    match action () with
+    | value -> scopes := saved; value
+    | exception error -> scopes := saved; raise error
+
+  let with_limit ~steps ~poll_every ~observe ~poll action =
+    let scope = {remaining = steps; until_poll = poll_every; every = poll_every; poll; observe; observing = false} in
+    within (scope :: !scopes) (fun () -> step (); action ())
+
+  let uncharged action = match !scopes with
+    | [] -> action ()
+    | active ->
+        within (List.filter_map (fun scope ->
+            if scope.observing then Some scope
+            else Option.map (fun observe -> {remaining = max_int; until_poll = scope.every; every = scope.every;
+                                             poll = observe; observe = None; observing = true}) scope.observe) active)
+          action
+
+  let measured action =
+    let counter = {remaining = max_int; until_poll = max_int; every = max_int; poll = ignore; observe = None; observing = false} in
+    within (counter :: !scopes) action;
+    max_int - counter.remaining
+end
+
+type budget_program =
+  | Steps of int
+  | Charge of int
+  | Limit of {allowance : int; cadence : int; observes : bool; cancel_at : int; in_poll : int; body : budget_program list}
+  | Uncharged of budget_program list
+  | Measured of budget_program list
+
+type budget = {
+  step : unit -> unit; charge : int -> unit; uncharged : (unit -> unit) -> unit; measured : (unit -> unit) -> int;
+  with_limit : steps:int -> poll_every:int -> observe:(unit -> unit) option -> poll:(unit -> unit) -> (unit -> unit) -> unit;
+}
+
+(* What a program does under a budget: the polls, observations and counts
+   in order, the single steps that completed, and how it ended. A poll may
+   charge, but not while it is already running, which would never end. *)
+let budget_trace budget program =
+  let events = ref [] and steps = ref 0 and scopes = ref 0 in
+  let note event = events := event :: !events in
+  let rec run = function
+    | Steps count -> for _ = 1 to count do budget.step (); incr steps done
+    | Charge count -> budget.charge count; note "charged"
+    | Limit {allowance; cadence; observes; cancel_at; in_poll; body} ->
+        incr scopes;
+        let scope = !scopes and polls = ref 0 and polling = ref false in
+        let poll () =
+          incr polls;
+          note (Printf.sprintf "poll %d" scope);
+          if !polls = cancel_at then raise Exit;
+          if not !polling then begin
+            polling := true;
+            match for _ = 1 to in_poll do budget.step () done with
+            | () -> polling := false
+            | exception error -> polling := false; raise error
+          end in
+        let observe = if observes then Some (fun () -> note (Printf.sprintf "observe %d" scope)) else None in
+        budget.with_limit ~steps:allowance ~poll_every:cadence ~observe ~poll (fun () -> List.iter run body)
+    | Uncharged body -> budget.uncharged (fun () -> List.iter run body)
+    | Measured body -> note (Printf.sprintf "measured %d" (budget.measured (fun () -> List.iter run body))) in
+  let outcome = match List.iter run program with
+    | () -> "finished"
+    | exception Work_budget.Exhausted -> "exhausted"
+    | exception Exit -> "cancelled" in
+  outcome, !steps, List.rev !events
+
+let rec budget_program state depth =
+  List.init (1 + Random.State.int state 4) (fun _ ->
+      match Random.State.int state (if depth = 0 then 2 else 6) with
+      | 0 -> Steps (Random.State.int state 40)
+      | 1 -> Charge (Random.State.int state 80)
+      | 2 | 3 ->
+          let wide = Random.State.int state 4 = 0 in
+          Limit {allowance = if wide then max_int else 1 + Random.State.int state 150;
+                 cadence = if wide then 64 else 1 + Random.State.int state 9;
+                 observes = Random.State.bool state;
+                 cancel_at = if Random.State.int state 5 = 0 then 1 + Random.State.int state 8 else 0;
+                 in_poll = Random.State.int state 3; body = budget_program state (depth - 1)}
+      | 4 -> Uncharged (budget_program state (depth - 1))
+      | _ -> Measured (budget_program state (depth - 1)))
+
+let () =
+  run "the work budget charges, polls and runs out as walking every scope at every charge does" (fun () ->
+      let walking = {step = Walking.step; charge = (fun count -> for _ = 1 to count do Walking.step () done);
+                     uncharged = Walking.uncharged; measured = Walking.measured;
+                     with_limit = Walking.with_limit} in
+      let budget = {step = Work_budget.step; charge = Work_budget.charge;
+                    uncharged = Work_budget.uncharged; measured = (fun action -> snd (Work_budget.measured action));
+                    with_limit = (fun ~steps ~poll_every ~observe ~poll action ->
+                        Work_budget.with_limit ~steps ~poll_every ?observe ~poll action)} in
+      let state = random_state [| 2026; 12; 24 |] in
+      let outcomes = Hashtbl.create 3 in
+      for _ = 1 to 3000 do
+        let program = budget_program state 3 in
+        let expected = budget_trace walking program and actual = budget_trace budget program in
+        let outcome, _, _ = expected in
+        Hashtbl.replace outcomes outcome ();
+        check "a program's polls, observations, counts and end are those of walking every scope" (actual = expected);
+        check "every scope is closed afterwards" (not (Work_budget.active ()))
+      done;
+      check "the programs finish, run out and are cancelled" (Hashtbl.length outcomes = 3))
+
 let () =
   run "reflexivity, assume and beta refuse malformed arguments" (fun () ->
       refused_by_kernel "reflexivity needs the context" "reflexivity: the term has a free variable outside the context" (fun () -> reflexivity ~context:(Context.of_terms []) x);
@@ -138,6 +264,23 @@ let () =
       check "a bound target returns the term itself" (substitute [ (truth_term, to_variable y) ] tm == tm);
       let _, body = destruct_abstraction (substitute [ (truth_term, to_variable x) ] tm) in
       check "an unchanged sibling stays shared" (operand (operator body) == untouched));
+  run "a congruence at a node keeps that node only where it is built from the left sides" (fun () ->
+      let identity = make_abstraction (y, y) in
+      let held = make_application (identity, x) in
+      let premise = assume ~context:(Context.of_terms [ x ]) (make_equation (x, truth_term)) in
+      let fresh = application_congruence (reflexive identity) premise in
+      let at = application_congruence_at held (reflexive identity) premise in
+      check "the node built from the left sides is the left side itself" (left_side (conclusion at) == held);
+      check "the conclusion is the one application_congruence derives"
+        (alpha_equal (conclusion at) (conclusion fresh) && same_theorem at fresh);
+      let copy = make_application (make_abstraction (y, y), x) in
+      let elsewhere = application_congruence_at copy (reflexive identity) premise in
+      check "an equal node built from other parts is not taken for the left side"
+        (left_side (conclusion elsewhere) != copy && same_theorem elsewhere fresh);
+      let unrelated = application_congruence_at (make_application (identity, truth_term)) (reflexive identity) premise in
+      check "an unrelated node changes nothing" (same_theorem unrelated fresh);
+      check "a node that is no application changes nothing"
+        (same_theorem (application_congruence_at truth_term (reflexive identity) premise) fresh));
   run "deduction_antisymmetry" (fun () ->
       let px = assume ~context:(Context.of_terms [ x; y ]) x and py = assume ~context:(Context.of_terms [ x; y ]) y in
       let both = deduction_antisymmetry px py in
@@ -464,7 +607,7 @@ let () =
                  | _ :: rest -> (
                      match instantiate_variables ~context:(Context.of_terms rest) theta th with
                      | _ -> false
-                     | exception Kernel.Refused message ->
+                     | exception Kernel.Refused {reason = message; _} ->
                          message = "instantiate_variables: a replacement has a free variable outside the new context"
                          || (String.starts_with ~prefix:"instantiate_variables: the context variable " message
                              && String.ends_with ~suffix:" is neither replaced nor kept in the new context" message))))

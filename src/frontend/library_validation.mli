@@ -7,20 +7,23 @@ val source_files : string -> string list
 type source_snapshot
 (** Physical source names and content fingerprints captured before checking. *)
 
-val snapshot_sources : string -> source_snapshot
-(** Capture the physical source inventory beneath a root. This retains content
-    fingerprints, not checked theories or a theorem cache. Each source is
-    digested as it is read, a block at a time, and never held whole. *)
+val snapshot_sources : string list -> source_snapshot
+(** Capture the physical source inventory beneath roots, such as those of a
+    library and the libraries a site spans with it, each source named by its
+    path beneath its root; a path beneath several roots is the first's. This
+    retains content fingerprints, not checked theories or a theorem cache.
+    Each source is digested as it is read, a block at a time, and never held
+    whole. *)
 
 val refresh : source_snapshot -> source_snapshot
-(** The inventory beneath the same root now. A source whose device, inode,
+(** The inventory beneath the same roots now. A source whose device, inode,
     size, modification time and change time are those it had in the given
     inventory keeps its digest unread; any other is read again. An edit
     changes the change time, which no tool sets, so a source edited since
     is always read again. *)
 
 val fingerprint : source_snapshot -> string
-(** A stable BLAKE256 identity of the canonical root, sorted relative source
+(** A stable BLAKE256 identity of the canonical roots, sorted relative source
     paths and their bytes. File timestamps, inode numbers and traversal timing
     do not contribute, so a fresh process can recapture and compare the same
     publication inventory. *)

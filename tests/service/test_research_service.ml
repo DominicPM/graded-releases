@@ -175,10 +175,35 @@ let () =
       ignore (H.end_session table owner);
       Research_scheduler.detach scheduler owner);
 
+  run "maintenance returns the free space of work that grew the heap as soon as the service is idle" (fun () ->
+      let root = temporary_directory "graded-maintenance-" in
+      let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
+      Fun.protect ~finally:(fun () -> Research_service.close service) (fun () ->
+          let compactions () = (Gc.quick_stat ()).compactions in
+          (* Work that leaves garbage in the major heap's pools, in small
+             blocks, as checking leaves it; the guard samples the heap at
+             most every 20 ms. *)
+          let grow mebibytes =
+            let grown = ref [] in
+            for _ = 1 to mebibytes * 8192 do grown := Array.make 15 0 :: !grown done;
+            ignore (Sys.opaque_identity (List.length !grown));
+            Unix.sleepf 0.05 in
+          grow 320;
+          let before = compactions () in
+          Research_service.maintain service ~busy:true ~swap_used_bytes:0;
+          check "the host's own work keeps its free space" (compactions () = before);
+          Research_service.maintain service ~busy:false ~swap_used_bytes:0;
+          check "once neither has work, the heap is compacted" (compactions () = before + 1);
+          grow 16;
+          Research_service.maintain service ~busy:true ~swap_used_bytes:0;
+          Research_service.maintain service ~busy:false ~swap_used_bytes:0;
+          check "work that grew it by little keeps it until the service has idled" (compactions () = before + 1)));
+
   run "failed tool construction leaves no ghost session or captured request source" (fun () ->
       let root = temporary_directory "graded-session-construction-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:4 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:4 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let live = Research_service.tools service in
       let prompt name arguments =
         (List.find (fun (tool : Mcp_server.tool) -> tool.name = name) live.tools).prompt (J.Object arguments) in
@@ -188,9 +213,11 @@ let () =
       check "a submission and a checkpoint wait for a call worker"
         (not (prompt "graded_manage" ["action", J.String "submit"]) && not (prompt "graded_manage" ["action", J.String "checkpoint"])
          && not (prompt "graded_context" []));
-      let status () =
-        let tool = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_status") live.tools in
-        tool.call (J.Object []) in
+      let status_tool = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_status") live.tools in
+      let status () = status_tool.call (J.Object []) in
+      let declared = List.map fst (J.as_object (J.member "properties" status_tool.output_schema)) in
+      check "the status output schema declares every field the status reports"
+        (List.for_all (fun (name, _) -> List.mem name declared) (J.as_object (status ())));
       let faults = [Out_of_memory; Stack_overflow; Failure "tool construction"; Sys.Break] in
       let stages = [1; List.length live.tools / 2; List.length live.tools] in
       let sources = Weak.create (List.length faults * List.length stages) in
@@ -327,19 +354,20 @@ let () =
       let outer_cancel () = false and outer_activity _ = () in
       let inner_cancel () = true and inner_activity _ = () in
       let previous_owner = H.current () in
+      let outer_owner = Research_owner.fresh () and inner_owner = Research_owner.fresh () in
       (* A job's domain is spawned only after the forking tests above. *)
       let job = Research_scheduler.start_job (Research_scheduler.create ~grace:1. ~capacity:1 ()) (fun _ -> Ok J.Null) in
       Research_scheduler.await_job job ~seconds:patience ~cancelled:(fun () -> false);
       Research_scheduler.join_job job;
       E.with_callbacks ~job:None ~cancelled:outer_cancel ~activity:outer_activity (fun () ->
-          H.with_current (Some 701) (fun () ->
+          H.with_current (Some outer_owner) (fun () ->
               let restored () =
                 check "the preceding cancellation callback is restored"
                   (Domain.DLS.get E.cancellation == outer_cancel);
                 check "the preceding activity callback is restored"
                   (Domain.DLS.get E.activity_sink == outer_activity);
                 check "the preceding job marker and namespace are restored"
-                  (Option.is_none (Domain.DLS.get E.running_job) && H.current () = Some 701) in
+                  (Option.is_none (Domain.DLS.get E.running_job) && H.current () = Some outer_owner) in
               let faults = [Out_of_memory; Stack_overflow; Graded.Search_control.Cancelled;
                             Failure "request callback fault"; Sys.Break] in
               List.iter (fun error ->
@@ -348,11 +376,11 @@ let () =
                       let hook phase = if during_install && phase = E.For_test.Callbacks then raise error in
                       let caught = try
                           E.For_test.with_installed hook (fun () ->
-                              H.with_current (Some 702) (fun () ->
+                              H.with_current (Some inner_owner) (fun () ->
                                   E.with_callbacks ~job:(Some job) ~cancelled:inner_cancel ~activity:inner_activity (fun () ->
                                       ran := true;
                                       check "the inner scope is installed before the action"
-                                        (H.current () = Some 702 && Option.fold ~none:false ~some:(fun running -> running == job) (Domain.DLS.get E.running_job)
+                                        (H.current () = Some inner_owner && Option.fold ~none:false ~some:(fun running -> running == job) (Domain.DLS.get E.running_job)
                                          && Domain.DLS.get E.cancellation == inner_cancel);
                                       if not during_install then raise error)));
                           false
@@ -375,7 +403,7 @@ let () =
       let gone = failure (fun () -> Research_handles.get table edit) in
       check_eq "a released edit is unknown" ~show:Tool_failure.Code.to_string Handle_unknown gone.code;
       check "its advice is the recovery of edits" (contains gone.error "recover the edit");
-      let foreign = failure (fun () -> Research_handles.get table "nothing") in
+      let foreign = failure (fun () -> Research_handles.id table "nothing") in
       check "a text naming no kind is advised as the empty kind" (contains foreign.error "recover the "
                                                                    && not (contains foreign.error "recover the edit")));
   run "a client tag scopes the handles of a shared session" (fun () ->
@@ -426,7 +454,7 @@ let () =
       let root = temporary_directory "graded-research-artefacts-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
       let status ?theory_images () =
-        let service = Research_service.create ~jobs:1 ~capacity:1 ?theory_images ~build:"test" ~root foundation in
+        let service = Research_service.create ~jobs:1 ~capacity:1 ?theory_images ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
         let session = Research_service.tools service in
         Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
             let tool = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_status") session.tools in
@@ -466,11 +494,11 @@ let () =
           let attempt work = Research_scheduler.run scheduler ~owner ~tool:"retirement"
               ~steps:100 ~seconds:5 ~cancelled:(fun () -> false) ~discard:(H.discard table)
               ~complete:ignore (fun _ -> H.with_current (Some owner) (fun () ->
-                  work (); Option.get (Research_scheduler.current ()))) in
+                  work (); Option.get (Research_attempt.current ()))) in
           let discarded = attempt (fun () ->
               for index = 0 to 7 do ignore (add index) done;
               ignore (H.add table (H.get table input))) in
-          let preserved = ref "" in
+          let preserved = ref input in
           let unrelated = attempt (fun () -> preserved := add 10) in
           let before = H.retained_bytes table in
           fault := Some error;
@@ -523,7 +551,7 @@ let () =
                 let source = Graded.Source.make ~uri:"memory:///attempt-callback" ~version:index (String.make 65536 'c') in
                 Weak.set sources index (Some source); ignore (H.add table source)
               done;
-              Option.get (Research_scheduler.current ()))) in
+              Option.get (Research_attempt.current ()))) in
       let caught = match H.discard table attempt with
         | () -> false | exception actual -> actual == error in
       check "the first callback fault escapes only after every value has detached"
@@ -567,7 +595,7 @@ let () =
       Gc.full_major (); Gc.full_major ();
       check "a failed addition retains no proposed source" (List.for_all (fun weak -> not (Weak.check weak 0)) weak);
       let c = Research_handles.add table shared in
-      let serial id = int_of_string (List.nth (String.split_on_char ':' id) 2) in
+      let serial (id : Research_handles.id) = int_of_string (List.nth (String.split_on_char ':' (id :> string)) 2) in
       check "failed publications consume no handle serial" (serial c = serial b + 1);
       Research_handles.remove table a;
       Research_handles.remove table c;
@@ -612,7 +640,7 @@ let () =
   run "nested claims retain charged ancestry within the checkpoint nesting bound" (fun () -> requested (fun () ->
       let root = temporary_directory "graded-claim-retention-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~build:"test" ~root foundation in
+      let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let context = Research_branches.open_context environment () in
       let table = Research_handles.create ~kind:(fun _ -> "branch") ~weight:Research_branches.retained_text_bytes () in
       let owner = Research_handles.open_session table in
@@ -653,7 +681,7 @@ let () =
       check "refusal leaves the retained handle and all accounting intact"
         (Research_handles.total table = 1 && Research_handles.retained_bytes table = bytes);
       let prove_preserved () =
-        let proved = Research_branches.experiment ~parent:last (Research_handles.get table last)
+        let proved = Research_branches.experiment ~parent:(last :> string) (Research_handles.get table last)
             (Research_branches.Method "iprover") in
         check "the refused fork's existing input can still be proved" (Option.is_some proved.theorem) in
       prove_preserved ();
@@ -675,7 +703,7 @@ let () =
   run "empty experiments consume retained replay-entry allowance" (fun () -> requested (fun () ->
       let root = temporary_directory "graded-command-retention-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~build:"test" ~root foundation in
+      let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let context = Research_branches.open_context environment () in
       let initial = Research_branches.formulate context "lemma root: shows p" in
       let next = Research_branches.experiment ~parent:"root" initial (Research_branches.Commands "") in
@@ -731,7 +759,7 @@ let () =
   run "synchronous wall limits include call-worker waiting but job limits do not" (fun () ->
       let root = temporary_directory "graded-worker-deadline-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let ran = Atomic.make 0 in
       let wrap name call = if name = "graded_context" then (fun _ ->
           Atomic.incr ran;
@@ -763,7 +791,7 @@ let () =
   run "a live capture states what it needs and takes the current version by default" (fun () ->
       let root = temporary_directory "graded-live-capture-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
           let context = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_context") session.tools in
@@ -773,28 +801,86 @@ let () =
              && J.member_opt "required" context.input_schema = Some (J.Array []));
           check "a capture without its position is refused as an invalid argument"
             ((failure (fun () -> context.call (J.Object ["uri", J.String ("file://" ^ root ^ "/A.grd")]))).code
-             = Argument_invalid)));
-  run "replaying an application interrupted before its end was recorded is an indeterminate failure, not a success" (fun () ->
+             = Argument_invalid);
+          check "the schema states that at most one selector is given, as JSON Schema does"
+            (match J.member_opt "not" context.input_schema with
+             | Some forbidden -> List.length (J.as_array (J.member "anyOf" forbidden)) = 6
+                                 && List.mem (J.Object ["required", J.Array [J.String "theory"; J.String "uri"]])
+                                   (J.as_array (J.member "anyOf" forbidden))
+             | None -> false);
+          let conflict = failure (fun () -> context.call (J.Object ["theory", J.String "A";
+                                                                    "uri", J.String ("file://" ^ root ^ "/A.grd")])) in
+          check_eq "a selector that conflicts is refused as a conflict before the position its uri would need"
+            ~show:Fun.id "uri: supply one of theory or uri, not both" conflict.error));
+  run "an argument error names the field the tool expects" (fun () ->
+      let root = temporary_directory "graded-argument-names-" in
+      let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
+      let session = Research_service.tools service in
+      Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+          let manage = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_manage") session.tools in
+          let refused arguments = failure (fun () -> manage.call (J.Object arguments)) in
+          let unknown = refused ["action", J.String "poll"; "job", J.String "j1"] in
+          check ("an unknown argument lists every accepted one: " ^ unknown.error)
+            (unknown.code = Argument_invalid && String.starts_with ~prefix:"job: unknown argument" unknown.error
+             && Graded.Text.contains unknown.error "Accepted: action, allExcept, arguments,"
+             && Graded.Text.contains unknown.error " handle, handles,"
+             && not (Graded.Text.contains unknown.error "did you mean"));
+          let misspelt = refused ["action", J.String "poll"; "hadnle", J.String "j1"] in
+          check ("a misspelt argument suggests its nearest spelling: " ^ misspelt.error)
+            (String.starts_with ~prefix:"hadnle: unknown argument; did you mean handle" misspelt.error);
+          let position = refused ["action", J.String "submit"; "tool", J.String "graded_context";
+                                  "arguments", J.Object ["uri", J.String ("file://" ^ root ^ "/A.grd")]] in
+          check ("a job's arguments are checked when it is submitted: " ^ position.error)
+            (position.code = Argument_invalid && position.error = "arguments.line: required with uri, but absent");
+          let submitted_unknown = refused ["action", J.String "submit"; "tool", J.String "graded_context";
+                                           "arguments", J.Object ["theorem", J.String "A"]] in
+          check ("a job's unknown argument is located under arguments: " ^ submitted_unknown.error)
+            (String.starts_with ~prefix:"arguments.theorem: unknown argument; did you mean theory?" submitted_unknown.error)));
+  run "replaying an application interrupted before its end was recorded settles it from the files" (fun () ->
       let root = temporary_directory "graded-indeterminate-" in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
           let apply = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_apply") session.tools in
           let workspace = Graded_editor.Workspace.create root in
-          let uri = Graded_editor.Workspace.uri_of_path (Filename.concat root "Pending.grd") in
-          Research_commit.record workspace ~key:"interrupted" ~token:"edit-1" ~status:"in_progress" [uri, Some "intended"];
-          Research_commit.record workspace ~key:"finished" ~token:"edit-2" ~status:"applied" [uri, Some "intended"];
+          let file name text =
+            let path = Filename.concat root (name ^ ".grd") in
+            Option.iter (fun text -> Out_channel.with_open_bin path (fun channel -> output_string channel text)) text;
+            Graded_editor.Workspace.uri_of_path path in
           let replay key token = apply.call (J.Object ["token", J.String token; "idempotencyKey", J.String key]) in
-          let interrupted = failure (fun () -> replay "interrupted" "edit-1") in
-          check "an interrupted application is a retryable commit.indeterminate listing its files"
-            (interrupted.code = Commit_indeterminate && interrupted.retryable && List.length interrupted.errors = 1);
+          let statuses result = List.map (fun file -> J.member "status" file) (J.field "edits" J.as_array result) in
+          (* Each intent writes A from "old" to "new" and creates B. *)
+          let intent key ~a ~b =
+            let a = file ("A" ^ key) a and b = file ("B" ^ key) b in
+            Research_commit.record_intent workspace ~key ~token:key [a, Some "old", Some "new"; b, None, Some "new"] in
+          intent "Whole" ~a:(Some "new") ~b:(Some "new");
+          intent "Part" ~a:(Some "new") ~b:None;
+          intent "None" ~a:(Some "old") ~b:None;
+          intent "Changed" ~a:(Some "other") ~b:(Some "new");
+          let whole = replay "Whole" "Whole" in
+          check "an interrupted application whose files all hold their new text replays as applied"
+            (J.member "status" whole = J.String "applied" && statuses whole = [J.String "applied"; J.String "applied"]
+             && J.member "status" (replay "Whole" "Whole") = J.String "applied");
+          let part = replay "Part" "Part" in
+          check "one that changed some files and left the rest at their old text replays as partial"
+            (J.member "status" part = J.String "partial" && statuses part = [J.String "applied"; J.String "not_applied"]);
+          check "one that changed nothing frees its key, as an unknown token"
+            ((failure (fun () -> replay "None" "None")).code = Handle_unknown
+             && Option.is_none (Research_commit.recorded workspace ~key:"None"));
+          let changed = failure (fun () -> replay "Changed" "Changed") in
+          check "a file holding neither text is a non-retryable commit.indeterminate listing the outcomes"
+            (changed.code = Commit_indeterminate && not changed.retryable
+             && List.map (J.member "status") changed.errors = [J.String "unknown"; J.String "applied"]);
+          let uri = file "Finished" None in
+          Research_commit.record workspace ~key:"finished" ~token:"edit-2" ~status:"applied" [uri, Some "intended"];
           check "a recorded success still replays as one"
             (J.member "replayed" (replay "finished" "edit-2") = J.Bool true)));
   run "a poll's waitSeconds is not limited by its own seconds" (fun () ->
       let root = temporary_directory "graded-poll-wait-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let wrap name call = if name = "graded_context" then (fun _ -> Unix.sleepf 0.5; J.Object []) else call in
       let session = Research_service.tools ~wrap service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
@@ -808,7 +894,7 @@ let () =
   run "completed server jobs charge resident JSON before publication" (fun () ->
       let root = temporary_directory "graded-job-storage-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let wrap name call = if name = "graded_context" then (fun _ ->
           J.Object ["items", J.Array (List.init 100000 (fun index -> J.integer (index mod 10)))]) else call in
       let session = Research_service.tools ~wrap service in
@@ -880,7 +966,7 @@ let () =
   run "graded_commit validates its enlarged batch boundary before decoding edits" (fun () ->
       let root = temporary_directory "graded-research-service-" in
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
           let commit = commit_tool session in
@@ -899,14 +985,15 @@ let () =
           let boundary = failure (fun () ->
               commit.call (batch Research_service.max_batch_edits)) in
           check_eq "the boundary passes size validation and reaches edit decoding" ~show:Fun.id
-            "a file edit takes exactly one of text, textFile, replacements or delete" boundary.error));
+            "a file edit takes exactly one of text, textFile, replacements or delete, or moveFrom alone to move a theory \
+             unchanged to another library" boundary.error));
   run "a name read as a variable where a checked theory the context never imported declares a constant is warned about" (fun () ->
       let root = temporary_directory "graded-research-hidden-" in
       let write name text = Out_channel.with_open_text (Filename.concat root (name ^ ".grd")) (fun channel -> output_string channel text) in
       write "Lib" "theory Lib where\ndef beacon_light : prop \u{2192} prop where beacon_light p = p\n";
       write "Other" "theory Other where\n";
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:2 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:2 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       (* An experiment that, after the checking it does, searches until its
          limit stops it, as a proof that cannot succeed may. *)
       let wrap name call = if name <> "graded_experiment" then call else fun arguments ->
@@ -961,7 +1048,7 @@ let () =
       write "Lib" "theory Lib where\ndef beacon_light : prop \u{2192} prop where beacon_light p = p\n";
       write "Other" "theory Other where\n";
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let service = Research_service.create ~jobs:1 ~capacity:2 ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:2 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
           let tool name = match List.find_opt (fun (tool : Mcp_server.tool) -> tool.name = name) session.tools with
@@ -978,7 +1065,16 @@ let () =
             | _ -> [] in
           check_eq "a step's local statement reports it" ~show:(String.concat "; ")
             ["\u{201C}beacon_light\u{201D} is bound as a variable here; Lib declares a constant \u{201C}beacon_light\u{201D}: import it to use the constant."]
-            messages));
+            messages;
+          (* The proof of a statement more general than meant fails, and its
+             error says why. *)
+          let failed = match experiment.call (J.Object ["branch", J.member "branch" branch;
+              "commands", J.String "have h: beacon_light p = p by refl"]) with
+            | _ -> "it succeeded"
+            | exception Tool_failure.Failed failure -> failure.error in
+          check ("a failed step says its statement read a name as a variable: " ^ failed)
+            (Graded.Text.contains failed "; checking warned: "
+             && Graded.Text.contains failed "\u{201C}beacon_light\u{201D} is bound as a variable here")));
   run "an ending session cannot regain handles from a late operation" (fun () ->
       let table = Research_handles.create ~kind:(fun _ -> "test") () in
       let owner = Research_handles.open_session table in
@@ -1031,7 +1127,7 @@ let () =
       let workspace = Graded_editor.Workspace.create root in
       ignore (Graded.Theory_loader.shared_load ~jobs:1 authority ~read:(Graded_editor.Workspace.read workspace)
                 (Graded.Theory_name.of_string "Hub"));
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~authority ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~authority ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
           let tool name = List.find (fun (tool : Mcp_server.tool) -> tool.name = name) session.tools in
@@ -1064,12 +1160,45 @@ let () =
           check "the refreshed batch is applied on its refreshed check"
             (J.member "refreshed" applied = J.Bool false
              && Graded.Text.contains (In_channel.with_open_bin third In_channel.input_all) "lemma again")));
+  run "a bridge of another build prepares and applies edits only when it accepts the authority's rules" (fun () ->
+      let root = temporary_directory "graded-research-build-mismatch-" in
+      let path = Filename.concat root "Built.grd" in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"authority" ~workspace:(Graded_editor.Workspace.create root)
+          (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let edit text = J.Object ["uri", J.String (Graded_editor.Workspace.uri_of_path path); "text", J.String text] in
+      let with_tools ?peer use =
+        let session = Research_service.tools ?peer service in
+        let tool name = List.find (fun (tool : Mcp_server.tool) -> tool.name = name) session.tools in
+        Fun.protect ~finally:session.finish (fun () -> use (tool "graded_commit") (tool "graded_apply")) in
+      Fun.protect ~finally:(fun () -> Research_service.close service) (fun () ->
+          with_tools ~peer:{build = "agent"; allow_build_mismatch = false} (fun commit apply ->
+              check_eq "preparing is refused" ~show:Tool_failure.Code.to_string Commit_build_mismatch
+                (failure (fun () -> commit.call (edit "theory Built where\n"))).code;
+              check_eq "applying is refused, whatever the token" ~show:Tool_failure.Code.to_string Commit_build_mismatch
+                (failure (fun () -> apply.call (J.Object ["token", J.String "t"; "idempotencyKey", J.String "k"]))).code;
+              check "nothing was written" (not (Sys.file_exists path)));
+          with_tools ~peer:{build = "agent"; allow_build_mismatch = true} (fun commit apply ->
+              let prepared = commit.call (edit "theory Built where\n") in
+              let applied = apply.call (J.Object ["token", J.member "token" prepared; "idempotencyKey", J.String "accepted"]) in
+              List.iter (fun (what, receipt) ->
+                  check (what ^ " says the builds differ, naming the bridge's")
+                    (J.member "buildMismatch" receipt = J.Bool true && J.member "clientBuild" receipt = J.String "agent"
+                     && J.member "build" receipt = J.String "authority"))
+                ["the preparation", prepared; "the application", applied];
+              check "the accepted edit was written" (Sys.file_exists path));
+          List.iter (fun (what, peer) ->
+              with_tools ?peer (fun commit _ ->
+                  let prepared = commit.call (edit "theory Built where\nlemma t: shows ⊤ by (truth)\n") in
+                  check (what ^ ": the receipt says the builds agree")
+                    (J.member "buildMismatch" prepared = J.Bool false && J.member_opt "clientBuild" prepared = None)))
+            ["a bridge of the same build", Some {Research_wire.build = "authority"; allow_build_mismatch = false};
+             "the authority's own session", None]));
   run "preparing refuses documentation whose references name no kind or no declaration" (fun () ->
       let root = temporary_directory "graded-research-documentation-" in
       let path = Filename.concat root "Linked.grd" in
       let original = "theory Linked where\nlemma kept: shows ⊤ by (truth)\n" in
       Out_channel.with_open_bin path (fun channel -> output_string channel original);
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
@@ -1083,6 +1212,19 @@ let () =
           check_eq "each warning is listed" ~show:string_of_int 2 (List.length refused.errors);
           check "the unknown kind is named" (Graded.Text.contains (String.lowercase_ascii refused.error) "theorem is not a kind of declaration; write theory@");
           check "the missing declaration is named" (Graded.Text.contains refused.error "No fact named missing is in scope here");
+          check "the refusal carries each diagnostic once, in its errors" (refused.diagnostic = None);
+          let other = Filename.concat root "Twin.grd" in
+          let twin_text name = "theory " ^ name ^ " where\n/// By [`fact@missing`].\nlemma kept: shows ⊤ by (truth)\n" in
+          let twins = failure (fun () ->
+              commit.call (J.Object ["checkDependants", J.Bool false; "edits", J.Array (List.map (fun (file, name) ->
+                  J.Object ["uri", J.String (Graded_editor.Workspace.uri_of_path file); "text", J.String (twin_text name)])
+                  [path, "Linked"; other, "Twin"])])) in
+          check_eq "one warning shared by two theories is one entry" ~show:string_of_int 1 (List.length twins.errors);
+          check "the entry counts both theories and names the other"
+            (match twins.errors with
+             | [entry] -> J.member "count" entry = J.integer 2
+                          && J.member "alsoTheories" entry = J.Array [J.String "Twin"]
+             | _ -> false);
           let prepared = documented "By [`fact@kept`]." in
           check "documentation whose references resolve is prepared"
             (match J.member "token" prepared with J.String _ -> true | _ -> false);
@@ -1093,7 +1235,7 @@ let () =
       let base = "theory Base where\nlemma kept: shows ⊤ by (truth)\nlemma other: shows ⊤ by (truth)\n" in
       write "Base.grd" base;
       write "User.grd" "theory User where\nimport Base\n/// By [`fact@Base.kept`].\nlemma used: shows ⊤ by (truth)\n";
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
@@ -1114,7 +1256,7 @@ let () =
       let root = temporary_directory "graded-research-warnings-" in
       let path = Filename.concat root "Graded.grd" in
       Out_channel.with_open_bin path (fun channel -> output_string channel "theory Graded where\nlemma kept: shows ⊤ by (truth)\n");
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
@@ -1130,7 +1272,7 @@ let () =
       let path = Filename.concat root "Hinted.grd" in
       let original = "theory Hinted where\nlemma kept: shows ⊤ by (truth)\n" in
       Out_channel.with_open_bin path (fun channel -> output_string channel original);
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
@@ -1170,7 +1312,7 @@ let () =
       let root = temporary_directory "graded-research-many-hints-" in
       let path = Filename.concat root "Hinted.grd" in
       Out_channel.with_open_bin path (fun channel -> output_string channel "theory Hinted where\n");
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
@@ -1192,6 +1334,30 @@ let () =
           bounded "the token's status" (match J.member_opt "edits" status with
             | Some (J.Array (receipt :: _)) -> receipt
             | Some _ | None -> status);
+          (* One kind's hints, and every fix of that kind, come in one reply. *)
+          let file = J.member "token" (List.hd (J.field "edits" J.as_array prepared)) in
+          let every = commit.call (J.Object ["action", J.String "hints"; "token", file;
+                                             "hintCode", J.String "syntax.redundant_parentheses"; "hintLimit", J.integer 100]) in
+          check_eq "a code and a limit list all 25 hints of that code in one page" ~show:string_of_int 25
+            (List.length (J.field "hints" J.as_array every));
+          check "no further page is offered" (J.member "nextHintOffset" every = J.Null && J.member "hintsTruncated" every = J.Bool false);
+          let applied = match J.field "fixEdits" J.as_array every with
+            | [file] -> J.field "edits" J.as_array file
+            | _ -> failwith "expected the edits of one file" in
+          check_eq "every hint's two edits are in the merged set, though a default page lists 20" ~show:string_of_int 50
+            (List.length applied);
+          check "the merged edits are ordered by position and none overlap"
+            (let starts = List.map (fun edit ->
+                 J.field "line" J.as_integer (J.member "start" (J.member "range" edit)),
+                 J.field "character" J.as_integer (J.member "start" (J.member "range" edit))) applied in
+             starts = List.sort_uniq compare starts);
+          check "nothing was left out" (J.member "fixesSkipped" every = J.integer 0);
+          let partial = commit.call (J.Object ["action", J.String "hints"; "token", file;
+                                               "hintCode", J.String "syntax.redundant_parentheses"]) in
+          check "a default page of one code still carries the fixes of all of them"
+            (List.length (J.field "hints" J.as_array partial) = 20
+             && J.member "nextHintOffset" partial = J.integer 20
+             && J.member "fixEdits" partial = J.member "fixEdits" every);
           let files = List.init 9 (fun index ->
               let name = "Hinted" ^ string_of_int index in
               let uri = Graded_editor.Workspace.uri_of_path (Filename.concat root (name ^ ".grd")) in
@@ -1212,11 +1378,81 @@ let () =
              && J.member "nextHintOffset" second = J.Null
              && List.for_all (fun hint -> not (List.mem hint (J.field "hints" J.as_array first)))
                   (J.field "hints" J.as_array second))));
+  run "a receipt lists the hints of the lines an edit changed and counts the rest by code" (fun () ->
+      let root = temporary_directory "graded-research-changed-hints-" in
+      let path = Filename.concat root "Hinted.grd" in
+      let parenthesised index = Printf.sprintf "def either_%d : prop → prop → prop where either_%d p q = (p ∨ q)\n" index index in
+      Out_channel.with_open_bin path (fun channel ->
+          output_string channel ("theory Hinted where\n" ^ String.concat "" (List.init 25 parenthesised)));
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
+          (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let session = Research_service.tools service in
+      Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+          let commit = commit_tool session in
+          let apply = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_apply") session.tools in
+          let uri = Graded_editor.Workspace.uri_of_path path in
+          let prepare scope = commit.call (J.Object (["checkDependants", J.Bool false; "uri", J.String uri;
+                                                      "replacements", J.Array [J.Object [
+                                                          "old", J.String "either_3 p q = (p ∨ q)";
+                                                          "new", J.String "either_3 p q = (q ∨ p)"]]] @ scope)) in
+          let counts field receipt =
+            List.map (fun (code, count) -> code, J.as_integer count) (J.as_object (J.member field receipt)) in
+          let show counts = String.concat ", " (List.map (fun (code, count) -> Printf.sprintf "%s %d" code count) counts) in
+          let line hint = J.field "line" J.as_integer (J.member "start" (J.member "range" (J.member "location" hint))) in
+          let changed what receipt =
+            (match J.field "hints" J.as_array receipt with
+             | [hint] ->
+                 check (what ^ " lists the changed line's hint, with its fix")
+                   (J.field "code" J.as_string hint = "syntax.redundant_parentheses" && line hint = 4
+                    && Option.is_some (J.member_opt "fixes" hint))
+             | hints -> check_eq (what ^ " lists one hint") ~show:string_of_int 1 (List.length hints));
+            check_eq (what ^ " counts the earlier hints by code") ~show
+              ["syntax.redundant_parentheses", 24] (counts "preexistingHintCounts" receipt);
+            check_eq (what ^ " still counts every hint") ~show
+              ["syntax.redundant_parentheses", 25] (counts "hintCounts" receipt);
+            check (what ^ " says it left hints out") (J.member "hintsTruncated" receipt = J.Bool true) in
+          let prepared = prepare [] in
+          changed "by default, the prepare receipt" prepared;
+          let token = J.member "token" prepared in
+          let every = commit.call (J.Object ["action", J.String "status"; "token", token; "hints", J.String "all"]) in
+          check_eq "every hint, as far as the listing's bound, is listed when all are asked for" ~show:string_of_int 20
+            (List.length (J.field "hints" J.as_array every));
+          changed "the default status" (commit.call (J.Object ["action", J.String "status"; "token", token]));
+          let all = prepare ["hints", J.String "all"] in
+          check "a prepare asked for all hints lists them up to the bound"
+            (List.length (J.field "hints" J.as_array all) = 20 && counts "preexistingHintCounts" all = ["syntax.redundant_parentheses", 24]);
+          let page = commit.call (J.Object ["action", J.String "hints"; "token", J.member "token" all;
+                                            "hintCode", J.String "syntax.redundant_parentheses"; "hintLimit", J.integer 100]) in
+          check "the hints action still pages every hint, with the merged fixes"
+            (List.length (J.field "hints" J.as_array page) = 25 && J.member "fixesSkipped" page = J.integer 0);
+          changed "the application receipt" (apply.call (J.Object ["token", token; "idempotencyKey", J.String "changed-hints"]));
+          check "the edit was applied" (Graded.Text.contains (In_channel.with_open_bin path In_channel.input_all) "(q ∨ p)")));
+  run "a hint ending in a multi-byte character is placed on its lines, and an unplaceable range is a precise defect" (fun () ->
+      let open Graded in
+      let original = "line α\nfirst ℤ\nsecond ℤ\n" and edited = "line α\nfirst edited ℤ\nsecond ℤ\n" in
+      let proposed = Source.make ~uri:"file:///fixture/Hinted.grd" ~version:1 edited in
+      let at text = match Text.find edited text with Some start -> start | None -> failwith ("no " ^ text) in
+      let hint start stop = Diagnostic.warning ~code:Diagnostic.Notation_available ~phase:Diagnostic.Parsing
+          (Source.range proposed start stop) "advice" in
+      let unchanged = hint (at "second ℤ") (at "second ℤ" + String.length "second ℤ")
+      and rewritten = hint (at "edited ℤ") (at "edited ℤ" + String.length "edited ℤ")
+      and line_end = hint 0 (at "first") in
+      check "hints ending in ℤ are scoped by their lines, and one ending at a line's first column by the line before"
+        (List.equal ( == ) [unchanged; line_end]
+           (Research_edit_checks.preexisting_hints ~original proposed [unchanged; rewritten; line_end]));
+      let inside = at "ℤ" + 1 in
+      let failure = failure (fun () ->
+          Research_edit_checks.receipt_stage ~stage:"hints" proposed (fun () -> Source.range proposed 0 inside)) in
+      check "a receipt stage's unplaceable range names the stage and the file"
+        (failure.code = Tool_failure.Code.Internal_exception
+         && Text.contains failure.error "the hints of the edit to"
+         && Text.contains failure.error "Hinted.grd"
+         && Text.contains failure.error "character boundary"));
   run "a prepared edit reports slow checking as a summary and as hints, and never refuses for it" (fun () ->
       let root = temporary_directory "graded-research-slow-" in
       let first = Filename.concat root "SlowOne.grd" and second = Filename.concat root "SlowTwo.grd" in
       let text name = "theory " ^ name ^ " where\n/// A fact.\nlemma same: shows x = x by (intro; refl)\n" in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       let edit path name = J.Object ["uri", J.String (Graded_editor.Workspace.uri_of_path path); "text", J.String (text name)] in
@@ -1281,7 +1517,7 @@ let () =
         (J.member "code" (Tool_failure.to_json (Tool_failure.make Code.Job_limit "x")) = J.String "job.limit"));
   run "a tool's description stays short and graded_manage names its actions" (fun () ->
       let root = temporary_directory "graded-descriptions-" in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
@@ -1293,7 +1529,7 @@ let () =
             ["collect"; "checkpoint"; "restore"; "pruneCheckpoints"; "release"; "submit"; "poll"; "cancel"; "profile"]));
   run "a result beyond its allowance is cut short, and an unreportable apply says its files were applied" (fun () ->
       let root = temporary_directory "graded-apply-receipt-" in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let wide = J.Array (List.init 5000 (fun index -> J.String (Printf.sprintf "%05d %s" index (String.make 500 'h')))) in
       let deep = List.fold_left (fun inner _ -> J.Array [inner]) J.Null (List.init 200 Fun.id) in
@@ -1315,7 +1551,7 @@ let () =
              && Graded.Text.contains unreported.error "same idempotency key")));
   run "unsendable results discard newly created handles inside the attempt" (fun () ->
       let root = temporary_directory "graded-result-quota-" in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let wrap name call params =
         let result = call params in
@@ -1417,7 +1653,7 @@ let () =
         if not (Weak.check weak index) then Weak.set weak index (Some source);
         Ok source in
       Graded.Runtime_memory.configure ~mebibytes:0;
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~authority ~build:"test" ~root foundation in
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~authority ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service;
           Graded.Runtime_memory.configure ~mebibytes:8192) (fun () ->
@@ -1444,7 +1680,7 @@ let () =
           let trim = J.member "cacheTrim" receipt in
           check "collect succeeds without enabling an artificial process limit"
             ((Graded.Runtime_memory.usage ()).limit_bytes = None && J.member "status" trim = J.String "trimmed"
-             && J.member "compacted" receipt = J.Bool true);
+             && J.member "compacted" receipt = J.Bool true && J.member "compaction" receipt = J.String "compacted");
           check "the response reports exact removed server roots and fact-rendering slots"
             (J.member "renderings" trim = J.integer 1 && J.member "hot" trim = J.integer hot && J.member "proposals" trim = J.integer proposals
              && J.member "failures" trim = J.integer failures);
@@ -1475,6 +1711,8 @@ let () =
               let receipt = collect () in
               check "busy collection does not compact under authority publication"
                 (J.member "compacted" receipt = J.Bool false && (Gc.quick_stat ()).compactions = compactions);
+              check "and, retaining no passed peak, asks for no drain"
+                (J.member "compaction" receipt = J.String "busy" && not (Graded.Runtime_memory.drain_requested ()));
               busy := Some receipt);
           ignore (Graded.Theory_loader.shared_load ~jobs:1 authority ~read (id "Warm") |> success);
           let busy = J.member "cacheTrim" (Option.get !busy) in
@@ -1487,7 +1725,7 @@ let () =
       let mib = 1024 * 1024 and settings = Gc.get () in
       let previous = (R.usage ()).limit_bytes in
       let root = temporary_directory "graded-admission-confirmation-" in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let session = Research_service.tools service in
       Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service;
@@ -1579,7 +1817,7 @@ let () =
       let attempt = Research_scheduler.run scheduler ~owner ~tool:"job-handle"
           ~steps:100 ~seconds:5 ~cancelled:(fun () -> false) ~discard:(H.discard table)
           ~complete:ignore (fun _ -> H.with_current (Some owner) (fun () ->
-              ignore (H.add table job); Option.get (Research_scheduler.current ()))) in
+              ignore (H.add table job); Option.get (Research_attempt.current ()))) in
       while not (Atomic.get entered) do Domain.cpu_relax () done;
       let caught = match H.discard table attempt with
         | () -> false | exception Out_of_memory -> true in
@@ -1598,7 +1836,7 @@ let () =
 
   run "bounded attempts inherit job scope without contaminating subsequent calls" (fun () ->
       let root = temporary_directory "graded-job-scope-" in
-      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root
+      let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root)
           (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let wrap name call params =
         let result = call params in
@@ -1631,7 +1869,7 @@ let () =
             let source = Graded.Source.make ~uri:"memory:///standalone-constructor" ~version:index (String.make 65536 's') in
             Weak.set weak index (Some source);
             let create () =
-              let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation in
+              let service = Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
               created := Some service;
               service in
             let before_handoff session =
@@ -1649,10 +1887,10 @@ let () =
             (Research_service.empty (Option.get !created));
           let session = Option.get !acquired in
           let context = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_context") session.tools in
-          check "the authority is stopped before the failure escapes"
+          check "the authority is stopped before the failure escapes, and says its handles are gone"
             (match context.call (J.Object []) with
              | _ -> false
-             | exception Tool_failure.Failed failure -> failure.code = Research_cancelled);
+             | exception Tool_failure.Failed failure -> failure.code = Research_authority_lost);
           acquired := None; created := None) faults;
       Gc.full_major (); Gc.full_major ();
       for index = 0 to Weak.length weak - 1 do
@@ -1663,7 +1901,7 @@ let () =
       let recording = Printexc.backtrace_status () in
       Printexc.record_backtrace true;
       let trace = match Research_service.standalone ~before_handoff:(fun _ -> failwith "packaging fault")
-                          (fun () -> Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation) with
+                          (fun () -> Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation) with
         | owned -> owned.session.finish (); owned.close (); ""
         | exception Failure _ -> Printexc.raw_backtrace_to_string (Printexc.get_raw_backtrace ()) in
       Printexc.record_backtrace recording;
@@ -1674,7 +1912,7 @@ let () =
         let source = Graded.Source.make ~uri:"memory:///standalone-success-hook" ~version:0 "success" in
         Weak.set weak_success 0 (Some source);
         Research_service.standalone ~before_handoff:(fun _ -> ignore (Sys.opaque_identity source))
-          (fun () -> Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~root foundation) in
+          (fun () -> Research_service.create ~jobs:1 ~capacity:1 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation) in
       let owned = success () in
       Gc.full_major (); Gc.full_major ();
       check "the live successfully packaged authority retains no constructor hook source"
@@ -1691,7 +1929,7 @@ let () =
     let root = temporary_directory prefix in
     write_theories root theories;
     let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-    let service = Research_service.create ~jobs:1 ~capacity:2 ~build:"test" ~root foundation in
+    let service = Research_service.create ~jobs:1 ~capacity:2 ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
     let session = Research_service.tools ?wrap service in
     Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
         let call name fields = match List.find_opt (fun (tool : Mcp_server.tool) -> tool.name = name) session.tools with
@@ -1750,6 +1988,13 @@ let () =
             (J.member "status" good = J.String "checked"
              && J.member "route" (J.member "timing" good) = J.String "document"
              && J.member "sourceChecked" (slowest good) = J.Bool true);
+          check "a command's timing names the methods its proofs called, failed or not"
+            (J.member "methods" (slowest good) = J.Array [J.String "truth"]
+             && J.member "methods" (slowest broken) = J.Array [J.String "truth"]);
+          let steps row = J.field "documentSteps" J.as_integer (J.member "timing" row) in
+          check "a theory checked from its source counts the work its commands charged" (steps good > 0);
+          check "and, apart, the work they did uncharged"
+            (J.field "documentUnchargedSteps" J.as_integer (J.member "timing" good) >= 0);
           let phases row = match J.member "phaseSeconds" (slowest row) with
             | J.Object fields -> List.map fst fields
             | _ -> [] in
@@ -1776,6 +2021,7 @@ let () =
           check "warm reuse bypasses command execution"
             (J.member "route" (J.member "timing" row) = J.String "memory"
              && J.member "documentSeconds" (J.member "timing" row) = J.Number "0.000000000"
+             && steps row = 0
              && slowest row = J.Null && slow_commands row = []);
           let ordinary = submit "Good" false in
           ignore (poll ordinary);
@@ -1784,6 +2030,94 @@ let () =
           ignore (manage ["action", J.String "release"; "handles", J.Array [handle; warm; ordinary]]);
           let released = failure (fun () -> page handle 0 1) in
           check "released jobs no longer retain their profile" (released.code = Handle_unknown)));
+
+  run "a theory charges the same work whether its imports were checked beside it or before it" (fun () ->
+      (* The canary compares the work a theory charges in the first check of
+         a run, which is either in the closure of the theory that first
+         reaches it or after its imports were checked, and their images
+         written, for an earlier closure. A locale's assumptions, opened in
+         a context beside the hypotheses its imported facts carry, and a
+         structure's selection procedures, met by the simplifier, cost the
+         same either way. *)
+      let theories = [
+        "Spec", String.concat "\n" [
+          "theory Spec where";
+          "structure duo α = Duo";
+          "  first : α,";
+          "  second : α";
+          "locale Transitive =";
+          "    fixes r : α → α → prop";
+          "  assumes reflexive: ∀x. r x x";
+          "      and transitive: ∀x y z. r x y ⇒ r y z ⇒ r x z";
+          "where";
+          "  lemma chain:";
+          "    assumes r a b";
+          "        and r b c";
+          "      shows r a c";
+          "  using transitive assms";
+          "  by blast";
+          "end";
+          ""];
+        "User", String.concat "\n" [
+          "theory User where";
+          "open import Spec";
+          "lemma unchanged:";
+          "  shows first (with_second y p) = first p";
+          "by simp";
+          "lemma replaced:";
+          "  shows second (with_second y (with_first x p)) = y";
+          "by simp";
+          "context Transitive where";
+          "  lemma longer:";
+          "    assumes r a b";
+          "        and r b c";
+          "        and r c d";
+          "      shows r a d";
+          "  using chain assms";
+          "  by blast";
+          "end";
+          ""]] in
+      (* Each service checks its roots in turn, over one source root and one
+         image store, so that a later service installs from images what an
+         earlier one checked. *)
+      let user_steps services =
+        let root = temporary_directory "graded-research-determinism-" in
+        write_theories root theories;
+        let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
+        List.fold_left (fun found roots ->
+            let theory_images = Graded.Theory_image.create ~secret:(String.make 32 's')
+                ~directory:(Filename.concat root "images") () in
+            Fun.protect ~finally:(fun () -> Graded.Theory_image.close theory_images) (fun () ->
+                let service = Research_service.create ~jobs:1 ~capacity:2 ~theory_images ~build:"test"
+                    ~workspace:(Graded_editor.Workspace.create root) foundation in
+                let session = Research_service.tools service in
+                Fun.protect ~finally:(fun () -> session.finish (); Research_service.close service) (fun () ->
+                    let manage = List.find (fun (tool : Mcp_server.tool) -> tool.name = "graded_manage") session.tools in
+                    let manage fields = manage.call (J.Object fields) in
+                    List.fold_left (fun found theory ->
+                        let job = J.member "job" (manage ["action", J.String "submit"; "tool", J.String "graded_context";
+                                                          "theoryProfile", J.Bool true;
+                                                          "arguments", J.Object ["theory", J.String theory]]) in
+                        let terminal = manage ["action", J.String "poll"; "handle", job; "waitSeconds", J.integer 60] in
+                        check (theory ^ " checks") (J.member "status" terminal = J.String "completed");
+                        let rows = J.field "rows" J.as_array (J.member "theoryProfile" (manage [
+                            "action", J.String "profile"; "handle", job; "offset", J.integer 0; "limit", J.integer 50])) in
+                        ignore (manage ["action", J.String "release"; "handles", J.Array [job]]);
+                        let row name = List.find_opt (fun row -> J.member "theory" row = J.String name) rows in
+                        let timing name = Option.map (fun row -> J.member "timing" row) (row name) in
+                        match timing "User", timing "Spec" with
+                        | Some user, Some spec when J.member "route" user = J.String "document" ->
+                            Some (J.field "documentSteps" J.as_integer user, J.field "route" J.as_string spec)
+                        | _ -> found) found roots))) None services in
+      match user_steps [["User"]], user_steps [["Spec"]; ["User"]] with
+      | Some (beside, "document"), Some (after, "image") ->
+          (* Charging the locale comparisons or the selection procedures to
+             the wrong check made these differ by a fifth. What remains is
+             the kernel counting physically distinct nodes, of which an
+             image shares more than a check from source: a few steps in ten
+             thousand. *)
+          check "the work charged is the same, up to node sharing" (100 * abs (beside - after) <= beside)
+      | _ -> check "the theory is checked from its source, its import beside it and then from an image" false);
 
   run "composing a scoped helper into its parent registers no hidden handle" (fun () ->
       with_tools "graded-compose-handles-" [] (fun call ->
@@ -1812,7 +2146,7 @@ let () =
       let root = temporary_directory "graded-combined-sharing-" in
       write_theories root libraries;
       let foundation = Graded.Foundation.create (Graded.Bootstrap.create ()) in
-      let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~build:"test" ~root foundation in
+      let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~build:"test" ~workspace:(Graded_editor.Workspace.create root) foundation in
       let weak = Weak.create 1 in
       requested (fun () ->
           let first = Research_branches.open_context environment ~imports:["Lib"; "Other"] () in
@@ -1907,6 +2241,43 @@ let () =
               Graded.Text.contains error (Printf.sprintf "Noted %02d" index)) (List.init 16 succ));
           check ("the rest are only counted: " ^ error)
             (not (Graded.Text.contains error "Noted 17") && Graded.Text.contains error "and 24 more")));
+
+  run "an experiment's failure tells a verdict from a spent budget and from an unfinished search" (fun () ->
+      (* A search that runs until its limit stops it, as a method that does
+         not terminate does. *)
+      let wrap name call = if name <> "graded_experiment" then call else fun arguments ->
+          if J.member_opt "method" arguments <> Some (J.String "endless") then call arguments
+          else (
+            let control = Option.get (Research_environment.active_control ()) in
+            while true do Graded.Search_control.poll control; Unix.sleepf 0.01 done;
+            J.Null) in
+      with_tools ~wrap "graded-research-outcomes-" [] (fun call ->
+          let context = J.member "context" (call "graded_context" []) in
+          let goal = J.member "branch" (call "graded_formulate" ["context", context;
+                                                                  "declaration", J.String "lemma unavailable: fixes p : prop shows p"]) in
+          let failed fields = match call "graded_experiment" (("branch", goal) :: fields) with
+            | result -> failwith ("the experiment succeeded: " ^ J.encode result)
+            | exception Tool_failure.Failed failure -> Tool_failure.to_json failure in
+          let field name json = J.member_opt name json in
+          let exhausted json = Option.bind (field "diagnostic" json) (J.member_opt "exhausted") in
+          let refuted = failed ["method", J.String "assumption"] in
+          check_eq "a method that does not prove its goal is a verdict" ~show:(fun json -> J.encode json)
+            (J.Array [J.String "proof.failed"; J.String "failed"]) (J.Array [J.member "code" refuted; J.member "outcome" refuted]);
+          check "a verdict's diagnostic is not marked exhausted" (exhausted refuted = None);
+          let spent = failed ["method", J.String "iprover"; "maxSteps", J.integer 1] in
+          check_eq "a method that spends its steps is exhausted, not failed" ~show:(fun json -> J.encode json)
+            (J.Array [J.String "proof.resource"; J.String "exhausted"]) (J.Array [J.member "code" spent; J.member "outcome" spent]);
+          check "its diagnostic is marked exhausted" (exhausted spent = Some (J.Bool true));
+          let unfinished = failed ["method", J.String "endless"; "seconds", J.integer 1] in
+          check_eq "a search stopped by the call's limit is a timeout, neither failed nor exhausted" ~show:(fun json -> J.encode json)
+            (J.Array [J.String "research.timeout"; J.String "timeout"]) (J.Array [J.member "code" unfinished; J.member "outcome" unfinished]);
+          let input = call "graded_inspect" ["handle", goal] in
+          check_eq "every attempt left its input branch open with its goal" ~show:(fun json -> J.encode json)
+            (J.Array [J.String "open"; J.integer 1]) (J.Array [J.member "status" input; J.integer (List.length (J.as_array (J.member "goals" input)))]);
+          let proved = call "graded_experiment" ["branch", J.member "branch" (call "graded_formulate"
+              ["context", context; "declaration", J.String "lemma identity: fixes p : prop shows p \u{21D2} p"]); "method", J.String "iprover"] in
+          check_eq "a proof's result is final and proved" ~show:(fun json -> J.encode json)
+            (J.Array [J.String "proved"; J.integer 0]) (J.Array [J.member "status" proved; J.member "goalCount" proved])));
 
   run "a fact search refuses its unreadable or overlong text at the argument, not as a fault" (fun () ->
       with_tools "graded-search-refusal-" [] (fun call ->

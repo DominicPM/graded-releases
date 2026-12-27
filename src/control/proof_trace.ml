@@ -302,7 +302,7 @@ let outcome_of exn =
   match List.find_map (fun classify -> classify exn) (Atomic.get classifiers) with
   | Some outcome -> outcome
   | None -> match exn with
-    | Refusal.Refused message -> Failed (summary message)
+    | Refusal.Refused {reason = message; _} -> Failed (summary message)
     | exn -> Failed (summary (Printexc.to_string exn))
 
 let display = function Some location -> location.display () | None -> ""
@@ -412,13 +412,17 @@ let close r steps span outcome =
 
 (** {2 The live view} *)
 
-let describe_current r = match r.current with
+(* The live view renders each piece of text, a rule, a term or a span's
+   detail, through [render], which a cancellation snapshot bounds. *)
+let rendered text = text ()
+
+let describe_current ?(render = rendered) r = match r.current with
   | None -> []
   | Some (rule, fallback, tm) ->
-      [Printf.sprintf "    now trying %s rule %s" (origin_name rule.origin) (summary (safely rule.show));
-       Printf.sprintf "      on %s" (show_term ~fallback tm)]
+      [Printf.sprintf "    now trying %s rule %s" (origin_name rule.origin) (render (fun () -> summary (safely rule.show)));
+       Printf.sprintf "      on %s" (render (fun () -> show_term ~fallback tm))]
 
-let frames r =
+let frames ?(render = rendered) r =
   let now = Unix.gettimeofday () in
   let steps = (Domain.DLS.get state).charged in
   let own_domain = (Domain.self () :> int) = r.domain in
@@ -427,23 +431,50 @@ let frames r =
     Printf.sprintf "%s%s%s%s%s — %.1f s%s" (String.make (2 * indent) ' ') (kind_name s.kind)
       (if String.equal s.label "" then "" else " " ^ s.label)
       (if String.equal s.location "" then "" else " at " ^ s.location)
-      (let detail = s.detail () in if String.equal detail "" then "" else ": " ^ detail) (now -. s.start_time) spent in
+      (let detail = render s.detail in if String.equal detail "" then "" else ": " ^ detail) (now -. s.start_time) spent in
   let stack = List.rev r.stack in
   line 0 r.root :: List.mapi (fun i s -> line (i + 1) s) stack
 
-let hot_rules r count =
+let hot_rules ?(render = rendered) r count =
   let rules = List.sort (fun a b -> compare b.attempts a.attempts) r.rule_order in
   List.filteri (fun i _ -> i < count) rules
   |> List.map (fun rule -> Printf.sprintf "    hot rule %s (%d attempts, %d rewrites): %s"
-                  (origin_name rule.origin) rule.attempts rule.successes (summary (safely rule.show)))
+                  (origin_name rule.origin) rule.attempts rule.successes (render (fun () -> summary (safely rule.show))))
 
-let snapshot_of r = frames r @ describe_current r @ hot_rules r 3
+let snapshot_of ?render r = frames ?render r @ describe_current ?render r @ hot_rules ?render r 3
 
 (* Cancellation snapshots are best effort: ordinary printer failures or an
    exhausted outer budget do not replace cancellation. Fatal runtime exceptions
    propagate after the enclosing span or recorder has been closed. *)
 let capturing_cancellation = Domain.DLS.new_key (fun () -> false)
 let in_cancellation_snapshot () = Domain.DLS.get capturing_cancellation
+
+(* The work units a cancellation snapshot may spend rendering text, and
+   how often it counts them. Nothing observes a cancellation while the
+   snapshot renders, so without a bound of its own a term too large to
+   print would keep a cancelled check running. *)
+let snapshot_work = 1 lsl 20
+
+let snapshot_cadence = 64
+
+exception Snapshot_bound
+
+(* The snapshot with every piece of text rendered within one bound: its
+   work is counted apart from the cancelled computation's budgets, and a
+   piece the bound cuts short, with every piece after it, is replaced by a
+   mark, and a last line says so. *)
+let bounded_snapshot r =
+  let remaining = ref (snapshot_work / snapshot_cadence) and cut = ref false in
+  let count () = decr remaining; if !remaining < 0 then raise Snapshot_bound in
+  let render text =
+    if !cut then "…"
+    else
+      try Work_budget.uncharged (fun () ->
+          Work_budget.with_limit ~steps:max_int ~poll_every:snapshot_cadence ~observe:count ~poll:count text)
+      with Snapshot_bound -> cut := true; "…" in
+  let lines = snapshot_of ~render r in
+  if !cut then lines @ [Printf.sprintf "    text omitted (…): rendering it took over %d work units" snapshot_work]
+  else lines
 
 let capture_cancellation r =
   if List.is_empty r.hang then begin
@@ -452,7 +483,7 @@ let capture_cancellation r =
     Control_exception.cleanup_first ~finally:restore (fun () ->
         Domain.DLS.set capturing_cancellation true;
         Checkpoints.installed Checkpoints.Cancellation;
-        try r.hang <- snapshot_of r with
+        try r.hang <- bounded_snapshot r with
         | (Out_of_memory | Stack_overflow | Sys.Break) as exn -> raise exn
         | _ -> ())
   end
@@ -507,13 +538,21 @@ let event kind label detail =
       else (r.dropped <- r.dropped + 1; parent.omitted <- parent.omitted + 1)
   | _ -> ()
 
+let concern_code = function
+  | Fallback -> "proof.fallback"
+  | Variable_conclusion -> "proof.variable_conclusion"
+
+(* With no collector, the warning still reaches whoever runs the process,
+   as one whole line on the standard error. *)
 let warn ?at concern message =
   event Event "warning" (fun () -> message);
   match Domain.DLS.get collector with
   | Some collector ->
       let at = match at with Some _ -> at | None -> collector.innermost in
       collector.deliver {at; concern; message}
-  | None -> ()
+  | None ->
+      let place = match display at with "" -> "" | shown -> " at " ^ shown in
+      Stderr_line.print (Printf.sprintf "warning [%s]%s: %s" (concern_code concern) place message)
 
 let work amount = match current () with
   | Some r -> let s = top r in s.work <- s.work + amount

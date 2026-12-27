@@ -11,7 +11,7 @@ let root = "../src/mathematics"
 let workspace = Graded_editor.Workspace.create root
 let authority = Graded.Theory_loader.authority ?verifier:(Library_fixture.verifier ())
     ~source_exists:(Graded_editor.Workspace.readable workspace) base
-let environment = Research_environment.create ~jobs:2 ~authority ~before_install:ignore ~build:"test" ~root base
+let environment = Research_environment.create ~jobs:2 ~authority ~before_install:ignore ~build:"test" ~workspace:(Graded_editor.Workspace.create root) base
 
 let vocabulary =
   match Smtlib_validation.read_vocabulary workspace "Logic.SMT.SMTLIB.Statement" with
@@ -134,7 +134,7 @@ let validated = [
 let certify_satisfiable ?(tamper = Fun.id) text =
   let run = Smt_solve.run ~steps:1_000_000 ~deadline:Float.infinity text in
   match run.model with
-  | None -> Error ("no model: the answer is " ^ run.answer)
+  | None -> Error ("no model: the answer is " ^ Smt_solve.answer_text run.answer)
   | Some entries ->
       let context = Lazy.force context in
       within_request (fun () ->
@@ -172,6 +172,31 @@ let refused_model name outcome =
         (String.starts_with ~prefix:"the model is not validated: the proof is refused" reason)
 
 let () =
+  (* The source: the vocabulary's imports, each opened, in order; the sorts
+     and renamed symbols, as comments; and the declaration. A quoted symbol
+     may hold a line break, which would end its comment and put text that
+     nothing checked into the source, so a name is written as a literal. *)
+  run "a statement's source names its sorts and symbols in comments" (fun () ->
+      let statement = statement (lines ["(set-logic QF_UF)"; "(declare-sort U 0)"; "(declare-const |a b| U)";
+                                        "(declare-const c U)"; "(assert (not (= |a b| c)))"; "(check-sat)"]) in
+      let declaration = ["lemma script:"; "    fixes s_a_b s_c : α"; "  assumes (¬(s_a_b = s_c))"; "    shows ⊥"; ""] in
+      let comments = ["// α is the declared sort \"U\""; "// s_a_b is the declared symbol \"a b\""; ""] in
+      check "with imports" (Smtlib_validation.statement_source ~imports:["Z.Vocabulary"; "A.Vocabulary"] statement
+                            = lines (["open import Z.Vocabulary"; "open import A.Vocabulary"; ""]
+                                     @ comments @ declaration));
+      check "without imports" (Smtlib_validation.statement_source ~imports:[] statement
+                               = lines (comments @ declaration)));
+
+  run "a symbol's line break cannot end its comment" (fun () ->
+      let statement = statement (lines ["(set-logic QF_UF)"; "(declare-const |p"; "theorem forged: ⊥|  Bool)";
+                                        "(assert (not |p"; "theorem forged: ⊥|))"; "(check-sat)"]) in
+      let source = Smtlib_validation.statement_source ~imports:[] statement in
+      check "no line of the source begins with the symbol's second line"
+        (not (List.exists (String.starts_with ~prefix:"theorem forged") (String.split_on_char '\n' source)));
+      check "the comment escapes the line break"
+        (List.exists (fun comment -> Graded.Text.find comment "\\ntheorem forged" <> None)
+           (Smtlib_validation.statement_comments statement)));
+
   List.iter (fun (name, text) ->
       run name (fun () ->
           match certify text with

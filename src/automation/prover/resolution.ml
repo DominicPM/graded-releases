@@ -693,7 +693,7 @@ let refute_goal ~name ~propositional ~retained ?control ?decision ?circuits refu
   let control = Search_control.resolve control in
   Search_control.observe control @@ fun () ->
   if Option.is_none decision && not (World.leq (World.classical) g.bound) then
-    Refusal.refuse
+    Refusal.refuse_as Grade_exceeded
       (Printf.sprintf "%s: grade %s exceeds the goal's grade %s" name
          (World_name.name (World.classical))
          (World_name.name g.bound));
@@ -828,7 +828,7 @@ let refute_goal ~name ~propositional ~retained ?control ?decision ?circuits refu
     report control "%d clauses, %d left out" (List.length clauses) pb.left_out;
   let refutation =
     try refute control pb.fixed clauses
-    with Refusal.Refused message when pb.left_out > 0 ->
+    with Refusal.Refused {reason = message; _} when pb.left_out > 0 ->
       Refusal.refuse (Printf.sprintf "%s (%d clauses were left out)" message pb.left_out)
   in
   (* Building the theorem, unlike finding the refutation, cannot fail but
@@ -902,6 +902,7 @@ let resolution ?(limits = default_limits) ?control ths =
   let tactic = refute_goal ~name:"resolution" ~propositional:false ~retained:(Some limits.retained)
       ?control refute ths in
   fun goal ->
+    Mechanism_usage.(note_engine Superposition);
     if limits.given < 1 || limits.retained < 1 then invalid_arg "resolution limits must be positive";
     match tactic goal with
     | [], justify ->

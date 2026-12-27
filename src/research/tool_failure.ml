@@ -18,6 +18,7 @@ module Code = struct
     | Commit_applied
     | Commit_batch
     | Commit_breaks
+    | Commit_build_mismatch
     | Commit_dependency_changed
     | Commit_destination_changed
     | Commit_documentation
@@ -29,6 +30,7 @@ module Code = struct
     | Commit_indeterminate
     | Commit_key_conflict
     | Commit_links
+    | Commit_read_only
     | Commit_record_too_large
     | Commit_refused
     | Commit_replacement
@@ -44,6 +46,7 @@ module Code = struct
     | Handle_in_use
     | Handle_kind
     | Handle_limit
+    | Handle_lost
     | Handle_memory_limit
     | Handle_shared
     | Handle_unknown
@@ -54,6 +57,7 @@ module Code = struct
     | Operation_failed
     | Request_resource_limit
     | Research_aborted
+    | Research_authority_lost
     | Research_cancelled
     | Research_timeout
     | Research_unavailable
@@ -81,6 +85,7 @@ module Code = struct
     | Commit_applied -> "commit.applied"
     | Commit_batch -> "commit.batch"
     | Commit_breaks -> "commit.breaks"
+    | Commit_build_mismatch -> "commit.build_mismatch"
     | Commit_dependency_changed -> "commit.dependency_changed"
     | Commit_destination_changed -> "commit.destination_changed"
     | Commit_documentation -> "commit.documentation"
@@ -93,6 +98,7 @@ module Code = struct
     | Commit_key_conflict -> "commit.key_conflict"
     | Commit_links -> "commit.links"
     | Commit_record_too_large -> "commit.record_too_large"
+    | Commit_read_only -> "commit.read_only"
     | Commit_refused -> "commit.refused"
     | Commit_replacement -> "commit.replacement"
     | Commit_source_changed -> "commit.source_changed"
@@ -109,6 +115,7 @@ module Code = struct
     | Handle_limit -> "handle.limit"
     | Handle_memory_limit -> "handle.memory_limit"
     | Handle_shared -> "handle.shared"
+    | Handle_lost -> "handle.lost"
     | Handle_unknown -> "handle.unknown"
     | Internal_exception -> "internal.exception"
     | Job_limit -> "job.limit"
@@ -117,6 +124,7 @@ module Code = struct
     | Operation_failed -> "operation.failed"
     | Request_resource_limit -> "request.resource_limit"
     | Research_aborted -> "research.aborted"
+    | Research_authority_lost -> "research.authority_lost"
     | Research_cancelled -> "research.cancelled"
     | Research_timeout -> "research.timeout"
     | Research_unavailable -> "research.unavailable"
@@ -130,80 +138,75 @@ module Code = struct
     | Workspace_io -> "workspace.io"
     | Diagnostic code -> code
 
-  let of_string = function
-    | "argument.invalid" -> Argument_invalid
-    | "branch.claim_limit" -> Branch_claim_limit
-    | "branch.foreign" -> Branch_foreign
-    | "branch.open" -> Branch_open
-    | "branch.proved" -> Branch_proved
-    | "capacity" -> Capacity
-    | "capacity.saturated" -> Capacity_saturated
-    | "checkpoint.format" -> Checkpoint_format
-    | "checkpoint.source_changed" -> Checkpoint_source_changed
-    | "checkpoint.unresumable" -> Checkpoint_unresumable
-    | "commit.applied" -> Commit_applied
-    | "commit.batch" -> Commit_batch
-    | "commit.breaks" -> Commit_breaks
-    | "commit.dependency_changed" -> Commit_dependency_changed
-    | "commit.destination_changed" -> Commit_destination_changed
-    | "commit.documentation" -> Commit_documentation
-    | "commit.editor" -> Commit_editor
-    | "commit.embedded_ml" -> Commit_embedded_ml
-    | "commit.errors" -> Commit_errors
-    | "commit.import_index" -> Commit_import_index
-    | "commit.importers" -> Commit_importers
-    | "commit.indeterminate" -> Commit_indeterminate
-    | "commit.key_conflict" -> Commit_key_conflict
-    | "commit.links" -> Commit_links
-    | "commit.record_too_large" -> Commit_record_too_large
-    | "commit.refused" -> Commit_refused
-    | "commit.replacement" -> Commit_replacement
-    | "commit.source_changed" -> Commit_source_changed
-    | "commit.source_encoding" -> Commit_source_encoding
-    | "commit.source_limit" -> Commit_source_limit
-    | "commit.structure" -> Commit_structure
-    | "commit.style" -> Commit_style
-    | "commit.text_file" -> Commit_text_file
-    | "commit.text_file_changed" -> Commit_text_file_changed
-    | "commit.unsaved" -> Commit_unsaved
-    | "context.stale" -> Context_stale
-    | "handle.in_use" -> Handle_in_use
-    | "handle.kind" -> Handle_kind
-    | "handle.limit" -> Handle_limit
-    | "handle.memory_limit" -> Handle_memory_limit
-    | "handle.shared" -> Handle_shared
-    | "handle.unknown" -> Handle_unknown
-    | "internal.exception" -> Internal_exception
-    | "job.limit" -> Job_limit
-    | "job.no_profile" -> Job_no_profile
-    | "job.running" -> Job_running
-    | "operation.failed" -> Operation_failed
-    | "request.resource_limit" -> Request_resource_limit
-    | "research.aborted" -> Research_aborted
-    | "research.cancelled" -> Research_cancelled
-    | "research.timeout" -> Research_timeout
-    | "research.unavailable" -> Research_unavailable
-    | "resource.memory_exhausted" -> Resource_memory_exhausted
-    | "resource.memory_pressure" -> Resource_memory_pressure
-    | "resource.stack_exhausted" -> Resource_stack_exhausted
-    | "response.unencodable" -> Response_unencodable
-    | "source.context_unavailable" -> Source_context_unavailable
-    | "source.unavailable" -> Source_unavailable
-    | "source.version" -> Source_version
-    | "workspace.io" -> Workspace_io
-    | code -> Diagnostic code
+  let all =
+    [Argument_invalid; Branch_claim_limit; Branch_foreign; Branch_open; Branch_proved; Capacity;
+     Capacity_saturated; Checkpoint_format; Checkpoint_source_changed; Checkpoint_unresumable;
+     Commit_applied; Commit_batch; Commit_breaks; Commit_build_mismatch; Commit_dependency_changed;
+     Commit_destination_changed; Commit_documentation; Commit_editor; Commit_embedded_ml; Commit_errors;
+     Commit_import_index; Commit_importers; Commit_indeterminate; Commit_key_conflict; Commit_links;
+     Commit_read_only; Commit_record_too_large; Commit_refused; Commit_replacement; Commit_source_changed;
+     Commit_source_encoding; Commit_source_limit; Commit_structure; Commit_style; Commit_text_file;
+     Commit_text_file_changed; Commit_unsaved; Context_stale; Handle_in_use; Handle_kind; Handle_limit;
+     Handle_lost; Handle_memory_limit; Handle_shared; Handle_unknown; Internal_exception; Job_limit; Job_no_profile;
+     Job_running; Operation_failed; Request_resource_limit; Research_aborted; Research_authority_lost;
+     Research_cancelled; Research_timeout; Research_unavailable; Resource_memory_exhausted;
+     Resource_memory_pressure; Resource_stack_exhausted; Response_unencodable; Source_context_unavailable;
+     Source_unavailable; Source_version; Workspace_io]
+
+  (* The reading of each wire text, from the one spelling [to_string] gives;
+     built once as the module starts, and only read thereafter. *)
+  let named = let table = Hashtbl.create 64 in List.iter (fun code -> Hashtbl.replace table (to_string code) code) all; table
+
+  let of_string text = match Hashtbl.find_opt named text with
+    | Some code -> code
+    | None -> Diagnostic text
+end
+
+module Outcome = struct
+  type t = Failed | Exhausted | Timeout | Cancelled | Defect | Refused
+
+  let to_string = function
+    | Failed -> "failed"
+    | Exhausted -> "exhausted"
+    | Timeout -> "timeout"
+    | Cancelled -> "cancelled"
+    | Defect -> "defect"
+    | Refused -> "refused"
+
+  let all = [Failed; Exhausted; Timeout; Cancelled; Defect; Refused]
 end
 
 type t = { code : Code.t; error : string; diagnostic : J.t option; errors : J.t list; retryable : bool;
-           retry_after : int option; usage : J.t option; trace : J.t option; profile : J.t option; load : J.t option }
+           retry_after : int option; exhausted : bool; usage : J.t option; trace : J.t option; profile : J.t option;
+           load : J.t option }
 
 exception Failed of t
 
-let make ?diagnostic ?(errors = []) ?(retryable = false) ?retry_after code error =
-  {code; error; diagnostic; errors; retryable = retryable || Option.is_some retry_after; retry_after;
+let make ?diagnostic ?(errors = []) ?(retryable = false) ?retry_after ?(exhausted = false) code error =
+  {code; error; diagnostic; errors; retryable = retryable || Option.is_some retry_after; retry_after; exhausted;
    usage = None; trace = None; profile = None; load = None}
 
 let fail ?diagnostic ?retryable ?retry_after code error = raise (Failed (make ?diagnostic ?retryable ?retry_after code error))
+
+(* Each code's outcome is listed, so that a code added to [Code.t] must be
+   classified here before it compiles. *)
+let outcome failure : Outcome.t = match failure.code with
+  | Diagnostic _ -> if failure.exhausted then Outcome.Exhausted else Outcome.Failed
+  | Request_resource_limit | Resource_memory_exhausted | Resource_stack_exhausted -> Outcome.Exhausted
+  | Commit_breaks | Commit_documentation | Commit_errors | Commit_importers | Commit_links | Commit_structure
+  | Commit_style | Operation_failed -> Outcome.Failed
+  | Research_timeout -> Outcome.Timeout
+  | Research_aborted | Research_authority_lost | Research_cancelled | Commit_indeterminate -> Outcome.Cancelled
+  | Internal_exception -> Outcome.Defect
+  | Argument_invalid | Branch_claim_limit | Branch_foreign | Branch_open | Branch_proved | Capacity
+  | Capacity_saturated | Checkpoint_format | Checkpoint_source_changed | Checkpoint_unresumable | Commit_applied
+  | Commit_batch | Commit_build_mismatch | Commit_dependency_changed | Commit_destination_changed | Commit_editor
+  | Commit_embedded_ml | Commit_import_index | Commit_key_conflict | Commit_read_only | Commit_record_too_large
+  | Commit_refused | Commit_replacement | Commit_source_changed | Commit_source_encoding | Commit_source_limit
+  | Commit_text_file | Commit_text_file_changed | Commit_unsaved | Context_stale | Handle_in_use | Handle_kind
+  | Handle_limit | Handle_lost | Handle_memory_limit | Handle_shared | Handle_unknown | Job_limit | Job_no_profile
+  | Job_running | Research_unavailable | Resource_memory_pressure | Response_unencodable
+  | Source_context_unavailable | Source_unavailable | Source_version | Workspace_io -> Outcome.Refused
 
 let invalid_argument error = fail Code.Argument_invalid error
 
@@ -212,19 +215,23 @@ let of_exception exn =
   match exn with
   | Failed failure -> Some failure
   | J.Schema {path; message} -> failure Code.Argument_invalid (J.schema_message path message)
-  | Graded.Refusal.Refused message -> failure Code.Operation_failed message
+  | Graded.Refusal.Refused {origin; reason = message} ->
+      (match origin with
+       | Fault -> failure (Code.of_string Graded.Internal_error.code) (Graded.Internal_error.describe exn)
+       | Kernel_condition | Grade_exceeded | Not_applicable -> failure Code.Operation_failed message)
   | Sys_error message -> failure Code.Workspace_io message
   | Unix.Unix_error (error, operation, argument) ->
       failure Code.Workspace_io ((if argument = "" then operation else operation ^ " " ^ argument)
                               ^ ": " ^ Unix.error_message error)
   | exn when Graded.Control_exception.confined exn ->
       (match Graded.Control_exception.exhaustion exn with
-       | Some {code; message; transient} -> Some (make ~retryable:transient (Code.of_string code) message)
+       | Some {code; message; transient} -> Some (make ~retryable:transient ~exhausted:true (Code.of_string code) message)
        | None -> failure (Code.of_string Graded.Internal_error.code) (Graded.Internal_error.describe exn))
   | _ -> None
 
 let to_json failure =
-  let fields = (["code", J.String (Code.to_string failure.code); "error", J.String failure.error]
+  let fields = (["code", J.String (Code.to_string failure.code); "outcome", J.String (Outcome.to_string (outcome failure));
+                 "error", J.String failure.error]
             @ Option.fold ~none:[] ~some:(fun diagnostic -> ["diagnostic", diagnostic]) failure.diagnostic
             @ (if failure.errors = [] then [] else ["errors", J.Array failure.errors])
             @ (if failure.retryable then ["retryable", J.Bool true] else [])

@@ -1,0 +1,280 @@
+/// Sampling of coefficient vectors from byte streams (FIPS 203, Algorithms 7 and 8).
+///
+/// The standard draws bytes from an extendable-output function (the XOF) and
+/// from a pseudorandom function. Here the stream is an explicit list of bytes,
+/// so each algorithm is a function of that list and the hash primitives stay
+/// outside the development.
+///
+/// * [`sample_ntt`] (Algorithm 7, `SampleNTT`) reads the stream three bytes at a
+///   time. Three bytes $c_0, c_1, c_2$ give two candidates of twelve bits,
+///   $d_1 = c_0 + 256\,(c_1 \bmod 16)$ and $d_2 = \lfloor c_1/16 \rfloor + 16\,c_2$,
+///   which are the two digits in base $2^{12}$ of the little-endian value of the
+///   three bytes ([`ntt_triple_value`]). A candidate below $q$ is accepted, and
+///   the first $256$ accepted candidates are the output. The loop of the standard
+///   stops after $256$ acceptances, which is a prefix of the accepted sequence. A
+///   stream with fewer acceptances gives a shorter list ([`length_sample_ntt`]);
+///   the bound on the loop of Appendix B is not modelled. Every output is below
+///   $q$ ([`sample_ntt_less`]).
+/// * [`sample_cbd`] (Algorithm 8, `SamplePolyCBD`) reads $64\eta$ bytes as $512\eta$
+///   bits and splits them into $256$ blocks of $2\eta$ bits. The coefficient of a
+///   block is $x - y \bmod q$, where $x$ and $y$ count the ones in its first and
+///   second halves. Every coefficient has centred absolute value at most $\eta$
+///   ([`sample_cbd_centred`]).
+///
+/// No claim is made here about the distribution of the outputs for uniformly
+/// random input; these are the deterministic properties on which the correctness
+/// bound for decryption relies. All results are intuitionistic.
+theory Cryptography.MLKEM.Sampling where
+
+open import Algebra.Polynomial.CoefficientList.Basic
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Subtraction
+open import Cryptography.MLKEM.Compress
+open import Cryptography.MLKEM.Encoding
+open import Cryptography.MLKEM.Parameters
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Blocks
+open import Data.Word.Bytes
+open import Data.Word.Type
+open import Order.Linear
+open import Sets.Finite.Dimension
+
+section Uniform sampling
+
+/// The two candidates of twelve bits read from a block of three bytes in
+/// `SampleNTT`; a block of any other length yields no candidates.
+fun ntt_triple : list byte → list ℕ where
+  ntt_triple [] = [] |
+  ntt_triple (c0 # []) = [] |
+  ntt_triple (c0 # c1 # []) = [] |
+  ntt_triple (c0 # c1 # c2 # more) =
+    (unsigned c0 + 256 ⋅ (unsigned c1 mod 16)) # (unsigned c1 div 16 + 16 ⋅ unsigned c2) # []
+
+/// Both candidates of a block lie below $2^{12}$.
+lemma ntt_triple_less:
+  shows ∀candidate ← ntt_triple part. candidate < 4096
+proof (cases part)
+  case Nil
+  show ?thesis
+    by (simp only: Nil ntt_triple.simps all.simps; auto)
+next
+  case (Cons c0 rest0)
+  show ?thesis
+  proof (cases rest0)
+    case Nil
+    show ?thesis
+      by (simp only: Cons Nil ntt_triple.simps all.simps; auto)
+  next
+    case (Cons c1 rest1)
+    show ?thesis
+    proof (cases rest1)
+      case Nil
+      show ?thesis
+        by (simp only: Cons Nil ntt_triple.simps all.simps; auto)
+    next
+      case (Cons c2 more)
+      have first: unsigned c0 < 256
+        by (rule unsigned_byte_less)
+      have second: unsigned c1 < 256
+        by (rule unsigned_byte_less)
+      have third: unsigned c2 < 256
+        by (rule unsigned_byte_less)
+      show ?thesis
+        using first second third
+        by (simp only: Cons ntt_triple.simps all.simps; omega)
+    qed
+  qed
+qed
+
+/// The candidates of three bytes are the digits in base $2^{12}$ of their value.
+lemma ntt_triple_value:
+  shows eval (ntt_triple (c0 # c1 # c2 # [])) 4096 = byte_value (c0 # c1 # c2 # [])
+by (simp only: ntt_triple.simps eval_cons eval_nil byte_value.def map.simps from_bytes.simps; omega)
+
+/// The candidates of a byte stream: those of each complete block of three bytes,
+/// in order; a final incomplete block is ignored.
+def ntt_candidates : list byte → list ℕ where
+  ntt_candidates stream = concat [ntt_triple block | block ← blocks 3 (length stream div 3) stream]
+
+/// `SampleNTT` (Algorithm 7): the first $256$ candidates of the stream that are
+/// below $q$.
+def sample_ntt : list byte → list ℕ where
+  sample_ntt stream = take 256 (filter (· <? coefficient_modulus) (ntt_candidates stream))
+
+/// The candidates of any list of blocks lie below $2^{12}$.
+lemma triples_less:
+  shows ∀candidate ← concat [ntt_triple block | block ← parts]. candidate < 4096
+proof (induct parts)
+  case Nil
+  show ?case
+    by (simp only: map.simps concat.simps all.simps; auto)
+next
+  case (Cons part rest)
+  show ?case
+    using ntt_triple_less[of part] Cons.IH
+    by (simp only: map.simps concat.simps all_append)
+qed
+
+/// The candidates of a byte stream lie below $2^{12}$.
+lemma ntt_candidates_less:
+  shows ∀candidate ← ntt_candidates stream. candidate < 4096
+by (simp only: ntt_candidates.def; rule triples_less)
+
+/// The candidates that pass the test against $q$ are below $q$.
+lemma accepted_less:
+  shows ∀candidate ← filter (· <? coefficient_modulus) xs. candidate < coefficient_modulus
+proof (induct xs)
+  case Nil
+  show ?case
+    by (simp only: filter.simps all.simps; auto)
+next
+  case (Cons head rest)
+  have step: (head <? coefficient_modulus) = True ⇒ head < coefficient_modulus
+    by (simp only: compare_less_true)
+  show ?case
+    using Cons.IH step
+    by (cases (head <? coefficient_modulus)) (auto simp: filter.simps all.simps)
+qed
+
+/// A bound on every entry of a list holds for every entry of a prefix.
+lemma take_entries_less:
+    fixes xs : list ℕ
+      and m n : ℕ
+  assumes ∀a ← xs. a < m
+    shows ∀a ← take n xs. a < m
+proof -
+  have split: take n xs ++ drop n xs = xs
+    by (rule take_drop)
+  have whole: ∀a ← take n xs ++ drop n xs. a < m
+    using assms
+    by (simp only: split)
+  show ?thesis
+    using whole
+    by (simp only: all_append; auto)
+qed
+
+/// Every coefficient output by `SampleNTT` is below $q$.
+lemma sample_ntt_less:
+  shows ∀coefficient ← sample_ntt stream. coefficient < coefficient_modulus
+by (simp only: sample_ntt.def; rule take_entries_less[OF accepted_less])
+
+/// The output of `SampleNTT` has $256$ coefficients when the stream contains at
+/// least $256$ acceptable candidates, and otherwise exactly those it contains.
+lemma length_sample_ntt:
+  shows length (sample_ntt stream) =
+    min 256 (length (filter (· <? coefficient_modulus) (ntt_candidates stream)))
+by (simp only: sample_ntt.def length_take_min)
+
+section Centred binomial sampling
+
+/// The number of ones in a list of bits.
+fun ones : list bool → ℕ where
+  ones [] = 0 |
+  ones (b # bs) = (if b then 1 else 0) + ones bs
+
+/// A list of bits has at most as many ones as entries.
+lemma ones_le_length:
+  shows ones bits ≤ length bits
+proof (induct bits)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons b bs)
+  show ?case
+    using Cons.IH
+    by (cases b; simp; omega)
+qed
+
+/// `SamplePolyCBD` $_\eta$ (Algorithm 8): the bits of the input in $256$ blocks
+/// of $2\eta$; the coefficient of a block is the number of ones in its first
+/// half minus the number in its second half, reduced modulo $q$.
+def sample_cbd : ℕ → list byte → list ℕ where
+  sample_cbd eta bs =
+    [(ones (take eta block) + coefficient_modulus - ones (drop eta block)) mod coefficient_modulus
+      | block ← blocks (2 ⋅ eta) 256 (bytes_to_bits bs)]
+
+/// `SamplePolyCBD` outputs $256$ coefficients.
+lemma length_sample_cbd:
+  shows length (sample_cbd eta bs) = 256
+by (simp only: sample_cbd.def length_map length_blocks)
+
+/// A list of residues modulo a positive number is below it.
+lemma reduced_less:
+    fixes f : α → ℕ
+      and xs : list α
+  assumes 0 < m
+    shows ∀c ← [f x mod m | x ← xs]. c < m
+using assms
+by (induct xs) (auto simp: remainder_less)
+
+/// Every coefficient output by `SamplePolyCBD` is below $q$.
+lemma sample_cbd_less:
+  shows ∀c ← sample_cbd eta bs. c < coefficient_modulus
+proof -
+  have positive: 0 < coefficient_modulus
+    by (simp only: coefficient_modulus.def; omega)
+  show ?thesis
+    by (simp only: sample_cbd.def; rule reduced_less[OF positive])
+qed
+
+/// A difference of two counts of at most $\eta$, reduced modulo $q$, has centred
+/// absolute value at most $\eta$.
+lemma difference_centred:
+  assumes x ≤ eta
+      and y ≤ eta
+    shows centred_norm ((x + coefficient_modulus - y) mod coefficient_modulus) ≤ eta
+using assms
+by (simp only: centred_norm_le_iff coefficient_modulus.def; omega)
+
+/// The coefficients of any list of blocks of length $2\eta$ have centred absolute
+/// value at most $\eta$.
+lemma blocks_centred:
+  assumes ∀block ← parts. length block = 2 ⋅ eta
+    shows ∀c ←
+      [(ones (take eta block) + coefficient_modulus - ones (drop eta block)) mod coefficient_modulus
+        | block ← parts]. centred_norm c ≤ eta
+using assms
+proof (induct parts)
+  case Nil
+  show ?case
+    by (simp only: map.simps all.simps; auto)
+next
+  case (Cons block rest)
+  have head: length block = 2 ⋅ eta and tail: ∀entry ← rest. length entry = 2 ⋅ eta
+    using Cons.prems
+    by auto
+  have first: ones (take eta block) ≤ eta
+    using ones_le_length[of (take eta block)] length_take_le[of eta block]
+    by omega
+  have second: ones (drop eta block) ≤ eta
+    using ones_le_length[of (drop eta block)] head
+    by (simp only: length_drop; omega)
+  have centred: centred_norm
+      ((ones (take eta block) + coefficient_modulus - ones (drop eta block)) mod coefficient_modulus) ≤ eta
+    by (rule difference_centred[OF first second])
+  show ?case
+    using centred Cons.IH[OF tail]
+    by (simp only: map.simps all.simps; auto)
+qed
+
+/// Every coefficient sampled from $64\eta$ bytes by `SamplePolyCBD` $_\eta$ has
+/// centred absolute value at most $\eta$, the range of the difference of two sums of
+/// $\eta$ bits.
+theorem sample_cbd_centred:
+  assumes length bs = 64 ⋅ eta
+    shows ∀c ← sample_cbd eta bs. centred_norm c ≤ eta
+proof -
+  have size: length (bytes_to_bits bs) = 2 ⋅ eta ⋅ 256
+    using length_bytes_to_bits[of bs] assms
+    by omega
+  have uniform: ∀block ← blocks (2 ⋅ eta) 256 (bytes_to_bits bs). length block = 2 ⋅ eta
+    by (rule blocks_uniform; simp only: size; auto)
+  show ?thesis
+    by (simp only: sample_cbd.def; rule blocks_centred[OF uniform])
+qed

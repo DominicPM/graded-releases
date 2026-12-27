@@ -57,7 +57,9 @@
   };
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
   const scheme = window.matchMedia('(prefers-color-scheme: dark)');
-  const theme = () => document.documentElement.dataset.theme || (scheme.matches ? 'dark' : 'light');
+  /* Without light-dark() the style sheet shows the light scheme alone. */
+  const schemes = typeof CSS !== 'undefined' && CSS.supports('color', 'light-dark(#000, #fff)');
+  const theme = () => !schemes ? 'light' : document.documentElement.dataset.theme || (scheme.matches ? 'dark' : 'light');
   const colours = Object.freeze({ ink: 'var(--ink)', muted: 'var(--muted)', blue: 'var(--figure-blue)',
     red: 'var(--figure-red)', green: 'var(--figure-green)', amber: 'var(--figure-amber)', violet: 'var(--figure-violet)',
     background: 'var(--card)' });

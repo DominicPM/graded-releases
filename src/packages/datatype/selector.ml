@@ -59,13 +59,19 @@ let procedures ?opened (datatype : Datatype.t) ~eta (fields : Environment.select
   (* The procedures run on every domain that shares the environment, so
      their tables are read and written under a lock. A law is proved
      outside it, since one law's proof uses another's; two domains that
-     prove the same law both keep the first one remembered. *)
+     prove the same law both keep the first one remembered. A law is a
+     function of the datatype alone, and the tables are shared by every
+     proof that reads the environment, of this theory or another, and are
+     made afresh when an image is read: so its proof charges none of them
+     ({!Work_budget.uncharged}), which would otherwise make a proof's cost
+     depend on which proof first asked and on where the datatype came
+     from. *)
   let lock = Mutex.create () in
   let remembered table key prove =
     match Mutex.protect lock (fun () -> Hashtbl.find_opt table key) with
     | Some law -> law
     | None ->
-        let law = prove () in
+        let law = Work_budget.uncharged prove in
         Mutex.protect lock (fun () ->
             match Hashtbl.find_opt table key with
             | Some first -> first
@@ -317,12 +323,17 @@ let define environment ~scope ~name (datatype : Datatype.t) ~names =
       Some { fields; eta; selectors = List.concat_map (fun field -> field.simps) fields }
 
 (* Made at its first use, by one domain at a time: the laws it proves are
-   remembered for the procedures' later uses. *)
+   remembered for the procedures' later uses. Making them charges nothing
+   ({!Work_budget.uncharged}): an image's procedures are made again in
+   whichever proof first meets a selection, of whichever theory, where the
+   declaration checked from source made them as it registered them. *)
 let procedure environment ~datatype fields ~eta ~field ~overwrite =
   let datatype = Datatype_registry.datatype (Environment.datatypes environment) datatype in
   let made = ref None and lock = Mutex.create () in
   fun simpset term ->
     let select_update, overwritten = Mutex.protect lock (fun () -> match !made with
         | Some made -> made
-        | None -> let procedures = procedures datatype ~eta fields in made := Some procedures; procedures) in
+        | None ->
+            let procedures = Work_budget.uncharged (fun () -> procedures datatype ~eta fields) in
+            made := Some procedures; procedures) in
     (if overwrite then overwritten else select_update) field simpset term

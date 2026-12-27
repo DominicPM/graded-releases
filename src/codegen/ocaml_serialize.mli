@@ -12,7 +12,9 @@
     unit with its [Term_codec] functor. Documentation references resolve
     through the linker, a source constructor naming its target spelling. *)
 
-val serialize : ?control:Graded.Search_control.t -> Ocaml_backend.settings -> linker:Doc_ir.linker ->
-  Ocaml_ir.program -> (Native.candidate, Problem.t list) result
+val serialize : ?control:Graded.Search_control.t -> ?on_event:(Functional_native.event -> unit) ->
+  Ocaml_backend.settings -> linker:Doc_ir.linker -> Ocaml_ir.program -> (Native.candidate, Problem.t list) result
 (** The candidate's units, their interfaces, its companion document, its
-    notices and its external assumptions. *)
+    notices and its external assumptions. A malformed program is a defect of
+    lowering ({!Ocaml_check.require}), not a refusal, so no event is
+    reported. *)

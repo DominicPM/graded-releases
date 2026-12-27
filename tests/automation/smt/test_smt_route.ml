@@ -410,7 +410,7 @@ let () =
       let truncated fa fb = List.filteri (fun index _ -> index < 6) (explanation fa fb) in
       match prove (denial_with truncated)
               (goal ["(a : α) = b"; "(f : α → prop) a"; "¬(f : α → prop) b"] "⊥") with
-      | Smt_route.Defect _ -> ()
+      | Smt_route.Defect reason -> check_eq "the reason" ~show:Fun.id "smt: the generated checker refuses the certificate" reason
       | Proved _ | Classical _ -> failwith "the route gave a theorem"
       | Refused reason -> failwith ("a coverage gap: " ^ reason));
   finish ()

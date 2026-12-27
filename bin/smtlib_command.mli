@@ -12,12 +12,17 @@
     script.
 
     No answer is a kernel proof. An [unsat] answer's certificate has passed
-    the generated certificate checker, which is native code from the
-    unverified code generator, and a [sat] answer's model has passed the
-    runner's own untrusted check. A model that fails that check, a query the
-    engine leaves undecided, and a script stopped at [--timeout] are answered
-    [unknown]; the reason goes to standard error, as does the front end's
-    error for an unsupported script. [--statistics] writes the run's seconds,
+    the generated certificate checker of the engine's export and then the
+    independent checker exported on its own ({!Smt_independent}), both
+    native code from the unverified code generator; a [sat] answer's model
+    has passed the runner's own untrusted check in full. Every other answer
+    is [unknown], with the reason on standard error: a refutation that the
+    independent checker refuses, cannot read, did not finish judging or
+    could not run, because the two exports are out of date with each
+    other; a model that fails the check, or that the check reads in part on
+    trust or cannot evaluate; a query the engine leaves undecided; and a
+    script stopped at [--timeout]. The front end's error for an unsupported
+    script goes to standard error too. [--statistics] writes the run's seconds,
     the engine's deterministic work-hook ticks and the runner's fields to
     standard error as one JSON object.
 
@@ -52,9 +57,19 @@
     A refutation that is not so certified, because the script has no
     statement, the statement does not read back, or the kernel refuses the
     proof or the deadline stops it, is answered
-    [unknown (not certified: REASON)]. A [sat] answer is printed
-    [sat (model untrusted)], since nothing checks its model in the kernel;
-    any other answer is printed as without [--certify]. *)
+    [unknown (not certified: REASON)]; when it is certified, the
+    independent checker's verdict does not matter. A script longer than
+    [--validate-bytes] keeps the statement's lemma alone, and its answer is
+    [unsat (translation trusted: REASON)].
+
+    With [--certify], a model that the runner checked in full is validated
+    by the kernel too: the theorem that the script's text is satisfiable is
+    proved by computing its meaning in the model, and [sat] is printed
+    with that theorem's source and account. A model outside what the
+    validation reads, or one the runner did not check in full, is printed
+    [sat (model untrusted: REASON)] or [sat (model untrusted)], and one the
+    kernel refuses [sat (model not validated: REASON)]. Any other answer is
+    printed as without [--certify]. *)
 
 val synopsis : string
 

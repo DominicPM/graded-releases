@@ -2,37 +2,33 @@ module Json = Graded_wire.Json
 
 let synopsis =
   "graded_cli smtlib [--timeout SECONDS] [--steps N] [--blasting eager|lazy] [--statistics] \
-   [--print-statement | --certify [--work N] [--validate-bytes N]] [--vocabulary THEORY] [--root DIRECTORY] [--jobs N] SCRIPT.smt2"
+   [--print-statement | --certify [--work N] [--validate-bytes N]] [--vocabulary THEORY] [--root DIRECTORY] [--library-path DIRECTORY] [--jobs N] SCRIPT.smt2"
 
 (* The SMT-LIB answer to print for a run's answer, with the reason for an
-   answer that SMT-LIB writes as unknown or unsupported. *)
-let response (run : Smt_solve.run) ~timeout =
-  let field name = match List.assoc_opt name run.fields with
-    | Some (Json.String text) -> Some text
-    | Some _ | None -> None in
-  match run.answer with
-  | "unsat" when field "independent" = Some "timeout" ->
-      "unsat", Some (Printf.sprintf "the independent certificate checker did not finish within %g s of processor \
-                                     time; the engine's own checker accepted the refutation" Smt_solve.independent_limit)
-  | "unsat" when field "independent" = Some "stale" ->
-      let reason = Option.value (field "independent_reason") ~default:"the exports differ" in
-      "unsat", Some ("the independent certificate checker did not run: " ^ reason
-                     ^ "; the engine's own checker accepted the refutation")
-  | "sat" | "unsat" as answer -> answer, None
-  | "unsupported" ->
-      let reason = Option.value (field "reason") ~default:"no reason given" in
-      "unsupported", Some ("the front end refuses the script: " ^ reason)
-  | "invalid-model" -> "unknown", Some "the engine's model fails the runner's check"
-  | "invalid-refutation" ->
-      let verdict = Option.value (field "independent") ~default:"no verdict" in
-      let reason = Option.fold (field "independent_reason") ~none:"" ~some:(fun reason -> ": " ^ reason) in
-      "unknown", Some ("the engine's refutation fails the independent certificate checker (" ^ verdict ^ reason ^ ")")
-  | "timeout" ->
+   answer written unknown or unsupported. An answer is [sat] or [unsat]
+   only once every check the runner makes has passed: a model checked in
+   full, or a refutation that both certificate checkers accept. *)
+let response (answer : Smt_solve.answer) ~timeout =
+  match answer with
+  | Unsat None -> "unsat", None
+  | Unsat (Some reason) ->
+      "unknown", Some ("the engine refutes the script and its own checker accepts the refutation, but "
+                       ^ reason ^ "; --certify proves an unsat answer in the kernel")
+  | Sat Passed -> "sat", None
+  | Sat (Partial leaves) ->
+      "unknown", Some (Printf.sprintf "the runner checks the engine's model only in part, taking the values of \
+                                       %d %s from the model on trust" leaves (if leaves = 1 then "term" else "terms"))
+  | Sat (Unchecked formulas) ->
+      "unknown", Some (Printf.sprintf "the runner cannot evaluate %d of the script's formulas in the \
+                                       engine's model" formulas)
+  | Unknown reason -> "unknown", Some ("the engine leaves the query undecided: " ^ reason)
+  | Invalid_model -> "unknown", Some "the engine's model fails the runner's check"
+  | Invalid_refutation reason ->
+      "unknown", Some ("the engine's refutation fails the independent certificate checker: " ^ reason)
+  | Timeout ->
       let seconds = Option.value timeout ~default:0. in
       "unknown", Some (Printf.sprintf "no answer within the timeout of %g s" seconds)
-  | _ ->
-      let undecided reason = "the engine leaves the query undecided: " ^ reason in
-      "unknown", Option.map undecided (field "unknown_reason")
+  | Unsupported reason -> "unsupported", Some ("the front end refuses the script: " ^ reason)
 
 (* The answer for a script whose refutation is not certified, and why. *)
 let uncertified reason = "unknown (not certified: " ^ reason ^ ")"
@@ -57,9 +53,9 @@ let in_private_context options ~vocabulary ~deadline ~unfinished ?(refused = ign
     let imports = vocabulary.imports in
     let authority = Graded.Theory_loader.authority
         ~source_exists:(Graded_editor.Workspace.readable setup.workspace)
-        ?verifier:(Runtime_options.verifier setup) setup.base in
+        ?verifier:(Runtime_options.verifier setup) ?recorded:(Runtime_options.recorded setup) ?admit:setup.admit setup.base in
     let environment = Environment.create ~jobs:options.jobs ~authority ~backend:(setup.backend ())
-        ~before_install:ignore ~build:Graded_build.Build_identity.digest ~root:options.root
+        ~before_install:ignore ~build:Graded_build.Build_identity.digest ~workspace:setup.workspace
         setup.base in
     let seconds = if Float.is_finite deadline
       then max 1 (int_of_float (Float.ceil (deadline -. Unix.gettimeofday ()))) else 86_400 in
@@ -127,7 +123,7 @@ let satisfied options ~vocabulary ~deadline ~size_limit text (run : Smt_solve.ru
 (* The run's statistics, as the SMT benchmarks record them. *)
 let statistics (run : Smt_solve.run) =
   let optional name = Option.fold ~none:[] ~some:(fun value -> [name, Json.String value]) in
-  Json.Object (optional "logic" run.logic @ ["answer", Json.String run.answer]
+  Json.Object (optional "logic" run.logic @ ["answer", Json.String (Smt_solve.answer_text run.answer)]
                @ optional "expected" run.expected
                @ ["seconds", Json.Number (Printf.sprintf "%.6g" run.seconds);
                   "ticks", Json.integer run.ticks] @ run.fields)
@@ -212,21 +208,20 @@ let run () =
          | Ok statement ->
              let unfinished = "the statement was not read back within the timeout" in
              let refused (vocabulary : Smtlib_validation.vocabulary) =
-               prerr_string (Smtlib_statement.source ~imports:vocabulary.imports statement) in
+               prerr_string (Smtlib_validation.statement_source ~imports:vocabulary.imports statement) in
              (match in_private_context options ~vocabulary:(vocabulary ()) ~deadline ~unfinished ~refused
                       (fun _ context vocabulary ->
                          let branch = Graded_research.Research_branches.formulate context statement.declaration in
                          match Smtlib_validation.read_back branch with
-                         | None -> Ok (Smtlib_statement.source ~imports:vocabulary.imports statement)
+                         | None -> Ok (Smtlib_validation.statement_source ~imports:vocabulary.imports statement)
                          | Some reason -> Error reason) with
               | Ok source -> print_string source; 0
               | Error reason -> print_endline (uncertified reason); 1)
          | Error reason -> print_endline (uncertified reason); 1)
       end else begin
         let run = Smt_solve.run ?eager_blasting:!eager_blasting ~steps:!steps ~deadline text in
-        let answer, reason = response run ~timeout:!timeout in
-        let status = match answer with
-          | "unsat" when !certify ->
+        let status = match run.answer with
+          | Unsat _ when !certify ->
               let work = Option.value !work ~default:(default_work run) in
               let size_limit = Option.value !size_limit ~default:Smtlib_validation.default_size_limit in
               (match certificate options ~vocabulary:(vocabulary ()) ~deadline ~timeout:!timeout ~work
@@ -237,10 +232,11 @@ let run () =
                      | Some reason -> "unsat (translation trusted: " ^ reason ^ ")" in
                    print_string (answer ^ "\n" ^ source ^ "\n" ^ account); 0
                | Error reason -> print_endline (uncertified reason); 1)
-          | "sat" when !certify ->
+          | Sat _ when !certify ->
               let size_limit = Option.value !size_limit ~default:Smtlib_validation.default_size_limit in
               print_string (satisfied options ~vocabulary:(vocabulary ()) ~deadline ~size_limit text run); 0
-          | _ ->
+          | Unsat _ | Sat _ | Unknown _ | Invalid_model | Invalid_refutation _ | Timeout | Unsupported _ ->
+              let answer, reason = response run.answer ~timeout:!timeout in
               print_endline answer;
               Option.iter (fun reason -> prerr_endline ("smtlib: " ^ reason)) reason;
               if answer = "unsupported" then 1 else 0 in

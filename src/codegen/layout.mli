@@ -34,7 +34,8 @@ val snake_case : string -> string
     after a lower-case letter or digit starts a new word after an
     underscore, so [nzcvFlag] is [nzcv_flag] while a run of capitals such as
     [EQ] stays the one word [eq]. Sub- and superscript digits become digits,
-    and any other character is an underscore, never doubled. *)
+    and any other character is an underscore, never doubled. A name with
+    no letter or digit is [value]. *)
 
 val numbered : string -> int -> string
 (** [numbered name index] is [name] when [index] is zero, and otherwise [name]
@@ -58,6 +59,10 @@ val allocate : ?control:Graded.Search_control.t -> policy:policy ->
     suffixes in canonical declaration/type order. Explicit names never change.
     Source order does not influence allocation. *)
 
-val find : binding list -> Graded.Kernel.term -> destination option
+val destinations : binding list -> Graded.Kernel.term -> destination option
+(** [destinations bindings] indexes the bindings once; the function it
+    returns finds a constant's destination, the first binding's if several
+    bind the constant. *)
+
 val qualified : separator:string -> destination -> string
 val visibility_name : visibility -> string

@@ -35,12 +35,21 @@ type property = string * J.t
 
 let property field = field.name, field.schema
 
-let object_schema ?(required = []) ?(dependent = []) properties =
+let strings names = J.Array (List.map (fun name -> J.String name) names)
+
+(* Each pair of a group, in the order the group lists them. *)
+let rec pairs = function
+  | [] -> []
+  | first :: rest -> List.map (fun second -> [first; second]) rest @ pairs rest
+
+let object_schema ?(required = []) ?(dependent = []) ?(exclusive = []) properties =
   J.Object (["type", J.String "object"; "properties", J.Object properties;
-             "required", J.Array (List.map (fun name -> J.String name) required); "additionalProperties", J.Bool false]
-            @ if dependent = [] then []
-              else ["dependentRequired", J.Object (List.map (fun (name, names) ->
-                  name, J.Array (List.map (fun name -> J.String name) names)) dependent)])
+             "required", strings required; "additionalProperties", J.Bool false]
+            @ (if dependent = [] then []
+               else ["dependentRequired", J.Object (List.map (fun (name, names) -> name, strings names) dependent)])
+            @ match List.concat_map pairs exclusive with
+            | [] -> []
+            | conflicts -> ["not", J.Object ["anyOf", J.Array (List.map (fun pair -> J.Object ["required", strings pair]) conflicts)]])
 
 (* An argument of the type and among the names its schema states. *)
 let conforms name schema value =
@@ -57,11 +66,40 @@ let conforms name schema value =
           Codec.reject ("expected one of " ^ String.concat ", " (List.map J.as_string (J.as_array names)))
       | _ -> ())
 
-let check properties required arguments =
+(* An unknown argument's refusal names the nearest accepted spellings and
+   every accepted name, so that a caller who guessed a name finds the right
+   one at once. *)
+let unknown accepted name =
+  let suggestion = match Graded.Text.nearest name accepted with
+    | [] -> ""
+    | nearest -> "; did you mean " ^ String.concat " or " nearest ^ "?" in
+  "unknown argument" ^ suggestion ^ " Accepted: " ^ String.concat ", " (List.sort String.compare accepted)
+
+let check schema arguments =
+  let properties = J.field "properties" J.as_object schema in
+  let names = Option.fold ~none:[] ~some:(fun names -> List.map J.as_string (J.as_array names))
+      (J.member_opt "required" schema) in
+  let dependent = Option.fold ~none:[] ~some:(fun dependent ->
+      List.map (fun (name, names) -> name, List.map J.as_string (J.as_array names)) (J.as_object dependent))
+      (J.member_opt "dependentRequired" schema) in
   List.iter (fun (name, value) ->
       match List.assoc_opt name properties with
-      | None -> Tool_failure.invalid_argument ("unknown argument: " ^ name)
+      | None -> raise (J.Schema {path = [name]; message = unknown (List.map fst properties) name})
       | Some schema -> conforms name schema value) (J.as_object arguments);
-  List.iter (fun name ->
-      if Option.is_none (J.member_opt name arguments) then
-        raise (J.Schema {path = [name]; message = "required, but absent"})) required
+  let absent name = Option.is_none (J.member_opt name arguments) in
+  (* Arguments that conflict are refused before any that are missing: the
+     conflict says which to drop, and what each would require then is moot. *)
+  let conflicts = Option.fold ~none:[] ~some:(fun forbidden ->
+      Option.fold ~none:[] ~some:(fun members -> List.map (fun member -> List.map J.as_string (J.field "required" J.as_array member))
+                                    (J.as_array members)) (J.member_opt "anyOf" forbidden)) (J.member_opt "not" schema) in
+  List.iter (fun names ->
+      if names <> [] && List.for_all (fun name -> not (absent name)) names then
+        raise (J.Schema {path = [List.nth names (List.length names - 1)];
+                         message = "supply one of " ^ String.concat " or " names ^ ", not both"})) conflicts;
+  List.iter (fun name -> if absent name then raise (J.Schema {path = [name]; message = "required, but absent"})) names;
+  List.iter (fun (given, names) ->
+      if not (absent given) then
+        List.iter (fun name ->
+            if absent name then raise (J.Schema {path = [name]; message = "required with " ^ given ^ ", but absent"}))
+          names)
+    dependent

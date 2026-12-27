@@ -39,6 +39,11 @@ let optional_facts = ["unit_elim"]
 
 let apply f arguments = Syntax.make_applications (f, arguments)
 
+(* A term of a required role, which {!Registration} has checked is bound. *)
+let required terms role = match List.assoc_opt role terms with
+  | Some term -> term
+  | None -> Internal_error.violated ("a separation-logic vocabulary lacks its required " ^ role)
+
 (* A shape: the roles a law of it serves, the first primarily and the rest
    only where no other law serves them; its variables; the premises its
    statement ends with; and its conclusion. *)
@@ -48,13 +53,13 @@ type shape = { roles : string list; variables : term list; premises : term list;
    the assertions' type. *)
 let shapes ~assertion terms =
   let term role = List.assoc_opt role terms in
-  let entails a b = apply (List.assoc "entails" terms) [a; b] in
-  let star a b = apply (List.assoc "star" terms) [a; b] in
-  let emp = List.assoc "emp" terms in
+  let entails a b = apply (required terms "entails") [a; b] in
+  let star a b = apply (required terms "star") [a; b] in
+  let emp = required terms "emp" in
   let v name = make_variable (name, assertion) in
   let p = v "P" and q = v "Q" and r = v "R" and p' = v "P'" and q' = v "Q'" in
   let shape ?(premises = []) roles variables conclusion = {roles; variables; premises; conclusion} in
-  let both roles variables a b = [shape [List.hd roles] variables (entails a b); shape roles variables (Syntax.make_equation (a, b))] in
+  let both roles variables a b = [shape [Internal_error.head roles] variables (entails a b); shape roles variables (Syntax.make_equation (a, b))] in
   let core =
     [shape ["reflexive"] [p] (entails p p);
      shape ["transitive"] [p; q; r] ~premises:[entails p q; entails q r] (entails p r);
@@ -190,7 +195,7 @@ let fail message = Refusal.refuse ("register " ^ handler ^ ": " ^ message)
    generic term, such as an entailment stated for every type, is taken at
    it. A term no instance of whose type is the role's is refused. *)
 let typed_terms ~show_type ~show terms =
-  let assertion = type_of (List.assoc "emp" terms) in
+  let assertion = type_of (required terms "emp") in
   let arrow a b = Syntax.make_function_type (a, b) in
   let fit role expected term =
     match Syntax.type_match_opt (type_of term) expected [] with
@@ -238,7 +243,9 @@ let accept environment ~scope ~parameters ~terms ~facts =
       if List.exists (fun (other, _) -> other = role) (List.filteri (fun earlier _ -> earlier < index) primary) then
         fail (Printf.sprintf "two facts are given for the law %s" role)) primary;
   let secondary role = List.find_map (fun (roles, theorem) ->
-      if List.mem role (List.tl roles) then Some (role, theorem) else None) placed in
+      match roles with
+      | _ :: others when List.mem role others -> Some (role, theorem)
+      | _ -> None) placed in
   let laws = List.filter_map (fun (role, needs) ->
       let bound = match needs with None -> true | Some term -> List.mem_assoc term terms in
       match List.assoc_opt role primary with
@@ -247,7 +254,10 @@ let accept environment ~scope ~parameters ~terms ~facts =
           match secondary role with
           | Some law -> Some law
           | None when bound && not (List.mem role optional_facts) ->
-              let shape = List.find (fun shape -> List.hd shape.roles = role) shapes in
+              let primary shape = match shape.roles with first :: _ -> first = role | [] -> false in
+              let shape = match List.find_opt primary shapes with
+                | Some shape -> shape
+                | None -> Internal_error.violated ("a separation-logic law has no shape: " ^ role) in
               fail (Printf.sprintf "no fact given is the law %s, %s%s" role
                       (String.concat "" (List.map (fun premise -> show premise ^ " ⇒ ") shape.premises))
                       (show shape.conclusion))

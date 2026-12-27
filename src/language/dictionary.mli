@@ -88,17 +88,21 @@ val requirements : Syntax_context.t -> simple_type -> ((Ident.t * simple_type) l
     no import makes visible, or not at all. *)
 type satisfiability = Visible | Hidden_only | Impossible
 
-val satisfiable : Syntax_context.t -> scope:(string * simple_type) list -> simple_type -> satisfiability
+val satisfiable :
+  ?determined:(string -> bool) -> Syntax_context.t -> scope:(string * simple_type) list -> simple_type -> satisfiability
 (** Whether some scope could give a class type a dictionary: [Impossible]
     only when neither [scope] nor the instances in scope can supply it at
     any type the type's variables could become, as when no variable of
     [scope] carries the class at that carrier, no instance of the class is
     declared at its head constructor and no conditional instance applies.
-    A type variable is [Visible], since a scope may carry a dictionary for
-    it, and
+    The type variables [determined] names, by default none, are those
+    nothing will solve, as a written or fixed type variable is: one of
+    them stays the variable it is, so only [scope] or an instance at every
+    type can supply the class there, as {!resolve} would. Any other type
+    variable is [Visible], since a scope may carry a dictionary for it, and
     so is a type whose head constructor carries an instance declared at a
-    closed compound type while a variable remains among its arguments,
-    since solving it may yet give that type. A type is [Hidden_only] when
+    closed compound type while an undetermined variable remains among its
+    arguments, since solving it may yet give that type. A type is [Hidden_only] when
     every way to supply it rests on an instance that is declared but not
     visible, at the type itself or at a type a conditional instance asks
     for: the missing import is what such a dictionary reports, and a

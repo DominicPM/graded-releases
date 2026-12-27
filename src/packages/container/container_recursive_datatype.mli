@@ -110,7 +110,8 @@ val relation_equivalence : prepared -> constant:Kernel.term -> equations:Kernel.
     live parameter inside another type must have an exact relation lift of
     its own, which reads it. The lift is exact,
     not merely preserved, so it may serve as the container's public
-    relation lift. *)
+    relation lift. A [constant] of another type, or a lift that is not
+    shown exact, raises {!Refusal.Refused}. *)
 
 val relation_preserves : prepared -> relator -> Kernel.thm
 (** The public structural lift preserves shapes and relates every pair of
@@ -171,13 +172,16 @@ module Make (_ : Datatype.Package) (_ : Unit_representation.S) : sig
 
   val certify : Kernel.signature -> prepared -> Container.t
   (** Certify both exact obligations using structural admissibility, shape
-      induction for existence, and graph separation for uniqueness. *)
+      induction for existence, and graph separation for uniqueness. The
+      separation is proved once: a nested datatype's existence proof uses
+      it too, and takes it as given. *)
 
   val relator : Environment.t -> name:Ident.t -> prepared -> relator
   (** Define a constructor-wise structural relation at an explicit interface
       name. Fixed fields must agree; live fields satisfy the supplied relation
       and recursive children satisfy the same structural lift, as do the
       children stored in a nested argument, through its container's public
-      relation lift, which it must have. Its checked equations mention
-      public constructors and operations rather than shapes or paths. *)
+      relation lift, which it must have, or the relator is refused with
+      {!Refusal.Refused}. Its checked equations mention public constructors
+      and operations rather than shapes or paths. *)
 end

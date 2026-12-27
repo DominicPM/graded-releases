@@ -25,19 +25,32 @@ let () =
   run "a deeply nested term is read or refused for its size, never overflowing" (fun () ->
       let context = Environment.syntax environment in
       let read text = Parser.parse_term_range context (Source.whole (Source.make ~uri:"memory:///deep" ~version:0 text)) in
+      (* The number of applications along the arguments, or of abstractions
+         along the bodies, above the variable named [name] that ends the
+         spine; [None] if something else ends it. *)
+      let rec spine next count term = match next term with
+        | Some inner -> spine next (count + 1) inner
+        | None -> (match term with Kernel.Variable var -> Some (count, var.var_name) | _ -> None) in
+      let argument = function Kernel.Application (_, argument, _) -> Some argument | _ -> None
+      and body = function Kernel.Abstraction (_, body, _) -> Some body | _ -> None
+      and none _ = None in
       List.iter (fun depth ->
           let groups = String.make depth '(' ^ "x" ^ String.make depth ')' in
           let applications = String.concat "" (List.init depth (fun _ -> "f (")) ^ "x" ^ String.make depth ')' in
           let abstractions = String.concat "" (List.init depth (fun index -> Printf.sprintf "λx%d. " index)) ^ "x0" in
-          List.iter (fun (what, text) ->
+          List.iter (fun (what, text, next, expected) ->
               let what = Printf.sprintf "%s, %d deep" what depth in
               match read text with
-              | Ok _ -> ()
+              | Ok term ->
+                  check_eq (what ^ ": read as written") ~show:(function
+                      | Some (count, name) -> Printf.sprintf "%d above %s" count name | None -> "another shape")
+                    (Some expected) (spine next 0 term)
               | Error diagnostic ->
                   check_eq (what ^ ": refused for its size") ~show:Fun.id "parse.resource"
                     (Diagnostic.code_name diagnostic.code)
               | exception Stack_overflow -> check (what ^ ": overflowed") false)
-            ["parentheses", groups; "applications", applications; "abstractions", abstractions])
+            ["parentheses", groups, none, (0, "x"); "applications", applications, argument, (depth, "x");
+             "abstractions", abstractions, body, (depth, "x0")])
         [100; 2_000; 20_000]);
   run "a long right-associated chain reads within the base allowance" (fun () ->
       (* Every suffix of a conjunction is complete at each conjunct, but

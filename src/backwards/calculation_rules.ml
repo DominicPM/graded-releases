@@ -59,10 +59,14 @@ let merge sets = {
   symmetry = Context_merge.union ~compare:Syntax.compare_thm (List.map (fun set -> set.symmetry) sets);
 }
 
-let difference left right = {
+let difference left right = if left == right then {transitivity = []; symmetry = []} else {
   transitivity = Context_merge.difference ~compare:compare_transitivity left.transitivity right.transitivity;
   symmetry = Context_merge.difference ~compare:Syntax.compare_thm left.symmetry right.symmetry;
 }
+
+let same left right =
+  List.equal (fun a b -> compare_transitivity a b = 0) left.transitivity right.transitivity
+  && List.equal (fun a b -> Syntax.compare_thm a b = 0) left.symmetry right.symmetry
 
 let apply ~control ~facts rule left right =
   Search_control.step control;

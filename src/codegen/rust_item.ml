@@ -16,8 +16,8 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
   let begin_item = begin_item context and complete = complete context in
   let carrier = carrier context in
   let datatype_layout = datatype_layout context in
-  let {Rust_program.values; constants; clone_requirements; static_requirements; callable_requirements; lent_parameters;
-       lent_callback_arguments; updaters; record_updates; clones; callable_results; parameter_types; opaque_results;
+  let {Rust_program.values; constants; clone_requirements; static_requirements; callable_requirements; shared_parameters;
+       lent_parameters; lent_callback_arguments; updaters; record_updates; clones; callable_results; parameter_types; opaque_results;
        settled; unsettled_uses; unsigned_identities; unsigned_functions; _} = Rust_program.tables program in
   let unsigned = Rust_program.unsigned program and unsigned_storage = Rust_program.unsigned_storage program in
   let unsigned_problem source message = Rust_program.unsigned_problem program source message in
@@ -124,7 +124,32 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
        (Option.is_some (Mapping.operation_entry input.mappings code.source) ||
         List.exists mapped_boundary (result_type :: argument_types)) then
       refuse Problem.MappingCallable "Rust callable-return boundaries require unmapped operations and types";
-    let callable_parameters = List.filter (fun (local : local) -> is_function local.ty) parameters in
+    (* A callback parameter that a self call passes something other than
+       itself, as [tabulate f] calls itself on [f ∘ Suc], would instantiate
+       the function at a new closure type at each depth of its recursion,
+       without bound. It is a shared [Rc<dyn Fn>] value instead, of one
+       type at every depth. *)
+    let rec changed found (value : Functional_ir.expression) =
+      Search_control.step control;
+      let head, arguments = Functional_ir.applications value in
+      let found = match Functional_ir.global head with
+        | Some constant when term_equal constant code.source ->
+            List.fold_left (fun found ((parameter : local), (argument : Functional_ir.expression)) ->
+                match[@warning "-4"] Functional_ir.local argument, argument.node with
+                | Some binding, _ when binding.id = parameter.id -> found
+                (* Erased values are all alike: the call passes the
+                   parameter on in place of an erased predicate. *)
+                | _, Erased _ -> found
+                | (Some _ | None), _ -> if is_function parameter.ty then Locals.add parameter.id () found else found)
+              found (List.filteri (fun index _ -> index < List.length arguments) parameters
+                     |> List.mapi (fun index parameter -> parameter, Internal_error.nth arguments index))
+        | Some _ | None -> found in
+      List.fold_left changed found (Functional_ir.children value) in
+    let dynamic = changed Locals.empty body in
+    shared_parameters := Terms.add code.source (List.concat (List.mapi (fun index (local : local) ->
+        if Locals.mem local.id dynamic then [index] else []) parameters)) !shared_parameters;
+    let callable_parameters = List.filter (fun (local : local) ->
+        is_function local.ty && not (Locals.mem local.id dynamic)) parameters in
     let callable_names = List.fold_left (fun found (local : local) ->
         let name = Rust_program.fresh_parameter program (fun index -> if index = 0 then "F" else "F" ^ string_of_int index) in
         Locals.add local.id name found) Locals.empty callable_parameters in
@@ -156,12 +181,15 @@ let lower program types forms eliminations ~forbid_clones ~parameter_bindings ~e
       (match Functional_ir.global head with
        | Some constant when term_equal constant code.source ->
            List.iteri (fun index (argument : Functional_ir.expression) ->
-               match List.nth_opt parameters index, Functional_ir.local argument with
-               | Some (parameter : local), Some binding when binding.id = parameter.id
-                                                            && Locals.mem parameter.id callable_names ->
+               let passed (parameter : local) = match[@warning "-4"] Functional_ir.local argument, argument.node with
+                 | Some binding, _ -> binding.id = parameter.id
+                 | None, Erased _ -> true
+                 | None, _ -> false in
+               match List.nth_opt parameters index with
+               | Some (parameter : local) when passed parameter && Locals.mem parameter.id callable_names ->
                    if stored then owned := Locals.add parameter.id () !owned
                    else shared := Locals.add parameter.id () !shared
-               | (Some _ | None), (Some _ | None) -> ()) arguments
+               | Some _ | None -> ()) arguments
        | Some _ | None -> ());
       (* An eliminator applied to its handlers is lowered to a case, so
          its handlers' bodies run in place, not in stored closures. *)

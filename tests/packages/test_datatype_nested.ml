@@ -366,11 +366,16 @@ fun good : (α → prop) → rose α → prop where
         (List.for_all closed_constructive (Erasure.constructor_realisation prepared));
       check "a constructor's graph is realised when its list of children is"
         (List.for_all closed_constructive (Erasure.constructor_existence prepared));
+      let steps action = snd (Work_budget.measured (fun () -> ignore (action ()))) in
+      let existence = steps (fun () -> Erasure.existence prepared)
+      and separating = steps (fun () -> Container_recursive_datatype.separating prepared) in
       check "every admissible graph is realised, by induction over the shapes in the list"
         (closed_constructive (Erasure.existence prepared));
-      let certificate = Erasure.certify (Environment.signature environment) prepared in
+      let certificate, certified = Work_budget.measured (fun () -> Erasure.certify (Environment.signature environment) prepared) in
       check "the nested datatype is a certified container"
         (closed_constructive certificate.admissibility && closed_constructive certificate.representation);
+      check "the certificate proves the separation once, and the existence proof shares it"
+        (certified - existence < separating / 2);
       let mapping = Container_map.define environment ~name:(Ident.of_string "bough_map") certificate in
       (match Container_recursive_datatype.mapping_equations prepared ~container:certificate ~mapping with
        | [ equation ] ->
@@ -607,6 +612,17 @@ fun good : (α → prop) → rose α → prop where
         (match Syntax.strip_implications (conclusion (List.hd group.inhabited)) with
          | [ premise ], _ -> type_equal (type_of (fst (Syntax.destruct_exists premise))) empty
          | _ -> false));
+
+  run "a nested argument an empty container fills is no blocker" (fun () ->
+      let empty = (Environment.declare environment (fun signature -> Subtype.define signature
+          { Subtype_spec.name = Ident.of_string "rooted_empty"; representation = Ident.of_string "rooted_empty_rep";
+            parameters = []; predicate = make_abstraction (make_variable ("n", Syntax.nat_type), Syntax.falsity_term) })).ty in
+      let group = Package.define_group environment (group "rooted" [ constructor "Rooted" [ Field empty; nested (list hole) ] ]) in
+      check "the type is inhabited on condition of its empty field alone, its list being empty"
+        (match Syntax.strip_implications (conclusion (List.hd group.inhabited)) with
+         | [ premise ], _ -> type_equal (type_of (fst (Syntax.destruct_exists premise))) empty
+         | _ -> false);
+      check "the theorem is closed and constructive" (closed_constructive (List.hd group.inhabited)));
 
   run "products and composites of containers" (fun () ->
       let module Tuple = (val bootstrap.tuple) in

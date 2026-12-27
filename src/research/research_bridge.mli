@@ -11,7 +11,8 @@ type service = {
 }
 (** A standalone research service, with the session an agent uses. *)
 
-val serve_agent : ?attach_to_authority:bool -> ?require_shared:bool -> ?require_build_match:bool -> ?on_attached:(Research_endpoint.endpoint -> unit) -> root:string -> build:string ->
+val serve_agent : ?attach_to_authority:bool -> ?require_shared:bool -> ?require_build_match:bool ->
+  ?allow_build_mismatch:bool -> ?on_attached:(Research_endpoint.endpoint -> unit) -> root:string -> build:string ->
   standalone:(fallback:(unit -> string) -> service) -> in_channel -> out_channel -> unit
 (** Serve one agent's newline-delimited MCP session on these channels, routing
     each message to the live authority or to a standalone service. These
@@ -25,9 +26,13 @@ val serve_agent : ?attach_to_authority:bool -> ?require_shared:bool -> ?require_
     headless one and calling [on_attached] each time it does. With
     [require_shared] (default false), missing/refused/disconnected
     authorities return protocol errors and never create a standalone
-    service. An authority of another build than [build] serves the session by
-    its own rules, which decide the style, structure and proof checks of its
-    commits and applies: the router says so on standard error and, once the
+    service. An authority of another build than [build] serves the session's
+    research, but its own rules would decide the style, structure and proof
+    checks of its commits and applies, so it refuses [graded_commit]'s
+    prepare and refresh and [graded_apply] with [commit.build_mismatch],
+    unless [allow_build_mismatch] (default false), which the handshake
+    passes on ({!Research_wire.peer}), accepts them; each receipt then says
+    [buildMismatch]. The router says which on standard error and, once the
     client has initialized, in an MCP [notifications/message] of level
     [warning]. An editor of another build beside a headless authority of
     [build] yields to that authority. With [require_build_match] (default
@@ -50,8 +55,8 @@ val serve_agent : ?attach_to_authority:bool -> ?require_shared:bool -> ?require_
     create one, or in shared-only mode be refused, while the session has had
     an authority first waits up to five seconds for an authority to accept
     the session, as across a restart of the editor's server. A request the standalone
-    service cannot serve, as when it cannot be created, is answered with a
-    JSON-RPC error and routing continues; only lost protocol output, an
+    service cannot serve, as when it cannot be created, is answered with its
+    failure and routing continues; only lost protocol output, an
     interrupt or a cancellation ends the session. The standalone factory
     transfers a private session with no transport calls running; failed local
     setup disconnects an acquired transport, ends the session and closes its
@@ -59,11 +64,32 @@ val serve_agent : ?attach_to_authority:bool -> ?require_shared:bool -> ?require_
 
     A request naming a handle the standalone service issued, anywhere in its
     parameters, is always served there, so its handles, jobs and edit tokens
-    remain usable while the session is attached. If the attached authority
+    remain usable while the session is attached. Once an authority accepts
+    the session, a client with standalone handles is told that they keep
+    that service, and is advised to checkpoint the branches it wants and
+    release them; before each later message, a standalone service holding no
+    handle and running no call is closed, so that an authority's return
+    retires it as soon as its handles are released. If the attached authority
     goes away, its requests not yet answered are served again in the
     standalone service, except a tool call, whose outcome is unknown and which
-    is answered with an error, and a request the client cancelled, which no
-    one answers. A forwarding write waits for as long as the authority takes
+    is answered with a [research.authority_lost] failure, and a request the
+    client cancelled, which no one answers. The handles an authority that went
+    away issued, which its accepting handshake marks
+    ({!Research_socket.attachment}), are remembered as lost, for the last 16
+    such authorities: a later request naming one, wherever it would go, is
+    refused with [handle.lost], naming up to 20 of the lost handles it gives
+    and why the authority was lost, rather than relayed to an authority or
+    service that never issued them. Every request the router refuses
+    itself is answered in the shape of a tool's failure
+    ({!Mcp_server.failure}): a tool call as a failed tool result, and any
+    other request as a JSON-RPC error carrying the failure as its [data], with
+    the stable [code] and [retryable] of {!Tool_failure}:
+    [research.unavailable] (retryable) when shared-only mode finds no
+    authority, [capacity] (retryable) when the attachment's pending requests
+    are full, [research.authority_lost] when the authority went away before
+    answering, [handle.lost] for a request naming a lost authority's handles,
+    and the failure of a standalone service that could not serve
+    the request. No authority measured these, so they carry no [load]. A forwarding write waits for as long as the authority takes
     to read it: only a closed connection, never a slow authority, ends the
     attachment. A forwarding write failure also leaves a tool's outcome
     unknown: even an interrupted write may have delivered the request, so the

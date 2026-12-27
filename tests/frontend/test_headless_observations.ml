@@ -81,10 +81,10 @@ lemma identity: shows own = own by refl
       let authority = Theory_loader.authority base in
       let checked = Theory_loader.shared_check ~jobs:1 ~proposals:[] authority ~read [theory_name "Example"] |> success
         |> List.hd |> snd |> Result.map_error fst |> success in
-      check "final-facts loading leaves native lemma pending" (pending (Option.get checked.checked));
+      check "final-facts loading leaves native lemma pending" (pending (Option.get (Theory_loader.checked checked)));
       let _, observed = Theory_loader.shared_load ~jobs:1 authority ~read (theory_name "Example") |> success in
       check "warm query preserves the exact nominal final theory" (checked.theory == observed.theory);
-      let doc = Option.get observed.checked in
+      let doc = Option.get (Theory_loader.checked observed) in
       let command = List.nth doc.document.commands 1 in
       let offset = match command.node with Lemma lemma -> lemma.proof.range.start | _ -> assert false in
       let cursor = Queries.at_offset (Document_text.make src) offset in
@@ -217,7 +217,7 @@ end
           match command.node with
           | Lemma lemma when Ident.to_string lemma.name = "identity" ->
               check "the image gets the original proof ordinal" (ordinal = 0);
-              Some {Theory_document.stored_theorem = expected; stored_occurrences = []}
+              Some {Theory_document.stored_theorem = expected; stored_occurrences = []; stored_methods = []; stored_seconds = 0.}
           | _ -> None in
         let image_outcome _command ordinal hit = outcomes := (ordinal, hit) :: !outcomes in
         Theory_document.{image_theorem; image_outcome}, outcomes in
@@ -225,7 +225,7 @@ end
         let computations = ref None in
         let command_profile : Theory_document.command_profile =
           {now = Unix.gettimeofday;
-           on_command = (fun range _ _ _ counts ->
+           on_command = (fun range _ _ _ _ counts ->
              if String.starts_with ~prefix:"lemma identity:" (String.trim (Source.slice range)) then
                computations := Some (Option.value ~default:0 (List.assoc_opt "local-deferred-computations" counts)))} in
         let options = {Theory_document.default_check_options with observe = false; image; command_profile = Some command_profile} in

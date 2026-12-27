@@ -34,7 +34,7 @@ let save workspace recipe =
 
 let read path =
   if Filename.is_relative path then Tool_failure.invalid_argument "checkpointPath must be absolute";
-  let descriptor = Unix.openfile path [Unix.O_RDONLY; Unix.O_NONBLOCK] 0 in
+  let descriptor = Unix.openfile path [Unix.O_RDONLY; Unix.O_NONBLOCK; Unix.O_CLOEXEC] 0 in
   let stat, channel = try
       let stat = Unix.fstat descriptor in
       if stat.st_kind <> Unix.S_REG then Tool_failure.invalid_argument "checkpointPath must name a regular file";

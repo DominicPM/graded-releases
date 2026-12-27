@@ -21,7 +21,9 @@ val manifest : string
     translator's files are its sources, build files and binding table, the
     drivers [toolchain.sh], [survey.sh] and [survey-output.sh], the Arm
     tables of [bin/sail_to_graded/arm] other than the record itself, and the
-    feature table of [bin/arm_to_graded/aarchmrs]. *)
+    feature table of [bin/arm_to_graded/aarchmrs]. The specification is
+    read from the root of the repository library that owns it
+    ({!Repository_libraries}). *)
 val text : root:string -> string
 
 (** The rows of a record, without its comments, by kind and path. *)

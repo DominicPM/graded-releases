@@ -4,6 +4,7 @@ open Graded
 open Graded_codegen
 open Kernel
 open Check
+open Codegen_check
 
 let fixture = {|theory RationalProbe where
 open import Algebra.Semiring
@@ -200,11 +201,6 @@ let () =
   assert (Model.parts (compute_multiply (Model.make (-2) 3) (Model.make 5 7)) = (-10, 21));
   assert (Model.parts (compute_multiply (Model.make 12 11) (Model.make (-13) 9)) = (-156, 99))
 |}
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in
-  find 0
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 
 (* The production bindings use optional external dependencies. This separate
    gate makes their compiler/package requirements explicit, while the ordinary

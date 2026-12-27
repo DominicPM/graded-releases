@@ -8,7 +8,7 @@ const http = require('node:http');
 const repo = path.resolve(__dirname, '../..');
 const output = temporaryDirectory('graded-key-reuse-');
 fs.cpSync(path.join(repo, 'src/presentation/assets'), path.join(output, 'assets'), { recursive: true });
-fs.cpSync(path.join(repo, 'src/mathematics/assets/diagrams/cryptography'), path.join(output, 'assets/diagrams/cryptography'), { recursive: true });
+fs.cpSync(path.join(repo, 'src/libraries/cryptography/assets/diagrams/cryptography'), path.join(output, 'assets/diagrams/cryptography'), { recursive: true });
 const preview = fs.readFileSync(path.join(output, 'assets/diagrams/cryptography/key-reuse.svg'), 'utf8')
   .replace('<svg ', '<svg class="figure-preview" ');
 fs.writeFileSync(path.join(output, 'index.html'), `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="assets/site.css"><title>Uniform marginals and reused pad regression</title></head><body><main>

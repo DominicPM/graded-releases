@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Kernel
 open Native_lowering
@@ -64,7 +66,7 @@ let emit ~control ~linker program =
     | Parameter name -> name
     | Named _ as named when List.mem_assoc (fst !printing, snd !printing, named) program.aliases ->
         List.assoc (fst !printing, snd !printing, named) program.aliases
-    | value -> note value; written value
+    | (Named _ | Tuple _ | Boxed _ | Shared _ | Slice _ | Callable _ | Opaque _) as value -> note value; written value
   (* A type as written, without the name it may have as a whole. *)
   and written = function
     | Parameter name -> name
@@ -80,7 +82,7 @@ let emit ~control ~linker program =
     | Opaque (arguments, result) -> "impl " ^ callable arguments result
   and callable arguments result =
     spell Type "::std::ops::Fn" ^ "(" ^ String.concat ", " (List.map ty arguments) ^ ")" ^
-      (match result with Tuple [] -> "" | _ -> " -> " ^ ty result) in
+      (match[@warning "-4"] result with Tuple [] -> "" | _ -> " -> " ^ ty result) in
   let generics parameters = if parameters = [] then "" else "<" ^ String.concat ", " parameters ^ ">" in
   let marker parameters = spell Type "::std::marker::PhantomData" ^ "<" ^
     (match parameters with [parameter] -> parameter | _ -> "(" ^ String.concat ", " parameters ^ ")") ^ ">" in
@@ -119,13 +121,13 @@ let emit ~control ~linker program =
     | Named (name, (_ :: _ as parameters)) ->
         text (spell Type name) ^^ delimited "<" ">" max_int (List.map type_document parameters)
     | Tuple (_ :: _ :: _ as fields) -> delimited "(" ")" 60 (List.map (fun field -> type_document (component field)) fields)
-    | other -> text (ty other) in
+    | (Parameter _ | Named _ | Tuple _ | Boxed _ | Shared _ | Slice _ | Callable _ | Opaque _) as other -> text (ty other) in
   let block items =text "{" ^^ nest 4 (hardline ^^ separate hardline items) ^^ hardline ^^ text "}" in
   (* The callback parameters of the definition being printed that a call
      may take as they stand: one called at most once, or held by reference. *)
   let passable = ref Locals.empty in
   (* The place a borrowed operand reads, for a method call's receiver. *)
-  let place = function Borrow value -> value | value -> value in
+  let place = function Borrow value -> value | (Local _ | Callback _ | Owned_callback _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> value in
   (* The documents of the definition being printed, kept by the identity of
      their values. A call's sole argument is laid out both as it stands and
      overflowed, and each lays out that argument's own sole argument again,
@@ -148,17 +150,24 @@ let emit ~control ~linker program =
     | Equal (first, second) -> opened (fun first -> Equal (first, second)) first
     | Negate operand -> opened (fun operand -> Negate operand) operand
     | Conditional (condition, yes, no) -> opened (fun condition -> Conditional (condition, yes, no)) condition
-    | _ -> value
+    | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+    | Decimal_string _ | Integer_literal _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _
+    | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _
+    | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> value
   and opened rebuild operand = match lifted operand with
     | Let (local, bound, body) -> Let (local, bound, lifted (rebuild body))
-    | operand -> rebuild operand in
-  let binding_first value = match lifted value with Let _ -> true | _ -> false in
+    | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+      | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+      | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+      | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Match _ | Vector _) as operand -> rebuild operand in
+  let binding_first value = match lifted value with Let _ -> true | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Match _ | Vector _ -> false in
   let rec expression value = match Printed.find_opt printed value with
     | Some document -> document
     | None -> let document = printed_expression value in Printed.replace printed value document; document
   and printed_expression value =
     Search_control.step control;
-    match value with
+    match[@warning "-4"] value with
     | Decimal_string digits -> text (Printf.sprintf "%S" digits)
     | Integer_literal digits -> text digits
     (* A link moved out of gives up the value it holds. *)
@@ -179,10 +188,10 @@ let emit ~control ~linker program =
     | (Conjoin _ | Disjoin _ | Equal _ | Negate _ | Conditional _) when binding_first value -> expression (lifted value)
     | Negate value -> text "!" ^^ boolean_operand 80 value
     | Conjoin _ ->
-        let rec operands = function Conjoin (first, second) -> operands first @ operands second | value -> [value] in
+        let rec operands = function Conjoin (first, second) -> operands first @ operands second | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> [value] in
         binary "&&" 30 (operands value)
     | Disjoin _ ->
-        let rec operands = function Disjoin (first, second) -> operands first @ operands second | value -> [value] in
+        let rec operands = function Disjoin (first, second) -> operands first @ operands second | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _) as value -> [value] in
         binary "||" 20 (operands value)
     | Equal (first, second) -> binary "==" 41 [first; second]
     | Conditional (condition, yes, no) ->
@@ -218,8 +227,7 @@ let emit ~control ~linker program =
         text "vec![" ^^ expression entry ^^ text ("; " ^ spell Value path ^ "(") ^^ expression count ^^
           text ").expect(\"an array longer than the address space\")]"
     | Vector _ -> Internal_error.violated "a native array operation other than construction is written by its own case"
-    | Clone value -> receiver value ^^ text ".clone()"
-    | Observation (value, field, cloned) -> receiver value ^^ text ("." ^ field ^ if cloned then ".clone()" else "")
+    | Clone _ | Observation _ -> suffixed value
     (* A link bound by a pattern is already the link the constructor needs. *)
     | Box (Local local) when local.boxed -> text local.name
     | Box (Clone (Local local)) when local.boxed -> text (local.name ^ ".clone()")
@@ -227,7 +235,10 @@ let emit ~control ~linker program =
     | Project (value, field, local) ->
         let base = match value with
           | Local _ | Reference _ | Call _ | Invoke _ | Invoke_value _ | Project _ | Clone _ | Box _ -> expression value
-          | _ -> text "(" ^^ expression value ^^ text ")" in
+          | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Boolean _ | Decimal_string _
+          | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+          | Normalize_unsigned _ | Word _ | Construct _ | List_cons _ | List_empty | List_match _
+          | Observation _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> text "(" ^^ expression value ^^ text ")" in
         base ^^ text ("." ^ field ^ if local.boxed then ".into_inner()" else "")
     | Call (name, arguments) -> call (spell Value name) arguments
     | Word (value, operands) -> lines (Rust_word.render ~operands:(List.map ranked operands) value)
@@ -242,7 +253,11 @@ let emit ~control ~linker program =
     | Construct ({path; fields = Some fields; phantom; _}, arguments) ->
         let items = List.map2 (fun name value -> match value with
             | Local local when not local.boxed && local.name = name -> text name
-            | _ -> text (name ^ ": ") ^^ trailed value) fields arguments
+            | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+            | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+            | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+            | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+            | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> text (name ^ ": ") ^^ trailed value) fields arguments
           @ Option.fold ~none:[] ~some:(fun name -> [text (name ^ ": " ^ spell Value "::std::marker::PhantomData")]) phantom in
         let path = spell Type path in
         let vertical = text (path ^ " {") ^^ nest 4 (hardline ^^ separate (text "," ^^ hardline) items ^^ text ",") ^^
@@ -288,31 +303,50 @@ let emit ~control ~linker program =
      passed to [map] itself rather than wrapped in a closure. *)
   and option_method scrutinee none (some : local) present =
     if some.boxed then None else
-    match none, present with
+    match[@warning "-4"] none, present with
     | Boolean false, Boolean true when not (Locals.mem some.id (uses present)) -> Some (scrutinee ^^ text ".is_some()")
     | Boolean true, Boolean false when not (Locals.mem some.id (uses present)) -> Some (scrutinee ^^ text ".is_none()")
     | Construct ({option = Some false; _}, []), Construct ({option = Some true; _}, [Local x]) when x.id = some.id -> Some scrutinee
     | Construct ({option = Some false; _}, []), Construct ({option = Some true; _}, [Invoke (f, [Local x])])
       when x.id = some.id && Locals.mem f.id !passable -> Some (scrutinee ^^ text (".map(" ^ f.name ^ ")"))
     | Construct ({option = Some false; _}, []), Construct ({option = Some true; _}, [mapped]) ->
-        (* Too wide for its line, the call moves under the option, as
-           rustfmt breaks a chain, and a closure body that does not fit
-           after its parameters goes into a block. The call stays on the
-           option's line, its body a block, when that line fits and the
-           block takes five lines or more, or no more than the moved call. *)
-        let body = expression mapped in
-        let opened = ".map(|" ^ some.name ^ "|" in
+        Some (option_closure scrutinee ".map" some (expression mapped))
+    (* An option kept only when a test of its value passes is filtered by
+       the test, which receives a reference to the value: it may only clone
+       or borrow it. *)
+    | Construct ({option = Some false; _}, []),
+      Conditional (test, Construct ({option = Some true; _}, [Local x]), Construct ({option = Some false; _}, []))
+      when x.id = some.id ->
+        let exception Moved in
+        let rec referenced value = match value with
+          | Clone (Local local) when local.id = some.id -> value
+          | Borrow (Local local) when local.id = some.id -> Local local
+          | Local local when local.id = some.id -> raise Moved
+          | value -> map_children referenced value in
+        (match referenced test with
+         | Invoke (f, [Local x]) when x.id = some.id && Locals.mem f.id !passable ->
+             Some (scrutinee ^^ text (".filter(" ^ f.name ^ ")"))
+         | test -> Some (option_closure scrutinee ".filter" some (expression test))
+         | exception Moved -> None)
+    | _ -> None
+  (* An option's method taking a closure of its value. Too wide for its
+     line, the call moves under the option, as rustfmt breaks a chain, and
+     a closure body that does not fit after its parameters goes into a
+     block. The call stays on the option's line, its body a block, when that
+     line fits and the block takes five lines or more, or no more than the
+     moved call. *)
+  and option_closure scrutinee method_name (some : local) body =
+        let opened = method_name ^ "(|" ^ some.name ^ "|" in
         let moved = group (scrutinee ^^ nest 4 (cut ^^ text opened ^^
           group (if_broken (text " {" ^^ nest 4 (hardline ^^ body) ^^ hardline ^^ text "}") (text " " ^^ body)) ^^
           text ")")) in
         let kept = scrutinee ^^ text (opened ^ " {") ^^ nest 4 (hardline ^^ body) ^^ hardline ^^ text "})" in
-        Some (choose (fun ~indent ~column ~margin ->
+        choose (fun ~indent ~column ~margin ->
             match layout_lines ~indent ~column ~margin moved, layout_lines ~indent ~column ~margin kept with
             | _ :: (_ :: _ as call), (first :: _ as lines)
               when columns first <= margin && String.ends_with ~suffix:(opened ^ " {") first
                    && (List.length lines >= 5 || List.length call >= List.length lines) -> kept
-            | _ -> moved))
-    | _ -> None
+            | _ -> moved)
   (* A field the body never reads is a wildcard. *)
   and pattern (constructor : constructor_ref) fields used =
     let field (local : local) = if Locals.mem local.id used then local.name else "_" in
@@ -340,7 +374,7 @@ let emit ~control ~linker program =
   (* The statements of a block: local definitions, and irrefutable matches
      written as them, run on into the block that encloses them, and a
      definition whose body only returns it is its value. *)
-  and statements value = match value with
+  and statements value = match[@warning "-4"] value with
     | (Conjoin _ | Disjoin _ | Equal _ | Negate _ | Conditional _) when binding_first value -> statements (lifted value)
     | Let (local, value, Local result) when local.id = result.id && not result.boxed -> statements value
     | Let (local, value, body) -> binding (text ("let " ^ local.name)) value :: statements body
@@ -361,26 +395,20 @@ let emit ~control ~linker program =
     | List_match (value, collection, nil, head, tail, cons) ->
         list_match (Some (text ("let mut " ^ collection.name ^ " = ") ^^ expression value ^^ text ";")) collection nil head tail cons
     | Closure closure ->
-        (* A parameter the body never reads is marked unused by a leading
-           underscore, as a function's is. *)
-        let used = uses closure.body in
-        let parameter (local : local) =
-          if Locals.mem local.id used || String.starts_with ~prefix:"_" local.name then local.name else "_" ^ local.name in
         (* Parameters too wide for the line go one per line after the bar,
            and a result type on a line of its own under them, as rustfmt
            writes them; after a sole parameter, which cannot break, the
            result type stays on its line however wide. *)
         let before_result = match closure.parameters with _ :: _ :: _ -> space | _ -> text " " in
-        let head = group (text ((if List.is_empty closure.captures then "" else "move ") ^ "|") ^^
-          align (separate (text "," ^^ space)
-                   (List.map (fun ((local : local), kind) -> text (parameter local ^ ": " ^ ty kind)) closure.parameters) ^^
+        let head = group (text (closure_opening closure) ^^
+          align (separate (text "," ^^ space) (closure_parameters closure) ^^
                  text "|" ^^ Option.fold ~none:empty ~some:(fun result -> before_result ^^ text ("-> " ^ ty result))
                    closure.result)) in
         (* A body that does not fit after the parameters goes into a block,
            as rustfmt writes it; a match is one already, and rustfmt lets a
            struct literal span lines unblocked too, but a conditional only
            on one line. *)
-        let closure_text = match closure.body, statements closure.body with
+        let closure_text = match[@warning "-4"] closure.body, statements closure.body with
           | _, items when Option.is_some closure.result -> head ^^ text " " ^^ block items
           (* A closure returning the unit value has an empty body. *)
           | Reference "()", _ -> head ^^ text " {}"
@@ -440,17 +468,28 @@ let emit ~control ~linker program =
                           else Some (text ("let mut " ^ inner_collection.name ^ " = " ^ collection.name ^ ";")))
                 inner_collection inner_nil inner_head inner_tail inner_cons
           | _ when Locals.mem tail.id used -> text ("let " ^ tail.name ^ " = " ^ collection.name ^ ";") :: statements cons
-          | _ -> statements cons in
+          | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+          | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+          | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+          | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+          | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> statements cons in
         let cons_arm = match cons with
           | Conditional _ when not (Locals.mem tail.id used) -> arm (text head_pattern) cons
-          | _ -> arm_statements (text head_pattern) rest in
+          | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+          | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+          | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty
+          | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _
+          | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> arm_statements (text head_pattern) rest in
         binding @ [text "match " ^^ popped ^^ text " " ^^ block [arm (text none) nil; cons_arm]]
   (* A conditional or a block is a block arm, which takes no comma. rustfmt
      begins no operator chain spanning lines on the arrow's line. *)
   and arm pattern body = match body with
     | Conditional (condition, yes, no) -> pattern ^^ text " => " ^^ block [broken_conditional condition yes no]
     | Conjoin _ | Disjoin _ | Equal _ -> arm_statements ~extendable:false pattern (statements body)
-    | _ -> arm_statements pattern (statements body)
+    | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+    | Decimal_string _ | Integer_literal _ | Negate _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+    | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _
+    | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> arm_statements pattern (statements body)
   and arm_statements ?(extendable = true) pattern = function
     | [document] ->
         (* rustfmt keeps a body after its arrow unless, in a block of its own,
@@ -472,12 +511,12 @@ let emit ~control ~linker program =
     | items -> pattern ^^ text " => " ^^ block items
   and flat_conditional condition yes no =
     text "if " ^^ expression condition ^^ text " { " ^^ expression yes ^^ text " } else " ^^
-      (match no with
+      (match[@warning "-4"] no with
        | Conditional (condition, yes, no) -> flat_conditional condition yes no
        | _ -> text "{ " ^^ expression no ^^ text " }")
   and broken_conditional condition yes no =
     if_header condition ^^ block (statements yes) ^^ text " else " ^^
-      (match no with
+      (match[@warning "-4"] no with
        | Conditional (condition, yes, no) -> broken_conditional condition yes no
        | _ -> block (statements no))
   (* [if] and its condition, then the space or line break before its block:
@@ -512,8 +551,12 @@ let emit ~control ~linker program =
     let rec appended accumulator = function
       | List_empty -> []
       | List_cons (head, rest, _, _) -> statement (call (accumulator ^ ".push_back") [head]) :: appended accumulator rest
-      | value -> [statement (call (accumulator ^ ".extend") [value])] in
-    let exit value = match recursion.shape, recursion.frames, recursion.accumulator with
+      | (Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+        | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+        | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_match _ | Project _
+        | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Closure _ | Let _
+        | Match _ | Vector _) as value -> [statement (call (accumulator ^ ".extend") [value])] in
+    let exit value = match[@warning "-4"] recursion.shape, recursion.frames, recursion.accumulator with
       | Forever _, Some _, _ -> [statement (text "break " ^^ expression value)]
       | _, _, Some accumulator -> appended accumulator value @ [statement (text ("return " ^ accumulator))]
       | _ -> [statement (text "return " ^^ expression value)] in
@@ -524,7 +567,7 @@ let emit ~control ~linker program =
       list.name ^ (if List.exists (fun (other : local) -> other.id = list.id) recursion.iterated
                    then ".next()" else ".pop_front()") in
     (* Whether leaving the loop returns its value as it is. *)
-    let returned = match recursion.shape, recursion.frames, recursion.accumulator with
+    let returned = match[@warning "-4"] recursion.shape, recursion.frames, recursion.accumulator with
       | Forever _, Some _, _ | _, _, Some _ -> false
       | _ -> true in
     (* The arms of a match on an option: what absence does, and the pattern
@@ -543,8 +586,11 @@ let emit ~control ~linker program =
       | Invoke (local, arguments) -> not (bound local) && List.for_all (borrowing fields) arguments
       | Borrow (Local _) -> true
       | Let _ | Closure _ -> false
-      | value -> List.for_all (borrowing fields) (children value) in
-    let rec go = function
+      | (Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+        | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+        | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _
+        | Invoke_value _ | Box _ | Shared_callable _ | Match _ | Vector _) as value -> List.for_all (borrowing fields) (children value) in
+    let rec go = function[@warning "-4"]
       | Exit value -> exit value
       | Next [] -> []
       (* A deque given back its front is pushed onto in place. *)
@@ -560,9 +606,16 @@ let emit ~control ~linker program =
           let values = List.mapi (fun position value ->
               if List.exists (fun (at, _, _) -> at = position) recursion.boxed
               then Call ("::std::boxed::Box::new", [value]) else value) values in
+          (* A frame of several values is a tuple, the push's sole
+             argument, which overflows it as rustfmt lets it. *)
           (match values with
            | [value] -> statement (call (stack ^ ".push") [value])
-           | _ -> statement (text (stack ^ ".push") ^^ delimited "(" ")" 60 [listed "(" ")" 60 values])) :: go rest
+           | _ ->
+               let tuple = listed "(" ")" 60 values in
+               let opened = choose (fun ~indent:_ ~column ~margin -> match flat_width tuple with
+                   | Some width when width <= 60 && column + width + 2 <= margin -> tuple
+                   | _ -> listed "(" ")" (-1) values) in
+               statement (text (stack ^ ".push(") ^^ opened ^^ text ")")) :: go rest
       | Bind (local, value, rest) -> compound (binding (text ("let " ^ local.name)) value) :: go rest
       | Branch (value, [constructor, fields, rest]) ->
           statement (text "let " ^^ pattern constructor fields (loop_uses rest) ^^ text " = " ^^ expression value) :: go rest
@@ -608,7 +661,7 @@ let emit ~control ~linker program =
           [compound (text ("match " ^ front list ^ " ") ^^ block [loop_arm (text none) nil; loop_arm (text head_pattern) cons])]
     (* An arm whose one statement fits on its line stays after the arrow; a
        match on its own is the arm's body, as rustfmt writes it. *)
-    and loop_arm pattern body = match body, go body with
+    and loop_arm pattern body = match[@warning "-4"] body, go body with
       | _, [] -> pattern ^^ text " => {}"
       | _, [document, true] ->
           let same = pattern ^^ text " => " ^^ document ^^ text "," and next = pattern ^^ text " => " ^^ braced [document, true] in
@@ -633,7 +686,7 @@ let emit ~control ~linker program =
         when List.exists (fun (other : local) -> other.id = list.id) recursion.iterated
              && not (Locals.mem list.id (loop_uses cons)) && not (assigns list cons)
              && not (Locals.mem list.id (uses final)) -> Some list.id
-      | _ -> None in
+      | While _ | Forever _ -> None in
     let setup = Option.fold ~none:[] ~some:(fun accumulator ->
         [text ("let mut " ^ accumulator ^ " = ") ^^ expression List_empty ^^ text ";"]) recursion.accumulator @
       List.filter_map (fun (list : local) ->
@@ -687,9 +740,8 @@ let emit ~control ~linker program =
          | Some _ -> setup @ [text ("let mut " ^ result ^ " = ") ^^ loop ^^ text ";"] @ resume
          | None -> setup @ [loop])
   (* A sole argument that is itself delimited, a conditional, or a borrow
-     of a call overflows its call, as rustfmt lets it, when the first line
-     still fits; otherwise it moves onto
-     a line of its own. One wider than a call's 60 columns of arguments, or
+     of a call or of a block overflows its call, as rustfmt lets it, when
+     the first line still fits; otherwise it moves onto a line of its own. One wider than a call's 60 columns of arguments, or
      too wide for the rest of the line, overflows broken, so a call that must
      break always does. *)
   and call ?broken ?trailing ?limit head arguments = called ?broken ?trailing ?limit (text head) arguments
@@ -699,16 +751,56 @@ let emit ~control ~linker program =
      sole argument is followed by that call's closing brackets, the
      [trailing] columns its last line needs, and is laid out within the
      [limit] columns from its start that rustfmt gives it. *)
+  (* A clone or a codata observation: its receiver and the fields and
+     clones that follow it, laid out as rustfmt lays out a chain. On one
+     line when it fits there, within 60 columns when it has more than one
+     suffix, and otherwise with each suffix on a line of its own: indented
+     under a receiver on one line, and level with the start of a receiver
+     broken over lines, which ends in its closing bracket. A receiver no
+     wider than an indentation takes the suffixes after it on its line. *)
+  and suffixed value =
+    let rec parts value = match[@warning "-4"] value with
+      | Clone inner -> let base, suffixes = parts inner in base, suffixes @ [".clone()"]
+      | Observation (inner, field, cloned) ->
+          let base, suffixes = parts inner in
+          base, suffixes @ (("." ^ field) :: if cloned then [".clone()"] else [])
+      | value -> receiver value, [] in
+    let base, suffixes = parts value in
+    let together = base ^^ concat (List.map text suffixes) in
+    let rec absorbed base = function
+      | suffix :: rest when Option.fold ~none:false ~some:(fun width -> width <= 4) (flat_width base) ->
+          absorbed (base ^^ text suffix) rest
+      | rest -> base, rest in
+    choose (fun ~indent ~column ~margin ->
+        let limit = match suffixes with [_] -> margin | _ -> min margin (column + 60) in
+        match layout_lines ~indent ~column ~margin together with
+        | [line] when columns line <= limit -> together
+        | _ ->
+            let base, suffixes = absorbed base suffixes in
+            let below = concat (List.map (fun suffix -> hardline ^^ text suffix) suffixes) in
+            match layout_lines ~indent ~column ~margin base with
+            | [_] -> base ^^ nest 4 below
+            | _ -> base ^^ below)
+  (* A closure's capture keyword and opening bar, and its parameters, each
+     with its type: a parameter the body never reads is marked unused by a
+     leading underscore, as a function's is. *)
+  and closure_opening closure = (if List.is_empty closure.captures then "" else "move ") ^ "|"
+  and closure_parameters closure =
+    let used = uses closure.body in
+    let parameter (local : local) =
+      if Locals.mem local.id used || String.starts_with ~prefix:"_" local.name then local.name else "_" ^ local.name in
+    List.map (fun ((local : local), kind) -> text (parameter local ^ ": " ^ ty kind)) closure.parameters
   and called ?(broken = false) ?(trailing = 0) ?limit head arguments =
     let head = match flat_width head with
       | Some width -> let flat = text (Pretty.render ~width:max_int head) in
           choose (fun ~indent:_ ~column ~margin -> if column + width <= margin then flat else head)
       | None -> head in
-    match arguments with
+    match[@warning "-4"] arguments with
     | [] -> head ^^ text "()"
     | [(Call _ | Invoke _ | Invoke_value _ | Box _ | Construct (_, _ :: _) | Convert _ | Closure _ | Match _
        | Let _ | List_cons _ | List_match _ | Shared_callable _ | Conditional _
-       | Borrow (Call _ | Invoke _ | Invoke_value _ | Box _ | Construct (_, _ :: _) | Convert _ | Closure _))
+       | Borrow (Call _ | Invoke _ | Invoke_value _ | Box _ | Construct (_, _ :: _) | Convert _ | Closure _
+                | Let _ | List_cons _ | List_match _ | Match _))
        as argument] ->
         let document = expression argument in
         let broken = broken || not (Option.fold ~none:false ~some:(fun width -> width <= 60) (flat_width document)) in
@@ -721,13 +813,20 @@ let emit ~control ~linker program =
           | Construct ({fields = None; tuple = false; _}, _)
           | Borrow (Call _ | Invoke _ | Invoke_value _ | Box _ | Convert _ | Construct ({fields = None; tuple = false; _}, _)) ->
               true
-          | _ -> false in
+          | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+          | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+          | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _
+          | Project _ | Observation _ | Closure _ | Let _ | Match _ | Vector _ -> false in
         (* A call of one argument as the sole argument spans lines only as
            the overflow, which leaves room for the brackets after it. *)
         let sole = nested && match argument with
           | Call (_, [_]) | Invoke (_, [_]) | Invoke_value (_, [_]) | Construct (_, [_]) | Box _ | Convert _ | Shared_callable _
           | Borrow (Call (_, [_]) | Invoke (_, [_]) | Invoke_value (_, [_]) | Construct (_, [_]) | Box _ | Convert _) -> true
-          | _ -> false in
+          | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _
+          | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _
+          | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _
+          | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Closure _ | Let _ | Match _
+          | Vector _ -> false in
         let limit_within = match limit, flat_width head with
           | Some limit, Some width -> Some (min 60 (limit - width - 2))
           | _ -> Some 60 in
@@ -751,22 +850,38 @@ let emit ~control ~linker program =
           | Borrow (Closure {body = Conditional (condition, yes, no); _}) ->
               Option.fold ~none:false ~some:(fun width -> width <= 50) (flat_width (flat_conditional condition yes no))
           | _ -> false in
-        let closure_fits ~indent ~column ~margin = match argument, flat_width head with
+        let closure_fits ~indent ~column ~margin = match[@warning "-4"] argument, flat_width head with
           (* A closure that captures clones is a block, which overflows. *)
           | (Closure {initializers = _ :: _; _} | Borrow (Closure {initializers = _ :: _; _})), _ -> true
-          | (Closure _ | Borrow (Closure _)), Some width ->
+          | (Closure closure | Borrow (Closure closure)), Some width ->
               let start = column + width + 1 in
+              let width_left = bound ~column ~margin - start - 1 in
+              let room = min 60 width_left in
+              (* rustfmt lays the parameters out on one line only within
+                 the rest of the line less the four columns of [|| {], which
+                 it reserves whatever the body. *)
+              let parameters = text (closure_opening closure) ^^ separate (text ", ") (closure_parameters closure)
+                               ^^ text "|" in
               (* Its closing brackets count on its last line, as they do when
                  it is printed. *)
               (match layout_lines ~indent ~column:start ~margin (opened ^^ text (String.make (trailing + 1) ')')) with
-               (* Its parameters stay on its first line, or the call is vertical. *)
+               (* Its parameters stay on its first line, or the call is
+                  vertical. That line is at most 60 columns wide, and
+                  leaves the closing parenthesis room within the bound. *)
                | first :: _ :: _ ->
-                   columns first - start + 1 <= min 60 (bound ~column ~margin - start - 1)
+                   columns first - start <= room
+                   && Option.fold ~none:false ~some:(fun width -> width + 3 <= width_left) (flat_width parameters)
                    && List.length (String.split_on_char '|' first) > 2
                    && not (conditional argument)
                | _ -> true) ||
               (not (conditional argument)
                && List.exists (fun line -> columns line > margin) (layout_lines ~indent ~column ~margin vertical))
+          (* rustfmt overflows a conditional or a match only when its
+             condition or scrutinee stays on the first line. *)
+          | (Conditional _ | Match _ | Borrow (Match _)), Some width ->
+              (match layout_lines ~indent ~column:(column + width + 1) ~margin opened with
+               | first :: _ -> String.ends_with ~suffix:"{" first
+               | [] -> true)
           | _ -> true in
         choose (fun ~indent ~column ~margin ->
             let bound = bound ~column ~margin in
@@ -784,8 +899,8 @@ let emit ~control ~linker program =
      as rustfmt lays them out. *)
   and listed opening closing limit values =
     let items = List.map trailed values in
-    let plain = delimited opening closing limit items in
-    match List.rev values, List.rev items with
+    let plain = mixed opening closing items (delimited opening closing limit items) in
+    match[@warning "-4"] List.rev values, List.rev items with
     | (Let _ | List_cons _ | List_match _ | Closure _ | Match _) :: _ :: _, last :: earlier ->
         let earlier = separate (text ", ") (List.rev earlier) in
         (match flat_width earlier with
@@ -803,10 +918,35 @@ let emit ~control ~linker program =
                  else plain)
          | _ -> plain)
     | _ -> plain
+  (* rustfmt packs a list it would otherwise break one item per line as
+     many to a line as fit, each followed by its comma, when every item is
+     simple and at most 10 columns wide: a literal or a name, possibly
+     borrowed, negated or dereferenced, or a field of one. *)
+  and mixed opening closing items vertical =
+    let simple item = match flat_width item with
+      | Some width when width <= 10 ->
+          let spelt = Pretty.render ~width:max_int item in
+          let rec unprefixed index =
+            if index < String.length spelt && String.contains "&*!-" spelt.[index] then unprefixed (index + 1) else index in
+          let start = unprefixed 0 in
+          let word = String.sub spelt start (String.length spelt - start) in
+          let part character = character = '_' || character = '.'
+                               || (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+                               || (character >= '0' && character <= '9') in
+          word <> "" && word.[0] <> '.' && String.for_all part word
+      | _ -> false in
+    if items = [] || not (List.for_all simple items) then vertical
+    else
+      let packed = text opening ^^ nest 4 (hardline ^^ fill (List.map (fun item -> item ^^ text ",") items))
+                   ^^ hardline ^^ text closing in
+      choose (fun ~indent ~column ~margin ->
+          match layout_lines ~indent ~column ~margin vertical with
+          | [_] -> vertical
+          | _ -> packed)
   (* A closure shared as an [Rc] opens its body after [Rc::new(]; a named
      callable fits within the call like any other argument. *)
   and shared ?(broken = false) ?trailing ?limit value =
-    call ~broken:(broken || match value with Closure _ -> true | _ -> false) ?trailing ?limit
+    call ~broken:(broken || match value with Closure _ -> true | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Let _ | Match _ | Vector _ -> false) ?trailing ?limit
       (spell Value "::std::rc::Rc::new") [value]
   (* A sole call argument laid out with its own arguments broken; a
      borrowed one overflows as what it borrows does. *)
@@ -823,7 +963,10 @@ let emit ~control ~linker program =
     | Box value -> call ~broken:true ?trailing ?limit (spell Value (link_item "Link::new")) [value]
     | Construct ({path; fields = None; tuple = false; _}, (_ :: _ as arguments)) ->
         call ~broken:true ?trailing ?limit (spell Value path) arguments
-    | _ -> expression value
+    | Local _ | Callback _ | Owned_callback _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _
+    | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Normalize_unsigned _
+    | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _
+    | Invoke_value _ | Closure _ | Let _ | Match _ | Vector _ -> expression value
   (* A value that one more column follows on its last line, a comma, a
      semicolon or a closing bracket: a call there leaves room for it, as
      rustfmt lays out a list's item, or a local's value, within one column
@@ -844,23 +987,32 @@ let emit ~control ~linker program =
     | Shared_callable value -> shared ~trailing:1 value
     | Construct ({path; fields = None; tuple = false; phantom = None; _}, (_ :: _ as arguments)) ->
         call ~trailing:1 (spell Value path) arguments
-    | _ -> expression value
-  and receiver value = match value with
+    | Local _ | Callback _ | Owned_callback _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _
+    | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Normalize_unsigned _
+    | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _
+    | Invoke_value _ | Closure _ | Let _ | Match _ | Vector _ -> expression value
+  and receiver value = match[@warning "-4"] value with
     | Local local when local.boxed -> text ("(*" ^ local.name ^ ")")
     | Local _ | Reference _ | Call _ | Invoke _ | Invoke_value _ | Clone _ | Box _ | Shared_callable _ | Construct _
     | Observation _ | Vector ((Vector_get _ | Vector_length _ | Vector_make _ | Vector_fold _ | Vector_scan _), _) ->
         expression value
     | Project (_, _, local) when not local.boxed -> in_place value
-    | _ -> text "(" ^^ in_place value ^^ text ")"
+    | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Boolean _ | Decimal_string _
+    | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+    | Normalize_unsigned _ | Word _ | List_cons _ | List_empty | List_match _ | Project _ | Closure _ | Let _
+    | Match _ | Vector _ -> text "(" ^^ in_place value ^^ text ")"
   (* A value read in place, borrowed or a method's receiver: a link, or a
      field holding one, is read through its [Deref] rather than given up. *)
-  and in_place value = match value with
+  and in_place value = match[@warning "-4"] value with
     | Local local when local.boxed -> text ("*" ^ local.name)
     | Project (value, field, local) ->
         let base = match value with
           | Local local when local.boxed -> text local.name
           | Local _ | Reference _ | Call _ | Invoke _ | Invoke_value _ | Project _ | Clone _ | Box _ -> in_place value
-          | _ -> text "(" ^^ expression value ^^ text ")" in
+          | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Boolean _ | Decimal_string _
+          | Integer_literal _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _
+          | Normalize_unsigned _ | Word _ | Construct _ | List_cons _ | List_empty | List_match _
+          | Observation _ | Shared_callable _ | Closure _ | Let _ | Match _ | Vector _ -> text "(" ^^ expression value ^^ text ")" in
         (if local.boxed then text "*" else empty) ^^ base ^^ text ("." ^ field)
     | _ -> expression value
   (* The precedence of a word operand on [Rust_word]'s scale. *)
@@ -879,7 +1031,7 @@ let emit ~control ~linker program =
   and boolean_operand minimum value =
     let precedence = match value with
       | Negate _ -> 80 | Equal _ -> 40 | Conjoin _ -> 30 | Disjoin _ -> 20
-      | Conditional _ | Match _ | Closure _ -> 0 | _ -> 100 in
+      | Conditional _ | Match _ | Closure _ -> 0 | Local _ | Callback _ | Owned_callback _ | Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _ | Let _ | Vector _ -> 100 in
     let document = expression value in
     if precedence < minimum then text "(" ^^ document ^^ text ")" else document
   (* Operands joined by one binary operator, laid out as rustfmt lays out
@@ -990,7 +1142,7 @@ let emit ~control ~linker program =
     | Some alias ->
       let native = match alias with
         | Vec_alias ->
-          (match datatype.constructors with
+          (match[@warning "-4"] datatype.constructors with
            | [_, [Named (_, [element])], _] -> spell Type "::std::vec::Vec" ^ "<" ^ ty element ^ ">"
            | _ -> Internal_error.violated "a vector alias has one constructor of one vector field")
         | Deque_alias ->
@@ -1048,7 +1200,7 @@ let emit ~control ~linker program =
         (* Each field's local, the links and the other fields numbered apart. *)
         let _, _, kinds = List.fold_left (fun (links, others, kinds) field -> match field with
             | Boxed _ -> links + 1, others, `Link links :: kinds
-            | _ -> links, others + 1, `Field others :: kinds) (0, 0, []) fields in
+            | Parameter _ | Named _ | Tuple _ | Shared _ | Slice _ | Callable _ | Opaque _ -> links, others + 1, `Field others :: kinds) (0, 0, []) fields in
         let kinds = List.rev kinds in
         let locals prefix = List.mapi (fun id kind ->
             let name = match kind with `Link number -> prefix ^ string_of_int number | `Field number -> "field" ^ string_of_int number in
@@ -1110,6 +1262,8 @@ let emit ~control ~linker program =
           text (name ^ if traits = [] then "" else ": " ^ String.concat " + " traits)) definition.generics @
         (noting := false;
          Fun.protect ~finally:(fun () -> noting := true) @@ fun () -> List.map (fun (callback : callable) ->
+            (* A unit result is left unwritten, as in a callable's type. *)
+            let returned = match[@warning "-4"] callback.result with Tuple [] -> "" | result -> " -> " ^ ty result in
             text (callback.name ^ ": " ^ spell Type (if callback.repeated then "::std::ops::Fn" else "::std::ops::FnOnce")) ^^
             (* rustfmt lays out a bound's arguments within the width of its
                whole parameter, as if the parameter's name were not before
@@ -1120,11 +1274,11 @@ let emit ~control ~linker program =
              let arguments = text "(" ^^ separate (text ", ") documents ^^ text ")" in
              let listed = delimited "(" ")" max_int documents in
              choose (fun ~indent:_ ~column ~margin ->
-                 match flat_width (arguments ^^ text (" -> " ^ ty callback.result)) with
+                 match flat_width (arguments ^^ text returned) with
                  | Some width when column - String.length callback.name - 2 + width + 1 <= margin ->
                      text (Pretty.render ~width:max_int arguments)
                  | _ -> listed)) ^^
-            text (" -> " ^ ty callback.result ^
+            text (returned ^
               (if callback.cloned then " + " ^ spell Type "::std::clone::Clone" else "") ^
               (if callback.escaping then " + 'static" else ""))) definition.callables) in
       let called_once name = List.exists (fun (callback : callable) ->
@@ -1133,11 +1287,11 @@ let emit ~control ~linker program =
           | Parameter name when called_once name -> Locals.add local.id 1 passable
           | Shared (Parameter name) when List.exists (fun (callback : callable) -> callback.name = name) definition.callables ->
               Locals.add local.id 1 passable
-          | _ -> passable) Locals.empty definition.parameters;
+          | Parameter _ | Named _ | Tuple _ | Boxed _ | Shared _ | Slice _ | Callable _ | Opaque _ -> passable) Locals.empty definition.parameters;
       (* Recognize a checked right fold over a native deque.  The callback is
          applied on unwind, so reverse iteration visits exactly the same
          values in the same order without native recursion. *)
-      let folded = match definition.parameters, definition.body with
+      let folded = match[@warning "-4"] definition.parameters, definition.body with
         | [(f, _); (base, _); (list, _)],
           List_match (Local input, _, Local empty, head, tail,
             Invoke (operation, [Local element; Call (callee, [callback; Local initial; Local rest])]))
@@ -1152,8 +1306,27 @@ let emit ~control ~linker program =
       let recursion = if Option.is_some folded then None else recursion_loop definition in
       let updated = Option.fold ~none:[] ~some:(fun (recursion : recursion_loop) -> recursion.updated) recursion in
       (* A parameter the definition never reads keeps its name, marked
-         unused by a leading underscore; one the loop assigns is mutable. *)
-      let used = List.fold_left (fun used (_, value) -> add used (uses value)) (uses definition.body) definition.conversions in
+         unused by a leading underscore; one the loop assigns is mutable.
+         Run as a loop, a definition no longer reads a parameter that its
+         self calls only passed on unchanged. *)
+      let rec loop_uses = function
+        | Exit value -> uses value
+        | Next assignments -> List.fold_left (fun used (_, value) -> add used (uses value)) Locals.empty assignments
+        | Then (Push_back value, body) -> add (uses value) (loop_uses body)
+        | Then (Push_frame values, body) -> List.fold_left (fun used value -> add used (uses value)) (loop_uses body) values
+        | Bind (_, value, body) -> add (uses value) (loop_uses body)
+        | Branch (value, branches) ->
+            List.fold_left (fun used (_, _, body) -> add used (loop_uses body)) (uses value) branches
+        | If (condition, yes, no) -> add (uses condition) (add (loop_uses yes) (loop_uses no))
+        | Pop (list, _, empty, front) -> Locals.add list.id 1 (add (loop_uses empty) (loop_uses front)) in
+      let body_uses = match recursion with
+        | None -> uses definition.body
+        | Some (recursion : recursion_loop) ->
+            let resumed = Option.fold ~none:Locals.empty ~some:(fun (_, _, call) -> uses call) recursion.frames in
+            add resumed (match recursion.shape with
+                | Forever body -> loop_uses body
+                | While (list, _, body, finished) -> Locals.add list.id 1 (add (loop_uses body) (uses finished))) in
+      let used = List.fold_left (fun used (_, value) -> add used (uses value)) body_uses definition.conversions in
       let parameters = List.map (fun ((local : local), kind) ->
           text ((if List.mem local.id updated then "mut " else "") ^
           (if Locals.mem local.id used || String.starts_with ~prefix:"_" local.name then local.name else "_" ^ local.name) ^
@@ -1174,7 +1347,7 @@ let emit ~control ~linker program =
            is too wide. *)
         | _ when flat_width flat_result > Some (2 * width - 100) ->
             text (") -> " ^ ty definition.result) ^^ hardline ^^ text "{"
-        | _ -> flat_result in
+        | Parameter _ | Named _ | Tuple _ | Boxed _ | Shared _ | Slice _ | Callable _ | Opaque _ -> flat_result in
       (* rustfmt keeps a signature on one line when it fits, then puts the
          parameters one per line, and then the generic parameters too. *)
       let signature =
@@ -1223,7 +1396,7 @@ let emit ~control ~linker program =
     | Boxed value | Shared value | Slice value -> predicate_in value
     | Callable (arguments, result) | Opaque (arguments, result) -> List.exists predicate_in (result :: arguments) in
   let rec predicate_typed value =
-    (match value with
+    (match[@warning "-4"] value with
      | Closure closure -> List.exists (fun (_, kind) -> predicate_in kind) closure.parameters
      | _ -> false) || List.exists predicate_typed (children value) in
   let mentions_predicate = function
@@ -1252,7 +1425,7 @@ let emit ~control ~linker program =
           | Boxed (Named ("::core::option::Option", _)) -> Some (destination.file, `Option)
           | Boxed (Tuple fields) -> Some (destination.file, `Tuple (List.length fields))
           | Boxed _ -> Some (destination.file, `Datatype)
-          | _ -> None) fields) item.constructors
+          | Parameter _ | Named _ | Tuple _ | Shared _ | Slice _ | Callable _ | Opaque _ -> None) fields) item.constructors
       | _ -> []) declarations |> List.sort_uniq compare in
   let declarations = declarations @ List.map (fun file ->
       {Layout.name = program.link; file; modules = []; visibility = Layout.Public},
@@ -1510,8 +1683,9 @@ pub mod %s {
           (String.split_on_char '\n' body |> List.map (fun line -> if line = "" then "" else "    " ^ line) |> String.concat "\n") ^ "\n}") children in
     (if imports = [] then "" else String.concat "\n" imports ^ "\n\n") ^ String.concat "\n\n" (here @ nested) in
   let parents = List.map (fun (datatype : datatype) -> datatype.documentation) program.datatypes in
+  let destination = Layout.destinations program.source.values in
   let companion = List.filter_map (fun (item : Functional_program.definition) ->
-      Option.map (fun document -> "## " ^ Layout.qualified ~separator:"::" (Internal_error.expected "Layout.find" (Layout.find program.source.values item.symbol.constant)) ^ "\n\n" ^
+      Option.map (fun document -> "## " ^ Layout.qualified ~separator:"::" (Internal_error.expected "Layout.destinations" (destination item.symbol.constant)) ^ "\n\n" ^
         (Doc_ir.markdown ~target_language:"rust" ~linker document).companion)
         (Functional_native.definition_documentation parents item)) program.source.source.order @
       List.filter_map (fun (datatype : datatype) -> Option.map (fun document -> "## " ^ Layout.qualified ~separator:"::" datatype.destination ^ "\n\n" ^
@@ -1561,8 +1735,14 @@ pub mod %s {
         Native_assumptions.corecursion program.source.source @
         Native_assumptions.mappings program.source.mappings}
 
-let serialize ?control _ ~linker program =
+let serialize ?control ?(on_event = fun _ -> ()) _ ~linker program =
   let control = Search_control.resolve control in
   match Rust_check.problems ~control program with
   | [] -> Ok (emit ~control ~linker program)
-  | problems -> Error problems
+  | faults ->
+      let by_source = List.fold_left (fun by_source (source, problem) -> match source with
+          | Some constant -> Terms.update constant (fun found -> Some (problem :: Option.value ~default:[] found)) by_source
+          | None -> by_source) Terms.empty faults in
+      Terms.iter (fun constant problems ->
+          on_event {Functional_native.constant; state = Failed; problems = List.rev problems; cause = None}) by_source;
+      Error (List.map snd faults)

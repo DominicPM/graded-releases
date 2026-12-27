@@ -5,10 +5,13 @@
 type budget_source = Explicit | Disabled
 
 type usage = { heap_bytes : int; live_bytes : int; estimated_live_bytes : int; limit_bytes : int option;
-               budget_source : budget_source; footprint_bytes : int option; physical_bytes : int option;
-               available_bytes : int option; major_collections : int; minor_collections : int }
+               budget_source : budget_source; footprint_bytes : int option; footprint_stop_bytes : int option;
+               physical_bytes : int option; available_bytes : int option; major_collections : int;
+               minor_collections : int }
 
-type exhaustion = Live_data of { live_bytes : int; budget_bytes : int }
+type exhaustion =
+  | Live_data of { live_bytes : int; budget_bytes : int }
+  | Footprint of { footprint_bytes : int; stop_bytes : int }
 
 let mebibyte = 1024 * 1024
 
@@ -30,8 +33,12 @@ let confirmation : confirmation option Atomic.t = Atomic.make None
 let collection_lock = Mutex.create ()
 
 (* A full collection of a large heap stops every domain for seconds, so the
-   throttle grows with the live data it last found: 5 s, or 2 s per GiB. *)
-let collection_interval live = Float.max 5. (2. *. float_of_int live /. float_of_int (1024 * 1024 * 1024))
+   throttle grows with the live data it last found, 5 s or 2 s per GiB, and
+   with how long it took: at most a twentieth of the time. A collection takes
+   1.3 to 2.7 s per GiB of live data on an unloaded host, so a throttle of
+   2 s per GiB alone let confirmations stop the world for most of the time. *)
+let collection_interval live ~took =
+  Float.max (20. *. took) (Float.max 5. (2. *. float_of_int live /. float_of_int (1024 * 1024 * 1024)))
 
 (* The operating system's measurements. The footprint and the memory the
    host has available are sampled at most every 250 ms; integer atomics
@@ -67,8 +74,8 @@ let available_percent = 20
 
 (* The runtime keeps released pools mapped until it compacts, so the
    footprint ratchets to its high-water mark. A footprint above the pressure
-   threshold compacts at most once a minute, and lowers the space overhead
-   until it recedes. The rest is measured from the last automatic
+   threshold, or retaining a passed peak ({!retaining}), compacts at most
+   once a minute; the former also lowers the space overhead until it recedes. The rest is measured from the last automatic
    compaction: one a caller asks for is the caller's choice, and holds
    automatic relief back for none of its own rest. *)
 let compaction_interval = 60.
@@ -78,8 +85,54 @@ let last_compaction = Atomic.make Float.neg_infinity
    by the last automatic compaction's duration. *)
 let compaction_seconds = Atomic.make 0.
 let compaction_rest () = Float.max compaction_interval (20. *. Atomic.get compaction_seconds)
+
+(* What a footprint holds beyond live data, which the runtime's statistics
+   leave out: chiefly the pools that collections released, which stay mapped
+   until a compaction returns them, and the pools that a few scattered
+   survivors keep, which only a compaction empties; then the minor heaps,
+   the program and native allocations. A working heap, which the space
+   overhead lets grow by little more than half again before a cycle sweeps
+   its garbage, with live data sampled at the end of the previous cycle,
+   stays within about two and a half times that sample. A footprint of
+   three times the live data and this much more retains the free space of a
+   peak that has passed, as when a large check or load ends: an editor's
+   server that had needed a 17 GB heap kept that footprint, in 233,794
+   mappings, while 2 GB were live, since neither its host's share nor an
+   idle spell came to compact it. *)
+let retained_factor = 3
+let retained_floor_bytes = 512 * mebibyte
 let pressured_overhead = 40
 let configured_overhead : int option Atomic.t = Atomic.make None
+
+(* A command protecting its host under a budget asked for stops once its
+   footprint reaches twice that budget, or 80% of physical memory, whichever
+   is less, and a compaction since it got there has not brought it back:
+   beyond that the host pages, and every process on it slows down. *)
+let footprint_stop_factor = 2
+let footprint_stop_percent = 80
+let stopping_footprint = Atomic.make false
+(* When the footprint was first seen at its stop, since it was last below. *)
+let footprint_crossed = Atomic.make Float.infinity
+(* When any compaction, asked for or automatic, last finished. *)
+let last_any_compaction = Atomic.make Float.neg_infinity
+
+(* The nanoseconds this process has spent in the full collections and
+   compactions run here, through each of which every domain stands still. *)
+let stopped_nanoseconds = Atomic.make 0
+
+let stood_still ~took = ignore (Atomic.fetch_and_add stopped_nanoseconds (int_of_float (took *. 1e9)))
+
+let stopped_seconds () = float_of_int (Atomic.get stopped_nanoseconds) /. 1e9
+
+type timer = { clock : unit -> float; started : float; stopped_before : int }
+
+let start_timer ?(clock = Unix.gettimeofday) () =
+  let stopped_before = Atomic.get stopped_nanoseconds in
+  {clock; started = clock (); stopped_before}
+
+let working_seconds timer =
+  let stopped = float_of_int (Atomic.get stopped_nanoseconds - timer.stopped_before) /. 1e9 in
+  Float.max 0. (timer.clock () -. timer.started -. stopped)
 
 let rec baseline (stat : Gc.stat) =
   let before = Atomic.get sample in
@@ -119,12 +172,14 @@ let install budget origin =
 
 let configure ~mebibytes =
   if mebibytes < 0 || mebibytes > max_int / mebibyte then invalid_arg "memory limit must be a nonnegative number of MiB";
+  Atomic.set stopping_footprint false;
   if mebibytes = 0 then install None Disabled else install (Some (mebibytes * mebibyte)) Explicit
 
 let install_host ~physical_bytes ~footprint ~available =
   Atomic.set host (if physical_bytes > 0 then Some {physical = physical_bytes; footprint; available} else None);
   Atomic.set footprint_at 0;
-  Atomic.set available_at 0
+  Atomic.set available_at 0;
+  Atomic.set footprint_crossed Float.infinity
 
 let sampled ~at ~sample measure =
   let now = int_of_float (Unix.gettimeofday () *. 1000.) and taken = Atomic.get at in
@@ -139,6 +194,18 @@ let sampled ~at ~sample measure =
 
 let footprint_of known = sampled ~at:footprint_at ~sample:footprint_sample known.footprint
 let available_of known = sampled ~at:available_at ~sample:available_sample known.available
+
+let protect_host () =
+  Atomic.set footprint_crossed Float.infinity;
+  Atomic.set stopping_footprint true
+
+let footprint_stop () =
+  if not (Atomic.get stopping_footprint) then None
+  else match Atomic.get limit, Atomic.get host with
+    | Some budget, Some known ->
+        let doubled = if budget > max_int / footprint_stop_factor then max_int else budget * footprint_stop_factor in
+        Some (min doubled (known.physical / 100 * footprint_stop_percent))
+    | None, _ | _, None -> None
 
 (* Whether the footprint has reached a share of physical memory: pressure to
    relieve, whether or not a budget is configured, and never a refusal. *)
@@ -155,6 +222,7 @@ let usage () =
    footprint_bytes = (match known with
        | Some known -> (match footprint_of known with 0 -> None | bytes -> Some bytes)
        | None -> None);
+   footprint_stop_bytes = footprint_stop ();
    physical_bytes = Option.map (fun known -> known.physical) known;
    available_bytes = (match known with
        | Some known -> (match available_of known with 0 -> None | bytes -> Some bytes)
@@ -220,6 +288,28 @@ let live_dangerous () =
   | Some known -> Option.is_some (host_live known)
   | None -> false
 
+let admits bytes =
+  (* The live data now: the estimate, which counts garbage allocated since
+     the last major collection, or a fresh collection's sample once the
+     estimate alone would refuse. *)
+  let estimate = estimated (polled ()) in
+  let live limit =
+    if estimate + bytes < limit then estimate
+    else match Atomic.get confirmation with
+      | Some confirmed when fresh confirmed (Unix.gettimeofday ()) -> min estimate confirmed.live
+      | Some _ | None -> estimate in
+  (match Atomic.get host with
+   | Some known -> let limit = implied_limit known in live limit + bytes < limit
+   | None -> true)
+  && (match Atomic.get limit with
+      | Some budget -> let threshold = budget / 4 * 3 in live threshold + bytes < threshold
+      | None -> true)
+
+let live_confirmed_dangerous () =
+  match Atomic.get host with
+  | Some known -> (match host_live known with Some (_, confirmed) -> confirmed | None -> false)
+  | None -> false
+
 let footprint_restraining () = footprint_reached backstop_percent
 
 (* Whether the host, as it reports, has less than [available_percent] of its
@@ -277,6 +367,152 @@ let describe_restraint = function
       Printf.sprintf "the host has %d%% of its memory available, below %d%%, whatever process holds the rest"
         (int_of_float (Float.round (100. *. float_of_int available_bytes /. float_of_int physical_bytes))) available_percent
 
+(* Work that a collection stopping the world holds up: the domains inside
+   {!working}, each counted once however deeply it nests; and of those, the
+   domains computing, that is not in a {!parked} wait. A domain computes
+   exactly while its working depth is positive and its parked depth zero,
+   and each scope's entry and exit changes [computing_count] by the change
+   of that condition, so that one atomic counts them. *)
+let working_count = Atomic.make 0
+let computing_count = Atomic.make 0
+let working_depth = Domain.DLS.new_key (fun () -> ref 0)
+let parked_depth = Domain.DLS.new_key (fun () -> ref 0)
+(* When the last domain computing stopped, or the process began. *)
+let idle_since = Atomic.make (Unix.gettimeofday ())
+
+let stop_computing () = if Atomic.fetch_and_add computing_count (-1) = 1 then Atomic.set idle_since (Unix.gettimeofday ())
+
+let scoped action ~enter ~leave =
+  enter ();
+  match action () with
+  | value -> leave (); value
+  | exception error ->
+      let backtrace = Printexc.get_raw_backtrace () in
+      leave ();
+      Printexc.raise_with_backtrace error backtrace
+
+let working action =
+  let depth = Domain.DLS.get working_depth and parked = Domain.DLS.get parked_depth in
+  scoped action
+    ~enter:(fun () ->
+        if !depth = 0 then (Atomic.incr working_count; if !parked = 0 then Atomic.incr computing_count);
+        incr depth)
+    ~leave:(fun () ->
+        decr depth;
+        if !depth = 0 then (Atomic.decr working_count; if !parked = 0 then stop_computing ()))
+
+let parked wait =
+  let depth = Domain.DLS.get parked_depth and working = Domain.DLS.get working_depth in
+  scoped wait
+    ~enter:(fun () -> if !depth = 0 && !working > 0 then stop_computing (); incr depth)
+    ~leave:(fun () -> decr depth; if !depth = 0 && !working > 0 then Atomic.incr computing_count)
+
+let working_domains () = Atomic.get working_count
+
+let computing_domains () = Atomic.get computing_count
+
+let computing_here () = !(Domain.DLS.get working_depth) > 0 && !(Domain.DLS.get parked_depth) = 0
+
+(* The domains computing other than the caller's. *)
+let others_computing () = Atomic.get computing_count - (if computing_here () then 1 else 0)
+
+let quiet_seconds () =
+  if Atomic.get computing_count > 0 then 0.
+  else Float.max 0. (Unix.gettimeofday () -. Atomic.get idle_since)
+
+let responsive = Atomic.make false
+let serve_responsively () = Atomic.set responsive true
+
+(* How long a stop of the world takes per byte of major heap, as the latest
+   of its kind took, for a compaction and for a full collection: at first
+   2 s per GiB, within the 1.3 to 2.7 s per GiB measured on one domain. *)
+let default_rate = 2. /. float_of_int (1024 * 1024 * 1024)
+let compaction_rate = Atomic.make default_rate
+let collection_rate = Atomic.make default_rate
+
+let predicted_pause ~compaction =
+  float_of_int ((Gc.quick_stat ()).heap_words * word_bytes)
+  *. Atomic.get (if compaction then compaction_rate else collection_rate)
+
+(* A process without work for this long, as a server whose editor and agents
+   are away, may be stopped for as long as a compaction takes: the research
+   service calls a service idle after as long. *)
+let quiet_spell = 300.
+
+(* Whether relief may stop the world now: in a batch command whenever it
+   asks, and in a responsive process only while no domain computes, its own
+   included, and either the pause would be short or nothing has computed
+   for [quiet_spell]. A domain {!parked} in a wait is not held up by a pause
+   beyond the end of its wait, and waits for work that a pause does not
+   prevent: counting it would let a request awaiting queued checks keep
+   every compaction away while the checks wait for one. *)
+let may_relieve ~compaction =
+  not (Atomic.get responsive)
+  || (Atomic.get computing_count = 0
+      && (predicted_pause ~compaction < 1. || quiet_seconds () >= quiet_spell))
+
+(* Whether a full collection may confirm live data for a refusal now: in a
+   responsive process only while no other domain computes. *)
+let may_confirm () = not (Atomic.get responsive) || others_computing () = 0
+
+type cause =
+  | Exhaustion_confirmation
+  | Budget_relief
+  | Host_live_confirmation
+  | Footprint_relief
+  | Retained_peak
+  | Drained
+  | Footprint_stop
+  | Requested of string
+
+type pause = { compaction : bool; cause : cause; seconds : float; heap_bytes : int; live_bytes : int; working : int }
+type pauses = { count : int; longest : pause option; latest : pause option }
+
+let long_pause_seconds = 1.
+
+(* Collections are started under the collection lock, so one domain at a
+   time updates the record. *)
+let pause_record = Atomic.make {count = 0; longest = None; latest = None}
+let pause_reporter : (pause -> unit) option Atomic.t = Atomic.make None
+
+let pauses () = Atomic.get pause_record
+let on_long_pause report = Atomic.set pause_reporter (Some report)
+
+let describe_cause = function
+  | Exhaustion_confirmation -> "confirming that live data reached the memory budget"
+  | Budget_relief -> "relieving the memory budget's pressure"
+  | Host_live_confirmation -> "confirming live data near the host's limit"
+  | Footprint_relief -> "relieving a footprint beyond 45% of the host's memory"
+  | Retained_peak -> "returning the free space of a passed peak"
+  | Drained -> "returning retained free space once no domain computed, the theory pool drained"
+  | Footprint_stop -> "a footprint at its stop"
+  | Requested reason -> reason
+
+let describe_pause pause =
+  Printf.sprintf "a %s for %s stopped every domain for %.1f s, on a major heap of %d MiB that kept %d MiB live, \
+                  while %d %s worked"
+    (if pause.compaction then "compaction" else "full collection") (describe_cause pause.cause) pause.seconds
+    (pause.heap_bytes / mebibyte) (pause.live_bytes / mebibyte) pause.working
+    (if pause.working = 1 then "domain" else "domains")
+
+(* Run a collection that stops the world, recording how long it took and
+   what it left. The caller holds the collection lock. *)
+let stop_world ~compaction cause collect =
+  let heap_bytes = (Gc.quick_stat ()).heap_words * word_bytes and working = Atomic.get working_count in
+  let started = Unix.gettimeofday () in
+  collect ();
+  let seconds = Float.max 0. (Unix.gettimeofday () -. started) in
+  if heap_bytes > 0 then Atomic.set (if compaction then compaction_rate else collection_rate) (seconds /. float_of_int heap_bytes);
+  let pause = {compaction; cause; seconds; heap_bytes; live_bytes = (Gc.quick_stat ()).live_words * word_bytes; working} in
+  let record = Atomic.get pause_record in
+  let longest = match record.longest with Some longest when longest.seconds >= seconds -> record.longest | _ -> Some pause in
+  stood_still ~took:seconds;
+  Atomic.set pause_record {count = record.count + 1; longest; latest = Some pause};
+  (if seconds >= long_pause_seconds then match Atomic.get pause_reporter with
+      | Some report -> (try report pause with error when not (Control_exception.is_control error) -> ())
+      | None -> ());
+  seconds
+
 let recovery = Domain.DLS.new_key (fun () -> false)
 
 (* Publish the live sample of a collection just completed. Reseed the
@@ -290,24 +526,24 @@ let record budget ~took =
   Atomic.set confirmation confirmed;
   confirmed
 
-let full_collection budget =
-  let started = Unix.gettimeofday () in
-  Gc.full_major ();
-  record budget ~took:(Float.max 0. (Unix.gettimeofday () -. started))
+let full_collection cause budget =
+  let took = stop_world ~compaction:false cause Gc.full_major in
+  record budget ~took
 
-let collect_owned () =
+let collect_owned cause =
   let budget = Atomic.get limit in
   let now = Unix.gettimeofday () in
   match Atomic.get confirmation with
-  | Some known when known.budget = budget && now >= known.at && now -. known.at < collection_interval known.live -> Some known
-  | _ -> full_collection budget
+  | Some known when known.budget = budget && now >= known.at && now -. known.at < collection_interval known.live ~took:known.took ->
+      Some known
+  | _ -> full_collection cause budget
 
 let collect () =
   (* Never wait for a collector: a poll may hold a theory or kernel-client
      lock that the collecting domain's pending callbacks need. The stack
      handler releases ownership before any exception/backtrace allocation. *)
-  if not (Mutex.try_lock collection_lock) then Atomic.get confirmation
-  else match collect_owned () with
+  if not (may_confirm ()) || not (Mutex.try_lock collection_lock) then Atomic.get confirmation
+  else match collect_owned Exhaustion_confirmation with
     | confirmed -> Mutex.unlock collection_lock; confirmed
     | exception exn -> Mutex.unlock collection_lock; raise exn
 
@@ -334,14 +570,13 @@ let confirmed_live numerator denominator =
 
 let confirmed_pressure () = Option.is_some (confirmed_live 3 4)
 
-let exhaustion () =
-  if Domain.DLS.get recovery then None else confirmed_live 1 1
-
-let exhausted () = Option.is_some (exhaustion ())
-
 let describe_exhaustion = function
   | Live_data {live_bytes; budget_bytes} ->
       Printf.sprintf "live heap data is %d MiB, over its budget of %d MiB" (live_bytes / mebibyte) (budget_bytes / mebibyte)
+  | Footprint {footprint_bytes; stop_bytes} ->
+      Printf.sprintf "the process footprint is %d MiB after a compaction, beyond its stop of %d MiB, which is twice \
+                      the live-data budget or %d%% of the host's memory, whichever is less"
+        (footprint_bytes / mebibyte) (stop_bytes / mebibyte) footprint_stop_percent
 
 let with_recovery action =
   let previous = Domain.DLS.get recovery in
@@ -349,11 +584,20 @@ let with_recovery action =
   | value -> Domain.DLS.set recovery previous; value
   | exception exn -> Domain.DLS.set recovery previous; raise exn
 
-let compact_owned ~automatic =
-  let started = Unix.gettimeofday () in
-  Gc.compact ();
+(* A drain of the theory pool asked for by a caller whose compaction could
+   not run ({!request_drain}); any compaction satisfies it. *)
+let drain_request = Atomic.make false
+(* When a drain was last given up, from which its rest counts. *)
+let last_abandoned = Atomic.make Float.neg_infinity
+(* The compactions this module has run, by which a drain knows its end. *)
+let compaction_count = Atomic.make 0
+
+let compact_owned ~automatic cause =
+  let took = stop_world ~compaction:true cause Gc.compact in
   let finished = Unix.gettimeofday () in
-  let took = Float.max 0. (finished -. started) in
+  Atomic.set drain_request false;
+  Atomic.incr compaction_count;
+  Atomic.set last_any_compaction finished;
   if automatic then (
     Atomic.set compaction_seconds took;
     Atomic.set last_compaction finished);
@@ -361,11 +605,73 @@ let compact_owned ~automatic =
   Atomic.set available_at 0;
   ignore (record (Atomic.get limit) ~took)
 
+(* A footprint at its stop stops work only once a compaction since it got
+   there, by whoever asked for it, has failed to bring it back: beyond live
+   data a footprint holds free pools that only a compaction returns. The
+   first poll to find it there compacts, unless another caller owns
+   collection, in which case a later poll decides. *)
+let footprint_exhaustion () =
+  match footprint_stop (), Atomic.get host with
+  | Some stop, Some known ->
+      let over () = let footprint = footprint_of known in if footprint >= stop then Some footprint else None in
+      (match over () with
+       | None -> Atomic.set footprint_crossed Float.infinity; None
+       | Some footprint ->
+           let now = Unix.gettimeofday () in
+           let crossed = Atomic.get footprint_crossed in
+           let crossed = if crossed <= now then crossed else (Atomic.set footprint_crossed now; now) in
+           if Atomic.get last_any_compaction >= crossed then Some (Footprint {footprint_bytes = footprint; stop_bytes = stop})
+           else if not (Mutex.try_lock collection_lock) then None
+           else match compact_owned ~automatic:false Footprint_stop with
+             | () ->
+                 Mutex.unlock collection_lock;
+                 Option.map (fun footprint -> Footprint {footprint_bytes = footprint; stop_bytes = stop}) (over ())
+             | exception exn -> Mutex.unlock collection_lock; raise exn)
+  | None, _ | _, None -> None
+
+let exhaustion () =
+  if Domain.DLS.get recovery then None
+  else match confirmed_live 1 1 with
+    | Some _ as live -> live
+    | None -> footprint_exhaustion ()
+
+let exhausted () = Option.is_some (exhaustion ())
+
 (* Explicit maintenance shares automatic collection ownership. In particular,
    a callback under the collector must never start another compaction. *)
-let compact () =
+let compact_if allowed ~reason =
   if not (Mutex.try_lock collection_lock) then false
-  else match compact_owned ~automatic:false with
+  else if not (allowed ()) then (Mutex.unlock collection_lock; false)
+  else match compact_owned ~automatic:false (Requested reason) with
+    | () -> Mutex.unlock collection_lock; true
+    | exception exn -> Mutex.unlock collection_lock; raise exn
+
+let compact ~reason = compact_if may_confirm ~reason
+
+let settle ~reason = compact_if (fun () -> may_relieve ~compaction:true) ~reason
+
+let compactions () = Atomic.get compaction_count
+
+let request_drain () = Atomic.set drain_request true
+let drain_requested () = Atomic.get drain_request
+
+let drain_rested () =
+  let now = Unix.gettimeofday () and last = Float.max (Atomic.get last_compaction) (Atomic.get last_abandoned) in
+  now < last || now -. last >= compaction_rest ()
+
+let abandon_drain () =
+  Atomic.set last_abandoned (Unix.gettimeofday ());
+  Atomic.set drain_request false
+
+(* A drained pool compacts whatever the pause: nothing computes, so no
+   request is being answered, and every one waiting waits for the queued
+   work that waits for this compaction. It counts as automatic, so that its
+   rest keeps a footprint it could not reduce from draining the pool again
+   at once. *)
+let compact_drained () =
+  if not (Mutex.try_lock collection_lock) then false
+  else if Atomic.get computing_count > 0 then (Mutex.unlock collection_lock; false)
+  else match compact_owned ~automatic:true Drained with
     | () -> Mutex.unlock collection_lock; true
     | exception exn -> Mutex.unlock collection_lock; raise exn
 
@@ -380,25 +686,39 @@ let automatic_compaction_can_relieve () =
       available_of known < known.physical / 100 * available_percent
       || (polled ()).live_words * word_bytes < known.physical / 100 * backstop_percent
 
+let retaining () =
+  match Atomic.get host with
+  | None -> false
+  | Some known ->
+      let live = (polled ()).live_words * word_bytes in
+      footprint_of known >= retained_factor * live + retained_floor_bytes
+
 let relieve_owned () =
-  if footprint_reached pressure_percent then (
+  let rested () = let now = Unix.gettimeofday () and last = Atomic.get last_compaction in
+    now < last || now -. last >= compaction_rest () in
+  (* A drain asked for compacts at the first relief that finds no domain
+     computing, whether or not the theory pool has work queued to drain. *)
+  if Atomic.get drain_request && Atomic.get computing_count = 0 then compact_owned ~automatic:true Drained
+  else if footprint_reached pressure_percent then (
     let settings = Gc.get () in
     if Option.is_none (Atomic.get configured_overhead) && settings.space_overhead > pressured_overhead then (
       Atomic.set configured_overhead (Some settings.space_overhead);
       Gc.set {settings with space_overhead = pressured_overhead});
-    let now = Unix.gettimeofday () and last = Atomic.get last_compaction in
-    if (now < last || now -. last >= compaction_rest ()) && automatic_compaction_can_relieve () then
-      compact_owned ~automatic:true)
-  else match Atomic.get configured_overhead with
-    | Some overhead -> Atomic.set configured_overhead None; Gc.set {(Gc.get ()) with space_overhead = overhead}
-    | None -> ()
+    if rested () && automatic_compaction_can_relieve () && may_relieve ~compaction:true then
+      compact_owned ~automatic:true Footprint_relief)
+  else (
+    (match Atomic.get configured_overhead with
+     | Some overhead -> Atomic.set configured_overhead None; Gc.set {(Gc.get ()) with space_overhead = overhead}
+     | None -> ());
+    if retaining () && rested () && may_relieve ~compaction:true then compact_owned ~automatic:true Retained_peak)
 
 (* Confirm an estimate that holds work back for the host's sake, once the
    last confirmation's rest has passed: the estimate counts garbage. *)
 let confirm_owned () =
   match Atomic.get host with
   | Some known -> (match host_live known with
-      | Some (_, false) -> ignore (full_collection (Atomic.get limit))
+      | Some (_, false) when may_relieve ~compaction:false -> ignore (full_collection Host_live_confirmation (Atomic.get limit))
+      | Some (_, false) -> ()
       | Some (_, true) | None -> ())
   | None -> ()
 
@@ -406,7 +726,7 @@ let reclaim () =
   (* The same nonblocking ownership as {!collect}: a compaction just
      published its sample, so the collections below are then throttled. *)
   if Mutex.try_lock collection_lock then
-    match relieve_owned (); if at 3 4 then ignore (collect_owned ()); confirm_owned () with
+    match relieve_owned (); if at 3 4 && may_relieve ~compaction:false then ignore (collect_owned Budget_relief); confirm_owned () with
     | () -> Mutex.unlock collection_lock
     | exception exn -> Mutex.unlock collection_lock; raise exn
 
@@ -435,3 +755,19 @@ let relieve () =
     if List.compare_lengths alive reliefs_now <> 0 then
       Mutex.protect reliefs_lock (fun () -> reliefs := List.filter (fun live -> List.memq live alive || not (List.memq live reliefs_now)) !reliefs)
   end
+
+module For_test = struct
+  let serve_in_batch () = Atomic.set responsive false
+
+  let forget_compactions () =
+    Atomic.set last_compaction Float.neg_infinity;
+    Atomic.set last_abandoned Float.neg_infinity;
+    Atomic.set drain_request false;
+    Atomic.set compaction_seconds 0.;
+    Atomic.set compaction_rate default_rate;
+    Atomic.set collection_rate default_rate
+
+  let predict_long_pauses () =
+    Atomic.set compaction_rate 1.;
+    Atomic.set collection_rate 1.
+end

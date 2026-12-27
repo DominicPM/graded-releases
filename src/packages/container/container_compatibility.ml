@@ -8,10 +8,19 @@ let bound_of goal theorems =
   List.fold_left (fun bound theorem -> World.join bound (grade theorem)) (term_support goal) theorems
 
 (* Prove [goal] by [tactic] at the grades of [goal] and [theorems], naming
-   the operation whose compatibility a failure leaves unshown. *)
+   the operation whose compatibility a failure leaves unshown. A container
+   layer and its laws are a function of the datatype alone, kept for every
+   proof that later stores it, some only when first wanted, so the proof
+   charges no work budget of the proof that happens to want it first
+   ({!Work_budget.uncharged}): it succeeds or fails alike wherever and
+   whenever it is wanted, bounded only by its tactic's own search. The
+   scopes around it still observe its work, so cancelling the request that
+   wants it stops it. Those of a list take about twenty thousand units of
+   work, and the relator of the SQL expression syntax more than ten million. *)
 let prove ~operation goal theorems tactic =
-  try Tactics.prove ~bound:(bound_of goal theorems) goal tactic
-  with Refusal.Refused message -> Refusal.refuse (Printf.sprintf "container compatibility: %s: %s" operation message)
+  try Work_budget.uncharged (fun () -> Tactics.prove ~bound:(bound_of goal theorems) goal tactic)
+  with Refusal.Refused {origin; reason = message} ->
+    Refusal.refuse_as origin (Printf.sprintf "container compatibility: %s: %s" operation message)
 
 (* Rewrite with the induction hypotheses and [rules], then once more after
    beta reduction, which applying a field's operation in public form

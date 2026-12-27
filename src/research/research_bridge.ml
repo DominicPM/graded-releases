@@ -14,7 +14,8 @@ open Research_wire
    so that if the authority goes away the session carries on in the
    standalone service, and once an authority accepts it again, it carries on
    there. A request naming a handle of the standalone service is served by
-   it, wherever the others go. *)
+   it, wherever the others go, until it holds no handle: then, while an
+   authority serves the session, it is closed. *)
 type service = { session : Mcp_server.session; issued : string -> bool; marker : string;
                  empty : unit -> bool; close : unit -> unit }
 
@@ -47,6 +48,7 @@ type bridge = {
   mutable control_open : bool;
   ended : bool Atomic.t;
   endpoint : endpoint;
+  marker : string option;  (** The text the authority's handles contain, if its handshake said. *)
   mutable pending : (string, pending) Hashtbl.t;
   mutable terminal_take : (unit -> pending_owner) option;
   mutable sending : pending option;
@@ -85,6 +87,22 @@ let[@warning "-4"] rec exists_string predicate = function
   | J.Object fields -> List.exists (fun (_, value) -> exists_string predicate value) fields
   | _ -> false
 
+(* Every string within a value that satisfies the predicate, once each, in
+   the order first met. *)
+let[@warning "-4"] strings_where predicate value =
+  let rec gather found = function
+    | J.String text -> if predicate text && not (List.mem text found) then text :: found else found
+    | J.Array items -> List.fold_left gather found items
+    | J.Object fields -> List.fold_left (fun found (_, value) -> gather found value) found fields
+    | _ -> found in
+  List.rev (gather [] value)
+
+(* How many lost handles a refusal names, and how many authorities whose
+   handles the router remembers as lost: enough for any session, while a
+   router that outlives many restarts keeps a bounded list. *)
+let lost_named = 20
+let lost_remembered = 16
+
 (* While the session has had an authority, a request needing a standalone
    service first waits this long for one to return, as a restarting editor's
    server does, polling this often. *)
@@ -100,7 +118,8 @@ let retry_last = 10.
    answering before closing its connection. *)
 let finish_seconds = 10.
 
-let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(require_build_match = false) ?(on_attached = ignore) ~root ~build ~standalone input output =
+let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(require_build_match = false)
+    ?(allow_build_mismatch = false) ?(on_attached = ignore) ~root ~build ~standalone input output =
   (* Only lost protocol output ends the session; every other failure is
      confined to the request it concerns. *)
   let output_lost = Atomic.make false in
@@ -174,6 +193,10 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
      session may be asked again, with the delay that set it. Whether the
      session has found an authority since it last waited for one. *)
   let declined = ref [] and reported = ref [] and backoff = ref [] and authority_seen = ref false in
+  (* The handle markers of authorities that went away, the latest first, each
+     with why: a request naming one of their handles is refused as lost,
+     rather than relayed to an authority that never issued it. *)
+  let lost = ref [] in
   (* What the router has learned of the session, guarded by [state_lock],
      which is taken within logical routing ownership when both are needed. *)
   let state_lock = Mutex.create () in
@@ -186,17 +209,31 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
      error at once and to the client as an MCP log message once it has
      initialized: an authority of another build, or the loss of the shared
      one. *)
-  let notices = ref [] in
+  let notices = ref [] and log_level = ref "debug" in
   let flush_notices () =
     if Mutex.protect state_lock (fun () -> !phase) = Mcp_server.Ready then
-      let pending = Mutex.protect state_lock (fun () -> let pending = !notices in notices := []; pending) in
-      List.iter (fun text ->
+      let pending, level = Mutex.protect state_lock (fun () -> let pending = !notices in notices := []; pending, !log_level) in
+      if Mcp_server.logs ~level "warning" then List.iter (fun text ->
           try send (J.Object ["jsonrpc", J.String "2.0"; "method", J.String "notifications/message";
                               "params", J.Object ["level", J.String "warning"; "logger", J.String "graded"; "data", J.String text]])
           with Sys_error _ | Unix.Unix_error _ -> ()) (List.rev pending) in
   let notify text =
     Mutex.protect state_lock (fun () -> notices := text :: !notices);
     flush_notices () in
+  (* Whether the client's results carry structured content, by the protocol
+     version its initialize asked for. *)
+  let structured () =
+    let requested = match Option.bind (Mutex.protect state_lock (fun () -> !initialize_line)) parse_line with
+      | Some message -> Option.bind (member "params" message) (text "protocolVersion")
+      | None -> None in
+    Mcp_server.structured_for requested in
+  (* A request the router itself refuses is answered in a tool failure's
+     shape, with its stable code, whatever the request. *)
+  let refuse_request ~method_ id code failure =
+    send (Mcp_server.failure ~structured:(structured ()) ~tool_call:(method_ = Some "tools/call") id code failure) in
+  let method_of fields = match[@warning "-4"] List.assoc_opt "method" fields with
+    | Some (J.String name) -> Some name
+    | _ -> None in
   let replay_initialize () =
     (* Only an object can be replayed. *)
     match[@warning "-4"] Option.bind (Mutex.protect state_lock (fun () -> !initialize_line)) parse_line with
@@ -276,10 +313,13 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
     if Option.is_none !local && lightweight line then answer_lightly line
     (* Only a request with an identifier gets an error. *)
     else if require_shared then (
-      match List.assoc_opt "id" (line_members ["id"] line) with
+      let fields = line_members ["id"; "method"] line in
+      match List.assoc_opt "id" fields with
       | Some (J.String _ | J.Number _ as id) ->
-          send (Mcp_server.error id (-32001) ("A shared research authority is required, but " ^ Atomic.get standalone_reason
-                                              ^ "; start graded_mcp --serve for this root or its language server. No standalone service was created."))
+          refuse_request ~method_:(method_of fields) id (-32001)
+            (Tool_failure.make ~retryable:true Research_unavailable
+               ("A shared research authority is required, but " ^ Atomic.get standalone_reason
+                ^ "; start graded_mcp --serve for this root or its language server. No standalone service was created."))
       | _ -> ())[@warning "-4"]
     else (
       let l = ensure_local () in
@@ -292,12 +332,16 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
     match serve_locally line with
     | () -> ()
     | exception error when Graded.Control_exception.confined error && not (Atomic.get output_lost) ->
-        let reason = Graded.Internal_error.describe error in
-        (try report ("the standalone research service could not serve a request: " ^ reason) with Sys_error _ -> ());
+        let failure = match Tool_failure.of_exception error with
+          | Some failure -> failure
+          | None -> Tool_failure.make Internal_exception (Graded.Internal_error.describe error) in
+        (try report ("the standalone research service could not serve a request: " ^ failure.error) with Sys_error _ -> ());
         (* Only a request with an identifier gets an error. *)
-        match[@warning "-4"] List.assoc_opt "id" (line_members ["id"] line) with
+        let fields = line_members ["id"; "method"] line in
+        match[@warning "-4"] List.assoc_opt "id" fields with
         | Some (J.String _ | J.Number _ as id) ->
-            send (Mcp_server.error id (-32603) ("The standalone research service could not serve this request: " ^ reason))
+            refuse_request ~method_:(method_of fields) id (-32603)
+              {failure with error = "The standalone research service could not serve this request: " ^ failure.error}
         | _ -> () in
   let continuation = if require_shared then "standalone fallback is disabled; wait for a shared authority"
     else "research continues in a standalone service, where the departed authority's handles are unknown" in
@@ -309,6 +353,30 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
          | Some params -> exists_string service.issued params
          | None -> false)
     | _ -> false in
+  (* The handles of authorities that went away that a line names, with why
+     the latest of them went: their markers are looked for first, so that
+     most lines are never built. A marker the attached authority uses again
+     is not lost. *)
+  let names_lost line =
+    let current = match !bridge with Some b -> b.marker | None -> None in
+    match List.filter (fun (marker, _) -> Some marker <> current && contains ~sub:marker line) !lost with
+    | [] -> None
+    | markers ->
+        match Option.bind (parse_line line) (member "params") with
+        | None -> None
+        | Some params ->
+            let handles = strings_where (fun text -> List.exists (fun (marker, _) -> contains ~sub:marker text) markers) params in
+            if handles = [] then None else Some (handles, snd (List.hd markers)) in
+  let refuse_lost ~method_ id (handles, reason) =
+    let named = List.take lost_named handles and more = List.length handles - lost_named in
+    refuse_request ~method_ id (-32602)
+      (Tool_failure.make Handle_lost
+         (Printf.sprintf "%s %s issued by a research authority that this session lost when %s, and %s gone with it, \
+                          whatever serves the session now; reopen what is needed: restore a checkpoint, submit the job \
+                          again or prepare the edit again"
+            (String.concat ", " named ^ (if more > 0 then Printf.sprintf " and %d more" more else ""))
+            (if List.length handles = 1 then "was" else "were") reason
+            (if List.length handles = 1 then "is" else "are"))) in
   let remove_pending_locked b request =
     match Hashtbl.find_opt b.pending request.key with
     | Some current when current == request ->
@@ -335,8 +403,11 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
         (try Unix.shutdown b.control_fd Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ());
         checkpoint For_test.Bridge_retired;
         Atomic.set standalone_reason reason;
+        Option.iter (fun marker ->
+            lost := List.take lost_remembered ((marker, reason) :: List.remove_assoc marker !lost)) b.marker;
         notify (Printf.sprintf "the shared research authority was lost: %s; the contexts, branches, jobs and edit tokens it \
-                                issued are gone and must be reopened, and %s" reason continuation);
+                                issued are gone and must be reopened, and a call naming one is refused with handle.lost; \
+                                %s" reason continuation);
         report (reason ^ (if require_shared then "; waiting for a shared research authority; standalone fallback is disabled"
                   else "; the session continues with the next authority to accept it, or else in a standalone research service"));
         list_changed ();
@@ -348,8 +419,9 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
                 if request.delivery = Pending then (request.delivery <- Failing; true) else false) in
             if claimed then (
               if request.method_ = "tools/call" then
-                send (Mcp_server.error request.id (-32603)
-                        ("This tool call's outcome is unknown: " ^ reason ^ " before it was answered; " ^ continuation))
+                refuse_request ~method_:(Some request.method_) request.id (-32603)
+                  (Tool_failure.make Research_authority_lost
+                     ("This tool call's outcome is unknown: " ^ reason ^ " before it was answered; " ^ continuation))
               else (
                 if request.method_ = "tools/list" then Atomic.set listed true;
                 serve_confined request.line);
@@ -473,7 +545,7 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
               if !cleanup_failed then raise !cleanup_error) in
   (* Prepare and spawn outside routing ownership. A child cannot read, close or
      fall back until its complete owner has been published. *)
-  let open_bridge endpoint fd =
+  let open_bridge endpoint ~marker fd =
     match
       let observed = Mutex.protect state_lock (fun () -> !phase) in
       let catch_up = match observed, replay_initialize () with
@@ -488,7 +560,7 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
          let ended = Atomic.make false and decision = Atomic.make 0 and response_error = ref Exit in
          let empty_pending = Hashtbl.create 0 in
          let terminal_owner = {requests = empty_pending; sending = None} in
-         let b = {fd; control_fd; control_open = true; endpoint; ended; pending = Hashtbl.create 16;
+         let b = {fd; control_fd; control_open = true; endpoint; marker; ended; pending = Hashtbl.create 16;
                   terminal_take = None; sending = None; wire_bytes = 0; retained_bytes = 0; reader = None} in
          let owned = Some b and checkpoint = Domain.DLS.get For_test.hook in
          (* Prepare both lock callbacks before spawning or publishing. Fatal
@@ -543,8 +615,13 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
         with_route (fun () -> declined := []; reported := []);
         on_attached endpoint;
         retire_local ();
-        if with_route (fun () -> Option.is_some !local) then
-          report ("a " ^ description endpoint ^ " accepted the session, so research continues there; handles of the standalone service remain usable")
+        if with_route (fun () -> Option.is_some !local) then (
+          let text = "a " ^ description endpoint ^ " accepted the session, so research continues there; the handles \
+                      of the standalone service remain usable, and keep it and its memory until they are released: \
+                      save a branch to keep with graded_manage checkpoint and restore it here, then release the \
+                      standalone handles, whereupon that service is closed" in
+          report text;
+          notify text)
     | exception Bridge_unavailable -> Unix.close fd
     | exception error -> Unix.close fd; Printexc.raise_with_backtrace error (Printexc.get_raw_backtrace ()) in
   let take_retired_locked () = let owned = !retired in retired := None; owned in
@@ -565,9 +642,17 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
     backoff := List.remove_assoc endpoint !backoff;
     reported := List.remove_assoc endpoint !reported in
   let mismatch endpoint theirs =
-    let text = Printf.sprintf "attached to the %s, which is build %s while this graded_mcp is build %s; style, structure and \
-                               proof rules at commit and apply come from the authority's build (start graded_mcp with \
-                               --require-build-match to refuse such an authority)" (description endpoint) theirs build in
+    let text =
+      if allow_build_mismatch then
+        Printf.sprintf "attached to the %s, which is build %s while this graded_mcp is build %s; style, structure and \
+                        proof rules at commit and apply come from the authority's build, as --allow-build-mismatch \
+                        accepts, and each receipt says buildMismatch" (description endpoint) theirs build
+      else
+        Printf.sprintf "attached to the %s, which is build %s while this graded_mcp is build %s; research is served, \
+                        but graded_commit and graded_apply are refused with commit.build_mismatch, since the \
+                        authority's style, structure and proof rules would decide them (start graded_mcp with \
+                        --allow-build-mismatch to accept them, or with --require-build-match to refuse such an \
+                        authority)" (description endpoint) theirs build in
     report text;
     notify text in
   (* Why this endpoint does not serve the session, or [None] if none listens
@@ -593,9 +678,9 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
            authority of its own, yields the session to that authority: the
            bridge's build is the newest the user has run, and the rules for
            style, structure and proof search come from the authority's. *)
-        let endpoint, attachment = match attach_to endpoint ~root ~build with
+        let endpoint, attachment = match attach_to ~allow_build_mismatch endpoint ~root ~build with
           | Attached {descriptor; build = theirs} as attached when endpoint = Editor && theirs <> build ->
-              (match attach_to Headless ~root ~build with
+              (match attach_to ~allow_build_mismatch Headless ~root ~build with
                | Attached {build = other; _} as alternative when other = build -> Unix.close descriptor; Headless, alternative
                | Attached {descriptor = spare; _} -> Unix.close spare; endpoint, attached
                | Refused _ | Unavailable _ | Absent -> endpoint, attached)
@@ -606,11 +691,11 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
              Unix.close descriptor;
              refuse endpoint (Printf.sprintf "the %s is build %s, but this graded_mcp is build %s, and --require-build-match was given"
                                 (description endpoint) theirs build)
-         | Attached {descriptor; build = theirs} ->
+         | Attached {descriptor; build = theirs; marker} ->
              forget endpoint;
              authority_seen := true;
              if theirs <> build then mismatch endpoint theirs;
-             open_bridge endpoint descriptor;
+             open_bridge endpoint ~marker descriptor;
              list_changed ();
              None
          | Refused reason -> refuse endpoint reason
@@ -689,6 +774,15 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
         if method_ = Some "initialize" && id <> None then
           Mutex.protect state_lock (fun () ->
               if !phase = Mcp_server.New then (initialize := Option.map key id; initialize_line := Some line));
+        (* The bridge's own warnings follow the level the client chose; the
+           request itself is answered by whoever serves the session. *)
+        if method_ = Some "logging/setLevel" && id <> None then
+          (match Option.bind (Option.bind (parse_line line) (member "params")) (text "level") with
+           | Some level when List.mem level Mcp_server.log_levels -> Mutex.protect state_lock (fun () -> log_level := level)
+           | Some _ | None -> ());
+        match id, names_lost line with
+        | Some id, Some lost -> refuse_lost ~method_ id lost
+        | (Some _ | None), _ ->
         if names_local line then serve_confined line
         else (
           match !bridge with
@@ -701,9 +795,11 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
                        without allocating its requests' answers. *)
                     let explanation = if method_ = "tools/call" then "this tool call was answered, so its outcome is unknown"
                       else "this request was answered" in
-                    let failure = Mcp_server.encoded (Mcp_server.error id (-32603)
-                        ("The research bridge to the " ^ description b.endpoint ^ " failed before " ^ explanation
-                         ^ "; the bridge session ends")) in
+                    let failure = Mcp_server.encoded
+                        (Mcp_server.failure ~structured:(structured ()) ~tool_call:(method_ = "tools/call") id (-32603)
+                           (Tool_failure.make Research_authority_lost
+                              ("The research bridge to the " ^ description b.endpoint ^ " failed before " ^ explanation
+                               ^ "; the bridge session ends"))) in
                     let retained = string_retained line + string_retained id_key + string_retained failure
                       + string_retained method_ + J.retained_bytes ~max_bytes:pending_limit id + 24 * (Sys.word_size / 8) in
                     Mutex.protect state_lock (fun () ->
@@ -722,7 +818,9 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
                 | _ -> None in
               match id, method_, request with
               | Some id, Some _, None ->
-                  send (Mcp_server.error id (-32000) "the attachment's pending request budget is full or its ID is already pending; wait for its replies")
+                  refuse_request ~method_ id (-32000)
+                    (Tool_failure.make ~retryable:true Capacity
+                       "the attachment's pending request budget is full or its ID is already pending; wait for its replies")
               | _ -> forward b ?request:(Option.map (fun request -> request.id) request) line)) in
 
   let mark_closed_locked () = input_closed := true in
@@ -774,6 +872,10 @@ let serve_agent ?(attach_to_authority = true) ?(require_shared = false) ?(requir
             | Some (J.String _ | J.Number _), _ -> false
             | _, Some (J.String ("notifications/initialized" | "notifications/cancelled")) -> true
             | _ -> false in
+          (* Every line first gives a standalone service that an authority
+             has made redundant the chance to close, once its last handle is
+             released and its calls have ended. *)
+          retire_local ();
           if not notification && with_route (fun () -> not (Atomic.get terminal) && not (names_local line)) then (
             try_attach ();
             let[@warning "-4"] request = match List.assoc_opt "id" fields with Some (J.String _ | J.Number _) -> true | _ -> false in

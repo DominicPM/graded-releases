@@ -38,13 +38,19 @@ let displayed_where_cited site entity =
   && (Option.is_some (Entity_index.command site.index entity)
       || Option.is_none (Foundation.provenance ~base:site.base entity))
 
-let note site ~fallback entity =
+(* A card displayed where it is cited reads only its own fact of the
+   citing theory's scope ({!build}), so the scope kept for it holds that
+   fact alone: a theory's whole fact table holds every theorem of its
+   ancestry, which nothing else keeps once the theory is frozen. *)
+let note site ~fallback (entity : Documentation.entity) =
   let key = Entity_index.key entity and name = View.name fallback in
   Mutex.protect site.lock (fun () ->
       match Hashtbl.find_opt site.cited key with
       | Some (_, kept, _) when String.compare (Theory_name.to_string kept) (Theory_name.to_string name) <= 0 -> ()
       | Some _ | None ->
-          Hashtbl.replace site.cited key (entity, name, if displayed_where_cited site entity then Some fallback else None))
+          let displayed = if not (displayed_where_cited site entity) then None
+            else Some (View.only_facts (fun fact -> entity.kind = Fact && Ident.equal fact entity.name) fallback) in
+          Hashtbl.replace site.cited key (entity, name, displayed))
 
 let cite site ~fallback entity = if unowned site entity then note site ~fallback entity
 
@@ -399,11 +405,23 @@ let cited site =
       (Hashtbl.find_opt written (range_key range)) in
   let contexts = Hashtbl.create 16 in
   let base = View.of_theory site.base in
+  (* Each citing theory's scope was kept with only the fact of each card
+     displayed in it ({!note}): its cards are written in one scope holding
+     all of them. *)
+  let gathered = Hashtbl.create 16 in
+  List.iter (fun (_, (_, _, fallback)) -> Option.iter (fun theory ->
+      let name = Theory_name.to_string (View.name theory) in
+      Hashtbl.replace gathered name (match Hashtbl.find_opt gathered name with
+        | Some kept -> View.with_facts_of kept theory
+        | None -> theory)) fallback) cited;
   let context theory =
     let name = Theory_name.to_string (View.name theory) in
     match Hashtbl.find_opt contexts name with
     | Some cards -> cards
     | None ->
+        let theory = match Hashtbl.find_opt gathered name with
+          | Some gathered -> View.with_facts_of theory gathered
+          | None -> theory in
         let cards = scoped site ~owner:(View.name theory) ~commands:[||] ~source theory in
         Hashtbl.add contexts name cards;
         cards in

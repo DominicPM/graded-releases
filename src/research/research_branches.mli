@@ -96,10 +96,12 @@ val capture_live : Research_environment.t -> ?version:int -> uri:string -> line:
     not open in an editor is at version 0. With [version], the document must
     be at exactly that version, not merely no later: any other raises
     {!Tool_failure.Failed} with [source.version], naming the current one.
-    Without it the capture is of the current version. A warm
-    image without command contexts supplies its final context after the last
-    command, preserving nominal identities; an interior position instead
-    fails with [source.context_unavailable]. *)
+    Without it the capture is of the current version. After the last
+    command, outside any proof, the context is the theory importers hold,
+    preserving its nominal identities, even where the source was checked
+    again since. A warm image without command contexts supplies only that
+    final context: an interior position of it fails with
+    [source.context_unavailable]. *)
 
 (** {1 Branches} *)
 

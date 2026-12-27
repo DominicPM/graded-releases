@@ -74,7 +74,10 @@ val prove : Algebra_laws.environment -> Tactics.goal -> (thm, string) result
     that were left as atoms for want of their laws.  This is the entry for a
     driver that composes decision procedures over one goal: it neither
     raises on a refusal nor changes the goal, and an exhausted budget still
-    escapes as {!Search_control.Resource_limit}. *)
+    escapes as {!Search_control.Resource_limit}.  A kernel refusal of its
+    own inferences is a defect, not a reason another procedure might do
+    better, and is raised as a {!Refusal.Refused} of origin
+    {!Refusal.Fault}. *)
 
 val bitwise_tactic : Algebra_laws.environment -> Tactics.tactic
 (** {!prove} as a tactic, closing the goal or failing with the reason. *)

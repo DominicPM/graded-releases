@@ -23,6 +23,10 @@
     and, where a theory of the loaded ancestry that no import makes visible
     registers it, that theory.
 
+    Where the cleared sides are not one polynomial, the equational
+    assumptions of the goal are used as rewrites, as {!Ring.ring_tactic} uses
+    them: with [c = 0] among the facts, [x - c ⋅ y / 2 = x] is proved.
+
     Each hypothesis [f ≠ 0] is discharged by a fact of the goal, a premise
     or a chained fact, [g ≠ 0] or [0 ≠ g], where [ring] proves [g] equal to
     [f], to [-f], or, for an atom [f], to the monomial [g] that has it as a

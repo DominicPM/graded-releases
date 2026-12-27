@@ -24,7 +24,8 @@ let entries ~theory ~uri (limits : Slow_proof.limits) (report : Slow_proof.repor
       J.Object (common @ ["kind", J.String "declaration"; "line", J.integer declaration.line;
                           "declaration", J.String declaration.heading; "seconds", seconds declaration.seconds;
                           "share", share declaration.share; "severity", J.String (severity_name declaration.severity);
-                          "advice", J.String (Slow_proof.advice_code declaration.advice)]
+                          "advice", J.String (Slow_proof.advice_code declaration.advice);
+                          "methods", J.Array (List.map (fun name -> J.String name) declaration.methods)]
                 @ call_fields declaration.advice)) report.declarations in
   let theory_entry = match report.theory with
     | None -> []

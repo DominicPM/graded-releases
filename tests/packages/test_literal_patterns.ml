@@ -290,10 +290,6 @@ lemma single_test :
         "∀(z : ℤ) (a : ℕ) (b : ℕ) (d : ℕ). (case z of -1 ⇒ a | 0 ⇒ b | _ ⇒ d) = (case z of -1 ⇒ a | 0 ⇒ b | _ ⇒ d)" (display "negated_chain");
       check_eq "one test stays a conditional" ~show:Fun.id
         "∀(x : string) (a : ℕ) (b : ℕ). (if x == \"a\" then a else b) = (if x == \"a\" then a else b)" (display "single_test"));
-  let contains text part =
-    let n = String.length part in
-    let rec loop i = i + n <= String.length text && (String.sub text i n = part || loop (i + 1)) in
-    loop 0 in
   let refused name fragment source =
     run name (fun () ->
         match check_theory theory "Literals" (preamble ^ source) with

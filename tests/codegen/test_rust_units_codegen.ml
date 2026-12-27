@@ -2,8 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 let entry = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "RustUnits" ({|theory RustUnits where
 import Data.Boolean.Basic
 |} ^ Presentations.imports ^ {|open Data.Boolean.Basic
@@ -14,6 +13,14 @@ def invert : bool → bool where invert value = (if value then False else True)
 def delegate : bool → bool where delegate value = invert value
 data label = Label
 def tagged : label → label where tagged value = value
+/// The first of eight truth values.
+def first_of : bool → bool → bool → bool → bool → bool → bool → bool → bool where
+  first_of a b c d e f g h = a
+/// The last of eight truth values, through a call whose arguments are too
+/// wide together for one line of a call.
+def last_of : bool → bool → bool → bool → bool → bool → bool → bool → bool where
+  last_of argument_1 argument_2 argument_3 argument_4 argument_5 argument_6 argument_7 argument_8 =
+    first_of argument_8 argument_7 argument_6 argument_5 argument_4 argument_3 argument_2 argument_1
 |})
 let theory = entry.theory
 let input roots rules =
@@ -30,16 +37,10 @@ let input roots rules =
   chosen (Functional_configuration.resolve ~contexts ~polymorphic_datatypes:true ~policy:Rust_functional.policy
       ~default_file:Rust_functional.default_file ~datatype_name:Rust_functional.datatype_name
       ~constructor_name:Rust_functional.constructor_name theory target source)
-let contains text part =
-  let rec loop offset = offset + String.length part <= String.length text &&
-      (String.sub text offset (String.length part) = part || loop (offset + 1)) in loop 0
 let candidate input = chosen (Rust_functional.serialize Rust_backend.defaults ~linker:(fun _ -> None)
     (chosen (Rust_functional.lower Rust_backend.defaults input)))
 let native checks candidate =
-  let directory = Filename.temp_file "graded-independent-rust-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name))
-      (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-independent-rust-" (fun directory ->
     List.iter (fun (artifact : Native.artifact) -> if artifact.role = Source then begin
         let client = Filename.concat directory artifact.path in
         Out_channel.with_open_bin client (fun output -> output_string output artifact.contents;
@@ -107,4 +108,20 @@ modules=['scope']
          | [{code = Problem.RustForm; message; primary = Some _; _}] ->
              List.for_all (contains message) ["function identity in lib.rs"; "for RustUnits.identity"; "a deque"]
          | _ -> false));
+  run "use declarations are ordered as rustfmt orders them" (fun () ->
+    let scope = Target_path.scope Rust ~declared:[] in
+    (* Numbered names, underscores, case and nesting, which a plain
+       comparison of spellings orders differently from rustfmt. *)
+    List.iter (fun segments -> ignore (Target_path.render scope (Target_path.path Type segments)))
+      [["crate"; "Resume10"]; ["crate"; "Resume9"]; ["crate"; "Resume1"]; ["crate"; "Resume01"];
+       ["crate"; "Resume_1"]; ["crate"; "FooBar"]; ["crate"; "Foo_bar"]; ["crate"; "outer"; "Inner"];
+       ["crate"; "outer2"; "Middle"]; ["crate"; "outer_x"; "Last"]; ["std"; "collections"; "VecDeque"]; ["core"; "cell"; "Cell"]];
+    let declarations = String.concat "\n" (Target_path.imports scope) ^ "\n" in
+    check ("every path needs its own import: " ^ declarations) (List.length (Target_path.imports scope) = 12);
+    Native_client.rust_formatted declarations);
+  run "short simple arguments too wide for one line share lines as rustfmt packs them" (fun () ->
+    let generated = candidate (input ["last_of"] "") in
+    let source = List.find (fun (artifact : Native.artifact) -> artifact.path = "lib.rs") generated.artifacts in
+    check "the arguments share a line" (contains source.contents "argument_8, argument_7,");
+    Native_client.rust_formatted source.contents);
   finish ()

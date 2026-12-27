@@ -3159,10 +3159,11 @@ let compile_zero bounds signature left right =
                     operand_6;
                   Logic.SMT.BitVector.Compilation.Counterexamples.observed_right =
                     operand_5;
-                  Logic.SMT.BitVector.Compilation.Counterexamples.captured_constraints =
-                    operand_4;
+                  Logic.SMT.BitVector.Compilation.Counterexamples
+                  .captured_constraints = operand_4;
                   Logic.SMT.BitVector.Compilation.Counterexamples.zero_frontier =
                     Logic.SMT.BitVector.Compilation.Basic.next_wire second;
                 }
-                 : Logic.SMT.BitVector.Compilation.Counterexamples.zero_translation))
+                 : Logic.SMT.BitVector.Compilation.Counterexamples
+                   .zero_translation))
           else None))

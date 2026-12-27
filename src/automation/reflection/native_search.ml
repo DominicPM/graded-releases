@@ -341,13 +341,13 @@ let run ~allowance ~accept environment goal ~search arguments =
                      Proof_trace.event Proof_trace.Engine "native certificate accepted" (fun () ->
                          Proof_trace.summary (Trace_printing.term value));
                      Proposed (accepted, reading)
-                 | exception Refusal.Refused message ->
+                 | exception Refusal.Refused {reason = message; _} ->
                      Proof_trace.event Proof_trace.Engine "native certificate refused" (fun () -> message);
                      if generated = current && Option.is_none !refused then
                        refused := Some (Printf.sprintf "%s computed %s, which is refused: %s"
                                           name (Proof_trace.summary (Trace_printing.term value)) message);
                      attempt ((described ^ " proposed a certificate the checker refuses: " ^ message) :: reasons) rest)
-            | exception Refusal.Refused reason -> attempt ((described ^ " refused: " ^ reason) :: reasons) rest
+            | exception Refusal.Refused {reason; _} -> attempt ((described ^ " refused: " ^ reason) :: reasons) rest
             (* A provider is generated native code outside the kernel's
                trust, so a runtime fault of its own is a refusal; control
                exceptions and Graded's own faults pass. *)
@@ -371,9 +371,11 @@ let split (environment : Computation.environment) term =
   split head arguments
 
 let propose ~allowance ~accept environment goal ~search problem =
+  Mechanism_usage.(note_engine Native_search);
   let search, inputs = split environment search in
   run ~allowance ~accept environment goal ~search (inputs @ [problem])
 
 let evaluate ~allowance environment goal term =
+  Mechanism_usage.(note_engine Native_search);
   let search, inputs = split environment term in
   run ~allowance ~accept:Fun.id environment goal ~search inputs

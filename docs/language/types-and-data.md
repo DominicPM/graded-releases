@@ -192,13 +192,20 @@ such as `data loop = Loop loop` has no constructor-generated starting value and
 is rejected. Use a comprehension to express an intentionally empty type.
 
 Every datatype publishes `T.inhabited`, of the form
-`(∃x : σ₁. ⊤) ⇒ … ⇒ ∃x : T. ⊤`. A bounded search builds a value from
-constructors, defined constants, class instances and inhabitants of the type
-parameters, and the theorem has a premise for each parameter that value needs.
+`(∃x : σ₁. ⊤) ⇒ … ⇒ ∃x : T. ⊤`, at grade `I`. A bounded search builds a value
+from inhabitants of the type parameters and from what the declaration depends
+on: its constructors, the constructors of the datatypes its fields use, and
+theirs in turn, and the constants defined beside those types. The theorem
+has a premise for each parameter that value needs. It is the same whatever
+other theories are imported. The search does not follow a constructor into
+ever larger types, as `Cons` of `seq` below would lead it.
 If the search fails, Graded looks for the first constructor with no direct
 or nested recursive fields. In a mutual group this excludes fields referring
 to any member of the group. For each field type that the search cannot
 inhabit, Graded adds an inhabitance premise after the parameter premises.
+Where every constructor has such a field, the first constructor whose
+recursive fields the search can fill, as `Nil` fills a list, serves instead:
+`data t = Node void (list t)` is inhabited on condition that `void` is.
 For example, suppose `empty` and `void` are empty comprehension types.
 
 ```text

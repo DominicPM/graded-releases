@@ -22,3 +22,5 @@ let components = Ident.components
 let equal = Ident.equal
 
 let compare = Ident.compare
+
+let compare_spelling = Ident.compare_spelling

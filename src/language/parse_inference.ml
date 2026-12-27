@@ -51,7 +51,7 @@ let most_specific range failures =
 let failures_of range = function
   | Unreadable failures -> Some failures
   | Rejected diagnostic | Diagnostic.Rejected diagnostic -> Some [diagnostic]
-  | Refusal.Refused message ->
+  | Refusal.Refused {reason = message; _} ->
       Some [Diagnostic.error ~code:Diagnostic.Elaboration_failed ~phase:Diagnostic.Elaboration range message]
   | _ -> None
 
@@ -148,30 +148,42 @@ let trace session st before identity value after solved =
       Int_map.bindings (Int_map.map fst (Int_map.remove identity !(session.decided))))
     (term value)
 
+(** Whether a type variable of the type [ty] once named by [to_type] is
+    one that nothing can solve: a written or fixed type variable, which
+    unifies only with itself, rather than an inference variable. A
+    dictionary at such a type is decided as soon as it is met
+    ({!Dictionary.satisfiable}), as one at a ground type is. *)
+let determined session ty =
+  let written = user_tyvars session ty [] in
+  fun name -> List.mem name written
+
 (** The failure of a dictionary that neither the dictionaries of the
     scope, those of the reading's binders and the state's free variables,
     nor any instance can supply at any type
     its inference variables may yet take, as a numeral's at a datatype
-    without one: a reading that leaves a dictionary so fails wherever it
-    is taken, though the dictionary is only resolved once the whole term
-    is read ({!to_term}). Nothing for any other preterm. *)
+    without one or a class's at a fixed type variable no dictionary in
+    scope carries it at: a reading that leaves a dictionary so fails
+    wherever it is taken, though the dictionary is only resolved once the
+    whole term is read ({!to_term}). Nothing for any other preterm. *)
 let unsupplied session st = function
   | Pdict (class_, ty, bound, range) ->
       let name n = "?" ^ string_of_int n in
       let target = to_type session name ty in
       let scope = List.map (fun (variable, ty) -> (variable, to_type session name ty)) (bound @ st.frees) in
-      (match Dictionary.satisfiable session.context ~scope target with
+      (match Dictionary.satisfiable ~determined:(determined session ty) session.context ~scope target with
        | Visible | Hidden_only -> None
        | Impossible -> Some (Diagnostic.error ~code:Diagnostic.Elaboration_dictionary ~phase:Diagnostic.Elaboration range
                     (Printf.sprintf "no instance of %s is declared at %s" (Ident.basename (Ident.of_string class_))
                        (show_pretype session ty))))
   | Pvar _ | Pconst _ | Pcomb _ | Pabs _ | Pmatch _ -> None
 
-(** Whether a pretype, as solved so far, holds no type variable, inferred
-    or written, which is what any later step of elaboration could solve. *)
-let rec closed session ty = match resolve session ty with
-  | Stv _ | Utv _ -> false
-  | Ptycon (_, arguments) -> List.for_all (closed session) arguments
+(** Whether a pretype, as solved so far, holds no inference variable,
+    which is all any later step of elaboration could solve: a written or
+    fixed type variable unifies only with itself. *)
+let rec settled session ty = match resolve session ty with
+  | Stv _ -> false
+  | Utv _ -> true
+  | Ptycon (_, arguments) -> List.for_all (settled session) arguments
 
 (** The dictionaries of the constant at the head of a function's
     application spine, which {!pconst} applies it to: what its classes
@@ -224,15 +236,16 @@ let unmet_dictionary session st value =
     a branch of the search for each choice that only the enclosing term's
     types settle.
 
-    A reading that closes the type of one of those dictionaries, open
-    when the choice was met, at a type no instance supplies
+    A reading that settles the type of one of those dictionaries, open
+    when the choice was met, at a type nothing supplies
     ({!unsupplied}), is dropped as well, as a scalar operand of the
     addition of numbers is where SQL's notation is in scope: it too fails
     in every reading of the whole term that takes it here. Nothing later
     can supply the dictionary. Unification, declared type defaults and
-    the defaulting of dictionaries to those of the scope only solve type
-    variables, and a closed type has none. {!Dictionary.satisfiable}
-    consults everything resolution can use at a constructor-headed type:
+    the defaulting of dictionaries to those of the scope only solve
+    inference variables, and a settled type has none. {!Dictionary.satisfiable}
+    consults everything resolution can use at a constructor-headed type
+    or a written or fixed type variable:
     the dictionaries of the scope fixed at that very type and the
     superclass coercions reaching them, the instance at that type or at
     its head constructor, one declared but not visible, and every
@@ -245,16 +258,16 @@ let unmet_dictionary session st value =
     operand is tried, rather than one branch of the search for each
     operand, each elaborating the whole term again. *)
 let choose session st ?expected (choice : Math_syntax.term) identity readings elaborate =
-  (* A dictionary already closed is the same in every reading of this
+  (* A dictionary already settled is the same in every reading of this
      choice, which leaves it as it found it. *)
   let expected = Option.map (fun (ty, dictionaries, accept) ->
-      ty, List.filter (fun dictionary -> not (closed session (pretype_of dictionary))) dictionaries, accept) expected in
+      ty, List.filter (fun dictionary -> not (settled session (pretype_of dictionary))) dictionaries, accept) expected in
   let elaborate = match expected with
     | None -> elaborate
     | Some (_, dictionaries, accept) -> fun reading ->
         let value = elaborate reading in
         accept value;
-        let unmet dictionary = if closed session (pretype_of dictionary) then unsupplied session st dictionary else None in
+        let unmet dictionary = if settled session (pretype_of dictionary) then unsupplied session st dictionary else None in
         Option.iter (fun failure -> raise (Rejected failure)) (List.find_map unmet dictionaries);
         value in
   let commit index value = session.decided := Int_map.add identity (index, pretype_of value) !(session.decided); value in
@@ -582,7 +595,7 @@ and elaborate_applied session ?expected st (syntax : Math_syntax.term) applied =
          | Pvar _ | Pabs _ | Pdict _ | Pmatch _ -> None in
        match constant term with
        | Some name when String.contains written '.' ->
-           occurrence session syntax.range (Qualified (name, written_at session st syntax.range syntax.range term))
+           occurrence session syntax.range (Qualified (name, Constant_name (written_at session st syntax.range syntax.range term)))
        | Some _ | None -> ());
       session.leaves := {written = syntax.range; leaf_type = pretype_of term;
                  (* Only these forms have what is asked for here; any other form has nothing. *)
@@ -1157,7 +1170,8 @@ let readable_abstraction variable body =
     key must still tell two readings apart, and the reading that is finally
     chosen is converted again, strictly. A constraint no instance can meet
     at any type the reading may yet settle, such as an absolute value of a
-    set, is an error even then: that reading is ill-typed, and the
+    set, or an order at a fixed type variable that no dictionary in scope
+    orders, is an error even then: that reading is ill-typed, and the
     readings that remain decide. *)
 (* No name the surface language reads begins with this: the placeholder of
    a dictionary only an instance no import makes visible could supply. *)
@@ -1207,7 +1221,7 @@ let rec to_term session ?(lenient = false) ?(defaults = true) ?(abbreviated = fa
       | Ok dictionary -> dictionary
       | Error message -> (
           match leaving () with
-          | [] -> unresolved (Dictionary.satisfiable session.context ~scope target) message
+          | [] -> unresolved (Dictionary.satisfiable ~determined:(determined session ty) session.context ~scope target) message
           | taken -> explained undetermined_message taken) in
   let rec go pt =
     match pt with
@@ -1334,10 +1348,17 @@ and to_pattern session ?(lenient = false) ?(defaults = true) ?state name pp =
   pattern pp
 
 (* A written application is converted strictly, at the types the reading
-   settled: a dictionary it cannot resolve leaves no term to display. *)
+   settled: a dictionary it cannot resolve leaves no term to display. A type
+   the reading leaves open is named apart from every type variable the term,
+   the variables in scope and the context fix, so that a text read in the
+   term's place which leaves open a type the source wrote, as a binder
+   written without its ascription does, converts to a term at a type of its
+   own and is never taken for the term written. *)
 let () =
   written_term := fun session st ~abbreviated value ->
-    match to_term session ~defaults:false ~abbreviated ~state:st (namer session []) value with
+    let in_scope = List.fold_left (fun used (_, ty) -> user_tyvars session ty used) [] (st.frees @ st.bound) in
+    let used = preterm_tyvars session value (List.map Syntax.destruct_type_variable st.fixed_types @ in_scope) in
+    match to_term session ~defaults:false ~abbreviated ~state:st (namer session used) value with
     | term -> Some term
     | exception (Rejected _ | Diagnostic.Rejected _ | Refusal.Refused _) -> None
 
@@ -1379,7 +1400,7 @@ let state_of session ?(scope = Namespace.empty) ?(pending = []) ?(abbreviations 
       alias, (make_variable (name, type_of value), value)) abbreviations in
   { source = input.Source.source; lexed; members = []; claimed_blocks = [];
     consumed = 0; frees = []; bound = []; coherent_parents = false; pending; scope;
-    declaring_type = []; declaring_member = None; nonuniform = false; type_parameters = None; defining = []; pattern_variables = false; patterned = []; abbreviations;
+    declaring_type = []; declaring_member = None; nonuniform = false; type_parameters = None; defining = []; recursive_calls = None; pattern_variables = false; patterned = []; abbreviations;
     fixed_types = List.concat_map (fun v -> type_variables (type_of v)) avoid
                   @ List.concat_map term_type_variables assumptions
                   @ List.concat_map (fun (alias, (_, value)) -> if alias = "thesis" || alias = "case" then term_type_variables value else [])

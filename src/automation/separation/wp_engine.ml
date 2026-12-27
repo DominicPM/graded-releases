@@ -45,7 +45,7 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
         | None ->
           match leaf () with
            | result -> result
-           | exception Refusal.Refused reason ->
+           | exception Refusal.Refused {reason; _} ->
                match Wp_rules.registered_assertion syntax rules goal.w with
                | None -> Refusal.refuse reason
                | Some rhs ->
@@ -60,7 +60,7 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
             let describe () = show goal (conclusion theorem) in
             let stat = Proof_trace.attempt (Proof_trace.Theorem theorem) Proof_trace.Weakest_precondition describe ~fallback:Trace_printing.plain goal.w in
             match introduce theorem goal with
-            | exception Refusal.Refused reason ->
+            | exception Refusal.Refused {reason; _} ->
                 Proof_trace.event Proof_trace.Event "wp rule rejected" (fun () -> describe () ^ ": " ^ reason);
                 attempt (lazy (describe () ^ ": " ^ reason) :: tried) fallback rest
             | applied ->
@@ -69,7 +69,7 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
                 let descend premise =
                   match solve ~nested:false (remaining - 1) (goal :: seen) premise with
                   | result -> result
-                  | exception Refusal.Refused reason ->
+                  | exception Refusal.Refused {reason; _} ->
                       Proof_trace.event Proof_trace.Event "wp premise left"
                         (fun () -> show premise premise.Tactics.w ^ ": " ^ reason);
                       Tactics.all_tac premise in
@@ -85,9 +85,11 @@ let tactic ~control ~depth ~stop_after ~syntax ~rules ~show ~introduce ~discharg
                     attempt tried best rest in
     if remaining = 0 || List.exists (fun ancestor -> Tactics.compare_goal ancestor goal = 0) seen then leaf ()
     else attempt [] None (Wp_rules.candidates syntax rules goal.w) in
+  fun initial ->
+  Mechanism_usage.(note_engine Weakest_precondition);
   match stop_after with
-  | None -> Tactics.then_ (Tactics.repeat Tactics.gen_tac) (solve ~nested:false depth [])
-  | Some limit -> fun initial ->
+  | None -> Tactics.then_ (Tactics.repeat Tactics.gen_tac) (solve ~nested:false depth []) initial
+  | Some limit ->
       let left = ref limit in
       let candidates w = Wp_rules.candidates syntax rules w in
       let rec inspect remaining seen goal =

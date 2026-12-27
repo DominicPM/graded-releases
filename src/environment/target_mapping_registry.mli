@@ -8,3 +8,6 @@ val register : ?control:Search_control.t -> t -> Target_mapping_package.t -> t
 val merge : ?control:Search_control.t -> t list -> t
 val difference : t -> t -> t
 val map_origins : ?control:Search_control.t -> (Source.range -> Source.range) -> t -> t
+
+val same_names : t -> t -> bool
+(** Whether two registries hold packages of the same names. *)

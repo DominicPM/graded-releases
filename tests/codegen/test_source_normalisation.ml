@@ -1,6 +1,7 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module J = Graded_wire.Json
 
 let base = Numeral_prelude.fresh ()
@@ -50,8 +51,6 @@ by (simp add: first_again.def couple.simps)
 data wrapper = Wrap bit bit
 |})
 let theory = checked.theory
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let constant theory name = Kernel.make_constant (Theory.signature theory) (name, [])
 let catalog = Source_normalisation.create ~contexts:[] theory
 let projection name = chosen (Source_normalisation.default_projection catalog (constant theory name))

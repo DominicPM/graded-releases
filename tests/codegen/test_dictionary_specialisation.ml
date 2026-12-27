@@ -3,19 +3,10 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module F = Functional_operation
 module I = Functional_ir
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 600.)
-        ~description:"dictionary specialisation" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Specialisation" {|theory Specialisation where
 import Arithmetic.Natural.Addition
 open import Arithmetic.Natural.Basic
@@ -167,10 +158,6 @@ mappings = ["Language.Extraction.Mappings.UnsignedWord.word_view"]
         | None -> ""
         | Some candidate -> String.concat "\n" (List.filter_map (fun (artifact : Native.artifact) ->
             if artifact.role = Native.Source then Some artifact.contents else None) candidate.artifacts) in
-      let contains text fragment =
-        let n = String.length fragment in
-        let rec scan index = index + n <= String.length text && (String.sub text index n = fragment || scan (index + 1)) in
-        scan 0 in
       check "the plan is admitted" (Plan.successful built);
       let rust = generate "rust" "" in
       check "Rust generation succeeds" (Generation.successful rust);

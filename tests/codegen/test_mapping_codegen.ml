@@ -2,12 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module J = Graded_wire.Json
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let fixture = {|theory FunctionalMappingExample where
 
 /// A carrier whose native representation remains generated.
@@ -78,13 +74,8 @@ let refused code generated = Option.is_none generated.Generation.candidate &&
   List.exists (fun problem -> problem.Problem.code = code) generated.problems
 let text candidate = String.concat "\n" (List.map (fun (artifact : Native.artifact) -> artifact.contents) candidate.Native.artifacts)
 let profiles = [Compatibility.ocaml.id, ["Fun"; "id"]; Compatibility.rust.id, ["core"; "convert"; "identity"]]
-let rec remove path = match (Unix.lstat path).st_kind with
-  | Unix.S_DIR -> Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path
-  | _ -> Unix.unlink path
-let temporary action =
-  let directory = Filename.temp_file "graded-functional-mapping-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  Fun.protect ~finally:(fun () -> remove directory) (fun () -> action directory)
+let temporary =
+  Scratch.within "graded-functional-mapping-"
 let write path text = Out_channel.with_open_bin path (fun output -> output_string output text)
 let execute program arguments =
   let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.) ~description:"native mapped functional client"

@@ -9,7 +9,13 @@
     interpretation transported and no import holds, and the first theory by
     name. The cards of what no theory owns are displayed in one of these, or
     in a theory that cited them ({!Entity_card.cite}). Release the scopes
-    after the final cards. *)
+    after the final cards.
+
+    A kept scope outside the prelude namespace holds, of the theory's facts,
+    only the copies it may display: those of an interpretation the theory
+    declares and those it holds although no import does, or every copy it
+    holds where it imports no indexed theory. A copy held through an import
+    is displayed in a theory beneath. *)
 
 type t
 

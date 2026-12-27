@@ -159,7 +159,7 @@ let () =
              alpha_equal (conclusion (Datatype.inhabited environment datatype)) (conclusion theorem))
             group.datatypes group.inhabited);
       refused_with "a sort every constructor of which holds a value of the group has no chosen constructor"
-        "inhabitance: found no value of the declared type: the bounded search builds one from constructors, defined constants, class instances and inhabitants of the type parameters, and assumes no concrete type inhabited; a datatype with a constructor none of whose arguments holds a value of its type is instead inhabited on condition that the first such constructor's fields are, and a comprehension type may be empty"
+        "inhabitance: found no value of the declared type: the bounded search builds one from constructors and the constants defined beside the types it depends on, and inhabitants of the type parameters, and assumes no concrete type inhabited; a datatype is instead inhabited on condition of the fields of its first constructor holding no value of its type, or else of the other fields of the first whose arguments of its type the search builds, and a comprehension type may be empty"
         (fun () -> Package.define_group environment
             { Datatype_spec.parameters = [];
               sorts = [ sort "held_left" [ constructor "Held_left" [ Rec 1 ] ];

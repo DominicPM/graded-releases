@@ -48,6 +48,16 @@ source_commit=$(git -C "$source_root" rev-parse --verify 'HEAD^{commit}')
 source_tree=$(git -C "$source_root" rev-parse "$source_commit^{tree}")
 news="releases/NEWS-$release_id.md"
 
+# make release-check records the commit on which the release checks passed.
+gate="$source_root/_build/release-gate"
+if [[ ! -f $gate || $(<"$gate") != "$source_commit" ]]; then
+  if $dry_run; then
+    printf 'release: warning: the release checks have not passed on %s; run make release-check\n' "$source_commit" >&2
+  else
+    fail "the release checks have not passed on $source_commit; run make release-check"
+  fi
+fi
+
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/graded-release.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 129' HUP
@@ -56,6 +66,22 @@ trap 'exit 143' TERM
 
 git -C "$source_root" cat-file blob "$source_commit:$news" >"$scratch/news" 2>/dev/null ||
   fail "commit $news before releasing"
+git -C "$source_root" cat-file -e "$source_commit:releases/CHANGES-$release_id.md" 2>/dev/null ||
+  fail "commit releases/CHANGES-$release_id.md, which bin/release_changes.sh $release_id writes, before releasing"
+# The prover and every library of the repository carry the release's
+# identifier, the version in dune-project, which only the release's own
+# commit gives without the development suffix; the opam files agree.
+version=$(git -C "$source_root" cat-file blob "$source_commit:dune-project" | sed -n 's/^(version \(.*\))$/\1/p')
+if [[ $version == *-dev ]]; then
+  fail "dune-project gives the development version $version; set (version $release_id) in the release commit"
+fi
+[[ $version == "$release_id" ]] ||
+  fail "dune-project gives the version ${version:-(none)}, not $release_id; set (version $release_id) before releasing"
+for opam in graded.opam graded.opam.locked; do
+  opam_version=$(git -C "$source_root" cat-file blob "$source_commit:$opam" | sed -n 's/^version: "\(.*\)"$/\1/p')
+  [[ $opam_version == "$release_id" ]] ||
+    fail "$opam gives the version ${opam_version:-(none)}, not $release_id; set version: \"$release_id\" before releasing"
+done
 if ! grep -q '[^[:space:]]' "$scratch/news"; then
   fail "$news is empty in the source commit"
 fi

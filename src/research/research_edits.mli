@@ -28,6 +28,13 @@ type removal =
   | Source_removed
   | Source_removal_synced
 
+type destination =
+  | Destination_pending  (** Not installed. *)
+  | Destination_unsynced of Research_commit.staged
+      (** Installed from this staged file, whose directories still need
+          synchronising. *)
+  | Destination_installed  (** Installed, and synchronised if by this edit. *)
+
 type importer_guard = { roots : Graded.Theory_name.t list; importers : string list }
 (** The dependant closure checked at preparation. *)
 
@@ -67,6 +74,11 @@ type verdict = {
           the warning limit of {!Graded.Slow_proof.limits}, and a
           [performance.slow_theory] hint when the theory is slow as a whole,
           listed before the others. *)
+  preexisting : Graded.Diagnostic.t list;
+      (** Those of [hints] on lines the edit carried over unchanged, by
+          {!Research_edit_checks.preexisting_hints}, which a receipt counts
+          by code rather than lists unless asked for every hint; none for a
+          new file. *)
   slow : Graded_wire.Json.t list;
       (** The compact summary of those hints, {!Research_slow.entries}, which
           the receipt reports as [slow]; empty for a file that checked
@@ -78,7 +90,25 @@ type verdict = {
 }
 (** What checking an edit found, and what that finding rests on. *)
 
+(** What an edit changes. *)
+type kind =
+  | Theory_file  (** A theory's file, named by its URI. *)
+  | Manifest
+      (** A library's manifest ({!Library.manifest_file}), changed or created
+          with the libraries the batch proposes ({!Library.propose}). *)
+  | Relocation
+      (** A theory moved with its name and text to the root of the library
+          that owns it once the batch's manifests apply: a move whose
+          destination's text is its source's own. It is not checked again,
+          since its check and its image, keyed by its name, text and
+          imports, are unchanged. *)
+
 type edit = {
+  kind : kind;
+  libraries : Library.t option;
+      (** The libraries the batch's manifests make, every member's alike,
+          which applying the batch gives the session ({!Library.adopt});
+          [None] for a batch changing no manifest. *)
   existed : bool;  (** Whether the destination existed when the edit was prepared. *)
   after : string;  (** The destination's new text. *)
   text_file : (string * string) option;
@@ -94,10 +124,8 @@ type edit = {
       (** The check the edit is applied on: its preparation's, until an
           application finding it stale rechecks it and adopts the recheck's.
           An application reads every verdict it guards at once. *)
-  mutable destination_installed : bool;
-      (** Whether the edit installed its destination. *)
-  mutable destination_sync : Research_commit.staged option;
-      (** A destination installed but still needing directory synchronisation. *)
+  mutable destination : destination;
+      (** How far the edit has installed its destination. *)
   mutable removal : removal;
       (** The durable-removal state of the move source or deleted file. *)
   mutable state : state;
@@ -109,6 +137,9 @@ type edit = {
 
 val base : edit -> Graded.Source.t
 (** The text the edit replaces, at its current URI and version. *)
+
+val installed : edit -> bool
+(** Whether the edit has installed its destination, synchronised or not. *)
 
 (** {1 Files} *)
 
@@ -127,6 +158,10 @@ type content =
           pair, since the moved theory's header must name its destination. *)
   | Delete of string
       (** Delete the file, whose content digest must be the one given. *)
+  | Relocate
+      (** Keep the [moveFrom] source's text: a move that keeps the theory's
+          name, from the root of the library owning it now to the root of the
+          library owning it once the batch's manifests apply. *)
 
 type move_from = {
   uri : string;
@@ -145,7 +180,8 @@ type file = {
 val file_properties : Research_schemas.property list
 (** The schema of a file edit's members: [uri], [version], [baseDigest],
     optional [moveFrom], and one of [text], [textFile], [replacements] or
-    [delete {baseDigest}]; a deletion takes no other member. *)
+    [delete {baseDigest}]; a deletion takes no other member, and [moveFrom]
+    alone, without new text, is a {!Relocate}. *)
 
 val decode_file : Graded_wire.Json.t -> file
 (** A file edit from those members of an object. *)
@@ -216,7 +252,12 @@ val prepare : ?publication:publication -> ?every_error:bool -> Research_environm
     [{theory, status, needs, diagnostic}]: [status] is [failed] for a
     command that failed of itself, [unavailable] for one not checked since
     it needs the failed commands [needs] names, and [blocked] for an edited
-    file beneath a failed import, with that import's failure. No edit is
+    file beneath a failed import, with that import's failure. A failure
+    that a theory has at several commands with one code and message is
+    given once, with its [count] and the other places as [alsoAt]; the
+    files blocked beneath one failed import share an entry, with [count] and
+    the others as [alsoTheories], as {!Tool_failure.Failed} [commit.breaks]
+    names together the theories broken in one way. No edit is
     prepared, so no token can be applied; the first failure is the
     refusal's [diagnostic]. Without a failure, preparing goes on as
     without [every_error]. *)
@@ -246,14 +287,34 @@ val refresh : ?every_error:bool -> Research_environment.t -> dependants:bool -> 
 val batch_hint_limit : int -> int
 (** Number of detailed hints per member in a batch of the given size. *)
 
-val hint_page : Research_environment.t -> string -> offset:int -> edit -> Graded_wire.Json.t
-(** One page of an edit's hints and the counts for the full list. *)
+val hint_page :
+  Research_environment.t -> string -> offset:int -> limit:int -> ?code:string -> edit -> Graded_wire.Json.t
+(** One page of an edit's hints, at most [limit] from [offset], and the
+    counts for the full list. Given a [code], the page and [nextHintOffset]
+    are of that code's hints alone, and the reply carries [fixEdits], the
+    first suggested fix of every hint of that code, not only those on the
+    page, merged by {!Research_diagnostic.combined_fixes} into one set of
+    edits per file, with [fixesSkipped] counting the fixes it left out as
+    overlapping. *)
 
-val prepared_receipt : ?hint_limit:int -> string -> edit -> Graded_wire.Json.t
+(** Which hints a receipt lists. *)
+module Hint_scope : sig
+  type t =
+    | Changed
+        (** Every hint but those of [preexisting], which are counted by
+            code as [preexistingHintCounts] instead: the default. *)
+    | All  (** Every hint. *)
+end
+
+val prepared_receipt : ?hint_scope:Hint_scope.t -> ?hint_limit:int -> string -> edit -> Graded_wire.Json.t
 (** What preparing reports of an edit under its token, its [warnings] among
     it, each rendered as a diagnostic, and as [joined], for a file joined
     rather than checked, [{status: "imports only", unjoinedImports,
-    uncheckedReferences}], or else [null]. *)
+    uncheckedReferences}], or else [null]. Its [hints] are at most
+    [hint_limit] of those [hint_scope] selects, by default
+    {!Hint_scope.Changed}; [hintCounts] counts every hint by code,
+    [preexistingHintCounts] those of [preexisting], and [hintsTruncated] is
+    set when any hint is not listed. *)
 
 module Status : sig
   type t =
@@ -269,10 +330,11 @@ end
 val edit_status : edit -> Status.t
 (** Where an edit has got to. *)
 
-val status : ?hint_limit:int -> string -> edit -> Graded_wire.Json.t
-(** An edit's state, under its token. *)
+val status : ?hint_scope:Hint_scope.t -> ?hint_limit:int -> string -> edit -> Graded_wire.Json.t
+(** An edit's state, under its token, with its hints as {!prepared_receipt}
+    lists them. *)
 
-val status_with_source : ?hint_limit:int -> Research_environment.t -> string -> include_source:bool -> edit -> Graded_wire.Json.t
+val status_with_source : ?hint_scope:Hint_scope.t -> ?hint_limit:int -> Research_environment.t -> string -> include_source:bool -> edit -> Graded_wire.Json.t
 (** {!status} read under the environment's state mutex, which an
     application holds only while changing the edit's state, with the exact
     text before and after the edit when [include_source]. *)
@@ -301,13 +363,23 @@ val same_text : Graded.Source.t -> Graded.Source.t -> bool
     an editor opening or closing a dependency changes those but not what was
     checked, so a prepared token survives it. *)
 
+val commit_failure : Research_commit.refusal -> Tool_failure.t
+(** The failed call that reports a refusal of {!Research_commit}. *)
+
+val committing : (unit -> 'a) -> 'a
+(** Run an operation of {!Research_commit}, reporting its refusal
+    ({!Research_commit.Refused}) as {!commit_failure}. *)
+
 val destination_changed : string -> 'a
 (** Refuse with [commit.destination_changed]: a destination that is no longer
     the text an edit was prepared from. *)
 
-val writable : Research_environment.t -> Graded.Theory_name.t -> unit
-(** Refuse with [commit.unsaved] when the editor this service is attached to
-    holds unsaved changes to the theory's file. *)
+val writable : ?workspace:Workspace.t -> Research_environment.t -> Graded.Theory_name.t -> unit
+(** Refuse with [commit.read_only] a theory the [workspace], by default the
+    environment's, does not write ({!Workspace.writable}), as one of a
+    library the session reads but does not write, and with [commit.unsaved]
+    when the editor this service is attached to holds unsaved changes to the
+    theory's file. *)
 
 val editor_writable : applying:bool -> Research_environment.t -> string list -> unit
 (** Ask the language servers this service cannot see whether the destinations

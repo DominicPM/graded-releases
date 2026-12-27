@@ -2,6 +2,8 @@
 module J = Graded_wire.Json
 
 let protocol = 1
+type peer = { build : string; allow_build_mismatch : bool }
+
 let handshake_bytes = 256 * 1024
 let handshake_seconds = 10.
 

@@ -31,10 +31,11 @@ that uses the second lemma needs a grade that permits classical logic.
 
 ## Highlights
 
-- **Library.** The [Graded library](src/mathematics/README.md) contains over
-  five million lines of theory source, including definitions, proofs and
-  machine specifications. The library has tags for 98 entries in
-  Wiedijk’s list of 100 theorems and 591 in the 1000+ catalogue. See the
+- **Library.** The [Graded library](src/mathematics/README.md) and the
+  [libraries built on it](docs/libraries.md) contain over five million lines
+  of theory source, including definitions, proofs and machine
+  specifications. The library has tags for 98 entries in
+  Wiedijk’s list of 100 theorems and 610 in the 1000+ catalogue. See the
   [handbook's catalogue coverage](docs/library/catalogue.md#catalogue-coverage)
   for how the entries are counted.
 - **Small LCF-style kernel.** Only the [OCaml kernel](src/trusted/kernel.mli)
@@ -46,8 +47,8 @@ that uses the second lemma needs a grade that permits classical logic.
   argument](SOUNDNESS.md) explains what remains to be proved about the
   OCaml implementation and how to recheck proofs without loading images.
 - **Architecture models.** The library includes the
-  [Arm v9.4-A theories generated from Sail](src/mathematics/Language/AArch64/Specification/Specification.grd)
-  and the [generated RISC-V theories](src/mathematics/Language/RISCV/RISCV.grd).
+  [Arm v9.4-A theories generated from Sail](src/libraries/aarch64/Language/AArch64/Specification/Specification.grd)
+  and the [generated RISC-V theories](src/libraries/riscv/Language/RISCV/RISCV.grd).
   The translator supports [all 16 configurations in the pinned RISC-V test matrix](bin/sail_to_graded/README.md#risc-v-integration).
 - **Iris-style separation logic.** Graded’s [step-indexed logic](src/mathematics/Logic/Separation/Separation.grd)
   includes ghost state, invariants and weakest preconditions. Its
@@ -98,17 +99,19 @@ that uses the second lemma needs a grade that permits classical logic.
 
 ## Get started
 
-From the repository root, in an opam switch with OCaml 5.5.1, run
+From the repository root, in an opam switch with OCaml 5.5.1 and flambda
+(`make switch` creates one), run
 
 ```sh
-opam install dune cmarkit mtime uucp zarith
+opam install . --deps-only --locked
 opam exec -- make build
 opam exec -- dune exec graded_cli -- --version
 ```
 
-The last command prints the build identifier. Follow the
+The last command prints the release and the build identifier. Follow the
 [installation guide](docs/installation.md) to create a switch, install the
-commands on your path or set up the optional tools.
+commands on your path, make the mathematics library available to your own
+[libraries](docs/libraries.md) or set up the optional tools.
 
 | To get started with… | Read… |
 | --- | --- |

@@ -1,0 +1,642 @@
+/// Byte encoding and decoding of coefficient vectors (FIPS 203, Algorithms 3 to 6).
+///
+/// A polynomial with $256$ coefficients is packed into $32d$ bytes by writing each
+/// coefficient with $d$ bits, least significant bit first, and concatenating
+/// the bits ([`byte_encode`], Algorithm 5). Decoding reads the stream back in
+/// groups of $d$ bits ([`fields`]) and reduces each field modulo $m$
+/// ([`byte_decode`], Algorithm 6), where $m = 2^d$ for $d < 12$ and $m = q$ for
+/// $d = 12$ ([`field_modulus`]). The bit and byte conversions of Algorithms 3
+/// and 4 are [`bits_to_bytes`] and [`bytes_to_bits`].
+///
+/// A byte array is a list of bytes, and a coefficient vector is a list of natural
+/// numbers. The central fact is arithmetic: the bytes of an encoding, read as a
+/// little-endian natural number ([`byte_value`]), are the coefficients read as the
+/// digits of a number in base $2^d$ ([`byte_encode_value`]). Both round trips
+/// follow from the uniqueness of fixed-length digit expansions:
+///
+/// * decoding an encoding returns the coefficients, whenever each lies below
+///   the modulus $m$ ([`byte_decode_encode`]);
+/// * encoding a decoding returns the bytes exactly when every $d$-bit field of
+///   the input is below $m$ ([`byte_encode_decode`]). This is automatic for
+///   $d < 12$, and for $d = 12$ it is the modulus check of the standard, which
+///   rejects an encapsulation key containing a field of at least $q$
+///   ([`byte_encode_decode_twelve`]).
+///
+/// All results are intuitionistic.
+theory Cryptography.MLKEM.Encoding where
+
+open import Algebra.Numeral
+open import Algebra.Polynomial.CoefficientList.Basic
+open import Algebra.Repetition
+open import Arithmetic.Natural.Algebra
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Bit
+open import Arithmetic.Natural.Bounds
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Arithmetic.Natural.Division
+open import Arithmetic.Natural.Modulus
+open import Arithmetic.Natural.Subtraction
+open import Cryptography.MLKEM.Parameters
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Blocks
+open import Data.List.Enumeration
+open import Data.Word.Bytes
+open import Data.Word.Type
+open import Function.Basic
+open import Numbers.Positional.Basic
+open import Order.Linear
+open import Sets.Finite.Dimension
+
+section Bits
+
+/// The natural number whose binary digits are the given bits, least significant
+/// bit first.
+fun bits_value : list bool → ℕ where
+  bits_value [] = 0 |
+  bits_value (b # bs) = (if b then 1 else 0) + 2 ⋅ bits_value bs
+
+/// The value of concatenated bit lists: the first list is the low part.
+lemma bits_value_append:
+  shows bits_value (xs ++ ys) = bits_value xs + 2 ^ length xs ⋅ bits_value ys
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons b bs)
+  show ?case
+    by (simp add: Cons.IH; ring)
+qed
+
+/// A list of bits has a value below the power of two given by its length.
+lemma bits_value_less:
+  shows bits_value xs < 2 ^ length xs
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons b bs)
+  show ?case
+    using Cons.IH
+    by (cases b; simp; omega)
+qed
+
+/// The first `n` bits of a natural number, least significant first, have the
+/// value of its remainder modulo $2^n$.
+lemma bits_value_tabulate:
+  shows ∀a. bits_value (tabulate (bit a) n) = a mod 2 ^ n
+proof (induct n)
+  case Zero
+  show ?case
+    by (simp add: tabulate.def)
+next
+  case (Suc n)
+  show ?case
+  proof
+    fix a
+    have shift: bit a ∘ Suc = bit (a div 2)
+      by (auto simp: compose.def)
+    have step: (2 : ℕ) ^ Suc n = 2 ⋅ 2 ^ n
+      by ring
+    have two: (2 : ℕ) ≠ Zero
+      by simp
+    have power: (2 : ℕ) ^ n ≠ Zero
+      by simp
+    have split: a mod 2 ^ Suc n = a mod 2 + 2 ⋅ (a div 2 mod 2 ^ n)
+      by (simp only: step; rule mod_mul_positive[OF two power])
+    show bits_value (tabulate (bit a) (Suc n)) = a mod 2 ^ Suc n
+      by (simp only: tabulate_cons shift bits_value.simps Suc.IH split parity_digit)
+  qed
+qed
+
+/// The unsigned value of a byte is below $256$.
+lemma unsigned_byte_less:
+  fixes c : byte
+  shows unsigned c < 256
+proof -
+  have small: unsigned c < 2 ^ width c
+    by (rule unsigned_less)
+  have power: (2 : ℕ) ^ width c = 256
+    by (simp add: width.def)
+  show ?thesis
+    using small
+    by (simp only: power)
+qed
+
+section Bytes and bits
+
+/// The value of a byte array as a little-endian natural number.
+def byte_value : list byte → ℕ where
+  byte_value bs = from_bytes (map unsigned bs)
+
+/// `BytesToBits` (Algorithm 4): each byte as eight bits, least significant first.
+def bytes_to_bits : list byte → list bool where
+  bytes_to_bits bs = concat [tabulate (bit (unsigned c)) 8 | c ← bs]
+
+/// `BitsToBytes` (Algorithm 3): consecutive groups of eight bits as bytes,
+/// the length of the input being a multiple of eight.
+def bits_to_bytes : list bool → list byte where
+  bits_to_bytes bits = [from_natural (bits_value block) | block ← blocks 8 (length bits div 8) bits]
+
+/// A byte array has eight bits per byte.
+lemma length_bytes_to_bits:
+  shows length (bytes_to_bits bs) = 8 ⋅ length bs
+by (induct bs) (auto simp: bytes_to_bits.def)
+
+/// The bits of a byte array have the value of the array.
+lemma bytes_to_bits_value:
+  shows bits_value (bytes_to_bits bs) = byte_value bs
+proof (induct bs)
+  case Nil
+  show ?case
+    by (simp add: bytes_to_bits.def byte_value.def)
+next
+  case (Cons c rest)
+  have eight: (2 : ℕ) ^ 8 = 256
+    by evaluate
+  have small: unsigned c < 256
+    by (rule unsigned_byte_less)
+  have shape: bytes_to_bits (c # rest) = tabulate (bit (unsigned c)) 8 ++ bytes_to_bits rest
+    by (simp only: bytes_to_bits.def map.simps concat.simps)
+  have head_value: bits_value (tabulate (bit (unsigned c)) 8) = unsigned c
+    by (simp only: bits_value_tabulate mod_less[OF small] eight)
+  have rest_value: bits_value (bytes_to_bits rest) = from_bytes (map unsigned rest)
+    using Cons.IH
+    by (simp only: byte_value.def)
+  show ?case
+    by (simp only: shape bits_value_append length_tabulate head_value rest_value byte_value.def
+      map.simps from_bytes.simps eight)
+qed
+
+/// The first byte of the conversion of $8(k+1)$ bits is the value of the first
+/// eight bits.
+lemma bits_to_bytes_cons:
+  assumes length bits = 8 ⋅ Suc k
+    shows bits_to_bytes bits = from_natural (bits_value (take 8 bits)) # bits_to_bytes (drop 8 bits)
+proof -
+  have outer: length bits div 8 = Suc k
+    using assms
+    by omega
+  have inner: length (drop 8 bits) div 8 = k
+    using assms
+    by (simp only: length_drop; omega)
+  show ?thesis
+    by (simp only: bits_to_bytes.def outer inner blocks.simps map.simps)
+qed
+
+/// Converting $8k$ bits gives $k$ bytes with the value of the bits.
+lemma bits_to_bytes_value:
+  assumes size: length bits = 8 ⋅ count
+    shows byte_value (bits_to_bytes bits) = bits_value bits ∧ length (bits_to_bytes bits) = count
+using size
+proof (induct count arbitrary: bits)
+  case (Zero ys)
+  have empty: ys = []
+    using Zero.prems
+    by simp
+  show ?case
+    by (simp add: empty bits_to_bytes.def byte_value.def)
+next
+  case (Suc remaining)
+     fix ys : list bool
+  assume size: length ys = 8 ⋅ Suc remaining
+  have eight: (2 : ℕ) ^ 8 = 256
+    by evaluate
+  have enough: 8 ≤ length ys
+    using size
+    by omega
+  have head_length: length (take 8 ys) = 8
+    using length_take[of ys] enough
+    by auto
+  have head_small: bits_value (take 8 ys) < 256
+    using bits_value_less[of (take 8 ys)]
+    by (simp only: head_length eight)
+  have rest_size: length (drop 8 ys) = 8 ⋅ remaining
+    using size
+    by (simp only: length_drop; omega)
+  have rest: byte_value (bits_to_bytes (drop 8 ys)) = bits_value (drop 8 ys)
+      ∧ length (bits_to_bytes (drop 8 ys)) = remaining
+    by (rule Suc.IH[OF rest_size])
+  have split: bits_value ys = bits_value (take 8 ys) + 256 ⋅ bits_value (drop 8 ys)
+    using bits_value_append[of (take 8 ys) (drop 8 ys)]
+    by (simp only: take_drop head_length eight)
+  show byte_value (bits_to_bytes ys) = bits_value ys ∧ length (bits_to_bytes ys) = Suc remaining
+    using rest head_small
+    by (simp only: bits_to_bytes_cons[OF size] byte_value.def map.simps from_bytes.simps length.simps
+      unsigned_byte_from_natural[OF head_small] split; auto simp: byte_value.def)
+qed
+
+section Fields
+
+/// The value of concatenated blocks of equal length is the evaluation of their
+/// values at the base $2^{\mathrm{size}}$.
+lemma bits_value_concat:
+  assumes ∀part ← parts. length part = size
+    shows bits_value (concat parts) = eval (map bits_value parts) (2 ^ size)
+using assms
+proof (induct parts)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons part rest)
+  have head: length part = size and tail: ∀entry ← rest. length entry = size
+    using Cons.prems
+    by auto
+  show ?case
+    by (simp only: concat.simps map.simps eval_cons bits_value_append head Cons.IH[OF tail])
+qed
+
+/// Blocks of equal length `size` have values below $2^{\mathrm{size}}$.
+lemma fields_less:
+  assumes ∀part ← parts. length part = size
+    shows ∀field ← map bits_value parts. field < 2 ^ size
+using assms
+proof (induct parts)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons part rest)
+  have head: length part = size and tail: ∀entry ← rest. length entry = size
+    using Cons.prems
+    by auto
+  have first: bits_value part < 2 ^ size
+    using bits_value_less[of part]
+    by (simp only: head)
+  show ?case
+    using first Cons.IH[OF tail]
+    by (simp only: map.simps all.simps; auto)
+qed
+
+/// The value of a bit list whose length is `size` times `count` is the evaluation of
+/// the values of its `count` blocks of width `size` at the base $2^{\mathrm{size}}$.
+lemma bits_value_fields:
+  assumes length bits = size ⋅ count
+    shows bits_value bits = eval (map bits_value (blocks size count bits)) (2 ^ size)
+proof -
+  have uniform: ∀part ← blocks size count bits. length part = size
+    by (rule blocks_uniform; simp only: assms; auto)
+  have whole: bits_value (concat (blocks size count bits))
+      = eval (map bits_value (blocks size count bits)) (2 ^ size)
+    by (rule bits_value_concat[OF uniform])
+  show ?thesis
+    using whole
+    by (simp only: concat_blocks_full[OF assms])
+qed
+
+section Encoding and decoding
+
+/// The modulus of the decoded fields (FIPS 203, Algorithm 6): $2^d$ when
+/// $d < 12$ and $q$ when $d = 12$.
+def field_modulus : ℕ → ℕ where
+  field_modulus d = if d <? 12 then 2 ^ d else coefficient_modulus
+
+/// `ByteEncode` $_d$ (Algorithm 5): each coefficient as `d` bits, least significant
+/// first, concatenated and packed into bytes.
+def byte_encode : ℕ → list ℕ → list byte where
+  byte_encode d xs = bits_to_bytes (concat [tabulate (bit a) d | a ← xs])
+
+/// The $256$ fields of `d` bits of a byte array, before reduction modulo $m$.
+def fields : ℕ → list byte → list ℕ where
+  fields d bs = map bits_value (blocks d 256 (bytes_to_bits bs))
+
+/// `ByteDecode` $_d$ (Algorithm 6): the fields of `d` bits of a byte array, each
+/// reduced modulo $m$.
+def byte_decode : ℕ → list byte → list ℕ where
+  byte_decode d bs = [field mod field_modulus d | field ← fields d bs]
+
+/// The bits of a vector of coefficients below $2^d$ have the value of the
+/// coefficients read as the digits of a number in base $2^d$.
+lemma encoded_bits:
+  assumes ∀a ← xs. a < 2 ^ d
+    shows length (concat [tabulate (bit a) d | a ← xs]) = d ⋅ length xs
+      ∧ bits_value (concat [tabulate (bit a) d | a ← xs]) = eval xs (2 ^ d)
+using assms
+proof (induct xs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons a rest)
+  have head: a < 2 ^ d and tail: ∀entry ← rest. entry < 2 ^ d
+    using Cons.prems
+    by auto
+  have rest_facts: length (concat [tabulate (bit a) d | a ← rest]) = d ⋅ length rest
+      ∧ bits_value (concat [tabulate (bit a) d | a ← rest]) = eval rest (2 ^ d)
+    by (rule Cons.IH[OF tail])
+  have size: d + d ⋅ length rest = d ⋅ Suc (length rest)
+    by ring
+  show ?case
+    using rest_facts
+    by (simp only: map.simps concat.simps length_append length_tabulate length.simps
+      bits_value_append bits_value_tabulate mod_less[OF head] eval_cons size; auto)
+qed
+
+/// The encoding of $256$ coefficients below $2^d$ is $32d$ bytes whose value is
+/// the coefficients read as the digits of a number in base $2^d$.
+lemma byte_encode_value:
+  assumes length xs = 256
+      and ∀a ← xs. a < 2 ^ d
+    shows byte_value (byte_encode d xs) = eval xs (2 ^ d) ∧ length (byte_encode d xs) = 32 ⋅ d
+proof -
+  have bits: length (concat [tabulate (bit a) d | a ← xs]) = d ⋅ length xs
+      ∧ bits_value (concat [tabulate (bit a) d | a ← xs]) = eval xs (2 ^ d)
+    by (rule encoded_bits[OF assms_2])
+  have count: d ⋅ length xs = d ⋅ 256
+    by (simp only: assms_1)
+  have size: length (concat [tabulate (bit a) d | a ← xs]) = 8 ⋅ (32 ⋅ d)
+    using bits count
+    by omega
+  have bytes: byte_value (bits_to_bytes (concat [tabulate (bit a) d | a ← xs]))
+      = bits_value (concat [tabulate (bit a) d | a ← xs])
+      ∧ length (bits_to_bytes (concat [tabulate (bit a) d | a ← xs])) = 32 ⋅ d
+    by (rule bits_to_bytes_value[OF size])
+  show ?thesis
+    using bytes bits
+    by (simp only: byte_encode.def; auto)
+qed
+
+/// The fields of $32d$ bytes are $256$ numbers below $2^d$ whose digits in base
+/// $2^d$ give the value of the bytes.
+lemma fields_facts:
+  assumes length bs = 32 ⋅ d
+    shows length (fields d bs) = 256 ∧ (∀field ← fields d bs. field < 2 ^ d)
+      ∧ eval (fields d bs) (2 ^ d) = byte_value bs
+proof -
+  have size: length (bytes_to_bits bs) = d ⋅ 256
+    using length_bytes_to_bits[of bs] assms
+    by omega
+  have uniform: ∀part ← blocks d 256 (bytes_to_bits bs). length part = d
+    by (rule blocks_uniform; simp only: size; auto)
+  have value: bits_value (bytes_to_bits bs)
+      = eval (map bits_value (blocks d 256 (bytes_to_bits bs))) (2 ^ d)
+    by (rule bits_value_fields[OF size])
+  show ?thesis
+    using fields_less[OF uniform] value bytes_to_bits_value[of bs]
+    by (simp only: fields.def length_map length_blocks; auto)
+qed
+
+/// The field modulus is $2^d$ below twelve bits.
+lemma field_modulus_small:
+  assumes d < 12
+    shows field_modulus d = 2 ^ d
+proof -
+  have test: (d <? 12) = True
+    using assms
+    by (simp only: compare_less_true)
+  show ?thesis
+    by (simp only: field_modulus.def test; auto)
+qed
+
+/// The field modulus of twelve bits is $q$.
+lemma field_modulus_twelve:
+  shows field_modulus 12 = coefficient_modulus
+proof -
+  have test: ((12 : ℕ) <? 12) = False
+    by (simp only: compare_less_false; omega)
+  show ?thesis
+    by (simp only: field_modulus.def test; auto)
+qed
+
+/// The field modulus is positive and at most $2^d$ for $d \le 12$, since
+/// $q < 2^{12}$.
+lemma field_modulus_bounds:
+  assumes d ≤ 12
+    shows 0 < field_modulus d ∧ field_modulus d ≤ 2 ^ d
+proof (cases d < 12)
+  case True
+  have power: 0 < (2 : ℕ) ^ d
+    by simp
+  show ?thesis
+    using power
+    by (simp only: field_modulus_small[OF True]; auto)
+next
+  case False
+  have twelve: d = 12
+    using assms False
+    by omega
+  have big: (2 : ℕ) ^ 12 = 4096
+    by evaluate
+  show ?thesis
+    by (simp only: twelve field_modulus_twelve coefficient_modulus.def big; omega)
+qed
+
+section Round trips
+
+/// The unsigned values of a byte array are all below $256$.
+lemma unsigned_entries_less:
+  fixes bs : list byte
+  shows ∀b ← map unsigned bs. b < 256
+proof (induct bs)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons c rest)
+  have head: unsigned c < 256
+    by (rule unsigned_byte_less)
+  show ?case
+    using head Cons.IH
+    by (simp only: map.simps all.simps; auto)
+qed
+
+/// Byte arrays with equal length and value are equal.
+lemma byte_value_injective:
+  assumes length xs = length ys
+      and byte_value xs = byte_value ys
+    shows xs = ys
+proof -
+  have xs_back: bytes (length (map unsigned xs)) (from_bytes (map unsigned xs)) = map unsigned xs
+    by (rule bytes_from_bytes[OF unsigned_entries_less])
+  have ys_back: bytes (length (map unsigned ys)) (from_bytes (map unsigned ys)) = map unsigned ys
+    by (rule bytes_from_bytes[OF unsigned_entries_less])
+  have lengths: length (map unsigned xs) = length (map unsigned ys)
+    by (simp only: length_map assms_1)
+  have values: from_bytes (map unsigned xs) = from_bytes (map unsigned ys)
+    using assms_2
+    by (simp only: byte_value.def)
+  have xs_back2: bytes (length (map unsigned ys)) (from_bytes (map unsigned ys)) = map unsigned xs
+    using xs_back
+    by (simp only: lengths values)
+  have same: map unsigned xs = map unsigned ys
+    using xs_back2 ys_back
+    by auto
+  have injective: ∀x y. x ∈ xs ⇒ y ∈ ys ⇒ unsigned x = unsigned y ⇒ x = y
+    by (auto intro: unsigned_injective)
+  show ?thesis
+    by (rule map_injective[OF injective same])
+qed
+
+/// Reducing numbers that are already below the modulus changes nothing.
+lemma map_mod_less:
+    fixes xs : list ℕ
+      and m : ℕ
+  assumes ∀a ← xs. a < m
+    shows [a mod m | a ← xs] = xs
+using assms
+by (induct xs) (auto simp: mod_less)
+
+/// Reduced numbers are below a positive modulus.
+lemma mod_entries_less:
+    fixes xs : list ℕ
+      and m : ℕ
+  assumes 0 < m
+    shows ∀a ← [a mod m | a ← xs]. a < m
+using assms
+by (induct xs) (auto simp: remainder_less)
+
+/// A bound on every entry weakens to any larger bound.
+lemma entries_less_mono:
+    fixes xs : list ℕ
+      and m n : ℕ
+  assumes ∀a ← xs. a < m
+      and m ≤ n
+    shows ∀a ← xs. a < n
+using assms
+by (induct xs) auto
+
+/// Decoding an encoding returns the coefficients: $256$ coefficients below the
+/// field modulus survive `ByteEncode` $_d$ then `ByteDecode` $_d$, for $d \le 12$.
+theorem byte_decode_encode:
+  assumes d ≤ 12
+      and length xs = 256
+      and ∀a ← xs. a < field_modulus d
+    shows byte_decode d (byte_encode d xs) = xs
+proof -
+  have limit: field_modulus d ≤ 2 ^ d
+    using field_modulus_bounds[OF assms_1]
+    by auto
+  have below: ∀a ← xs. a < 2 ^ d
+    by (rule entries_less_mono[OF assms_3 limit])
+  have encoded: byte_value (byte_encode d xs) = eval xs (2 ^ d) ∧ length (byte_encode d xs) = 32 ⋅ d
+    by (rule byte_encode_value[OF assms_2 below])
+  have decoded: length (fields d (byte_encode d xs)) = 256
+      ∧ (∀field ← fields d (byte_encode d xs). field < 2 ^ d)
+      ∧ eval (fields d (byte_encode d xs)) (2 ^ d) = byte_value (byte_encode d xs)
+    by (rule fields_facts; auto simp: encoded)
+  have same_length: length (fields d (byte_encode d xs)) = length xs
+    using decoded assms_2
+    by auto
+  have field_below: ∀field ← fields d (byte_encode d xs). field < 2 ^ d
+    using decoded
+    by auto
+  have same_value: eval (fields d (byte_encode d xs)) (2 ^ d) = eval xs (2 ^ d)
+    using decoded encoded
+    by auto
+  have same: fields d (byte_encode d xs) = xs
+    by (rule equal_length_digits_unique[OF same_length field_below below same_value])
+  show ?thesis
+    by (simp only: byte_decode.def same map_mod_less[OF assms_3])
+qed
+
+/// Decoded fields are below the field modulus.
+lemma byte_decode_less:
+    fixes bs : list byte
+  assumes d ≤ 12
+    shows ∀a ← byte_decode d bs. a < field_modulus d
+using field_modulus_bounds[OF assms]
+by (simp only: byte_decode.def; auto simp: mod_entries_less)
+
+/// Encoding a decoding returns the bytes exactly when every field of the
+/// bytes is below the field modulus, for $32d$ bytes and $d \le 12$.
+theorem byte_encode_decode:
+  assumes d ≤ 12
+      and length bs = 32 ⋅ d
+    shows byte_encode d (byte_decode d bs) = bs ⇔ ∀field ← fields d bs. field < field_modulus d
+proof
+  assume exact: byte_encode d (byte_decode d bs) = bs
+  have positive: 0 < field_modulus d ∧ field_modulus d ≤ 2 ^ d
+    by (rule field_modulus_bounds[OF assms_1])
+  have limit: field_modulus d ≤ 2 ^ d
+    using positive
+    by auto
+  have decoded_less: ∀a ← byte_decode d bs. a < field_modulus d
+    by (rule byte_decode_less[OF assms_1])
+  have below: ∀a ← byte_decode d bs. a < 2 ^ d
+    by (rule entries_less_mono[OF decoded_less limit])
+  have facts: length (fields d bs) = 256 ∧ (∀field ← fields d bs. field < 2 ^ d)
+      ∧ eval (fields d bs) (2 ^ d) = byte_value bs
+    by (rule fields_facts[OF assms_2])
+  have decoded_length: length (byte_decode d bs) = length (fields d bs)
+    by (simp only: byte_decode.def length_map)
+  have decoded_length_256: length (byte_decode d bs) = 256
+    using decoded_length facts
+    by auto
+  have encoded: byte_value (byte_encode d (byte_decode d bs)) = eval (byte_decode d bs) (2 ^ d)
+      ∧ length (byte_encode d (byte_decode d bs)) = 32 ⋅ d
+    by (rule byte_encode_value[OF decoded_length_256 below])
+  have same_value: eval (byte_decode d bs) (2 ^ d) = eval (fields d bs) (2 ^ d)
+    using encoded exact facts
+    by auto
+  have field_below: ∀field ← fields d bs. field < 2 ^ d
+    using facts
+    by auto
+  have same: byte_decode d bs = fields d bs
+    by (rule equal_length_digits_unique[OF decoded_length below field_below same_value])
+  show ∀field ← fields d bs. field < field_modulus d
+    using decoded_less same
+    by auto
+next
+  assume small: ∀field ← fields d bs. field < field_modulus d
+  have same: byte_decode d bs = fields d bs
+    by (simp only: byte_decode.def map_mod_less[OF small])
+  have facts: length (fields d bs) = 256 ∧ (∀field ← fields d bs. field < 2 ^ d)
+      ∧ eval (fields d bs) (2 ^ d) = byte_value bs
+    by (rule fields_facts[OF assms_2])
+  have field_length: length (fields d bs) = 256
+    using facts
+    by auto
+  have below: ∀a ← fields d bs. a < 2 ^ d
+    using facts
+    by auto
+  have encoded: byte_value (byte_encode d (fields d bs)) = eval (fields d bs) (2 ^ d)
+      ∧ length (byte_encode d (fields d bs)) = 32 ⋅ d
+    by (rule byte_encode_value[OF field_length below])
+  have same_length: length (byte_encode d (byte_decode d bs)) = length bs
+    using encoded assms_2
+    by (simp only: same; auto)
+  have same_value: byte_value (byte_encode d (byte_decode d bs)) = byte_value bs
+    using encoded facts
+    by (simp only: same; auto)
+  show byte_encode d (byte_decode d bs) = bs
+    by (rule byte_value_injective[OF same_length same_value])
+qed
+
+/// Below twelve bits every byte array of length $32d$ is the encoding of its
+/// decoding: no field can reach the modulus $2^d$.
+corollary byte_encode_decode_small:
+  assumes d < 12
+      and length bs = 32 ⋅ d
+    shows byte_encode d (byte_decode d bs) = bs
+proof -
+  have small: d ≤ 12
+    using assms_1
+    by omega
+  have fields_below: ∀field ← fields d bs. field < field_modulus d
+    using fields_facts[OF assms_2] field_modulus_small[OF assms_1]
+    by auto
+  show ?thesis
+    using byte_encode_decode[OF small assms_2] fields_below
+    by iprover
+qed
+
+/// The modulus check of the standard for twelve bits: a byte array of length $384$
+/// is the encoding of its decoding exactly when each of its $256$ fields of twelve
+/// bits is below $q$.
+corollary byte_encode_decode_twelve:
+  assumes length bs = 384
+    shows byte_encode 12 (byte_decode 12 bs) = bs ⇔ ∀field ← fields 12 bs. field < coefficient_modulus
+proof -
+  have size: length bs = 32 ⋅ 12
+    using assms
+    by omega
+  have twelve: (12 : ℕ) ≤ 12
+    by simp
+  show ?thesis
+    using byte_encode_decode[OF twelve size]
+    by (simp only: field_modulus_twelve)
+qed

@@ -27,6 +27,15 @@ let check_phase directory =
     append receipt "not forwarded";
     6
   end
+  else if Sys.getenv_opt behavior_variable = Some "report" then begin
+    (* This phase asks its parent for a report, which comes back to it. *)
+    let answered = Atomic.make false in
+    Sys.set_signal Sys.sigusr1 (Sys.Signal_handle (fun _ -> Atomic.set answered true));
+    Unix.kill (Unix.getppid ()) Sys.sigusr1;
+    let deadline = patient_deadline () in
+    while not (Atomic.get answered) && not (Deadline.expired deadline) do Unix.sleepf 0.001 done;
+    if Atomic.get answered then (append receipt "reported"; 5) else 6
+  end
   else if Sys.getenv_opt behavior_variable = Some "orphan" then begin
     (* This phase ends its parent, a dispatcher the test forked for it, and
        records whether it counts itself abandoned before and after. *)
@@ -64,7 +73,10 @@ let fields line = String.split_on_char ' ' line
 let site = Filename.concat (temporary_directory "graded-html-process-site-") "site"
 
 let () = match Site_process.current () with
-  | Some _ -> exit (Site_process.dispatch ~beside:site ~check:check_phase ~render:render_phase)
+  | Some _ ->
+      (* A phase this executable runs is a helper process, not a test. *)
+      helper ();
+      exit (Site_process.dispatch ~beside:site ~check:check_phase ~render:render_phase)
   | None ->
       run "HTML checking and rendering use distinct processes and one private spool" (fun () ->
           let receipt = Filename.temp_file "graded-html-process-" ".receipt" in
@@ -112,6 +124,14 @@ let () = match Site_process.current () with
               | [["check"; _; directory]; ["terminated"]] ->
                   check "the interrupted run's spool was removed" (not (Sys.file_exists directory))
               | _ -> check "the phase received the termination" false));
+      run "a request for a report reaches the phase and leaves the public process running" (fun () ->
+          let receipt = Filename.temp_file "graded-html-process-report-" ".receipt" in
+          Fun.protect ~finally:(fun () -> Sys.remove receipt) (fun () ->
+              Unix.putenv receipt_variable receipt;
+              Unix.putenv behavior_variable "report";
+              check_eq "the phase answered the request" ~show:string_of_int 5
+                (Site_process.dispatch ~beside:site ~check:check_phase ~render:render_phase);
+              check "the phase recorded the request" (List.mem "reported" (lines receipt))));
       run "a publication killed outright is cleaned up by the next one" (fun () ->
           let leftover owner =
             let directory = Filename.temp_dir ~temp_dir:(Filename.dirname site) ~perms:0o700 "graded-html-snapshot-" "" in

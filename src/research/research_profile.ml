@@ -65,6 +65,7 @@ let command_json (command : profile_command) =
     | Theory_document.Command_interrupted -> "interrupted", J.Null in
   J.Object ["line", J.integer command.line; "heading", J.String command.heading;
             "seconds", seconds command.seconds; "outcome", J.String outcome; "sourceChecked", source_checked;
+            "methods", J.Array (List.map (fun name -> J.String name) command.methods);
             "phaseSeconds", J.Object (List.map (fun (phase, elapsed) -> phase, seconds elapsed) command.phases);
             "phaseCounts", J.Object (List.map (fun (name, count) -> name, J.integer count) command.counts)]
 
@@ -88,6 +89,8 @@ let row_json ~running index (name, (timing : profile_timing option), verdict) =
         "imageReadSeconds", seconds data.image_read_seconds;
         "documentSeconds", seconds data.document_seconds;
         "imageRecordSeconds", seconds data.image_record_seconds;
+        "documentSteps", J.integer data.document_steps;
+        "documentUnchargedSteps", J.integer data.document_uncharged_steps;
         "slowestCommand", Option.fold ~none:J.Null ~some:command_json data.slowest_command;
         "slowCommands", J.Array (List.map command_json data.slow_commands)] in
   J.Object ["index", J.integer index; "theory", J.String (Theory_name.to_string name);

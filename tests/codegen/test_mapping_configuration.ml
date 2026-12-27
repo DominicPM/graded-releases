@@ -2,8 +2,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module J = Graded_wire.Json
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 let sources = [
   "MappingSelectorPrivate", {|theory MappingSelectorPrivate where
 /// A hidden dependency.
@@ -104,13 +104,8 @@ let generation target =
 let generate target =
   let generated = generation target in
   if not (Generation.successful generated) then failwith (String.concat "\n" (List.map Problem.text generated.problems)); generated
-let rec remove path = match (Unix.lstat path).st_kind with
-  | Unix.S_DIR -> Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path
-  | _ -> Unix.unlink path
-let temporary action =
-  let directory = Filename.temp_file "graded-typed-mapping-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  Fun.protect ~finally:(fun () -> remove directory) (fun () -> action directory)
+let temporary =
+  Scratch.within "graded-typed-mapping-"
 let write path text = Out_channel.with_open_bin path (fun output -> output_string output text)
 let execute program arguments =
   let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.) ~description:"typed mapping native client" ~program ~arguments () in

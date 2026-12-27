@@ -1,0 +1,552 @@
+/// Ranking documents for a query by TF-IDF and BM25 scores.
+///
+/// A scoring scheme gives each query term a weight and measures how strongly a
+/// document responds to the term by a function of the term's count in the
+/// document. The score ([`scored`]) is the weighted sum of the responses over
+/// the query terms. Its basic laws hold for every such scheme: the score is
+/// nonnegative for nonnegative weights and responses ([`scored_nonnegative`]),
+/// bounded by the largest response times the total weight ([`scored_bounded`]),
+/// and, for positive weights and responses that are positive exactly at positive
+/// counts, positive exactly when the document shares a term with the query
+/// ([`scored_positive_iff`]).
+///
+/// TF-IDF ([`tf_idf`]) weights a term by an inverse document frequency
+/// ([`idf_weight`]) that is a given function of the number of documents and the
+/// number containing the term ([`document_frequency`]), and responds by the raw
+/// count. The usual logarithmic weight is one such function, so the laws need no
+/// logarithm and hold in any ordered field.
+///
+/// BM25 ([`bm25`]) responds by a saturating function of the count
+/// ([`saturate`]),
+/// $$\frac{f\,(k_1+1)}{f + k_1\,\nu},$$
+/// where $\nu$ is the length normalisation ([`length_norm`]) of the document.
+/// The response vanishes at zero count ([`saturate_zero`]), never exceeds
+/// $k_1+1$ ([`saturate_bound`]) and increases with the count
+/// ([`saturate_monotone`]), but decreases as the document grows
+/// ([`saturate_antitone`]).
+///
+/// The documents with positive score are exactly the answers of the query for
+/// any of the terms, computed from the inverted index
+/// ([`member_answer_iff_positive_score`]).
+theory MachineLearning.Language.Retrieval.Ranking where
+
+open import Algebra.BigOperators.List
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+import Arithmetic.Natural.Cast as NaturalCast
+import Arithmetic.Natural.Cast.Order as CastOrder
+open import Arithmetic.Natural.Comparison
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Count
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.Nat.Equality
+open import Foundations.DecidableEquality
+open import MachineLearning.Language.Retrieval.Index
+
+/// Weighted scores.
+section Scores
+
+/// The score of a document for a query: each query term contributes its weight
+/// times the response to its count in the document.
+def scored : (linear_ordered_field γ, eq κ) ⇒ (κ → γ) → (ℕ → γ) → list κ → list κ → γ where
+  scored weight response query doc = Σterm ← query. weight term ⋅ response (count term doc)
+
+/// Nonnegative weights and responses give a nonnegative score.
+lemma scored_nonnegative:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and weight : κ → γ
+      and response : ℕ → γ
+      and query doc : list κ
+  assumes ∀term. 0 ≤ weight term
+      and ∀n. 0 ≤ response n
+    shows 0 ≤ scored weight response query doc
+using assms
+proof (induct query)
+  case Nil
+  show ?case
+    by (simp add: scored.def)
+next
+  case (Cons term others)
+  have head: 0 ≤ weight term ⋅ response (count term doc)
+    by (rule mul_nonneg; auto simp: Cons.prems)
+  show ?case
+    using Cons head by (simp add: scored.def add_nonneg)
+qed
+
+/// **Bounded score.** If responses are nonnegative and at most a cap, the score is
+/// at most the cap times the total weight of the query.
+lemma scored_bounded:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and weight : κ → γ
+      and response : ℕ → γ
+      and cap : γ
+      and query doc : list κ
+  assumes ∀term. 0 ≤ weight term
+      and ∀n. 0 ≤ response n
+      and ∀n. response n ≤ cap
+    shows scored weight response query doc ≤ cap ⋅ (Σterm ← query. weight term)
+using assms
+proof (induct query)
+  case Nil
+  show ?case
+    by (simp add: scored.def)
+next
+  case (Cons term others)
+  have weighted: weight term ⋅ response (count term doc) ≤ weight term ⋅ cap
+    by (rule mul_left_mono; auto simp: Cons.prems)
+  have step: weight term ⋅ response (count term doc) + scored weight response others doc ≤
+      weight term ⋅ cap + cap ⋅ (Σt ← others. weight t)
+    by (rule add_mono[OF weighted]; simp add: Cons)
+  have total: scored weight response (term # others) doc =
+      weight term ⋅ response (count term doc) + scored weight response others doc
+    by (simp add: scored.def)
+  have expanded: cap ⋅ (Σt ← term # others. weight t) =
+      weight term ⋅ cap + cap ⋅ (Σt ← others. weight t)
+    by (simp; ring)
+  show ?case
+    by (simp only: total expanded; rule step)
+qed
+
+/// **Relevance.** For positive weights, and responses that are zero at count zero
+/// and positive at every positive count, a document scores positively exactly
+/// when it contains some query term.
+lemma scored_positive_iff:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and weight : κ → γ
+      and response : ℕ → γ
+      and query doc : list κ
+  assumes positive: ∀term. 0 < weight term
+      and absent: response 0 = 0
+      and present: ∀n > 0. 0 < response n
+    shows 0 < scored weight response query doc ⇔ ∃term. term ∈ query ∧ term ∈ doc
+using assms
+proof (induct query)
+  case Nil
+  show ?case
+    by (simp add: scored.def)
+next
+  case (Cons term others)
+  have nonnegative: ∀n. 0 ≤ response n
+    using absent present by (auto simp: less.def)
+  have positive_weights: ∀t. 0 ≤ weight t
+    using positive by (auto simp: less.def)
+  have rest: 0 ≤ scored weight response others doc
+    by (rule scored_nonnegative[OF positive_weights nonnegative])
+  have weighted_term: 0 < weight term
+    using positive by simp
+  show ?case
+  proof (cases (contains term doc))
+    case True
+    have inside: term ∈ doc
+      using True by simp
+    have counted: count term doc ≠ Zero
+      using inside member_count by simp
+    have 0 < count term doc
+      using counted by (cases (count term doc); auto)
+    then have 0 < response (count term doc)
+      by (rule present)
+    then have head: 0 < weight term ⋅ response (count term doc)
+      by (rule mul_pos[OF weighted_term])
+    have sum: 0 < weight term ⋅ response (count term doc) + scored weight response others doc
+      using add_less_le_mono[OF head rest] by simp
+    have total: scored weight response (term # others) doc =
+        weight term ⋅ response (count term doc) + scored weight response others doc
+      by (simp add: scored.def)
+    have 0 < scored weight response (term # others) doc
+      by (simp only: total; rule sum)
+    then show ?thesis
+      using inside by auto
+  next
+    case False
+    have outside: term ∉ doc
+      using False by simp
+    have count term doc = 0
+      using outside count_zero by auto
+    then show ?thesis
+      using Cons outside by (simp add: scored.def absent)
+  qed
+qed
+
+/// Inverse document frequency weighting.
+section TF-IDF
+
+/// The number of documents of a corpus that contain a term.
+def document_frequency : eq κ ⇒ κ → list (ι × list κ) → ℕ where
+  document_frequency term corpus = length (postings term corpus)
+
+/// The index records the document frequency of a term as the length of its
+/// postings.
+lemma length_retrieve_build:
+  fixes κ : {eq}
+  shows length (retrieve term (build corpus)) = document_frequency term corpus
+by (simp add: retrieve_build document_frequency.def)
+
+/// The weight of a term from an inverse document frequency function, which is
+/// given the number of documents and the number containing the term.
+def idf_weight : eq κ ⇒ (ℕ → ℕ → γ) → list (ι × list κ) → κ → γ where
+  idf_weight idf corpus term = idf (length corpus) (document_frequency term corpus)
+
+/// The TF-IDF score of a document: the sum over the query terms of the inverse
+/// document frequency of the term times its count in the document.
+def tf_idf : (linear_ordered_field γ, eq κ) ⇒ (ℕ → ℕ → γ) → list (ι × list κ) → list κ → list κ → γ where
+  tf_idf idf corpus query doc = scored (idf_weight idf corpus) NaturalCast.of_nat query doc
+
+/// A nonnegative inverse document frequency gives a nonnegative TF-IDF score.
+lemma tf_idf_nonnegative:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and idf : ℕ → ℕ → γ
+  assumes ∀total frequency. 0 ≤ idf total frequency
+    shows 0 ≤ tf_idf idf corpus query doc
+proof -
+  have weights: ∀term. 0 ≤ idf_weight idf corpus term
+    using assms by (simp add: idf_weight.def)
+  have counts: ∀n. 0 ≤ (NaturalCast.of_nat n : γ)
+    by (simp add: CastOrder.cast_nonnegative)
+  show ?thesis
+    using scored_nonnegative[OF weights counts] by (simp add: tf_idf.def)
+qed
+
+/// **TF-IDF relevance.** For a positive inverse document frequency, a document
+/// has a positive TF-IDF score exactly when it contains a query term.
+lemma tf_idf_positive_iff:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and idf : ℕ → ℕ → γ
+  assumes ∀total frequency. 0 < idf total frequency
+    shows 0 < tf_idf idf corpus query doc ⇔ ∃term. term ∈ query ∧ term ∈ doc
+proof -
+  have weights: ∀term. 0 < idf_weight idf corpus term
+    using assms by (simp add: idf_weight.def)
+  have zero: (NaturalCast.of_nat 0 : γ) = 0
+    by simp
+  have counts: ∀n > 0. 0 < (NaturalCast.of_nat n : γ)
+    by (simp add: CastOrder.cast_positive)
+  show ?thesis
+    using scored_positive_iff[OF weights zero counts] by (simp add: tf_idf.def)
+qed
+
+/// Saturating term frequency and BM25.
+section BM25
+
+/// A comparison of fractions by cross multiplication.
+lemma fraction_compare:
+    fixes γ : {linear_ordered_field}
+      and x y u z : γ
+  assumes positive_y: 0 < y
+      and positive_z: 0 < z
+      and cross: x ⋅ z ≤ u ⋅ y
+    shows x / y ≤ u / z
+proof -
+  have rearranged: u / z ⋅ y = u ⋅ y / z
+    by (simp add: fraction.def; ring)
+  have bounded: x ≤ u ⋅ y / z
+    using le_fraction_iff[OF positive_z] cross by simp
+  show ?thesis
+    using fraction_le_iff[OF positive_y] bounded rearranged by simp
+qed
+
+context includes NaturalCast.Notation where
+  /// The length normalisation of a document of the given length, for the average
+  /// document length and the strength $b$ of the normalisation:
+  /// $1 - b + b\,\ell/\bar\ell$.
+  def length_norm : field γ ⇒ γ → ℕ → γ → γ where
+    length_norm strength size average = 1 - strength + strength ⋅ (↑size / average)
+end
+
+/// The saturating response to a term frequency $f$ with saturation parameter $k$ and
+/// length normalisation $\nu$: $f\,(k+1)/(f + k\,\nu)$.
+def saturate : field γ ⇒ γ → γ → γ → γ where
+  saturate k norm frequency = frequency ⋅ (k + 1) / (frequency + k ⋅ norm)
+
+/// The saturating response to a count.
+def saturated_response : field γ ⇒ γ → γ → ℕ → γ where
+  saturated_response k norm occurrences = saturate k norm (NaturalCast.of_nat occurrences)
+
+/// A document without the term does not respond to it.
+lemma saturate_zero [simp]:
+  fixes γ : {field}
+  shows saturate k norm (0 : γ) = 0
+by (simp add: saturate.def fraction.def)
+
+/// The response never exceeds $k+1$, however often the term occurs.
+lemma saturate_bound:
+    fixes γ : {linear_ordered_field}
+      and k norm frequency : γ
+  assumes positive_k: 0 < k
+      and positive_norm: 0 < norm
+      and nonnegative: 0 ≤ frequency
+    shows saturate k norm frequency ≤ k + 1
+proof -
+  have scaled: 0 < k ⋅ norm
+    by (rule mul_pos[OF positive_k positive_norm])
+  have denominator: 0 < frequency + k ⋅ norm
+    using add_le_less_mono[OF nonnegative scaled] by simp
+  have shifted: 0 ≤ k + 1
+    using positive_k by arith
+  have scaled_nonnegative: 0 ≤ k ⋅ norm
+    using scaled by (simp add: less.def)
+  have extra: 0 ≤ (k + 1) ⋅ (k ⋅ norm)
+    by (rule mul_nonneg[OF shifted scaled_nonnegative])
+  have expanded: (k + 1) ⋅ (frequency + k ⋅ norm) = frequency ⋅ (k + 1) + (k + 1) ⋅ (k ⋅ norm)
+    by ring
+  have step: frequency ⋅ (k + 1) ≤ (k + 1) ⋅ (frequency + k ⋅ norm)
+    using extra by (simp only: expanded; arith)
+  show ?thesis
+    using fraction_le_iff[OF denominator] step by (simp add: saturate.def)
+qed
+
+/// The response is nonnegative.
+lemma saturate_nonnegative:
+    fixes γ : {linear_ordered_field}
+      and k norm frequency : γ
+  assumes positive_k: 0 < k
+      and positive_norm: 0 < norm
+      and nonnegative: 0 ≤ frequency
+    shows 0 ≤ saturate k norm frequency
+proof -
+  have scaled: 0 < k ⋅ norm
+    by (rule mul_pos[OF positive_k positive_norm])
+  have scaled_nonnegative: 0 ≤ k ⋅ norm
+    using scaled by (simp add: less.def)
+  have shifted: 0 ≤ k + 1
+    using positive_k by arith
+  have numerator: 0 ≤ frequency ⋅ (k + 1)
+    by (rule mul_nonneg[OF nonnegative shifted])
+  have denominator: 0 ≤ frequency + k ⋅ norm
+    using add_mono[OF nonnegative scaled_nonnegative] by simp
+  show ?thesis
+    using divide_nonneg[OF numerator denominator] by (simp add: saturate.def)
+qed
+
+/// A term that occurs gets a positive response.
+lemma saturate_positive:
+    fixes γ : {linear_ordered_field}
+      and k norm frequency : γ
+  assumes positive_k: 0 < k
+      and positive_norm: 0 < norm
+      and positive_frequency: 0 < frequency
+    shows 0 < saturate k norm frequency
+proof -
+  have scaled: 0 < k ⋅ norm
+    by (rule mul_pos[OF positive_k positive_norm])
+  have shifted: 0 < k + 1
+    using positive_k by arith
+  have numerator: 0 < frequency ⋅ (k + 1)
+    by (rule mul_pos[OF positive_frequency shifted])
+  have nonnegative: 0 ≤ frequency
+    using positive_frequency by (simp add: less.def)
+  have denominator: 0 < frequency + k ⋅ norm
+    using add_le_less_mono[OF nonnegative scaled] by simp
+  show ?thesis
+    using less_fraction_iff[OF denominator] numerator by (simp add: saturate.def)
+qed
+
+/// The response increases with the count.
+lemma saturate_monotone:
+    fixes γ : {linear_ordered_field}
+      and k norm low high : γ
+  assumes positive_k: 0 < k
+      and positive_norm: 0 < norm
+      and nonnegative: 0 ≤ low
+      and ordered: low ≤ high
+    shows saturate k norm low ≤ saturate k norm high
+proof -
+  have scaled: 0 < k ⋅ norm
+    by (rule mul_pos[OF positive_k positive_norm])
+  have scaled_nonnegative: 0 ≤ k ⋅ norm
+    using scaled by (simp add: less.def)
+  have shifted: 0 ≤ k + 1
+    using positive_k by arith
+  have extra: 0 ≤ (k + 1) ⋅ (k ⋅ norm)
+    by (rule mul_nonneg[OF shifted scaled_nonnegative])
+  have high_nonnegative: 0 ≤ high
+    using nonnegative ordered by arith
+  have low_denominator: 0 < low + k ⋅ norm
+    using add_le_less_mono[OF nonnegative scaled] by simp
+  have high_denominator: 0 < high + k ⋅ norm
+    using add_le_less_mono[OF high_nonnegative scaled] by simp
+  have grow: (k + 1) ⋅ (k ⋅ norm) ⋅ low ≤ (k + 1) ⋅ (k ⋅ norm) ⋅ high
+    by (rule mul_left_mono[OF ordered extra])
+  have left: low ⋅ (k + 1) ⋅ (high + k ⋅ norm) =
+      low ⋅ (k + 1) ⋅ high + (k + 1) ⋅ (k ⋅ norm) ⋅ low
+    by ring
+  have right: high ⋅ (k + 1) ⋅ (low + k ⋅ norm) =
+      low ⋅ (k + 1) ⋅ high + (k + 1) ⋅ (k ⋅ norm) ⋅ high
+    by ring
+  have cross: low ⋅ (k + 1) ⋅ (high + k ⋅ norm) ≤ high ⋅ (k + 1) ⋅ (low + k ⋅ norm)
+    using grow by (simp only: left right; arith)
+  show ?thesis
+    using fraction_compare[OF low_denominator high_denominator cross] by (simp add: saturate.def)
+qed
+
+/// For a given count, the response decreases as the length normalisation grows:
+/// a longer document responds less.
+lemma saturate_antitone:
+    fixes γ : {linear_ordered_field}
+      and k short long frequency : γ
+  assumes positive_k: 0 < k
+      and positive_short: 0 < short
+      and ordered: short ≤ long
+      and nonnegative: 0 ≤ frequency
+    shows saturate k long frequency ≤ saturate k short frequency
+proof -
+  have positive_long: 0 < long
+    using positive_short ordered by arith
+  have short_scaled: 0 < k ⋅ short
+    by (rule mul_pos[OF positive_k positive_short])
+  have long_scaled: 0 < k ⋅ long
+    by (rule mul_pos[OF positive_k positive_long])
+  have short_denominator: 0 < frequency + k ⋅ short
+    using add_le_less_mono[OF nonnegative short_scaled] by simp
+  have long_denominator: 0 < frequency + k ⋅ long
+    using add_le_less_mono[OF nonnegative long_scaled] by simp
+  have shifted: 0 ≤ k + 1
+    using positive_k by arith
+  have numerator: 0 ≤ frequency ⋅ (k + 1)
+    by (rule mul_nonneg[OF nonnegative shifted])
+  have nonnegative_k: 0 ≤ k
+    using positive_k by (simp add: less.def)
+  have scaled_order: k ⋅ short ≤ k ⋅ long
+    by (rule mul_left_mono[OF ordered nonnegative_k])
+  have denominators: frequency + k ⋅ short ≤ frequency + k ⋅ long
+    using add_mono[of frequency frequency (k ⋅ short) (k ⋅ long)] scaled_order by simp
+  have cross: frequency ⋅ (k + 1) ⋅ (frequency + k ⋅ short) ≤
+      frequency ⋅ (k + 1) ⋅ (frequency + k ⋅ long)
+    by (rule mul_left_mono[OF denominators numerator])
+  show ?thesis
+    using fraction_compare[OF long_denominator short_denominator cross] by (simp add: saturate.def)
+qed
+
+/// The BM25 score of a document: the sum over the query terms of the inverse
+/// document frequency of the term times its saturated response, with the length
+/// normalisation of the document.
+def bm25 : (linear_ordered_field γ, eq κ) ⇒
+    (ℕ → ℕ → γ) → γ → γ → γ → list (ι × list κ) → list κ → list κ → γ where
+  bm25 idf k strength average corpus query doc =
+    scored (idf_weight idf corpus)
+      (saturated_response k (length_norm strength (length doc) average)) query doc
+
+/// A nonnegative inverse document frequency gives a nonnegative BM25 score.
+lemma bm25_nonnegative:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and idf : ℕ → ℕ → γ
+  assumes weights: ∀total frequency. 0 ≤ idf total frequency
+      and positive_k: 0 < k
+      and positive_norm: 0 < length_norm strength (length doc) average
+    shows 0 ≤ bm25 idf k strength average corpus query doc
+proof -
+  have weighted: ∀term. 0 ≤ idf_weight idf corpus term
+    using weights by (simp add: idf_weight.def)
+  have responses: ∀n. 0 ≤ saturated_response k (length_norm strength (length doc) average) n
+    using saturate_nonnegative[OF positive_k positive_norm] CastOrder.cast_nonnegative
+    by (simp add: saturated_response.def)
+  show ?thesis
+    using scored_nonnegative[OF weighted responses] by (simp add: bm25.def)
+qed
+
+/// **BM25 is bounded.** The score is at most $k+1$ times the total weight of the
+/// query terms, whatever the document.
+theorem bm25_bound:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and idf : ℕ → ℕ → γ
+  assumes weights: ∀total frequency. 0 ≤ idf total frequency
+      and positive_k: 0 < k
+      and positive_norm: 0 < length_norm strength (length doc) average
+    shows bm25 idf k strength average corpus query doc ≤
+      (k + 1) ⋅ (Σterm ← query. idf_weight idf corpus term)
+proof -
+  have weighted: ∀term. 0 ≤ idf_weight idf corpus term
+    using weights by (simp add: idf_weight.def)
+  have nonnegative: ∀n. 0 ≤ saturated_response k (length_norm strength (length doc) average) n
+    using saturate_nonnegative[OF positive_k positive_norm] CastOrder.cast_nonnegative
+    by (simp add: saturated_response.def)
+  have capped: ∀n. saturated_response k (length_norm strength (length doc) average) n ≤ k + 1
+    using saturate_bound[OF positive_k positive_norm] CastOrder.cast_nonnegative
+    by (simp add: saturated_response.def)
+  show ?thesis
+    using scored_bounded[OF weighted nonnegative capped] by (simp add: bm25.def)
+qed
+
+/// **BM25 relevance.** For a positive inverse document frequency, a document has a
+/// positive BM25 score exactly when it contains a query term.
+theorem bm25_positive_iff:
+    fixes γ : {linear_ordered_field}
+      and κ : {eq}
+      and idf : ℕ → ℕ → γ
+  assumes weights: ∀total frequency. 0 < idf total frequency
+      and positive_k: 0 < k
+      and positive_norm: 0 < length_norm strength (length doc) average
+    shows 0 < bm25 idf k strength average corpus query doc ⇔ ∃term. term ∈ query ∧ term ∈ doc
+proof -
+  have weighted: ∀term. 0 < idf_weight idf corpus term
+    using weights by (simp add: idf_weight.def)
+  have zero: saturated_response k (length_norm strength (length doc) average) 0 = 0
+    by (simp add: saturated_response.def)
+  have present: ∀n > 0. 0 < saturated_response k (length_norm strength (length doc) average) n
+    using saturate_positive[OF positive_k positive_norm] CastOrder.cast_positive
+    by (simp add: saturated_response.def)
+  show ?thesis
+    using scored_positive_iff[OF weighted zero present] by (simp add: bm25.def)
+qed
+
+/// Ranking and retrieval.
+section Retrieval by score
+
+/// The query that holds of a document containing the given term or any of the
+/// further terms.
+fun any_word : κ → list κ → query κ where
+  any_word term [] = Word term |
+  any_word term (following # rest) = Either (Word term) (any_word following rest)
+
+/// A document satisfies the query for any of some terms exactly when it contains one
+/// of them.
+lemma holds_any_word:
+  fixes κ : {eq}
+  shows lift (holds (any_word term others) doc) ⇔ ∃u. u ∈ term # others ∧ u ∈ doc
+proof (induct others arbitrary: term)
+  case Nil
+  show ?case
+    by simp
+next
+  case (Cons following rest first)
+  show ?case
+    using Cons by (simp; blast)
+qed
+
+/// **Ranking agrees with retrieval.** The documents answering the query for any
+/// of some terms from the inverted index are exactly those with a positive
+/// TF-IDF score for those terms.
+theorem member_answer_iff_positive_score:
+    fixes γ : {linear_ordered_field}
+      and κ ι : {eq}
+      and idf : ℕ → ℕ → γ
+      and corpus : list (ι × list κ)
+  assumes unique: distinct (map fst corpus)
+      and positive: ∀total frequency. 0 < idf total frequency
+      and listed: (id, doc) ∈ corpus
+    shows id ∈ answer (build corpus) (any_word term others) ⇔
+      0 < tf_idf idf corpus (term # others) doc
+proof -
+  have found: id ∈ answer (build corpus) (any_word term others) ⇔
+      ∃d. (id, d) ∈ corpus ∧ lift (holds (any_word term others) d)
+    by (rule member_answer[OF unique])
+  have same: (∃d. (id, d) ∈ corpus ∧ lift (holds (any_word term others) d)) ⇔
+      lift (holds (any_word term others) doc)
+    using unique_document[OF unique] listed by blast
+  show ?thesis
+    using found same tf_idf_positive_iff[OF positive] holds_any_word by simp
+qed

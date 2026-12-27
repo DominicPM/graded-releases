@@ -5,7 +5,19 @@ let translator = "bin/sail_to_graded"
 let arm = Filename.concat translator "arm"
 let manifest = Filename.concat arm "specification.tsv"
 let features = "bin/arm_to_graded/aarchmrs/features.tsv"
-let specification = "src/mathematics/Language/AArch64/Specification"
+(* The specification's directory relative to the root: its path beneath the
+   root of the repository library that owns it. *)
+let specification root =
+  let theory = Graded.Theory_name.of_string "Language.AArch64.Specification.Specification" in
+  match Graded_editor.Library.Collection.root (Repository_libraries.collection root) theory with
+  | None -> failwith "no library of the repository owns Language.AArch64.Specification"
+  | Some library ->
+      let repository = Graded_editor.Workspace.root (Graded_editor.Workspace.create root) ^ "/" in
+      if not (String.starts_with ~prefix:repository library) then
+        failwith (Printf.sprintf "the library %s holding the specification lies outside the repository" library)
+      else
+        let relative = String.sub library (String.length repository) (String.length library - String.length repository) in
+        Filename.concat relative "Language/AArch64/Specification"
 
 (* The files directly in a directory that a predicate keeps, by path
    relative to the root. *)
@@ -32,7 +44,7 @@ let text ~root =
     files root translator source @ files root arm (fun name -> Filename.concat arm name <> manifest) @ [features] in
   let rows =
     List.map (row "translator") (List.sort compare translator_files)
-    @ List.map (row "theory") (List.sort compare (theories root specification)) in
+    @ List.map (row "theory") (List.sort compare (theories root (specification root))) in
   String.concat "\n"
     ("# The translator files that the Arm translation reads and the theories of"
      :: "# Language.AArch64.Specification, with their MD5 digests, when make"

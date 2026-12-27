@@ -45,7 +45,7 @@ exception Stopped
 (* A method is the author's own OCaml, which may fail with [Failure message]
    as readily as with a refusal; its message is the invocation's failure. *)
 let describe = function
-  | Failure message | Graded.Refusal.Refused message | Connection.Error message -> message
+  | Failure message | Graded.Refusal.Refused {reason = message; _} | Connection.Error message -> message
   | error -> Printexc.to_string error
 
 let listen connection registry stage =

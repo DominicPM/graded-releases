@@ -1,6 +1,9 @@
 (** Scopes are values: local opens cannot leak between parses or theories. *)
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 module Paths = Set.Make (Ident)
+
+(* The order of the components of a nested declaration's path. *)
+let compare_path = List.compare String.compare
 
 [@@@warning "+4"]
 
@@ -339,27 +342,44 @@ let nest_members path inner scope =
   let key = path_key (Ident.components path) and inner = Ident.components inner in
   { scope with nested = Names.update key (function
         | None -> Some [inner]
-        | Some previous -> Some (List.sort_uniq compare (inner :: previous))) scope.nested }
+        | Some previous -> Some (List.sort_uniq compare_path (inner :: previous))) scope.nested }
 
-(* Both lists are sorted and without repetition, as every list of a scope's
-   [nested] and [exports] is, so their sorted union is either one alone when
-   they are the same list. *)
-let union_sorted _ left right = Some (if left == right then left else List.sort_uniq compare (left @ right))
+(* Both lists are in increasing order without repetition, as every list of
+   a scope's [nested] and [exports] is, so their union in that order is
+   merged in one pass, and is either one alone when it holds the other:
+   that one is kept, physically, so that a join of tables one of which
+   holds the other is that table, sharing its structure. *)
+let union_sorted compare _ left right =
+  if left == right then Some left else
+  (* Whether each side has an entry the other lacks. *)
+  let rec merge merged left_adds right_adds left right = match left, right with
+    | [], [] -> merged, left_adds, right_adds
+    | [], _ :: _ -> List.rev_append right merged, left_adds, true
+    | _ :: _, [] -> List.rev_append left merged, true, right_adds
+    | first :: rest, other :: others ->
+        let order = compare first other in
+        if order = 0 then merge (first :: merged) left_adds right_adds rest others
+        else if order < 0 then merge (first :: merged) true right_adds rest right
+        else merge (other :: merged) left_adds true left others in
+  let merged, left_adds, right_adds = merge [] false false left right in
+  Some (if not right_adds then left else if not left_adds then right else List.rev merged)
 
 let keep_nested ~from scope =
-  if scope.nested == from.nested then scope else { scope with nested = Names.union union_sorted scope.nested from.nested }
+  if scope.nested == from.nested then scope
+  else { scope with nested = Names.union (union_sorted compare_path) scope.nested from.nested }
 
 let add_export theory target exports =
   Names.update (Ident.to_string theory) (function
       | None -> Some [target]
-      | Some previous -> Some (List.sort_uniq compare (target :: previous))) exports
+      | Some previous -> Some (List.sort_uniq Ident.compare (target :: previous))) exports
 
 let exports scope =
   List.map (fun (theory, targets) -> Theory_name.of_string theory, List.map Theory_name.of_ident targets) (Names.bindings scope.exports)
 
 let inherit_exports sources scope =
   let exports = List.fold_left (fun exports source ->
-      if exports == source.exports then exports else Names.union union_sorted exports source.exports) scope.exports sources in
+      if exports == source.exports then exports else Names.union (union_sorted Ident.compare) exports source.exports)
+      scope.exports sources in
   List.fold_left (fun scope source -> keep_nested ~from:source scope) {scope with exports} sources
 
 let import ~opened ~public ?alias path scope =
@@ -385,6 +405,18 @@ let read_names item reader =
   List.fold_left (fun map (key, value) -> Names.add key value map) Names.empty
     (C.read_list (C.read_pair C.read_string item) reader)
 
+(* A list of [nested] or [exports] as recorded, which must be in increasing
+   order without repetition, as {!union_sorted} merges them. *)
+let read_increasing compare item reader =
+  let entries = C.read_list item reader in
+  let rec increasing = function
+    | first :: (second :: _ as rest) -> compare first second < 0 && increasing rest
+    | [] | [_] -> true in
+  if increasing entries then entries else C.malformed "scope list out of order"
+
+let read_nested = read_names (read_increasing compare_path read_path)
+let read_exports = read_names (read_increasing Ident.compare C.read_ident)
+
 let write writer scope =
   path writer scope.current; paths writer scope.outer; paths writer scope.inherited;
   names paths writer scope.nested;
@@ -396,12 +428,12 @@ let read reader =
   let current = read_path reader in
   let outer = read_paths reader in
   let inherited = read_paths reader in
-  let nested = read_names read_paths reader in
+  let nested = read_nested reader in
   let opened = C.read_list C.read_ident reader in
   let pervasive = C.read_list C.read_ident reader in
   let aliases = C.read_list (C.read_pair C.read_string C.read_ident) reader in
   let hidden = read_path reader in
-  let exports = read_names (C.read_list C.read_ident) reader in
+  let exports = read_exports reader in
   {current; outer; inherited; nested; opened; pervasive; aliases; hidden; exports}
 
 (* Each field is recorded again only where it is not physically the
@@ -424,10 +456,10 @@ let read_since ~previous reader =
   let current = field (fun scope -> scope.current) read_path in
   let outer = field (fun scope -> scope.outer) read_paths in
   let inherited = field (fun scope -> scope.inherited) read_paths in
-  let nested = field (fun scope -> scope.nested) (read_names read_paths) in
+  let nested = field (fun scope -> scope.nested) read_nested in
   let opened = field (fun scope -> scope.opened) (C.read_list C.read_ident) in
   let pervasive = field (fun scope -> scope.pervasive) (C.read_list C.read_ident) in
   let aliases = field (fun scope -> scope.aliases) (C.read_list (C.read_pair C.read_string C.read_ident)) in
   let hidden = field (fun scope -> scope.hidden) read_path in
-  let exports = field (fun scope -> scope.exports) (read_names (C.read_list C.read_ident)) in
+  let exports = field (fun scope -> scope.exports) read_exports in
   {current; outer; inherited; nested; opened; pervasive; aliases; hidden; exports}

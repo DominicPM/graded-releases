@@ -93,7 +93,12 @@ let () =
       let excluded_middle = Logic.generalise p (Schemas.lem p) in
       refused_with "the refusal for grade is kept"
         "force: iprover: grade C exceeds the goal's grade I" (fun () ->
-          prove ~bound:World.intuitionistic (prop "(q:prop) ∨ ¬q") (Reasoner.force [ excluded_middle ])));
+          prove ~bound:World.intuitionistic (prop "(q:prop) ∨ ¬q") (Reasoner.force [ excluded_middle ]));
+      check "and it is still a refusal for grade, not one of an inapplicable method"
+        (match prove ~bound:World.intuitionistic (prop "(q:prop) ∨ ¬q") (Reasoner.force [ excluded_middle ]) with
+         | _ -> false
+         | exception Refusal.Refused {origin = Refusal.Grade_exceeded; _} -> true
+         | exception Refusal.Refused _ -> false));
   run "the safe steps" (fun () ->
       let both = mk_goal ~bound:World.intuitionistic (prop "(p:prop) ∧ q") in
       check "safe splits a conjunctive goal" (List.length (fst (Reasoner.safe [] both)) = 2);

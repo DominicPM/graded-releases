@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Ocaml_ir
 
@@ -12,27 +14,31 @@ type case_template = {arity : int; branches : (constructor_form * int * case_hea
 let case_template ~control (definition : definition) =
   let rec spine arguments = function
     | Apply (f, x) -> Search_control.step control; spine (x :: arguments) f
-    | head -> head, arguments in
+    | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _
+      | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _
+      | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as head -> head, arguments in
   let rec position name index = function
     | [] -> None
     | candidate :: rest -> if candidate = name then Some index else position name (index + 1) rest in
   let cases = match definition.body with
     | Match (Local value, branches) -> Some (value, branches)
     | Let_tuple ((_ :: _ :: _ as fields), Local value, body) -> Some (value, [Tuple_constructor, fields, body])
-    | _ -> None in
+    | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+    | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> None in
   match List.rev definition.parameters, cases with
   | scrutinee :: reversed_handlers, Some (value, branches)
       when not definition.recursive && scrutinee = value ->
       let handlers = List.rev reversed_handlers in
       let branch (form, fields, body) =
         Search_control.step control;
-        match spine [] body with
+        match[@warning "-4"] spine [] body with
         | Local name, arguments ->
             let head = match position name 0 fields, position name 0 handlers with
               | Some index, _ -> Some (Field index)
               | None, Some index -> Some (Handler index)
               | None, None -> None in
-            let arguments = List.map (function Local field -> position field 0 fields | _ -> None) arguments in
+            let arguments = List.map (function Local field -> position field 0 fields | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> None) arguments in
             (match head with
              | Some head when List.for_all Option.is_some arguments ->
                  Some (form, List.length fields, head, List.map (Internal_error.expected "an entry of arguments") arguments)
@@ -50,7 +56,7 @@ let case_template ~control (definition : definition) =
 let unary_identity ~control (definition : definition) =
   let rec same_type first second =
     Search_control.step control;
-    match first, second with
+    match[@warning "-4"] first, second with
     | Variable first, Variable second -> String.equal first second
     | Named (first, arguments), Named (second, others) -> String.equal first second && same_types arguments others
     | Arrow (first, rest), Arrow (second, other) -> same_type first second && same_type rest other
@@ -63,7 +69,7 @@ let unary_identity ~control (definition : definition) =
     | [], [] -> true
     | first :: rest, second :: others -> same_type first second && same_types rest others
     | _ -> false in
-  match definition.parameters, definition.body, definition.signature with
+  match[@warning "-4"] definition.parameters, definition.body, definition.signature with
   | [parameter], Local selected, Arrow (domain, range) ->
       not definition.recursive && String.equal parameter selected && same_type domain range
   | _ -> false
@@ -73,9 +79,9 @@ let unary_identity ~control (definition : definition) =
    in their original order. No field computation, external constructor call,
    record conversion or shadowed scrutinee is eliminated. *)
 let reuse_matched_constructor ~control ~scrutinee ~form ~fields body =
-  match scrutinee, body with
+  match[@warning "-4"] scrutinee, body with
   | (Local name as scrutinee), Construct (rebuilt, arguments) ->
-      let same_constructor first second = match first, second with
+      let same_constructor first second = match[@warning "-4"] first, second with
         | Named_constructor a, Named_constructor b -> String.equal a b
         | Boolean_literal a, Boolean_literal b
         | Option_constructor a, Option_constructor b
@@ -84,7 +90,7 @@ let reuse_matched_constructor ~control ~scrutinee ~form ~fields body =
         | _ -> false in
       let rec same_fields fields arguments =
         Search_control.step control;
-        match fields, arguments with
+        match[@warning "-4"] fields, arguments with
         | [], [] -> true
         | field :: fields, Local argument :: arguments ->
             field <> name && field = argument && same_fields fields arguments
@@ -99,7 +105,7 @@ let unused_in name branches =
 
 (* The present branch of a match of an option, with its field, and the
    absent branch, when the match has just those two. *)
-let option_branches branches = match branches with
+let option_branches branches = match[@warning "-4"] branches with
   | [Option_constructor true, [field], present; Option_constructor false, [], absent]
   | [Option_constructor false, [], absent; Option_constructor true, [field], present] -> Some ((field, present), absent)
   | _ -> None
@@ -118,15 +124,21 @@ let fuse_reads ~fresh (get, within, entry, entry_or) =
   let fused array slot branches = Option.map (fun ((field, present), absent) ->
       let bind hint value body = match value with
         | Local _ -> body value
-        | _ -> let name = fresh hint in Let_tuple ([name], value, body (Local name)) in
+        | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+        | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+        | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> let name = fresh hint in Let_tuple ([name], value, body (Local name)) in
       let at_hand = match absent with
         | Local name -> name <> field
         | Integer_literal _ | Decimal_string _ | Construct (_, []) -> true
-        | _ -> false in
+        | Global _ | Apply _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _
+        | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+        | Unsigned_input _ | Word _ | Match _ -> false in
       bind "array" array (fun array -> bind "slot" slot (fun slot ->
           match present with
           | Local name when name = field && at_hand -> External_call (entry_or, [array; slot; absent])
-          | _ -> Conditional (External_call (within, [array; slot]),
+          | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+          | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+          | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> Conditional (External_call (within, [array; slot]),
                               Let_tuple ([field], External_call (entry, [array; slot]), present), absent))))
       (option_branches branches) in
   let rec here value = match value with
@@ -141,7 +153,9 @@ let fuse_reads ~fresh (get, within, entry, entry_or) =
         let inner = Let_tuple ([name], call, body) in
         let fused = here inner in
         if fused == inner then value else Let_tuple ([array], bound, fused)
-    | _ -> value in
+    | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+    | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> value in
   let rec fuse value = here (map_children fuse value) in
   fuse
 
@@ -182,14 +196,14 @@ let strict_fields ~control ~parameters body =
     let operands values after =
       let found = List.map (first name) values in
       if List.mem Calls found then Calls else if List.mem Reads found then Reads else after in
-    let sequence value rest = match first name value with Unused -> rest () | found -> found in
+    let sequence value rest = match first name value with Unused -> rest () | (Reads | Calls) as found -> found in
     let alternatives branches = operands (List.filter_map (fun (_, fields, body) ->
         if List.mem name fields then None else Some body) branches) Unused in
     match value with
     | Local local | Unsigned_input (local, _) -> if local = name then Reads else Unused
     | Global _ | External_value _ | Decimal_string _ | Integer_literal _ -> Unused
     | Apply _ ->
-        let rec spine arguments = function Apply (f, x) -> spine (x :: arguments) f | head -> head :: arguments in
+        let rec spine arguments = function Apply (f, x) -> spine (x :: arguments) f | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as head -> head :: arguments in
         operands (spine [] value) Calls
     | External_call (_, values) | Construct (_, values) | Word (_, values) -> operands values Unused
     | Force (value, _, _) -> operands [value] Calls
@@ -210,7 +224,9 @@ let strict_fields ~control ~parameters body =
     match value with
     | Global name -> Names.add (match String.rindex_opt name '.' with
         | Some dot -> String.sub name (dot + 1) (String.length name - dot - 1) | None -> name) found
-    | value -> let found = ref found in
+    | (Local _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _ | Lambda _
+      | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _
+      | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> let found = ref found in
         ignore (map_children (fun child -> found := globals !found child; child) value); !found in
   let used = ref (Names.union (Names.of_list (Ocaml_backend.stdlib_values @ parameters @ binders body))
                     (globals (local_uses body) body)) in
@@ -222,14 +238,16 @@ let strict_fields ~control ~parameters body =
     find 0 in
   let named hint fields value within = match value with
     | Local name when not (List.mem name fields) -> within value
-    | _ -> let name = fresh hint in Let_tuple ([name], value, within (Local name)) in
+    | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+    | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> let name = fresh hint in Let_tuple ([name], value, within (Local name)) in
   let project fields read body =
     List.fold_right (fun (index, field) body ->
         if occurrences field body = 0 then body else Let_tuple ([field], read index, body))
       (List.mapi (fun index field -> index, field) fields) body in
   let rec rewrite value =
     Search_control.step control;
-    match map_children rewrite value with
+    match[@warning "-4"] map_children rewrite value with
     | Match (scrutinee, [(Record_constructor (labels, annotation), fields, body)]) when late fields body ->
         named "record" fields scrutinee (fun record ->
             project fields (fun index -> Project (record, Internal_error.nth labels index, annotation)) body)
@@ -238,7 +256,9 @@ let strict_fields ~control ~parameters body =
       when (match scrutinee with Construct (Tuple_constructor, _) -> false | _ -> true) && late fields body ->
         named "pair" fields scrutinee (fun pair ->
             project fields (fun index -> External_call (Internal_error.nth projections index, [pair])) body)
-    | value -> value in
+    | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> value in
   rewrite body
 
 (* The type variables of a type, and of the annotations in an expression. *)
@@ -249,8 +269,8 @@ let rec type_variables found = function
   | External_type _ | Unsigned _ -> found
 let rec annotation_variables ~control found value =
   Search_control.step control;
-  let form found = function Record_constructor (_, ty) -> type_variables found ty | _ -> found in
-  let found = ref (match value with
+  let form found = function Record_constructor (_, ty) -> type_variables found ty | Named_constructor _ | Boolean_literal _ | Tuple_constructor | Option_constructor _ | List_constructor _ -> found in
+  let found = ref (match[@warning "-4"] value with
     | Project (_, _, ty) | Force (_, _, ty) -> type_variables found ty
     | Construct (constructor, _) -> form found constructor
     | Match (_, branches) -> List.fold_left (fun found (constructor, _, _) -> form found constructor) found branches
@@ -291,20 +311,22 @@ let option_reader ~control ?get (definition : definition) =
     | Lambda _ | Let_tuple _ | Match _ | Force _ | Delay _ | Word _ | Unsigned_input _ -> false in
   let rec tree value =
     Search_control.step control;
-    match value with
+    match[@warning "-4"] value with
     | Let_tuple (_, bound, body) -> simple bound && tree body
     | Conditional (condition, yes, no) -> simple condition && tree yes && tree no
     | Match (scrutinee, branches) -> simple scrutinee && List.for_all (fun (_, _, body) -> tree body) branches
     | Construct (Option_constructor false, []) -> true
     | Construct (Option_constructor true, [value]) -> simple value
     | External_call (path, [array; slot]) when get = Some path -> simple array && simple slot
-    | _ -> false in
+    | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+    | Lambda _ | Construct _ | Project _ | Force _ | Delay _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+    | Unsigned_input _ | Word _ -> false in
   if definition.recursive || definition.parameters = [] || not (tree definition.body)
      || size ~control definition.body > reader_size then None
   else Some {formals = definition.parameters; tree = definition.body}
 (* How many leaves of a reader's body take the present branch of the match
    of its value, and how many the absent one: a read takes either. *)
-let rec leaves = function
+let rec leaves = function[@warning "-4"]
   | Let_tuple (_, _, body) -> leaves body
   | Conditional (_, yes, no) ->
       let present, absent = leaves yes and present', absent' = leaves no in present + present', absent + absent'
@@ -312,7 +334,9 @@ let rec leaves = function
       let present', absent' = leaves body in present + present', absent + absent') (0, 0) branches
   | Construct (Option_constructor false, []) -> 0, 1
   | Construct (Option_constructor true, _) -> 1, 0
-  | _ -> 1, 1
+  | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+  | Lambda _ | Construct _ | Project _ | Force _ | Delay _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+  | Unsigned_input _ | Word _ -> 1, 1
 (* A reader applied to its arguments and matched at once, as its body with
    the match taken into each leaf: the absent value gives the absent
    branch, a present value the present branch with its field bound to the
@@ -324,7 +348,9 @@ let instantiate ~fresh ~fresh_type {formals; tree} arguments (field, present) ab
   let bindings, substitution = List.fold_left2 (fun (bindings, substitution) formal argument ->
       match argument with
       | Local name -> bindings, Native_names.add formal name substitution
-      | _ -> let name = fresh formal in (name, argument) :: bindings, Native_names.add formal name substitution)
+      | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> let name = fresh formal in (name, argument) :: bindings, Native_names.add formal name substitution)
     ([], Native_names.empty) formals arguments in
   let types = ref Native_names.empty in
   let rename_type name = match Native_names.find_opt name !types with
@@ -332,15 +358,17 @@ let instantiate ~fresh ~fresh_type {formals; tree} arguments (field, present) ab
     | None -> let renamed = fresh_type name in types := Native_names.add name renamed !types; renamed in
   let form = function
     | Record_constructor (labels, ty) -> Record_constructor (labels, retype rename_type ty)
-    | form -> form in
+    | (Named_constructor _ | Boolean_literal _ | Tuple_constructor | Option_constructor _ | List_constructor _) as form -> form in
   let rec rename substitution value = match value with
     | Local name -> Local (Option.value ~default:name (Native_names.find_opt name substitution))
     | Project (value, field, ty) -> Project (rename substitution value, field, retype rename_type ty)
     | Construct (constructor, values) -> Construct (form constructor, List.map (rename substitution) values)
-    | value -> map_children (rename substitution) value in
+    | (Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _ | Lambda _
+      | Let_tuple _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+      | Unsigned_input _ | Word _ | Match _) as value -> map_children (rename substitution) value in
   let bind substitution names = List.fold_left_map (fun substitution name ->
       let renamed = fresh name in Native_names.add name renamed substitution, renamed) substitution names in
-  let rec copy substitution value = match value with
+  let rec copy substitution value = match[@warning "-4"] value with
     | Let_tuple (names, bound, body) ->
         let bound = rename substitution bound in
         let substitution, names = bind substitution names in
@@ -353,7 +381,9 @@ let instantiate ~fresh ~fresh_type {formals; tree} arguments (field, present) ab
             form constructor, fields, copy substitution body) branches)
     | Construct (Option_constructor false, []) -> absent
     | Construct (Option_constructor true, [value]) -> Let_tuple ([field], rename substitution value, present)
-    | read -> Match (rename substitution read,
+    | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Project _ | Force _ | Delay _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+      | Unsigned_input _ | Word _) as read -> Match (rename substitution read,
                      [Option_constructor true, [field], present; Option_constructor false, [], absent]) in
   List.fold_left (fun body (name, argument) -> Let_tuple ([name], argument, body)) (copy substitution tree) bindings
 
@@ -370,7 +400,9 @@ let hoist_closures ~control ~parameters body =
     match value with
     | Global name -> Names.add (match String.rindex_opt name '.' with
         | Some dot -> String.sub name (dot + 1) (String.length name - dot - 1) | None -> name) found
-    | value -> let found = ref found in
+    | (Local _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _ | Lambda _
+      | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _
+      | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> let found = ref found in
         ignore (map_children (fun child -> found := globals !found child; child) value); !found in
   let used = ref (Names.union (Names.of_list (Ocaml_backend.stdlib_values @ parameters @ binders body))
                     (globals (local_uses body) body)) in
@@ -382,12 +414,14 @@ let hoist_closures ~control ~parameters body =
     find 0 in
   let rec chain parameters = function
     | Lambda (name, body) -> chain (name :: parameters) body
-    | body -> List.rev parameters, body in
+    | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _
+      | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as body -> List.rev parameters, body in
   let abstract parameters body = List.fold_right (fun name body -> Lambda (name, body)) parameters body in
   let bind names bound = List.fold_left (fun bound name -> Names.add name bound) bound names in
   let rec hoist value =
     Search_control.step control;
-    match value with
+    match[@warning "-4"] value with
     | Lambda _ ->
         let parameters, body = chain [] value in
         let lifted = ref [] in
@@ -410,7 +444,9 @@ let hoist_closures ~control ~parameters body =
               Match (lift bound scrutinee, List.map (fun (form, fields, body) ->
                   form, fields, lift (bind fields bound) body) branches)
           | Word _ | Unsigned_input _ -> value
-          | value -> map_children (lift bound) value in
+          | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+            | External_value _ | Construct _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+            | Conjoin _ | Disjoin _ | Equal _) as value -> map_children (lift bound) value in
         let body = lift (Names.of_list parameters) (hoist body) in
         List.fold_left (fun body (name, closure) -> Let_tuple ([name], closure, body)) (abstract parameters body) !lifted
     | value -> map_children hoist value in
@@ -436,7 +472,9 @@ let share_records ~control ~fresh ~linear_roots ?arrays body =
   let identity = arrays <> Some Ocaml_array.Persistent in
   let new_block = function
     | Construct (_, _ :: _) | Lambda _ | Delay _ -> true
-    | _ -> false in
+    | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+    | Construct _ | Let_tuple _ | Project _ | Force _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _
+    | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
   let rec rebuilt scrutinee form fields shadowed ~direct value =
     Search_control.step control;
     let here = rebuilt scrutinee form fields shadowed ~direct:false in
@@ -445,7 +483,9 @@ let share_records ~control ~fresh ~linear_roots ?arrays body =
         ~direct:false in
     let own field = function
       | Local name -> name = field && not (Names.mem field shadowed)
-      | _ -> false in
+      | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> false in
     if Names.mem scrutinee shadowed then value
     else match value with
       | Construct (rebuilt_form, arguments) when rebuilt_form = form && List.compare_lengths arguments fields = 0 ->
@@ -457,7 +497,7 @@ let share_records ~control ~fresh ~linear_roots ?arrays body =
                let shared value =
                  let arguments = List.map2 (fun name argument -> if name = field then value else argument) fields arguments in
                  Conditional (Equal (Physical, value, Local field), Local scrutinee, Construct (form, arguments)) in
-               (match replacement with
+               (match[@warning "-4"] replacement with
                 | Local _ when identity || linear_roots && direct -> shared replacement
                 | _ when identity -> let name = fresh "value" in Let_tuple ([name], replacement, shared (Local name))
                 | _ -> Construct (form, arguments))
@@ -466,13 +506,17 @@ let share_records ~control ~fresh ~linear_roots ?arrays body =
       | Let_tuple (names, bound, body) -> Let_tuple (names, here bound, within names body)
       | Match (matched, branches) ->
           Match (here matched, List.map (fun (branch, names, body) -> branch, names, within names body) branches)
-      | value -> map_children here value in
+      | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+        | Construct _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _
+        | Unsigned_input _ | Word _) as value -> map_children here value in
   let rec share value =
     Search_control.step control;
-    match map_children share value with
+    match[@warning "-4"] map_children share value with
     | Match (Local scrutinee, [(Record_constructor _ as form, fields, body)]) ->
         Match (Local scrutinee, [(form, fields, rebuilt scrutinee form fields Names.empty ~direct:true body)])
-    | value -> value in
+    | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+      | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+      | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as value -> value in
   share body
 
 (* Saturated direct case-helper calls can use native matches. A case helper
@@ -503,7 +547,9 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
   let get = Option.map (fun (get, _, _, _) -> get) reads in
   let apply function_ argument = match function_ with
     | Global name when Names.mem name !identities -> argument
-    | _ -> Apply (function_, argument) in
+    | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _ | External_value _
+    | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> Apply (function_, argument) in
   let definitions = List.map (fun (definition : definition) ->
       let used = ref None in
       Search_control.step control;
@@ -546,7 +592,7 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
          substitution. Fresh match fields cannot be captured by those binders,
          including bindings retained inside native word expressions. *)
       let rec selected handler = function
-        | field :: rest -> (match handler with
+        | field :: rest -> (match[@warning "-4"] handler with
             | Lambda (name, body) ->
                 Let_tuple ([name], Local field, selected body rest)
             | _ -> List.fold_left (fun f field -> apply f (Local field)) handler (field :: rest))
@@ -555,10 +601,12 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
         Search_control.step control;
         let rec spine arguments = function
           | Apply (f, x) -> Search_control.step control; spine (x :: arguments) f
-          | head -> head, arguments in
+          | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _
+            | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+            | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as head -> head, arguments in
         let ordinary head arguments =
           List.fold_left apply (rewrite head) (List.map rewrite arguments) in
-        match spine [] value with
+        match[@warning "-4"] spine [] value with
         | Global name, (_ :: _ as arguments) when Native_names.mem name !templates ->
             let {arity; branches} = Native_names.find name !templates in
             if List.length arguments <> arity then
@@ -567,12 +615,14 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
               let arguments = List.map rewrite arguments in
               let operands, captures = List.split (List.map (function
                   | Lambda _ as handler -> handler, None
-                  | operand -> let name = fresh "case_argument" in
+                  | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+                    | External_value _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _
+                    | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as operand -> let name = fresh "case_argument" in
                       Local name, Some (name, operand)) arguments) in
               let handlers, scrutinee = match List.rev operands with
                 | scrutinee :: handlers -> List.rev handlers, scrutinee
                 | [] -> Internal_error.violated "a case helper application has a scrutinee" in
-              let body = match List.map (fun (form, count, head, arguments) ->
+              let body = match[@warning "-4"] List.map (fun (form, count, head, arguments) ->
                   let fields = List.init count (fun _ -> fresh "case_field") in
                   let arguments = List.map (Internal_error.nth fields) arguments in
                   form, fields, match head with
@@ -601,8 +651,10 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
       let read call branches =
         let rec spine arguments = function
           | Apply (f, x) -> Search_control.step control; spine (x :: arguments) f
-          | head -> head, arguments in
-        match spine [] call, option_branches branches with
+          | (Local _ | Global _ | Decimal_string _ | Integer_literal _ | External_call _ | External_value _
+            | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _ | Conditional _ | Negate _
+            | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _) as head -> head, arguments in
+        match[@warning "-4"] spine [] call, option_branches branches with
         | (Global name, arguments), Some ((field, present), absent) ->
             (match Native_names.find_opt name !readers with
              | Some reader when List.length arguments = List.length reader.formals ->
@@ -623,7 +675,9 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
         | Match (call, branches) -> Option.value ~default:value (read call branches)
         | Let_tuple ([name], call, Match (Local scrutinee, branches)) when scrutinee = name && unused_in name branches ->
             Option.value ~default:value (read call branches)
-        | _ -> value in
+        | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+        | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+        | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ -> value in
       let project value = match division with
         | None -> value
         | Some (divide, quotient, remainder) ->
@@ -632,7 +686,10 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
                   let uses name = Names.mem name (local_uses body) in
                   Option.map (fun (field, path) -> match body with
                       | Local name when name = field -> External_call (path, operands)
-                      | _ -> Let_tuple ([field], External_call (path, operands), body))
+                      | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+                      | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+                      | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _
+                      | Match _ -> Let_tuple ([field], External_call (path, operands), body))
                     (match uses first, uses second with
                      | true, false -> Some (first, quotient)
                      | false, true -> Some (second, remainder)
@@ -647,7 +704,9 @@ let inline_direct_helpers ~control ~multiple ~linear_roots ?reads ?division ?arr
                   Option.value ~default:value (component fields operands body)
               | Let_tuple (fields, External_call (path, operands), body) when path = divide ->
                   Option.value ~default:value (component fields operands body)
-              | _ -> value in
+              | Local _ | Global _ | Decimal_string _ | Integer_literal _ | Apply _ | External_call _
+              | External_value _ | Lambda _ | Construct _ | Let_tuple _ | Project _ | Force _ | Delay _
+              | Conditional _ | Negate _ | Conjoin _ | Disjoin _ | Equal _ | Unsigned_input _ | Word _ | Match _ -> value in
             project value in
       let rewritten = {definition with body = inline (project (rewrite definition.body))} in
       (* Recognised once the identities it applies are gone, as in a

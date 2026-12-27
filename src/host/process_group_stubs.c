@@ -1,5 +1,6 @@
 #include <spawn.h>
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -54,11 +55,22 @@ CAMLprim value graded_spawn_process_group(value program, value arguments,
     free(argv);
     caml_unix_error(err, "posix_spawnattr_init", Nothing);
   }
+  /* The child starts with every catchable signal at its default action and
+     none blocked, whatever this process ignores, such as SIGPIPE, or the
+     spawning thread blocks. */
+  sigset_t defaults, unblocked;
+  sigfillset(&defaults);
+  sigdelset(&defaults, SIGKILL);
+  sigdelset(&defaults, SIGSTOP);
+  sigemptyset(&unblocked);
   if ((err = posix_spawn_file_actions_adddup2(&actions, source[0], 0)) == 0 &&
       (err = posix_spawn_file_actions_adddup2(&actions, source[1], 1)) == 0 &&
       (err = posix_spawn_file_actions_adddup2(&actions, source[2], 2)) == 0 &&
       (err = posix_spawnattr_setpgroup(&attributes, 0)) == 0 &&
-      (err = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP)) == 0) {
+      (err = posix_spawnattr_setsigdefault(&attributes, &defaults)) == 0 &&
+      (err = posix_spawnattr_setsigmask(&attributes, &unblocked)) == 0 &&
+      (err = posix_spawnattr_setflags(&attributes,
+                                      POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)) == 0) {
     pid_t pid;
     err = posix_spawnp(&pid, String_val(program), &actions, &attributes, argv, environ);
     posix_spawnattr_destroy(&attributes);

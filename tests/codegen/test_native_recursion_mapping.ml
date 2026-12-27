@@ -256,7 +256,7 @@ let load text =
   let result = Theory_loader.load !loader ~read (Theory_name.of_string "RecursionMappingExample") in
   (match result with Ok (current, _) -> loader := current | Error _ -> ());
   result
-let chosen = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
+let loaded_entry = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
 let entries theory = List.filter_map P.project (Target_mapping_registry.entries (Theory.environment theory).target_mappings)
 let refused expected text = match load text with
   | Ok _ -> false
@@ -267,7 +267,7 @@ let refused expected text = match load text with
       includes 0 || (Printf.printf "refused without %S: %s\n" expected message; false)
 let () =
   run "the recursion model registers its datatypes, relation and laws" (fun () ->
-      let checked = chosen (load (header ^ recursion ())) in
+      let checked = loaded_entry (load (header ^ recursion ())) in
       let named name = List.find_opt (fun (entry : P.entry) -> Ident.to_string entry.name = name)
           (entries checked.theory) in
       check "the library's own model is imported with its theory"
@@ -291,7 +291,7 @@ let () =
       check "the package revalidates in its signature"
         (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false));
   run "a checked sequential model binds its actual-result continuation law" (fun () ->
-      let checked = chosen (load (header ^ sequential)) in
+      let checked = loaded_entry (load (header ^ sequential)) in
       let entry = List.find (fun (entry : P.entry) ->
           Ident.to_string entry.name = "RecursionMappingExample.sequential") (entries checked.theory) in
       check "the fourth constructor is an explicit capability"
@@ -310,13 +310,15 @@ let () =
       check "a closed unrelated evaluation law cannot supply bind semantics"
         (refused "does not mention RecursionMappingExample.SequenceBind" (header ^ wrong_binding)));
   run "custom independent-call models do not require a bind capability" (fun () ->
-      let checked = chosen (load (header ^ independent)) in
+      let checked = loaded_entry (load (header ^ independent)) in
       let entry = List.find (fun (entry : P.entry) ->
           Ident.to_string entry.name = "RecursionMappingExample.independent") (entries checked.theory) in
       check "an independent datatype has no invented sequential constructor" (entry.bind = None);
       check "the original five roles remain its complete capability"
         (List.map (fun (law : P.law) -> law.role) entry.laws =
-          [P.Return; P.Recur; P.Calls; P.Results_nil; P.Results_cons]));
+          [P.Return; P.Recur; P.Calls; P.Results_nil; P.Results_cons]);
+      check "asking for the bind law it lacks breaks the caller's precondition, not a search"
+        (match P.find entry P.Bind with _ -> false | exception Invalid_argument _ -> true));
   run "the model is checked by its shapes" (fun () ->
       check "the source type is a computation datatype"
         (refused "three constructors" (header ^ recursion ~source:"sum α β" ()));
@@ -333,7 +335,7 @@ let () =
       check "a model has no class context"
         (refused "no class context" (header ^ recursion ~source:"Foundations.DecidableEquality.eq α ⇒ computation α β" ())));
   run "a branching model is a second kind, told apart by its laws" (fun () ->
-      let checked = chosen (load (header ^ branching ())) in
+      let checked = loaded_entry (load (header ^ branching ())) in
       let named name = List.find_opt (fun (entry : P.branching) -> Ident.to_string entry.name = name)
           (List.filter_map P.project_branching (Target_mapping_registry.entries (Theory.environment checked.theory).target_mappings)) in
       let model name = "Language.Extraction.Recursion." ^ name in
@@ -349,7 +351,9 @@ let () =
         (not (List.exists (fun (entry : P.entry) -> Ident.to_string entry.name = "RecursionMappingExample.branching")
                 (entries checked.theory)));
       check "the package revalidates in its signature"
-        (try P.validate_branching (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false));
+        (try P.validate_branching (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false);
+      check "a branching model has no return law to find"
+        (match P.find_branching entry P.Return with _ -> false | exception Invalid_argument _ -> true));
   run "the branching model is checked by its shapes" (fun () ->
       check "the relation has the branching evaluation type"
         (refused "does not have its required type" (header ^ branching ~relation:"evaluates" ()));

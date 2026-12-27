@@ -190,8 +190,9 @@ class DOMParser {
 }
 
 /**
- * A page with an element for each of [ids] in its body, running [scripts]
- * from media/ in order, as the view's HTML does after the shared scripts.
+ * A page with an element for each of [ids] in its body and the protocol's
+ * schema, running [scripts] from media/ in order, as the view's HTML does
+ * after the shared scripts.
  */
 function page({ ids, scripts, platform = 'Mac', saved }) {
   const document = new Element(null, 'document');
@@ -204,7 +205,12 @@ function page({ ids, scripts, platform = 'Mac', saved }) {
   document.activeElement = document.body;
   const nodes = new Map(ids.map(id => [id, element(id === 'query' || id === 'pattern' || id === 'compatible' ? 'input' : 'div')]));
   for (const [id, node] of nodes) { node.id = id; document.body.append(node); }
-  document.getElementById = id => nodes.get(id) ?? null;
+  // The protocol's schema, which the view writes into every page for protocol.js.
+  const protocol = element('script');
+  protocol.id = 'graded-protocol';
+  protocol.textContent = fs.readFileSync(path.resolve(__dirname, '../media/protocol.json'), 'utf8');
+  document.body.append(protocol);
+  document.getElementById = id => id === protocol.id ? protocol : nodes.get(id) ?? null;
   document.createElement = element;
   document.createDocumentFragment = () => element('fragment');
   const window = element('window');

@@ -256,10 +256,10 @@ let write_generation ?(jobs = 1) ?draw ?(on_page = ignore) ~output (snapshot : S
    unattributed = produced.unattributed; tag_counts = produced.tag_counts;
    unknown_tags = produced.unknown_tags; invalid_tags = produced.invalid_tags}
 
-let write ?jobs ?draw ?on_page ?(accept = fun _ -> true) ~root ~output snapshot =
+let write ?jobs ?draw ?on_page ?(accept = fun _ -> true) ?sources ~root ~output snapshot =
   validate_assets snapshot;
   (* The sources are read once; afterwards only those whose files changed. *)
-  let sources = Graded.Library_validation.snapshot_sources root in
+  let sources = Graded.Library_validation.snapshot_sources (Option.value sources ~default:[root]) in
   verify_fingerprints ~root sources snapshot;
   Graded_core.File.make_directory (Filename.dirname output);
   Site_directory.validate_output output;

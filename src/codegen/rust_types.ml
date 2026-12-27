@@ -9,6 +9,9 @@ type t = {
   program : Rust_program.t;
   graph : Type_graph.t;
   actual_graph : Type_graph.t;
+  mutable large : simple_type list Types.t;
+      (** For each datatype decided so far, the datatypes of the fields
+          that its largest variant holds through links for their size. *)
 }
 
 (* A shared representation depends on its native argument types too:
@@ -68,18 +71,111 @@ let create program =
   let actual_graph = Type_graph.build ~control (List.map (fun (datatype : Functional_ir.datatype) ->
       datatype.ty, List.concat_map (fun (constructor : Functional_ir.constructor) -> constructor.fields) datatype.constructors)
       input.source.datatypes) in
-  {program; graph; actual_graph}
+  {program; graph; actual_graph; large = Types.empty}
 
 let graph types = types.graph
 let dependencies types = dependencies types.program
 
-let boxed types parent field =
+(* Whether the field lies in the parent's recursive representation cycle. *)
+let recursive types parent field =
   let group = Rust_program.representation types.program parent in
   let parent = group.ty in
   let deque = match group.binding.representation with
     | Some (Native_list _ | Native_array _) -> true
     | Some (Variant | Record _ | Tuple | Native_boolean _ | Native_option _) | None -> false in
   not deque && List.exists (fun field -> Type_graph.same_component types.graph ~parent ~field) (dependencies types field)
+
+(* The fields of each constructor of a datatype's layout, at the type
+   arguments of this instance of it. *)
+let instance_fields (group : Datatype_layout.group) source =
+  let substitution = match group.binding.scheme, group.ty, source with
+    | Some _, Type_application (_, parameters, _), Type_application (_, arguments, _) ->
+        List.map2 (fun argument parameter -> argument, to_type_variable parameter) arguments parameters
+    | (Some _ | None), (Type_application _ | Type_variable _), (Type_application _ | Type_variable _) -> [] in
+  List.map (fun ((constructor : Functional_ir.constructor), _, _) ->
+      List.map (substitute_types substitution) constructor.fields) group.constructors
+
+(* The bytes a value of the type occupies in place on a 64-bit target, as
+   Clippy estimates them for a generic declaration: a type parameter or a
+   proposition occupies none, a link or a recursive field a pointer, a
+   callable a shared trait object's two words, a natural or another
+   external type three words, as an arbitrary-precision natural with an
+   inline small case does, a deque four words and a vector three, and a
+   datatype the fields of its largest constructor. Tags and niches are not
+   counted. *)
+let rec inline_size types seen source =
+  let context = Rust_program.context types.program in
+  Search_control.step (control context);
+  match source with
+  | Type_variable _ -> 0
+  | _ when type_equal source prop_type -> 0
+  | _ when Option.is_some (carrier context source) ->
+      inline_size types seen (Internal_error.expected "carrier" (carrier context source))
+  | _ when is_function source -> 16
+  | _ when Rust_program.viewed types.program source -> 8
+  | _ when Option.is_some (native_codata context source) -> 8
+  | _ when native_natural context source || opaque_quotient context source || Option.is_some (codata context source) -> 24
+  | Type_application _ ->
+      let group = Rust_program.representation types.program source in
+      (match group.binding.representation with
+       | Some (Native_list _) -> 32
+       | Some (Native_array _) -> 24
+       | Some (Native_boolean _) -> 1
+       | Some (Variant | Record _ | Tuple | Native_option _) | None ->
+           if List.exists (type_equal group.ty) seen then 8 else
+           List.fold_left (fun largest fields ->
+               max largest (List.fold_left (fun total field ->
+                   total + if recursive types group.ty field then 8 else inline_size types (group.ty :: seen) field)
+                   0 fields)) 0 (instance_fields group source))
+
+(* Clippy's [large_enum_variant] warns of an enum whose largest variant
+   exceeds the next by more than 200 bytes, since every value takes the
+   room of the largest. A variant of a datatype in a recursive cycle so
+   large holds its largest datatype fields through links, largest first,
+   until it is within that margin, as Clippy advises; the decision is the
+   declaration's, whatever its instance. A [Copy] datatype keeps its fields
+   in place, as a link is not [Copy]. *)
+let large_fields types (group : Datatype_layout.group) =
+  match Types.find_opt group.ty types.large with
+  | Some decided -> decided
+  | None ->
+      let context = Rust_program.context types.program in
+      let field_group field = match Datatype_layout.find (datatype_layout context) field with
+        | Some ({binding = {representation = Some (Variant | Record _) | None; _}; _} as found) -> Some found.ty
+        | Some {binding = {representation = Some (Tuple | Native_boolean _ | Native_option _ | Native_list _
+                                                  | Native_array _); _}; _}
+        | None -> None in
+      let linked boxed field = recursive types group.ty field
+                               || Option.fold ~none:false ~some:(fun found -> List.exists (type_equal found) boxed)
+                                    (field_group field) in
+      let size boxed field = if linked boxed field then 8 else inline_size types [group.ty] field in
+      let variants = List.map (fun ((constructor : Functional_ir.constructor), _, _) -> constructor.fields)
+          group.constructors in
+      let rec decide boxed =
+        let sizes = List.map (fun fields -> List.fold_left (fun total field -> total + size boxed field) 0 fields) variants in
+        match List.sort (fun first second -> compare second first) sizes with
+        | largest :: next :: _ when largest - next > 200 ->
+            let fields = Internal_error.nth variants (Internal_error.expected "largest variant"
+                (List.find_index (( = ) largest) sizes)) in
+            let candidates = List.filter (fun field -> not (linked boxed field) && Option.is_some (field_group field)
+                                                       && size boxed field > 8) fields in
+            (match List.sort (fun first second -> compare (size boxed second) (size boxed first)) candidates with
+             | field :: _ -> decide (Internal_error.expected "field group" (field_group field) :: boxed)
+             | [] -> boxed)
+        | _ -> boxed in
+      let decided = match group.binding.representation with
+        | (Some Variant | None) when not (Type_graph.closed_acyclic types.graph group.ty) -> decide []
+        | Some (Variant | Record _ | Tuple | Native_boolean _ | Native_option _ | Native_list _ | Native_array _) | None -> [] in
+      types.large <- Types.add group.ty decided types.large;
+      decided
+
+let boxed types parent field =
+  recursive types parent field ||
+  let context = Rust_program.context types.program in
+  let group = Rust_program.representation types.program parent in
+  match large_fields types group, Datatype_layout.find (datatype_layout context) field with
+  | [], _ | _, None -> false
+  | large, Some found -> List.exists (type_equal found.ty) large
 
 let copy types source =
   not (native_natural (Rust_program.context types.program) source)

@@ -12,6 +12,10 @@ capabilities include diagnostics, Markdown hover, definition, references,
 document highlights, rename, completion and resolution, document and
 workspace symbols, folding, semantic tokens and code actions.
 
+`graded/ping` takes no parameters and returns `null`. The protocol loop
+answers it at once, whatever checks and queries are running, so a client
+can send it to tell that the server still answers.
+
 The executable sets `serverInfo.version` to its build stamp. It also supplies
 optional `experimental.gradedRuntime` metadata with its `frontendIdentity`
 and `proofCache`. The `proofCache` field gives the active cache root and
@@ -26,9 +30,16 @@ observation number together to identify a proof snapshot.
 | Notification | Payload and interpretation |
 | --- | --- |
 | `graded/status` | `uri`, `version`, session-wide `generation` and `state` (`pending`, `checking`, `checked`, `failed` or `paused`). Optional fields are `reason`, `queuedBehind`, `discovery` and `imports`. |
-| `graded/progress` | `uri`, `version`, `generation` and ordered `commands` entries with `range` and `state`. |
+| `graded/progress` | `uri`, `version`, `generation` and ordered `commands` entries with `range` and `state` (`pending`, `checking`, `ahead`, `checked` or `failed`). |
 | `graded/theories` | `generation` and changed `theories` entries with `uri`, `state` and the `imports` used in checking. |
 | `graded/checks` | `done` and `total` for the current closed-theory queue. |
+
+The schema
+[`editors/vscode/media/protocol.json`](../editors/vscode/media/protocol.json)
+gives the exact shape of each of these payloads and of the `graded/goals`
+reply, and lists every checking state. The server's state names are
+generated from it, and the tests of the server and of the extension check
+their payloads against it.
 
 The `reason` object records special failures. A `kind` of `held` means the
 server left the document open without checking it. A `kind` of `crashed`
@@ -60,6 +71,15 @@ the server can check the document's own commands.
 A `checking` document reports its own counts. If an edit preserves the imports,
 an earlier check may finish loading them. A `pending` document without
 `queuedBehind` can display that check's counts in the meantime.
+
+A command is `ahead` while the server checks its proof on another core
+before its ordered check reaches it: the server runs the proofs of later
+lemmas that cannot depend on the lemmas before them on cores its check
+leaves idle. An `ahead` command is no verdict. It becomes `checked` or
+`failed` only when the ordered check reaches it, and a proof ahead that
+fails leaves its command `pending` until then, so a failure is reported
+only by the ordered check. Every diagnostic and result is that of a check
+in order. The research server never checks proofs ahead.
 
 Command ranges include documentation. The server sends progress updates
 for commands, discovery and imports at intervals of at least 100 ms, with
@@ -209,15 +229,18 @@ offer fixes for warnings and hints.
 | `notation.available` | Use the notation in scope. |
 | `name.shorter` | Drop unnecessary qualification. |
 | `syntax.redundant_parentheses` | Remove parentheses that do not affect parsing. |
+| `import.unused_alias` | Remove the alias, writing at their shortest the names that used it. |
 
-The last three diagnostics are hints. After applying a fix, wait for the
+The last four diagnostics are hints. After applying a fix, wait for the
 server to check the edited document.
 
 A checked document also carries `performance.slow_proof` at each declaration
 that took at least 5 s to check, and `performance.slow_theory` at the first
 line of a theory that is slow as a whole. They are information, or a warning
 from 30 s for a declaration, and have no fix: the message says where the time
-went and what to do, and a related location marks the slowest method call.
+went, which methods the declaration's proofs called and which automation
+engines they entered, and what to do, and a related location marks the
+slowest method call.
 See [slow declarations and theories](mcp.md#slow-declarations-and-theories).
 
 The server advertises the kinds `quickfix` and `source.fixAll` in

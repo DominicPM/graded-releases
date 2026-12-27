@@ -46,8 +46,10 @@ let content tagged rows (set : Tag_registry.set) =
   let add = Html.add buffer in
   add Html.(markup "<header class=\"theory\">\n<p class=\"eyebrow\">List</p>\n" ++ element "h1" (text set.title) ++ markup "\n"
             ++ element "p" ~attributes:["class", "meta"]
-              (text (plural (List.length items) "declaration" ^ " · ")
-               ++ element "a" ~attributes:["href", set.link; "rel", "noopener"] (text "the list itself"))
+              (text (plural (List.length items) "declaration")
+               ++ (* A keyless set has no external list to link. *)
+               if set.link = "" then empty
+               else text " · " ++ element "a" ~attributes:["href", set.link; "rel", "noopener"] (text "the list itself"))
             ++ markup "\n</header>\n");
   List.iter (fun name ->
       let members = List.filter (fun item -> area item = name) items in

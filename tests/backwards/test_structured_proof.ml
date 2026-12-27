@@ -69,6 +69,14 @@ let check_naturals =
                   open Arithmetic.Natural.Comparison\nopen Arithmetic.Natural.Division\n" in
     Theory_document.check (Theory.import ~name:(Theory_name.of_string "Example") (Lazy.force naturals) []) (document (header ^ body))
 
+let check_bounds =
+  let bounds = lazy (Theory.import ~name:(Theory_name.of_string "Bounded") Fixture.foundation
+                       (Library_fixture.load_all Fixture.foundation
+                          ["Arithmetic.Natural.Basic"; "Arithmetic.Natural.Bounds"; "Arithmetic.Natural.Comparison"])) in
+  fun body ->
+    let header = "open Arithmetic.Natural.Basic\nopen Arithmetic.Natural.Bounds\nopen Arithmetic.Natural.Comparison\n" in
+    Theory_document.check (Theory.import ~name:(Theory_name.of_string "Example") (Lazy.force bounds) []) (document (header ^ body))
+
 let rejects' ?extensions name ~code ~message body =
   rejected name ~code ~message (check_theory ?extensions initial "Example" body)
 
@@ -406,7 +414,7 @@ proof
   |} ^ show ^ {|
 qed
 |} in
-      ignore (success (check (body "from both show q proof auto qed")));
+      check_ok "the document checks" (check (body "from both show q proof auto qed"));
       rejects "proof auto does not read an uncited local fact" ~code:"proof.incomplete" ~message:"proof: unsolved goals"
         (body "show q proof auto qed"));
   run "a chained fact is a premise of the method once" (fun () ->
@@ -527,14 +535,14 @@ qed|})) in
          registers subset_intro for it, so intro opens it and introduces
          what the rule leaves. Two rules apply to x ∈ s ∪ t, so there is no
          one way to introduce it. *)
-      ignore (success (check {|open Sets.Set.Basic
+      check_ok "the document checks" (check {|open Sets.Set.Basic
 
 lemma included:
   fixes A B : set ν
   assumes h : ∀a. a ∈ A ⇒ a ∈ B
   shows A ⊆ B
 using h
-by (intro; blast)|}));
+by (intro; blast)|});
       rejects "a goal two introduction rules apply to is not introduced" ~code:"proof.failed"
         ~message:"intro: the goal has no parameter or premise to introduce, and several introduction rules apply to it; name one with rule"
         "open Sets.Set.Basic\n\nlemma joined: fixes A B : set ν and x : ν assumes h : x ∈ A shows x ∈ A ∪ B by intro");
@@ -542,7 +550,7 @@ by (intro; blast)|}));
       (* proof (intro) fixes the goal's variable a and leaves a ∈ B: a fix
          of a then names it, and assume names its premise. A fix of a name
          the method did not fix is told which ones it did. *)
-      ignore (success (check {|open Sets.Set.Basic
+      check_ok "the document checks" (check {|open Sets.Set.Basic
 
 lemma pointwise:
   fixes A B : set ν
@@ -554,7 +562,7 @@ proof (intro)
   show a ∈ B
     using inclusion member
     by blast
-qed|}));
+qed|});
       rejects "a name the method did not fix" ~code:"proof.fix_type"
         ~message:"give this fixed variable a type: the goal has no parameter left to fix, and the initial method fixed a; fix a names it"
         {|open Sets.Set.Basic
@@ -587,8 +595,8 @@ proof (%s)
     using pointwise member
     by blast
 qed|} fixing in
-      ignore (success (check (inclusion "intro")));
-      ignore (success (check (inclusion "rule subset_intro"))));
+      check_ok "fixed after proof (intro)" (check (inclusion "intro"));
+      check_ok "fixed after proof (rule subset_intro)" (check (inclusion "rule subset_intro")));
   run "a named rule meets a statement with shows alone under its parameters" (fun () ->
       (* With shows alone the goal is ∀x A B. x ∈ insert x A ∪ B, which
          grow's conclusion meets only once x, A and B are fixed, as fixes
@@ -604,10 +612,10 @@ lemma grow:
   using member
   by blast
 |} in
-      ignore (success (check (grow ^ {|
+      check_ok "the document checks" (check (grow ^ {|
 lemma grown:
   shows x ∈ insert x A ∪ B
-  by (rule grow; simp)|})));
+  by (rule grow; simp)|}));
       rejects "a rule that meets no instance of the body" ~code:"proof.failed"
         ~message:"rule: the theorem's conclusion does not match the goal"
         (grow ^ {|
@@ -617,7 +625,7 @@ lemma grown:
   run "a term abbreviation is polymorphic in the types nothing fixes" (fun () ->
       (* Nothing fixes the type of w, so ?f is read at ν where it is
          applied to x, rather than at a type variable of its own. *)
-      ignore (success (check {|open Data.List.Basic
+      check_ok "the document checks" (check {|open Data.List.Basic
 
 lemma singleton:
     fixes x : ν
@@ -628,12 +636,12 @@ proof -
     by simp
   then show ?thesis
     by simp
-qed|})));
+qed|}));
   run "a term abbreviation is not polymorphic in the types an assumption fixes" (fun () ->
       (* Only the assumption mentions α, which fixes it for the whole
          proof as a fixed variable's type would: ?e is the empty list at α,
          not at a type of its own, so the assumption proves the claim. *)
-      ignore (success (check {|open Data.List.Basic
+      check_ok "the document checks" (check {|open Data.List.Basic
 
 lemma held:
   assumes empty: length ([] : list α) = 0
@@ -644,7 +652,7 @@ proof -
     by (rule empty)
   show ?thesis
     by truth
-qed|})));
+qed|}));
   run "an assumption naming only the goal's parameters is refused" (fun () ->
       (* With shows alone, x and A are quantified in the goal: assuming
          x ∈ A would assume it of every x and A, at a type of its own. *)
@@ -662,7 +670,7 @@ proof -
     using member
     by blast
 qed|};
-      ignore (success (check {|open Sets.Set.Basic
+      check_ok "the document checks" (check {|open Sets.Set.Basic
 
 lemma joined:
   shows x ∈ A ⇒ x ∈ A ∪ B
@@ -672,11 +680,11 @@ proof -
   show x ∈ A ∪ B
     using member
     by blast
-qed|})));
+qed|}));
   run "fix names a variable an induction case fixed" (fun () ->
       (* case Zero fixes the a its statement quantifies, which case (Suc k)
          leaves quantified: fix a is the same step in both. *)
-      ignore (success (check {|open Arithmetic.Natural.Addition
+      check_ok "the document checks" (check {|open Arithmetic.Natural.Addition
 
 lemma swapped:
   shows ∀a. plus_nat.add a n = plus_nat.add n a
@@ -691,7 +699,7 @@ next
   show plus_nat.add a (Suc k) = plus_nat.add (Suc k) a
     using Suc
     by (simp add: add_comm)
-qed|}));
+qed|});
       (* The a that arbitrary: generalises stays fixed outside the cases,
          so in each its generalisation is a', which fix a' names. *)
       let generalised fixing = Printf.sprintf {|open Arithmetic.Natural.Addition
@@ -711,7 +719,7 @@ next
     using Suc
     by (simp add: add_comm)
 qed|} fixing in
-      ignore (success (check (generalised "a'")));
+      check_ok "the document checks" (check (generalised "a'"));
       rejects "fix of the generalised variable by the fixed one's name" ~code:"proof.structured"
         ~message:"fixed variable a already exists outside this block, and the goal's parameter a is another variable of that \
                   name, as one arbitrary: generalises in an induction's case is; fix a' names the parameter"
@@ -734,18 +742,18 @@ lemma included:
       let shallow = cost 4 and deep = cost 8 in
       Check.check (Printf.sprintf "a refutation of A ⊆ B at depth 8 costs %d units of work, against %d at depth 4" deep shallow)
         (deep <= 2 * shallow);
-      ignore (success (check {|open Sets.Set.Basic
+      check_ok "the document checks" (check {|open Sets.Set.Basic
 
 lemma included:
     fixes A B : set ν
   assumes pointwise: ∀a. a ∈ A ⇒ a ∈ B
     shows A ⊆ B
   using pointwise
-  by blast|})));
+  by blast|}));
   run "cases finds the published case theorems of pairs and unit" (fun () ->
       (* Both spellings of cases look the theorem up the same way, under the
          type's own name, as induct looks up type_name.induct. *)
-      ignore (success (check {|lemma pair_split:
+      check_ok "the document checks" (check {|lemma pair_split:
   fixes p : nat × nat
   shows ∃a b. p = (a, b)
 proof (cases p)
@@ -766,7 +774,7 @@ lemma unit_split_method:
   fixes u : Prelude.Unit.unit
   shows u = Prelude.Unit.Unit
 by (cases u; assumption)
-|}));
+|});
       rejects "the method form reports the structured form's condition" ~code:"proof.failed"
         ~message:"cases: the term's type is a type variable, which has no case theorem"
         "lemma bad: fixes x : α shows x = x by (cases x)");
@@ -1049,6 +1057,56 @@ proof
   show ⊤ by truth
 qed
 |} |> success);
+      (* Alone, [point = n] leaves the type of n open, and the one pointed
+         dictionary in scope, at α, would settle it there; the condition
+         [H n = H n] settles it at nat, where the instance supplies the
+         dictionary. What the claim determines wins over what the scope
+         merely offers. *)
+      ignore (check {|class pointed α where point : α
+instance pointed nat where
+  def point : nat where
+    point = Zero
+by truth
+lemma (at grade I) scoped:
+    fixes α : {pointed}
+      and H : nat → α
+    shows ⊤
+proof
+  obtain n where hp: point = n and hh: H n = H n by auto
+  have H m = H m if point = m for m by simp
+  show ⊤ by truth
+qed
+|} |> success);
+      (* Typed together, the clauses leave the type of s open while
+         [⟪x; s⟫] is read, but [identified] would need a marked dictionary
+         at β, the fixed type of x, which neither the scope nor any
+         instance supplies, and no later clause or default can change β.
+         That reading is ill-typed when it is tried, so [tagged] is the
+         only reading, in a statement and in a local claim alike. *)
+      let ambiguous = {|class pointed α where point : α
+class marked α where mark : α
+def tag : β → α → prop where tag x r = ⊤
+def same : marked α ⇒ α → α → prop where same x y = (x = y)
+notation tagged : "⟪" x:0 ";" r:0 "⟫" at 1001 = tag x r
+notation identified : "⟪" x:0 ";" r:0 "⟫" at 1001 = same x r
+|} in
+      ignore (check (ambiguous ^ {|lemma (at grade I) stated:
+    fixes α : {pointed}
+      and x : β
+  assumes h: ⟪x; point⟫
+    shows ⊤
+by truth
+|}) |> success);
+      ignore (check (ambiguous ^ {|lemma (at grade I) claimed:
+    fixes α : {pointed}
+      and x : β
+    shows ⊤
+proof
+  obtain s where hp: point = s and hr: ⟪x; s⟫
+    by (auto simp: tag.def)
+  show ⊤ by truth
+qed
+|}) |> success);
       (* A condition naming an implicit theorem parameter fixes it, and the
          parameters before it, as fix would, rather than generalising over
          it inside the existential. *)
@@ -3206,4 +3264,60 @@ end|} with
           Check.check "the locale's premise is" (List.mem "holds" listed);
           Check.check "a note counts the lemmas left out" (List.mem (Diagnostic.Explanation "1 fact of the open locale is held but not listed")
                                                        diagnostic.details));
+  run "a fact's fixed variable that its statement never mentions is named when its witness is left" (fun () ->
+      (* [unused_variable] fixes [b], which occurs in neither its assumption
+         nor its conclusion. Types may be empty, so using the fact asks for a
+         witness of [b], and the goal left says only [∃b. ⊤]. *)
+      let lemma = {|lemma unused_variable:
+    fixes α : {preorder}
+      and a b : α
+  assumes a ≤ a
+    shows a = a
+by simp
+lemma use:
+    fixes c : nat
+  assumes h: c ≤ c
+    shows c = c
+|} in
+      (match check (lemma ^ "by (rule unused_variable[OF h])") with
+       | Ok _ -> Check.check "the unwitnessed use is accepted" false
+       | Error (diagnostic : Diagnostic.t) ->
+           Check.check_eq "the proof is incomplete" ~show:Fun.id "proof.incomplete" (Diagnostic.code_name diagnostic.code);
+           Check.check "the variable left without a witness is named, and its origin explained"
+             (List.exists (function
+                  | Diagnostic.Explanation text ->
+                      Text.contains text "goal 1 asks for a witness of (b:ℕ), which its statement does not mention"
+                      && Text.contains text "occurring in neither its assumptions nor its conclusion"
+                  | Expected_actual _ | Candidates _ | Goals _ | Proof_state _ -> false) diagnostic.details));
+      check_ok "the fact instantiated at its variable by name is used" (check (lemma ^ "by (rule unused_variable[where b = c][OF h])"));
+      check_ok "the witness may be left to a later method" (check (lemma ^ "by (rule unused_variable[OF h]; auto)")));
+  run "a rule that equates values does not apply to an equation between functions, and says so" (fun () ->
+      (* [extensionality] of sets concludes an equation between sets; function
+         extensionality is the [ext] method, which automation applies itself. *)
+      let body = {|open Sets.Set.Basic
+lemma pointwise:
+    fixes f g : nat → nat
+  assumes ∀x. f x = g x
+    shows f = g
+|} in
+      rejects "the diagnostic names the method that reduces a function equation"
+        ~code:"proof.failed"
+        ~message:"rule: the theorem's conclusion does not match the goal: the goal equates functions but the theorem \
+                  equates values of another type; the ext method reduces an equation between functions to pointwise equality"
+        (body ^ "by (rule extensionality)");
+      check_ok "the ext method proves it" (check (body ^ "using assms\nby (ext; auto)")));
+  run "a simplification rule of a theory no import makes visible is named, and importing it proves the goal" (fun () ->
+      let body = {|lemma bound:
+    fixes N₁ N₂ : nat
+    shows N₁ ≤ N₁ + N₂
+by simp|} in
+      (match check body with
+       | Ok _ -> Check.check "the goal is proved without the import" false
+       | Error (diagnostic : Diagnostic.t) ->
+           Check.check "the hidden theory is named as one to import"
+             (List.exists (function
+                  | Diagnostic.Explanation text ->
+                      Text.contains text "Arithmetic.Natural.Bounds (1 simp rule)" && Text.contains text "import those the proof needs directly"
+                  | Expected_actual _ | Candidates _ | Goals _ | Proof_state _ -> false) diagnostic.details));
+      check_ok "with that theory imported, simp proves it" (check_bounds body));
   finish ()

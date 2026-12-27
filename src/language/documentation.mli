@@ -9,7 +9,7 @@
 
     A paragraph made only of tags, conventionally the last, marks the
     declaration as a notable result: [#1000theorems:Q1188392] names a set and
-    optionally a key in it. A set is lower-case ASCII letters, digits and
+    optionally a key in it; [#notable-result] names a set that takes no key. A set is lower-case ASCII letters, digits and
     hyphens; a key is letters, digits, dots, underscores and hyphens. Several
     tags may share a paragraph, separated by spaces. A tag paragraph is
     metadata, not text: {!parse} omits it. Elsewhere [#…] is ordinary text,
@@ -41,6 +41,8 @@ val named_theory : entity -> Theory_name.t option
 (** The theory an entity is, or [None] for a declaration of any other kind. *)
 
 val compare_entity : entity -> entity -> int
+(** By kind, in the order of their declaration, then by the name as written
+    ({!Ident.compare_spelling}). *)
 
 module Entities : Map.S with type key = entity
 

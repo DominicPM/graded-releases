@@ -34,7 +34,7 @@ let failed_at entries text ~unknown message =
 
 let () =
   let entries = Kernel_export.entries () in
-  if Array.length Sys.argv > 1 && Sys.argv.(1) = "--dump" then print_string (text_of entries) else begin
+  if Array.length Sys.argv > 1 && Sys.argv.(1) = "--dump" then (helper (); print_string (text_of entries)) else begin
     run "the declarations the text leaves implicitly constructive are" (fun () ->
         List.iter (fun (entry : Kernel_export.entry) ->
             match entry.claim with
@@ -46,11 +46,13 @@ let () =
         check "two renderings agree" (String.equal (text_of entries) (text_of (Kernel_export.entries ()))));
 
     run "the initial theory of Graded is the kernel's" (fun () ->
-        match Drift_check.verdict drift_name (text_of entries) with
-        | None -> ()
-        | Some message ->
-            let where = failed_at entries (text_of entries) ~unknown:"unknown declaration" message in
-            check (Printf.sprintf "the transcription differs from the kernel at: %s\n%s" where message) false);
+        let verdict = Drift_check.verdict drift_name (text_of entries) in
+        check (match verdict with
+            | None -> "the transcription agrees with the kernel"
+            | Some message ->
+                let where = failed_at entries (text_of entries) ~unknown:"unknown declaration" message in
+                Printf.sprintf "the transcription differs from the kernel at: %s\n%s" where message)
+          (Option.is_none verdict));
 
     (* Negative controls: the check must fail, at the changed declaration, when the text differs. *)
     let detected name label change =

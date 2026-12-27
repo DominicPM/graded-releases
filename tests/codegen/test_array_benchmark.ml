@@ -11,10 +11,7 @@
     [dune build @tests/array-benchmark] and read the ratio. *)
 open Graded
 open Graded_codegen
-
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 
 let theory, contexts, inputs =
   let loader, entry = Library_fixture.load_with (Foundation.create (Bootstrap.create ())) "ArrayBenchmark" {|theory ArrayBenchmark where

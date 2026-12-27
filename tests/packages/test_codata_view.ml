@@ -177,8 +177,30 @@ lemma append_done: shows append Done ys = ys by (auto intro: lazy_list.extension
       check "every equation is constructive" (List.for_all (fun theorem ->
           hypotheses theorem = [] && grade theorem = World.intuitionistic)
           (List.concat_map fact [ "copy.equations"; "repeat.equations"; "map.equations"; "append.equations"; "seconds.equations" ])));
+  run "a cofun clause may return its codata input unchanged" (fun () ->
+      let checked = success (check_document base {|theory Lists where
+codata lazy_list α = Done | More α (lazy_list α)
+
+cofun keep : lazy_list α → lazy_list α → lazy_list α where
+  keep (More x r) (More y s) = More x (keep r s) |
+  keep r s = r
+|}) in
+      let fact name = (Theory.fact checked.theory (Ident.of_string ("Lists." ^ name))).theorems in
+      let equations = List.concat_map Logic.conjuncts (fact "keep.equations") in
+      check "the fallthrough is restated constructively for every completed pattern"
+        (List.length equations = 3 && List.for_all (fun theorem ->
+             hypotheses theorem = [] && grade theorem = World.intuitionistic) equations);
+      fails_reporting "a fallthrough that calls the function unguarded is still refused"
+        "cofun: recursive calls must be guarded by certified layer constructors or maps"
+        (fun () -> ignore (success (check_document base {|theory Lists where
+codata lazy_list α = Done | More α (lazy_list α)
+
+cofun swap : lazy_list α → lazy_list α → lazy_list α where
+  swap (More x r) (More y s) = More x (swap r s) |
+  swap r s = swap s r
+|}))));
   run "a productivity proof specifies equations in constructor form by their observations" (fun () ->
-      ignore (success (check_document base {|theory Lists where
+      let checked = success (check_document base {|theory Lists where
 codata lazy_list α = Done | More α (lazy_list α)
 cofun same : lazy_list α → lazy_list α where
   same xs = xs
@@ -192,7 +214,13 @@ next
     by (intro; ext; auto intro: lazy_list.extensional)
 qed
 lemma same_is: shows same xs = xs by (rule same.equations)
-|})));
+|}) in
+      let fact name = (Theory.fact checked.theory (Ident.of_string ("Lists." ^ name))).theorems in
+      check "the specified equation proves a closed constructive theorem"
+        (List.for_all closed_constructive (fact "same_is") && fact "same_is" <> []);
+      check "the equation as written follows from the proved observations"
+        (List.for_all (fun theorem -> hypotheses theorem = []) (fact "same.equations")
+         && fact "same.equations" <> []));
   run "a fun recursing over a view is refused" (fun () ->
       fails_reporting "structural recursion over codata"
         "Lists.lazy_list is codata, which has no structural recursion: define the function by cofun"

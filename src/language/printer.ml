@@ -741,17 +741,32 @@ let pp_variable options scope env fmt v =
       then pp_named options scope fmt (x, ty)
       else pp_explicit_variable options scope fmt v
 
+(** The names of the leaves of [tm] that [name] picks, each once. A
+    shared subterm is visited once, so that a term whose tree is
+    exponentially larger than its graph, such as a doubling [x + x] nested
+    many times, costs the size of its graph. A binder is not a leaf: only
+    its body is visited. *)
+let leaf_names name tm =
+  let seen = Term_nodes.create 32 in
+  let rec scan names = function
+    | [] -> Names.elements names
+    | term :: rest ->
+        Work_budget.step ();
+        if Term_nodes.mem seen term then scan names rest
+        else begin
+          Term_nodes.add seen term ();
+          match term with
+          | Kernel.Application (f, x, _) -> scan names (f :: x :: rest)
+          | Kernel.Abstraction (_, x, _) -> scan names (x :: rest)
+          | Kernel.Constant _ | Kernel.Variable _ ->
+              scan (match name term with Some found -> Names.add found names | None -> names) rest
+        end in
+  scan Names.empty [tm]
+
 (** The canonical names of the constants of a term. *)
-let constant_names tm =
-  let rec collect acc pending =
-    Work_budget.step ();
-    match pending with
-    | [] -> acc
-    | Kernel.Constant ({name; _}, _) :: rest -> collect (name :: acc) rest
-    | Kernel.Variable _ :: rest -> collect acc rest
-    | Kernel.Application (f, x, _) :: rest -> collect acc (f :: x :: rest)
-    | Kernel.Abstraction (_, x, _) :: rest -> collect acc (x :: rest) in
-  collect [] [tm]
+let constant_names = leaf_names (function
+    | Kernel.Constant ({name; _}, _) -> Some name
+    | Kernel.Variable _ | Kernel.Application _ | Kernel.Abstraction _ -> None)
 
 (** The name a binder is printed with over the terms in its scope.  They can
     clash with a name only through a constant of the whole term or a
@@ -804,16 +819,9 @@ let rec binder_chain options scope env strip tm =
 
 (** Variables, including binders, whose names must not be used to shorten
     constants in this display. *)
-let variable_names tm =
-  let rec collect pending acc =
-    Work_budget.step ();
-    match pending with
-    | [] -> acc
-    | Kernel.Variable { var_name = name; _ } :: rest -> collect rest (name :: acc)
-    | Kernel.Constant _ :: rest -> collect rest acc
-    | Kernel.Application (f, x, _) :: rest -> collect (f :: x :: rest) acc
-    | Kernel.Abstraction (_, x, _) :: rest -> collect (x :: rest) acc in
-  collect [tm] []
+let variable_names = leaf_names (function
+    | Kernel.Variable { var_name = name; _ } -> Some name
+    | Kernel.Constant _ | Kernel.Application _ | Kernel.Abstraction _ -> None)
 
 (** The environment of a whole term: its free variables are written by name
     only where {!pp_variable} allows it. A term displayed beside others, as

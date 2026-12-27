@@ -111,6 +111,18 @@ function executableBuild(file) {
 }
 
 /**
+ * The directories where the server looks for the libraries a library root
+ * requires, in order, each resolved against the workspace. Throws for a
+ * setting that is not a list of directory names.
+ */
+function libraryPath(entries, workspace) {
+  if (!Array.isArray(entries) || !entries.every(entry => typeof entry === 'string')) {
+    throw new Error(`The setting graded.libraryPath is ${JSON.stringify(entries)}, but it must be a list of directories.`);
+  }
+  return entries.map(entry => expand(entry, workspace)).filter(entry => entry !== '').map(entry => path.resolve(workspace, entry));
+}
+
+/**
  * The server a workspace runs, resolved from its settings once, so that
  * launching and Show Setup Diagnostics report the same paths. [get] reads
  * one setting with a fallback, as a VS Code configuration does.
@@ -126,6 +138,7 @@ function serverSettings(get, workspace, trace = () => {}) {
     artefactCache: cache ? path.resolve(workspace, cache) : undefined,
     command: serverCommand(get('serverPath', ''), workspace, trace),
     root: path.resolve(workspace, expand(get('theoryRoot', '.'), workspace) || '.'),
+    libraryPath: libraryPath(get('libraryPath', []), workspace),
     ocamlc: resolveCommand(get('ocamlc', ''), workspace) || undefined,
     sdk: sdk ? path.resolve(workspace, sdk) : undefined
   };
@@ -140,6 +153,7 @@ function folderSettings(vscode, folder, trace) {
 /** The server's command-line arguments for resolved settings. */
 function serverArguments(settings) {
   const args = ['--root', settings.root];
+  for (const directory of settings.libraryPath ?? []) args.push('--library-path', directory);
   if (settings.ocamlc) args.push('--ocamlc', settings.ocamlc);
   if (!Number.isSafeInteger(settings.jobs) || settings.jobs < 0) {
     throw new Error(`The setting graded.jobs is ${JSON.stringify(settings.jobs)}, but it must be a nonnegative integer (0 uses the available CPU domains).`);
@@ -232,6 +246,7 @@ function setupDiagnostics(vscode, folder, state, protocolVersion, runtime) {
     ...active,
     `Proof protocol: this extension speaks ${protocolVersion}`,
     `Theory root: ${settings.root}`,
+    `Library path: ${settings.libraryPath?.length ? settings.libraryPath.join(', ') : 'GRADED_LIBRARY_PATH, then the directory holding the theory root'}`,
     `OCaml compiler: ${settings.ocamlc || 'the one that built the worker SDK'}`,
     `Theory checks: ${settings.jobs === 0 ? 'automatic (available CPU domains)' : settings.jobs}`,
     `Shared major-heap budget: ${settings.memoryLimit == null ? 'GRADED_MEMORY_LIMIT_MB, otherwise none' : settings.memoryLimit === 0 ? 'disabled' : `${settings.memoryLimit} MiB`}`,

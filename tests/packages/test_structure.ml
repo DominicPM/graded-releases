@@ -217,4 +217,9 @@ lemma written_twice:
       let narrow = measured 50 and wide = measured 200 in
       check (Printf.sprintf "four times the fields cost %d units of work against %d, within 24 times" wide narrow)
         (wide <= 24 * narrow));
+  run "a derivation that reaches another term than its goal says which two terms part" (fun () ->
+      let x = make_variable ("x", nat_type) and y = make_variable ("y", nat_type) in
+      refused_with "the refusal quotes the term expected and the term reached"
+        "structure: a derived law did not reduce to its field: expected x, but reached y"
+        (fun () -> Package_diagnostic.mismatch "structure: a derived law did not reduce to its field" ~expected:x ~reached:y));
   finish ()

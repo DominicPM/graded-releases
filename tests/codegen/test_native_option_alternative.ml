@@ -3,8 +3,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 let theory, contexts = Library_fixture.load_export (Foundation.create (Bootstrap.create ())) "NativeOptionAlternative" {|theory NativeOptionAlternative where
 open import Data.Boolean.Basic
 open import Data.List.Basic
@@ -59,10 +59,6 @@ profile = %S
 
 let source (candidate : Native.candidate) =
   (List.find (fun (artifact : Native.artifact) -> artifact.role = Source) candidate.artifacts).contents
-let contains text part =
-  let rec from at = at + String.length part <= String.length text
-                    && (String.sub text at (String.length part) = part || from (at + 1)) in
-  from 0
 
 let () =
   run "a bound OCaml alternative evaluates its fallback only when the first option is absent" (fun () ->

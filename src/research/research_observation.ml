@@ -32,16 +32,16 @@ type t = { theory : Theory_name.t; digest : string option; stamp : stamp option 
 let theory observation = observation.theory
 let digest observation = observation.digest
 
-(* The file Workspace.read reads for a theory. *)
-let path workspace name = Filename.concat (Workspace.root workspace) (Workspace.file name)
-
-let status path = match Unix.stat path with status -> Some status | exception Unix.Unix_error _ -> None
+(* The status of the file Workspace.read reads for a theory, if it has one. *)
+let status workspace name = match Workspace.path workspace name with
+  | Error _ -> None
+  | Ok path -> match Unix.stat path with status -> Some status | exception Unix.Unix_error _ -> None
 
 (* The stamp is taken before the text is read: a change made after it gives
    the file another stamp, so that the text is read again when verified. *)
 let observe workspace name =
   let observed = Unix.gettimeofday () in
-  Option.map (stamp ~observed) (status (path workspace name))
+  Option.map (stamp ~observed) (status workspace name)
 
 let read workspace name =
   let stamp = observe workspace name in
@@ -59,7 +59,7 @@ let verify ?read ?(poll = fun () -> ()) workspace observations =
   List.map (fun observation ->
       poll ();
       let observed = Unix.gettimeofday () in
-      let current = status (path workspace observation.theory) in
+      let current = status workspace observation.theory in
       match observation.stamp, current with
       | Some stamp, Some status when unchanged stamp status -> observation
       | None, None when Option.is_none observation.digest -> observation

@@ -55,7 +55,7 @@ let add range state ~strict selector safe theorems =
   | Intro -> rules (Rules.add_intros ~strict ~safe state.reasoner theorems)
   | Elim -> rules (Rules.add_elims ~strict ~safe state.reasoner theorems)
   | Dest -> rules (Rules.add_dests ~strict ~safe state.reasoner theorems)
-  with Refusal.Refused message -> raise (Rejected (range, message))
+  with Refusal.Refused {reason = message; _} -> raise (Rejected (range, message))
 
 let delete state selector theorems =
   match (selector : Attribute.t) with
@@ -74,7 +74,7 @@ let delete state selector theorems =
 (* The reverse of an equation, under its universal quantifiers and the
    conditions it rests on: what [thm[symmetric]] is for a rewrite. *)
 let reversed theorem =
-  try Calculation_rules.reverse_equation theorem with Refusal.Refused message -> Refusal.refuse ("flip: " ^ message)
+  try Calculation_rules.reverse_equation theorem with Refusal.Refused {origin; reason = message} -> Refusal.refuse_as origin ("flip: " ^ message)
 
 (* [flip:] turns rewrites round: each equation is deleted, whichever way round
    the simpset holds it, and its reverse added. *)
@@ -82,9 +82,9 @@ let flip range state selector theorems =
   match (selector : Attribute.t) with
   | Simp ->
       let flipped = List.map (fun theorem ->
-          try reversed theorem with Refusal.Refused message -> raise (Rejected (range, message))) theorems in
+          try reversed theorem with Refusal.Refused {reason = message; _} -> raise (Rejected (range, message))) theorems in
       let simplifier = try Simp.addsimps ~strict:true (Simp.delsimps state.simplifier (theorems @ flipped)) flipped
-        with Refusal.Refused message -> raise (Rejected (range, message)) in
+        with Refusal.Refused {reason = message; _} -> raise (Rejected (range, message)) in
       {state with simplifier}
   | Cong | Intro | Elim | Dest | Split | Trans | Sym | Algebra | Code | Recursion | Sep | Wp | Spec | Set _ ->
       raise (Rejected (range, Attribute.to_string selector ^ " flip: only rewrites can be flipped"))
@@ -122,7 +122,7 @@ let cite_procedures selectors polarity state procedures =
       | _ when not simp -> refuse "which only a simplifier section can cite"
       | Add | Only ->
           (try {state with simplifier = Simp.cite_proc ~from:source state.simplifier procedure}
-           with Refusal.Refused message -> raise (Rejected (fact.range, message)))
+           with Refusal.Refused {reason = message; _} -> raise (Rejected (fact.range, message)))
       | Delete ->
           if not (Simp.has_proc state.simplifier procedure) then
             raise (Rejected (fact.range, "del: removed no rule; " ^ named ^ " is not registered here"));

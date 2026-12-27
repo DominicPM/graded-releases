@@ -2,6 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 open Kernel
 open Syntax
 module F = Functional_operation
@@ -9,19 +10,6 @@ module U = Unsigned_addition_reference
 module R = Native_mapping_registry
 module Nat = Big_natural
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 600.)
-        ~description:"native word operation generation" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "WordOperations" ({|theory WordOperations where
 import Arithmetic.Natural.Addition
 open import Arithmetic.Natural.Basic
@@ -96,15 +84,12 @@ let reduce width value = snd (Nat.divmod value (Nat.pow (Nat.of_int 2) width))
 let cases physical width = List.concat_map (fun left -> List.map (fun right ->
     left, right, reduce width (Nat.add (reduce width left) (reduce width right))) (samples physical)) (samples physical)
 let native profile candidates =
-  let directory = Filename.temp_file "graded-word-operations-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun out -> output_string out text) in
-  let execute program arguments =
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 60.)
-        ~description:"native word operation client" ~program ~arguments () in
-    if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name))
-      (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-word-operations-" (fun directory ->
+    let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun out -> output_string out text) in
+    let execute program arguments =
+      let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 60.)
+          ~description:"native word operation client" ~program ~arguments () in
+      if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
     (* Each program is its own unit: word0, word1 and word2. *)
     List.iteri (fun index candidate -> List.iter (fun (artifact : Native.artifact) ->
         let extension = Filename.extension artifact.path in

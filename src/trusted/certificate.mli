@@ -64,3 +64,23 @@ val axiom_dependencies : t -> string list
     recorded axiom up in the certificate, at a cost bounded by the axioms
     made in the process rather than by the certificate's other entries.
     Charges no work. *)
+
+(** A memo of unions, for the pairs of certificates that recur.  Its
+    entries are kept in sets of four, chosen by a hash of the two digests,
+    each set's most recently used first. *)
+module Memo : sig
+  type memo
+
+  val create : sets:int -> memo
+  (** A memo of [sets] sets of four entries; [sets] is a power of two. *)
+
+  val clear : memo -> unit
+  (** Forget every entry. *)
+
+  val union : memo -> t -> t -> t
+  (** As {!union}, and the same physical result: the first argument where it
+      contains the second, else the second where it contains the first.  The
+      result recorded for the physically same ordered pair is returned while
+      the memo still holds it; raises {!Conflict} as {!union} does, and a
+      conflict is never recorded. *)
+end

@@ -34,7 +34,7 @@ MENHIR_FLAGS=(
 # The generated theories, with the directory of the automaton's theories, and
 # where the library keeps them.
 THEORY_PREFIX=Language.OCaml.Source
-LIBRARY_DIRECTORY=src/mathematics/Language/OCaml/Source
+LIBRARY_DIRECTORY=src/libraries/ocaml/Language/OCaml/Source
 GENERATED=(Tokens.grd Grammar.grd Decoding.grd Automaton)
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

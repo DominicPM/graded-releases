@@ -63,23 +63,28 @@ let compare (first, rest) (other_first, other_rest) = match String.compare first
 
 let to_string t = String.concat "." (components t)
 
-(* The spelling read a character at a time: a component's characters, then
-   the dot before the next component. *)
-let compare_spelling left right =
-  let next text index rest =
-    if index < String.length text then Some (text.[index], text, index + 1, rest)
-    else match rest with
-      | [] -> None
-      | following :: rest -> Some ('.', following, 0, rest) in
-  let rec walk left right = match left, right with
-    | None, None -> 0
-    | None, Some _ -> -1
-    | Some _, None -> 1
-    | Some (a, left_text, left_index, left_rest), Some (b, right_text, right_index, right_rest) ->
-        if a <> b then Char.compare a b
-        else walk (next left_text left_index left_rest) (next right_text right_index right_rest) in
-  let start (first, rest) = next first 0 rest in
-  walk (start left) (start right)
+(* The spellings compared a component at a time, without writing either.
+   No component contains a dot, so where one component is a proper prefix
+   of the other, the shorter spelling ends there or goes on with the dot,
+   which no character of the longer component can equal: those two decide.
+   Otherwise the components' own order is the spellings'. Nothing is
+   allocated, as names are compared wherever entities key a map. *)
+let compare_spelling (left, left_rest) (right, right_rest) =
+  let rec from left left_rest right right_rest =
+    if String.equal left right then
+      match left_rest, right_rest with
+      | [], [] -> 0
+      | [], _ :: _ -> -1
+      | _ :: _, [] -> 1
+      | left :: left_rest, right :: right_rest -> from left left_rest right right_rest
+    else
+      let left_length = String.length left and right_length = String.length right in
+      if left_length < right_length && String.starts_with ~prefix:left right then
+        (match left_rest with [] -> -1 | _ :: _ -> Char.compare '.' right.[left_length])
+      else if right_length < left_length && String.starts_with ~prefix:right left then
+        (match right_rest with [] -> 1 | _ :: _ -> Char.compare left.[right_length] '.')
+      else String.compare left right in
+  from left left_rest right right_rest
 
 let basename (first, rest) =
   let rec last name = function [] -> name | following :: rest -> last following rest in

@@ -4,10 +4,8 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 
 let theory, contexts = Library_fixture.load_export (Foundation.create (Bootstrap.create ())) "ArrayClient" {|theory ArrayClient where
 open import Arithmetic.Natural.Addition
@@ -1262,7 +1260,8 @@ fn main() {
   run "a callback is lent an argument used again after the call" (fun () ->
       let candidate = generate ~roots:["ArrayClient.kept_nonempty"] "rust" in
       check "the callback receives a reference" (contains (source candidate) "FnOnce(&T) -> bool");
-      check "the argument is lent to the callback" (contains (source candidate) "admit(&x)");
+      check "the option is filtered by the callback, which is lent the value"
+        (contains (source candidate) "m.filter(admit)");
       check "a closure only reading its argument reads it through the reference"
         (contains (source candidate) "|a: &Vec<T>| has_first(a)");
       check "nothing is copied" (candidate.clones = [] && not (contains (source candidate) ".clone()"));

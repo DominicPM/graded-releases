@@ -44,11 +44,14 @@ val create : ?phase:phase -> ?load:(unit -> Graded_wire.Json.t) -> version:strin
     The version of the protocol negotiated there decides the form of tool
     results and descriptions: from [2025-06-18], a result carries its value
     as [structuredContent] beside its text and a tool declares its
-    [outputSchema]; before it, neither appears. The tools capability
-    declares [listChanged], and [logging], since a bridge sends its client
-    [notifications/message] warnings; a bridged session can move to an
-    authority whose tools differ, and its bridge then says so with
-    [notifications/tools/list_changed].
+    [outputSchema]; before it, neither appears. [2025-03-26] is not served,
+    since it requires JSON-RPC batches. [initialize] without a text
+    [protocolVersion] is refused as invalid parameters (-32602). The tools
+    capability declares [listChanged], and [logging], since a bridge sends
+    its client [notifications/message] warnings, which [logging/setLevel]
+    with a level of {!log_levels} chooses ({!logs}); a bridged session can
+    move to an authority whose tools differ, and its bridge then says so
+    with [notifications/tools/list_changed].
     A call refused for capacity before it reaches its tool carries [load]'s
     answer as its [load]. *)
 
@@ -56,6 +59,31 @@ val phase : t -> phase
 
 val error : Graded_wire.Json.t -> int -> string -> Graded_wire.Json.t
 (** [error id code message]: a JSON-RPC error response to the request [id]. *)
+
+val log_levels : string list
+(** The log levels a client may choose with [logging/setLevel], the least
+    severe first: those of RFC 5424, from [debug] to [emergency]. *)
+
+val logs : level:string -> string -> bool
+(** Whether a client that chose [level] with [logging/setLevel] receives a
+    log message of the given level: whether that is at least as severe. A
+    connection receives every level until it chooses. *)
+
+val structured_for : string option -> bool
+(** Whether a client that asked [initialize] for this [protocolVersion]
+    receives tool results with [structuredContent]: whether the version
+    negotiated from it is [2025-06-18] or later. [true] for a client that
+    has asked for none. *)
+
+val failure : structured:bool -> tool_call:bool -> Graded_wire.Json.t -> int -> Tool_failure.t -> Graded_wire.Json.t
+(** [failure ~structured ~tool_call id code failure]: the answer to the
+    request [id] that failed before any tool could answer it, as a router
+    gives it, in the shape a tool's failure has: for a tool call, a failed
+    tool result ([isError]) whose value is {!Tool_failure.to_json}'s, with
+    [structuredContent] when [structured]; for any other request, the
+    JSON-RPC error [code] whose [message] is the failure's text and whose
+    [data] is that value. A client thus reads the same stable [code] and
+    [retryable] whichever process refused it. *)
 
 val result_limit : int
 (** Maximum encoded tool value, allowing for both content copies and escaping.

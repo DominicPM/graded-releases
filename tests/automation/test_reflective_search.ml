@@ -50,7 +50,7 @@ reflection booleans : bool by certify where {
   checker = accepts,
   interpretation = denotes,
   soundness = accepts_sound,
-  term search = propose,
+  term kernel_search = propose,
   fact claim = claim_holds,
   fact claim_loose = claim_loose
 }
@@ -60,7 +60,7 @@ reflection misled : bool → bool by certify where {
   checker = accepts,
   interpretation = denotes,
   soundness = accepts_sound,
-  term search = mislead,
+  term kernel_search = mislead,
   fact claim = claim_holds
 }
 
@@ -69,7 +69,7 @@ reflection foreign : bool by fixture where {
   checker = accepts,
   interpretation = denotes,
   soundness = accepts_sound,
-  term search = propose
+  term kernel_search = propose
 }
 
 /// Decide a Boolean claim.
@@ -155,7 +155,7 @@ reflection mixing : ℤ by certify where {
   checker = accepts,
   interpretation = denotes,
   soundness = accepts_sound,
-  term search = propose|} ^ equations ^ {|
+  term kernel_search = propose|} ^ equations ^ {|
 }
 |}) |> success in
       let client (laws : Theory_document.checked) = check_document ~imports:[laws.theory] Integers.theory {|theory MixClient where
@@ -251,7 +251,7 @@ reflection equalities : bool by certify where {
   checker = accepts,
   interpretation = denotes,
   soundness = accepts_sound,
-  term search = propose,
+  term kernel_search = propose,
   fact claim = claim_reflexive
 }
 
@@ -300,7 +300,7 @@ reflection guesses : ℕ by certify where {
   checker = matches,
   interpretation = itself,
   soundness = matches_sound,
-  term search = guess,
+  term kernel_search = guess,
   term option_guess = (3 : ℕ)
 }
 
@@ -308,9 +308,7 @@ reflection guesses : ℕ by certify where {
 method guessed = certify guesses
 |} in
       let checked text = check_document Integers.theory (options ^ text) in
-      let proves name text = match checked text with
-        | Ok _ -> ()
-        | Error diagnostic -> Check.check (name ^ ": " ^ diagnostic.Diagnostic.message) false in
+      let proves name text = check_ok name (checked text) in
       let refuses name expected text = match checked text with
         | Ok _ -> Check.check (name ^ ": the proof was accepted") false
         | Error diagnostic ->
@@ -391,12 +389,12 @@ by lp
           (* The native provider of the linear programming search, current
              in this build, proposes the certificate the kernel accepts, so
              no slower route is reported. *)
-          let warnings = match entry.checked with
+          let warnings = match Theory_loader.checked entry with
             | Some checked -> List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
             | None -> Check.check "the theory's commands are reported" false; [] in
-          List.iter (fun (warning : Diagnostic.t) ->
-              Check.check ("the native search is used: " ^ warning.message) (warning.code <> Diagnostic.Proof_fallback))
-            warnings
+          let fallbacks = List.filter (fun (warning : Diagnostic.t) -> warning.code = Diagnostic.Proof_fallback) warnings in
+          Check.check ("the native search is used: " ^ String.concat "; " (List.map (fun (warning : Diagnostic.t) -> warning.message) fallbacks))
+            (fallbacks = [])
       | exception Failure message -> Check.check ("the programme is decided: " ^ message) false);
 
   run "a claim about the denotation of an expression reifies an ordinary term" (fun () ->
@@ -528,7 +526,7 @@ reflection expressions : expr × expr by certify where {
   checker = identical,
   interpretation = same,
   soundness = identical_sound,
-  term search = propose,
+  term kernel_search = propose,
   term reify = denote,
   term environment_empty = Empty,
   term environment_extend = Extend,
@@ -542,7 +540,7 @@ reflection sums : expr × expr by certify where {
   checker = identical,
   interpretation = same,
   soundness = identical_sound,
-  term search = propose,
+  term kernel_search = propose,
   term reify = denote,
   term environment_empty = Empty,
   term environment_extend = Extend,
@@ -558,7 +556,7 @@ reflection unbuilt : expr × expr by certify where {
   checker = identical,
   interpretation = same,
   soundness = identical_sound,
-  term search = propose,
+  term kernel_search = propose,
   term reify = denote,
   fact claim = claim_values
 }
@@ -570,7 +568,7 @@ reflection given : expr × expr by certify where {
   checker = identical,
   interpretation = same,
   soundness = identical_sound,
-  term search = propose,
+  term kernel_search = propose,
   term reify = denote,
   term environment_empty = Empty,
   term environment_extend = Extend,
@@ -584,7 +582,7 @@ reflection hypotheses : hypotheses × expr × expr by certify where {
   checker = first,
   interpretation = follows,
   soundness = first_sound,
-  term search = propose_any,
+  term kernel_search = propose_any,
   term reify = denote,
   term reify_hypotheses = hold,
   term environment_empty = Empty,
@@ -599,7 +597,7 @@ reflection polymorphic : expr × expr by certify where {
   checker = identical,
   interpretation = same,
   soundness = identical_sound,
-  term search = propose,
+  term kernel_search = propose,
   term reify = denote,
   term environment_empty = Bottom,
   term environment_extend = Push,
@@ -608,9 +606,7 @@ reflection polymorphic : expr × expr by certify where {
 
 |} in
       let checked text = check_document Integers.theory (language ^ text) in
-      let proves name text = match checked text with
-        | Ok _ -> ()
-        | Error diagnostic -> Check.check (name ^ ": " ^ diagnostic.Diagnostic.message) false in
+      let proves name text = check_ok name (checked text) in
       let refuses name expected text = match checked text with
         | Ok _ -> Check.check (name ^ ": the proof was accepted") false
         | Error diagnostic ->

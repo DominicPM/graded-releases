@@ -74,7 +74,7 @@ module Pool (Size : sig val workers : int val queued : int end) = struct
       let task = take () in
       (* The producer supplied this finalizer before queue publication. A
          stack handler also covers entry into the task's setup function. *)
-      match task.run release with
+      match Graded.Runtime_memory.working (fun () -> task.run release) with
       | () -> task.finish ()
       | exception Sys.Break -> release (); task.interrupt (); task.finish ()
       | exception exn ->

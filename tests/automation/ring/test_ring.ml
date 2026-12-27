@@ -43,10 +43,7 @@ let refuses ?header name ~message body =
         ((Diagnostic.code_name diagnostic.code) = "proof.failed" && String.starts_with ~prefix:message diagnostic.message)
   | Ok _ -> check (name ^ " (accepted)") false
 
-let proves ?header name body =
-  match check_lemmas ?header body with
-  | Ok _ -> ()
-  | Error (diagnostic : Diagnostic.t) -> check (name ^ ": " ^ (Diagnostic.code_name diagnostic.code) ^ ": " ^ diagnostic.message) false
+let proves ?header name body = check_ok name (check_lemmas ?header body)
 
 let () =
   run "variables named like the method's own scaffolding are variables of the goal" (fun () ->
@@ -293,6 +290,34 @@ lemma square:
 by ring|} in
       check ("the law of powers at a sum is named with its owner: " ^ refused)
         (contains refused "x ^ (m + n) = x ^ m ⋅ x ^ n" && contains refused "Algebra.Repetition registers a law that gives it"));
+  run "a multiple without multiplication costs the digits of its count" (fun () ->
+      (* In an additive monoid, with ℕ's arithmetic visible, a multiple of an
+         atom is written by natural scaling at a numeral, and two multiples
+         are added by adding their numerals, so thirty thousand copies cost
+         a few hundred steps rather than one for each copy. *)
+      let body = {|lemma copies:
+  fixes α : {additive_comm_monoid}
+    and a b : α
+  shows 30000 • a + b + 30000 • a = b + 60000 • a
+by ring|} in
+      let control = Search_control.start {Search_control.default with max_steps = 20_000} in
+      let source = Source.make ~uri:"memory:///RingExamples.grd" ~version:0 ("theory RingExamples where\n" ^ header ^ body ^ "\n") in
+      let document = success (parse_theory source) in
+      match Theory_document.check ~options:{Theory_document.default_check_options with control = Some control}
+              (Theory.import ~name:document.name theory []) document with
+      | Ok _ -> check (Printf.sprintf "proved in %d steps" (Search_control.used control)) (Search_control.used control < 5_000)
+      | Error (diagnostic : Diagnostic.t) -> check ((Diagnostic.code_name diagnostic.code) ^ ": " ^ diagnostic.message) false
+      | exception Search_control.Resource_limit {message; _} -> check ("exhausted: " ^ message) false);
+  run "a polynomial made from terms in any order is in normal form" (fun () ->
+      (* A client's polynomial is rendered as the normaliser's own are: its
+         terms of one monomial added, zeros dropped and the rest in order,
+         so that rendering never meets a zero coefficient. *)
+      let term c m = { Ring.c = Big_integer.of_int c; m } in
+      let made = Ring.polynomial [ term 3 [ 2; 1 ]; term 0 [ 4 ]; term 5 []; term (-3) [ 1; 2 ]; term 2 [ 3 ]; term 1 [ 0 ];
+                                   term 4 [ 3 ] ] in
+      check "terms are gathered by monomial, cancelled and ordered"
+        ((made :> Ring.mterm list) = [ term 5 []; term 1 [ 0 ]; term 6 [ 3 ] ]);
+      check "a constant zero is the polynomial of no terms" (Ring.polynomial [ term 0 [] ] = Ring.zero));
   run "the work of a modular proof is charged and bounded" (fun () ->
       let body = {|lemma wide:
   fixes x : word 128

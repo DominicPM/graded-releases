@@ -65,9 +65,20 @@ const alphabets = {
   'variants': () => require('@mathjax/mathjax-newcm-font/js/svg/dynamic/variants.js'),
 };
 
+/**
+ * MathJax, loaded on first use. Without its package, which the bundle
+ * includes and a source checkout installs with `npm ci`, this throws an
+ * error naming it, never one that reads as invalid TeX.
+ */
 function load() {
   if (typesetter) return typesetter;
-  const { mathjax } = require('@mathjax/src/js/mathjax.js');
+  let mathjax;
+  try {
+    ({ mathjax } = require('@mathjax/src/js/mathjax.js'));
+  } catch (error) {
+    if (error?.code !== 'MODULE_NOT_FOUND') throw error;
+    throw new Error('MathJax (@mathjax/src) is not installed; run npm ci in editors/vscode');
+  }
   // The font loads less common alphabets, such as blackboard bold and
   // calligraphic letters, through MathJax's loader when a formula first
   // needs them.
@@ -160,9 +171,10 @@ const limit = 256;
 /**
  * The formula as a `data:image/svg+xml` URI drawn in `colour`, with MathJax's
  * `ex` dimensions converted at `exPixels` pixels each; `null` if it is not
- * valid TeX.
+ * valid TeX. Throws, remembering nothing, when MathJax cannot be loaded.
  */
 function render(tex, display, colour, exPixels) {
+  load();
   const key = `${display ? 'display' : 'inline'}|${colour}|${exPixels}|${tex}`;
   if (cache.has(key)) {
     const value = cache.get(key);
@@ -184,4 +196,4 @@ function render(tex, display, colour, exPixels) {
   return value;
 }
 
-module.exports = { mathml, render, typeset };
+module.exports = { load, mathml, render, typeset };

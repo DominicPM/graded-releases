@@ -3,6 +3,7 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
 let source text = Source.make ~uri:"file:///export.toml" ~version:7 text
 (* Each call of the chain is the sole argument of the next. *)
@@ -295,7 +296,6 @@ let documentation text =
       |> List.filter (fun token -> match token.Lexer.kind with Documentation _ -> true | _ -> false) in
   fst (Documentation.analyse (Documentation.block tokens) ~resolve:(fun _ _ -> []))
 
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 let functional_input names =
   let source = Functional_program.build theory (Plan.functional_selection (plan (List.map (fun name -> "ExportExample." ^ name) names))) in
   let constants = List.map (fun (definition : Functional_program.definition) -> definition.code.source) source.order in
@@ -340,9 +340,6 @@ let mapped_input mappings (input : Functional_native.input) =
   check "replacement native mapping has a freshly checked source program" (Functional_program.successful source);
   {input with source; mappings}
 
-let contains text part =
-  let rec loop index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || loop (index + 1)) in loop 0
 
 (* [name] holds when [text] contains each of [declarations], each a whole
    declaration as generated; a failure prints them and the text, so that its
@@ -362,15 +359,12 @@ let rust_input names =
           name = String.capitalize_ascii binding.destination.name}}) input.datatypes}
 
 let run_ocaml_candidate ?(deny_unused = false) candidate client =
-  let directory = Filename.temp_file "graded-ocaml-layout-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
-  let execute program arguments =
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.) ~description:"native OCaml layout"
-        ~program ~arguments () in
-    if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name)) (Sys.readdir directory); Unix.rmdir directory)
-    (fun () ->
+  Scratch.within "graded-ocaml-layout-" (fun directory ->
+       let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
+       let execute program arguments =
+         let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.) ~description:"native OCaml layout"
+             ~program ~arguments () in
+         if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
        List.iter (fun artifact -> write artifact.Native.path artifact.contents) candidate.Native.artifacts;
        execute (Native_compiler.ocaml ()) ["-c"; "-o"; Filename.concat directory "functional.cmi"; Filename.concat directory "functional.mli"];
        execute (Native_compiler.ocaml ()) ((if deny_unused then ["-w"; "+26+27"; "-warn-error"; "+26+27"] else []) @
@@ -390,7 +384,9 @@ let () =
       check "a capital after a lower-case letter starts a word"
         (Layout.snake_case "nzcvFlag" = "nzcv_flag" && Layout.snake_case "f₁Value" = "f1_value");
       check "capitals in a run are not separated"
-        (Layout.snake_case "EQ" = "eq" && Layout.snake_case "NV" = "nv" && Layout.snake_case "AL_mode" = "al_mode"));
+        (Layout.snake_case "EQ" = "eq" && Layout.snake_case "NV" = "nv" && Layout.snake_case "AL_mode" = "al_mode");
+      check "a name with no letter or digit becomes an identifier"
+        (Layout.snake_case "∅" = "value" && Layout.snake_case "α_β" = "value"));
 
   run "input inventory retains checked snapshots and actual context identities" (fun () ->
       let module J = Graded_wire.Json in
@@ -724,7 +720,6 @@ lemma apart: shows current ≠ Spin ⇒ (∀value. current ≠ Low value) ⇒ sh
       let node = find (plan ["ExportExample.twice"]) "twice" in
       let equations = (Theory.fact theory (Ident.of_string "ExportExample.twice_identity")).theorems in
       let origin = {Equation_bundle.label = "ExportExample.twice_identity"; source = None} in
-      let chosen = function Ok value -> value | Error problems -> failwith (String.concat "; " (List.map Problem.text problems)) in
       let entry = chosen (Equation_bundle.entry (Theory.signature theory) ~constant:node.constant ~equations ~origin) in
       let bundle = chosen (Equation_bundle.make ~name:"identity-implementation" [entry]) in
       let implementations = chosen (Equation_bundle.select [bundle]) in
@@ -921,15 +916,12 @@ fn main() {
       check "function comments retained" (contains implementation "Leaves a bit unchanged");
       check "proof boundary explicit" (List.exists (fun assumption -> contains assumption "no kernel certificate") candidate.assumptions);
       begin
-        let directory = Filename.temp_file "graded-functional-native-" "" in
-        Sys.remove directory; Unix.mkdir directory 0o700;
-        let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
-        let execute program arguments =
-          let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
-              ~description:"native functional OCaml integration" ~program ~arguments () in
-          if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-        Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name)) (Sys.readdir directory); Unix.rmdir directory)
-          (fun () ->
+        Scratch.within "graded-functional-native-" (fun directory ->
+             let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
+             let execute program arguments =
+               let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
+                   ~description:"native functional OCaml integration" ~program ~arguments () in
+               if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
              List.iter (fun artifact -> write artifact.Native.path artifact.contents) candidate.artifacts;
              execute (Native_compiler.ocaml ()) ["-c"; "-o"; Filename.concat directory "functional.cmi"; Filename.concat directory "functional.mli"];
              execute (Native_compiler.ocaml ()) ["-I"; directory; "-c"; "-o"; Filename.concat directory "functional.cmo"; Filename.concat directory "functional.ml"];
@@ -978,15 +970,12 @@ let () =
              "let flip bit = not bit";
              "let boxed = Box " ^ falsity];
           begin
-            let directory = Filename.temp_file "graded-ocaml-boolean-" "" in
-            Sys.remove directory; Unix.mkdir directory 0o700;
-            let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
-            let execute program arguments =
-              let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.) ~description:"native OCaml Boolean layout"
-                  ~program ~arguments () in
-              if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-            Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name)) (Sys.readdir directory); Unix.rmdir directory)
-              (fun () ->
+            Scratch.within "graded-ocaml-boolean-" (fun directory ->
+                 let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
+                 let execute program arguments =
+                   let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.) ~description:"native OCaml Boolean layout"
+                       ~program ~arguments () in
+                   if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
                  List.iter (fun artifact -> write artifact.Native.path artifact.contents) candidate.artifacts;
                  execute (Native_compiler.ocaml ()) ["-c"; "-o"; Filename.concat directory "functional.cmi"; Filename.concat directory "functional.mli"];
                  execute (Native_compiler.ocaml ()) ["-I"; directory; "-c"; "-o"; Filename.concat directory "functional.cmo"; Filename.concat directory "functional.ml"];
@@ -1255,15 +1244,12 @@ fields = [["first", "public", "ExportExample.duo_first"], ["second", "public"]]
         (contains (artifact Documentation) "## Model.Bits.bit\n"
          && contains (artifact Documentation) "## Model.Bits.bit.Zero\n");
       begin
-        let directory = Filename.temp_file "graded-ocaml-modules-" "" in
-        Sys.remove directory; Unix.mkdir directory 0o700;
-        let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
-        let execute program arguments =
-          let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
-              ~description:"native OCaml module integration" ~program ~arguments () in
-          if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-        Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name)) (Sys.readdir directory); Unix.rmdir directory)
-          (fun () ->
+        Scratch.within "graded-ocaml-modules-" (fun directory ->
+             let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
+             let execute program arguments =
+               let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
+                   ~description:"native OCaml module integration" ~program ~arguments () in
+               if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
              List.iter (fun artifact -> write artifact.Native.path artifact.contents) candidate.artifacts;
              execute (Native_compiler.ocaml ()) ["-c"; "-o"; Filename.concat directory "functional.cmi"; Filename.concat directory "functional.mli"];
              execute (Native_compiler.ocaml ()) ["-I"; directory; "-c"; "-o"; Filename.concat directory "functional.cmo"; Filename.concat directory "functional.ml"];
@@ -1562,15 +1548,12 @@ constructors = [["ExportExample.Box", "SpineBox"]]
         (contains specialized_code "bit_box =" && contains specialized_code "spine_box ="
          && contains specialized_code "BitBox of bit" && contains specialized_code "SpineBox of spine");
       begin
-        let directory = Filename.temp_file "graded-generic-ocaml-" "" in
-        Sys.remove directory; Unix.mkdir directory 0o700;
-        let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
-        let execute program arguments =
-          let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
-              ~description:"generic OCaml datatype integration" ~program ~arguments () in
-          if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
-        Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name)) (Sys.readdir directory); Unix.rmdir directory)
-          (fun () ->
+        Scratch.within "graded-generic-ocaml-" (fun directory ->
+             let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
+             let execute program arguments =
+               let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 30.)
+                   ~description:"generic OCaml datatype integration" ~program ~arguments () in
+               if result.status <> Unix.WEXITED 0 then failwith (program ^ ": " ^ result.output) in
              List.iter (fun artifact -> write artifact.Native.path artifact.contents) candidate.artifacts;
              execute (Native_compiler.ocaml ()) ["-c"; "-o"; Filename.concat directory "functional.cmi"; Filename.concat directory "functional.mli"];
              execute (Native_compiler.ocaml ()) ["-I"; directory; "-c"; "-o"; Filename.concat directory "functional.cmo"; Filename.concat directory "functional.ml"];
@@ -1722,11 +1705,8 @@ let () = let Pair(first, second) = pair "namespaced" in
         chosen (Rust_functional.serialize Rust_backend.defaults ~linker:(fun _ -> None) lowered) in
       let run_candidate ?(deny_unused = false) candidate client =
         begin
-          let directory = Filename.temp_file "graded-rust-functional-" "" in
-          Sys.remove directory; Unix.mkdir directory 0o700;
-          let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
-          Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name)) (Sys.readdir directory); Unix.rmdir directory)
-            (fun () ->
+          Scratch.within "graded-rust-functional-" (fun directory ->
+               let write name contents = Out_channel.with_open_bin (Filename.concat directory name) (fun output -> output_string output contents) in
                List.iter (fun artifact -> write artifact.Native.path artifact.contents) candidate.Native.artifacts;
                write "client.rs" ("include!(\"functional.rs\");\nfn main() {\n" ^ client ^ "\n}\n");
                let executable = Filename.concat directory "client" in

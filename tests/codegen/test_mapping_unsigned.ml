@@ -2,14 +2,13 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module R = Native_mapping_registry
 module U = Mapping_unsigned
 let foundation = Foundation.create (Bootstrap.create ())
 let theory = Library_fixture.load foundation "Language.Extraction.Mappings.UnsignedWord"
 let package = Word_views.instance theory 4
 let target = R.target package ~backend:"rust"
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let mappings entry = chosen (Mapping.make_entries [entry])
 let context = Mapping_entry.context theory
 let refused = function Error (_::_) -> true | _ -> false

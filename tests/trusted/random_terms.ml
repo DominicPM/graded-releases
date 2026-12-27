@@ -122,6 +122,26 @@ let rec naive_inst theta tm = match tm with
   | Application (f, x, _) -> make_application (naive_inst theta f, naive_inst theta x)
   | Abstraction (v, body, _) -> make_abstraction (naive_inst theta (var_term v), naive_inst theta body)
 
+let reference_free_variables tm =
+  let rec go bound acc = function
+    | Variable _ as x ->
+        if List.exists (term_equal x) bound || List.exists (term_equal x) acc then acc else x :: acc
+    | Kernel.Constant _ -> acc
+    | Application (f, x, _) -> go bound (go bound acc f) x
+    | Abstraction (v, body, _) -> go (var_term v :: bound) acc body in
+  List.sort_uniq term_compare (go [] [] tm)
+
+let summary_agrees ?(exact = ref 0) ?(over = ref 0) tm =
+  let rec subterms acc tm = match tm with
+    | Variable _ | Kernel.Constant _ -> tm :: acc
+    | Application (f, x, _) -> subterms (subterms (tm :: acc) f) x
+    | Abstraction (_, body, _) -> subterms (tm :: acc) body in
+  List.for_all (fun u ->
+      let bits = List.fold_left (fun bits v -> bits lor Summary.filter v) 0 (reference_free_variables u) in
+      let filter = Summary.filter u in
+      if filter = bits then incr exact else incr over;
+      filter land bits = bits && Summary.closed u = (filter = 0)) (subterms [] tm)
+
 (* A fully bracketed rendering naming every variable with its type, so a
    counterexample is legible without the pretty printer. *)
 let rec show_type = function

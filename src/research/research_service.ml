@@ -17,7 +17,9 @@ type value =
   | Branch of Branches.branch
   | Edit of Edits.edit
   | Batch of string list
-  | Job of {job : Research_scheduler.job; profile : Research_profile.t option}
+  | Job of job_handle
+
+and job_handle = {job : Research_scheduler.job; profile : Research_profile.t option}
 
 (* What a handle stands for. The name is what its text spells and what
    results report; it is made only here, where the table asks for it. *)
@@ -47,7 +49,8 @@ let job_reservation = 1024 * 1024
 let weight = function
   | Context _ -> 0
   | Branch value -> Branches.retained_bytes value
-  | Edit value -> String.length value.after
+  (* A relocation's text is its move source's, which [retains] counts. *)
+  | Edit value -> (match value.kind with Relocation -> 0 | Theory_file | Manifest -> String.length value.after)
   | Batch _ -> 0
   | Job {profile; _} -> job_reservation + Option.fold ~none:0 ~some:Research_profile.reservation profile
 
@@ -78,6 +81,20 @@ let recovery name = match Kind.of_name name with
   | Some Kind.Job -> "submit the job again after reconnecting or a server restart, since a job ends with its connection"
   | Some (Kind.Context | Kind.Branch) | None -> "restore a checkpoint after reconnecting or a server restart"
 
+(* What {!maintain} remembers between its calls, which come from one
+   caller: when the service last had work, or its host said it had; when
+   maintenance last trimmed the caches for the host's sake; whether it has
+   compacted the heap since the service last had work; the swap the host
+   used at the last call; and the major heap as its last compaction, or the
+   service's start, left it. *)
+type maintenance = {
+  mutable worked : float;
+  mutable trimmed : float;
+  mutable compacted : bool;
+  mutable swap_used : int;
+  mutable settled_heap : int;
+}
+
 type t = {
   environment : Environment.t;
   scheduler : Research_scheduler.t;
@@ -86,6 +103,7 @@ type t = {
   headless : bool;
   theory_images : Theory_image.t option;
   fallback : (unit -> string) option;
+  maintenance : maintenance;
 }
 
 let obj fields = J.Object fields
@@ -107,7 +125,7 @@ let loads_theories tool = List.mem tool ["graded_context"; "graded_commit"; "gra
 
 let create ?(jobs = Theory_scheduler.default_jobs ()) ?capacity ?(grace = 2.) ?authority ?backend ?theory_images ?(headless = false) ?fallback
     ?(before_install = fun (_ : string) -> ()) ?(after_install = fun (_ : string) -> ())
-    ?(after_remove = fun (_ : string) -> ()) ~build ~root base =
+    ?(after_remove = fun (_ : string) -> ()) ?libraries ~build ~workspace base =
   if jobs < 1 then invalid_arg "theory checking jobs must be positive";
   (* An admitted operation is either working on the processor, searching a
      proof or coordinating a load whose checks run on the theory pool, or
@@ -118,19 +136,20 @@ let create ?(jobs = Theory_scheduler.default_jobs ()) ?capacity ?(grace = 2.) ?a
   let capacity = Option.value ~default:(min Domain_budget.operations (2 * jobs)) capacity in
   if capacity < 1 then invalid_arg "research operation capacity must be positive";
   if not (Float.is_finite grace) || grace < 0. then invalid_arg "research grace must be finite and not negative";
-  let workspace = Workspace.create root in
   let source_exists = Workspace.readable workspace in
   (* How long each tool's operations ran outlives the server, so that its
      successor's estimates of a wait need not start from priors alone. *)
   let history = try Some (Filename.concat (Workspace.state_directory workspace "scheduler") "durations.json")
     with Refusal.Refused _ | Unix.Unix_error _ -> None in
   let authority = match authority, theory_images with
-    | None, Some images -> Some (Theory_loader.authority ~source_exists ~verifier:(Theory_image.verifier images) base)
+    | None, Some images -> Some (Theory_loader.authority ~source_exists ~verifier:(Theory_image.verifier images)
+                                      ~recorded:(Theory_image.recorded_seconds images) base)
     | _ -> authority in
-  {environment = Environment.create ~jobs ?authority ?backend ~before_install ~after_install ~after_remove ~build ~root base;
+  {environment = Environment.create ~jobs ?authority ?backend ?libraries ~before_install ~after_install ~after_remove ~build ~workspace base;
    scheduler = Research_scheduler.create ?history ~grace ~capacity ();
    handles = Handles.create ~weight ~retains ~kind_limit ~on_retire:cancel_retired ~recovery ~kind:(fun value -> Kind.name (kind value)) (); stopping = Atomic.make false; headless; theory_images;
-   fallback}
+   fallback; maintenance = {worked = Unix.gettimeofday (); trimmed = neg_infinity; compacted = false; swap_used = -1;
+                 settled_heap = (Runtime_memory.usage ()).heap_bytes}}
 
 let set_documents service documents = Atomic.set service.environment.documents documents
 
@@ -146,19 +165,106 @@ let empty service = Handles.total service.handles = 0
 
 let idle service = Research_scheduler.idle service.scheduler
 
+(* A service that has had no work for five minutes is idle: long enough
+   that an agent between calls, or an editor between edits, is not idle;
+   short enough that the free space of a finished check is returned soon. *)
+let idle_seconds = 300.
+
+(* A host is swapping, rather than holding swap that earlier pressure
+   filled, while its swap use grows: by 64 MiB between two calls. *)
+let swap_growth_bytes = 64 * 1024 * 1024
+
+(* Trimming for the host's sake drops a quarter of the warm theories, and
+   then compacts the heap once {!Runtime_memory.settle} allows: at most once
+   a minute, as {!Runtime_memory.reclaim} compacts. *)
+let trim_interval_seconds = 60.
+
+let maintenance_interval = 10.
+
+(* Work that grew the major heap by this much since it was last compacted,
+   as a load of a few hundred theories does, has its free space returned as
+   soon as the service and its host have no work and the compaction would
+   be short ({!Runtime_memory.settle}), rather than after the five idle
+   minutes: an agent calling again within them would otherwise
+   keep it for the rest of the session. Loading the 206 theories below
+   [Algebra.Group.Nilpotent.Decomposition] from source in a standalone
+   service grew its heap from 7 to 343 MiB, of which 147 MiB stayed live;
+   compacting then took 1.2 s and brought its footprint from 698 to 545 MB,
+   which, without it, stayed at 711 MB through the next minutes. Less
+   growth returns too little beside the footprint's fixed part, the domains'
+   minor heaps and the program, to pay for a pause after every call. *)
+let settle_growth_bytes = 256 * 1024 * 1024
+
+let maintain service ~busy ~swap_used_bytes =
+  let state = service.maintenance and now = Unix.gettimeofday () in
+  if busy || not (idle service) then (state.worked <- now; state.compacted <- false);
+  let swapping = state.swap_used >= 0 && swap_used_bytes - state.swap_used >= swap_growth_bytes in
+  state.swap_used <- swap_used_bytes;
+  Runtime_memory.reclaim ();
+  let host = swapping || Runtime_memory.host_short () in
+  if (host || Runtime_memory.confirmed_pressure () || Runtime_memory.footprint_pressured ())
+     && now -. state.trimmed >= trim_interval_seconds then (
+    state.trimmed <- now;
+    ignore (Proof_tools.clear service.environment.renderings);
+    (* An application under way may promote its proposals. *)
+    ignore (Theory_loader.relieve_pressure ~keep_proposals:true service.environment.authority);
+    (* What the trim dropped is free space until a compaction returns it,
+       which the host short of memory needs: once no work is under way, as
+       {!Runtime_memory.settle} allows, since a compaction stops every
+       domain, the editor's request loop among them. *)
+    if host && Runtime_memory.settle ~reason:"a host short of memory, after a trim" then state.settled_heap <- (Runtime_memory.usage ()).heap_bytes)
+  else if not state.compacted then (
+    let idled = now -. state.worked >= idle_seconds in
+    (* An idle service keeps its warm theories, which the next edit or call
+       wants, but returns the free space its last work left; so does one
+       whose work has just grown the heap by much, keeping its proof
+       states for the next call as well. *)
+    if idled || (not busy && idle service
+                 && (Runtime_memory.usage ()).heap_bytes - state.settled_heap >= settle_growth_bytes) then (
+      if idled then ignore (Proof_tools.clear service.environment.renderings);
+      if Runtime_memory.settle ~reason:(if idled then "an idle server" else "the free space of finished work") then (
+        state.compacted <- true;
+        state.settled_heap <- (Runtime_memory.usage ()).heap_bytes)))
+
 let issued service id = Handles.issued service.handles id
 let handle_marker service = Handles.marker service.handles
 
-let add service value = Handles.add service.handles value
-let get service id = Handles.get service.handles id
+let add service value = (Handles.add service.handles value :> string)
+let get service text = Handles.get service.handles (Handles.id service.handles text)
+let remove service text = Handles.remove service.handles (Handles.id service.handles text)
 
-let context service id = match get service id with
-  | Context context -> context
-  | Branch branch -> Branches.outcome branch
-  | Edit _ | Batch _ | Job _ -> refuse Handle_kind "expected a context or branch handle"
-let branch service id = match get service id with
-  | Branch branch -> branch
-  | Context _ | Edit _ | Batch _ | Job _ -> refuse Handle_kind "expected a proof branch handle"
+(* A prepared edit token: a batch's, by its members' tokens, or a file's. *)
+type token = Batch_token of string list | Edit_token of Edits.edit
+
+(* The kinds of handle a tool asks for, each by what it gets: a context, or
+   the context a branch reached; a proof branch; a prepared token; a file's
+   edit token; a job. *)
+type _ expected =
+  | Research_context : Branches.context expected
+  | Proof_branch : Branches.branch expected
+  | Prepared : token expected
+  | File_edit : Edits.edit expected
+  | Background_job : job_handle expected
+
+(* What the handle [id] stands for, if it is of the kind expected; any other
+   kind is refused with [handle.kind], saying what was expected. *)
+let expect : type a. a expected -> t -> string -> a = fun expected service id ->
+  match expected, get service id with
+  | Research_context, Context context -> context
+  | Research_context, Branch branch -> Branches.outcome branch
+  | Research_context, (Edit _ | Batch _ | Job _) -> refuse Handle_kind "expected a context or branch handle"
+  | Proof_branch, Branch branch -> branch
+  | Proof_branch, (Context _ | Edit _ | Batch _ | Job _) -> refuse Handle_kind "expected a proof branch handle"
+  | Prepared, Batch members -> Batch_token members
+  | Prepared, Edit edit -> Edit_token edit
+  | Prepared, (Context _ | Branch _ | Job _) -> refuse Handle_kind "expected a prepared edit token"
+  | File_edit, Edit edit -> edit
+  | File_edit, (Context _ | Branch _ | Batch _ | Job _) -> refuse Handle_kind "expected a file edit token for hints"
+  | Background_job, Job job -> job
+  | Background_job, (Context _ | Branch _ | Edit _ | Batch _) -> refuse Handle_kind "expected a job handle"
+
+let context service id = expect Research_context service id
+let branch service id = expect Proof_branch service id
 
 (* A tool's parameters, which of them are required, the members of its
    successful results, and what a call does. *)
@@ -173,12 +279,27 @@ type definition = {
 let typed kind = obj ["type", str kind]
 let nullable kind = obj ["type", J.Array [str kind; str "null"]]
 let enumerated names = obj ["type", str "string"; "enum", J.Array (List.map str names)]
+let either schemas = obj ["anyOf", J.Array schemas]
+
+(* What one result of a tool declares, and what another declares, as the
+   members of a tool that returns either: a member both declare with
+   different schemas may have either. *)
+let union left right =
+  List.map (fun (name, schema) -> match List.assoc_opt name right with
+      | Some other when other <> schema -> name, either [schema; other]
+      | Some _ | None -> name, schema) left
+  @ List.filter (fun (name, _) -> not (List.mem_assoc name left)) right
+
 let branch_output = [
   "branch", typed "string"; "parent", nullable "string";
   "scope", enumerated ["declaration"; "local_claim"; "proof_block"]; "status", enumerated ["open"; "proved"];
   "goalCount", typed "integer"; "goals", typed "array"; "context", typed "object";
   "grade", nullable "object"; "hypothesisCount", nullable "integer"; "hypotheses", typed "array";
   "trace", typed "array"; "profile", typed "object"; "warnings", typed "array"]
+
+(* A context's description. *)
+let context_output = ["context", typed "string"; "theory", typed "string"; "declarationCount", typed "integer";
+                      "factCount", typed "integer"]
 
 (* The parameters the tools share. *)
 let include_state = S.flag "includeState"
@@ -190,7 +311,8 @@ let new_branch service params branch = Branches.summary ~full:(full params) (add
    reports with its command: present only when there are some. *)
 let with_warnings summary = function
   | [] -> summary
-  | warnings -> obj (J.as_object summary @ ["warnings", J.Array (List.map Research_diagnostic.render warnings)])
+  | warnings -> obj (J.as_object summary @ ["warnings", J.Array (List.map Research_diagnostic.render
+                                                                  (Research_diagnostic.misreadings_first warnings))])
 
 (* [graded_context]: open a context, capture a live one, or extend one. *)
 let context_tool service =
@@ -206,9 +328,6 @@ let context_tool service =
   and declarations = S.text "declarations"
       ~description:"Complete checked source declarations in a private scratch theory; import and open import load and join their theory first, as in a source file" in
   let call params =
-    let selectors = List.filter (fun present -> present)
-        [S.present theory params; S.present imports params; S.present parent params; S.present uri params] in
-    if List.length selectors > 1 then Tool_failure.invalid_argument "supply one of theory, imports, context or uri, not both";
     if not (S.present uri params) && (S.present version params || S.present line params || S.present character params) then
       Tool_failure.invalid_argument "version, line and character require uri";
     match S.optional parent params with
@@ -301,8 +420,8 @@ let locate (environment : Environment.t) (range : Source.range) =
   | exception Invalid_argument _ -> Research_diagnostic.location range
 
 (* A handle the session holds, and what it stands for. *)
-let describe_handle (id, value) =
-  obj (("handle", str id) :: ("kind", str (Kind.name (kind value))) :: match value with
+let describe_handle ((id : Handles.id), value) =
+  obj (("handle", str (id :> string)) :: ("kind", str (Kind.name (kind value))) :: match value with
     | Context context -> ["theory", str (Theory_name.to_string (Theory.name context.theory))]
     | Branch branch ->
         ["status", str (if Option.is_some branch.theorem then "proved" else "open");
@@ -330,9 +449,9 @@ let inspect_tool service =
   {properties = [S.property handle; S.property view; S.property query; S.property pattern; S.property names_only;
                  S.property compatible_only; S.property grade_details; S.property offset; S.property limit];
    required = [];
-   output = ["branch", typed "string"; "context", typed "string"; "goals", typed "array"; "methods", typed "array";
-             "items", typed "array"; "total", typed "integer"; "complete", typed "boolean"; "truncated", typed "boolean";
-             "nextOffset", typed "integer"; "handles", typed "array"];
+   output = union (union branch_output context_output)
+       ["methods", typed "array"; "items", typed "array"; "total", typed "integer"; "complete", typed "boolean";
+        "nextOffset", typed "integer"; "handles", typed "array"; "evidence", typed "string"];
    call = (fun params ->
      match S.defaulted view ~default:State params with
      | Handles_held -> obj ["handles", J.Array (List.map describe_handle (Handles.owned service.handles))]
@@ -417,23 +536,58 @@ let materialize_tool service =
 
 (* An edit token's results. *)
 let edit_output = [
-  "token", typed "string"; "status", typed "string"; "uri", typed "string"; "version", typed "integer";
-  "baseDigest", nullable "string"; "moveFrom", nullable "object"; "delete", typed "boolean"; "sourceRemoved", typed "boolean";
+  "token", typed "string"; "kind", typed "string"; "status", typed "string"; "uri", typed "string"; "version", typed "integer";
+  "baseDigest", nullable "string"; "moveFrom", nullable "object"; "textFile", nullable "object";
+  "beforeBytes", typed "integer"; "afterBytes", typed "integer"; "before", typed "string"; "after", typed "string";
+  "message", nullable "string"; "atomic", typed "boolean"; "application", typed "string";
+  "delete", typed "boolean"; "sourceRemoved", typed "boolean";
   "importable", typed "boolean"; "diagnostic", nullable "object"; "joined", nullable "object"; "warnings", typed "array";
-  "slow", typed "array"; "hints", typed "array"; "hintCounts", typed "object"; "hintsTruncated", typed "boolean"; "nextHintOffset", nullable "integer";
+  "slow", typed "array"; "hints", typed "array"; "hintCounts", typed "object"; "preexistingHintCounts", typed "object";
+  "hintsTruncated", typed "boolean"; "nextHintOffset", nullable "integer";
+  "fixEdits", typed "array"; "fixesSkipped", typed "integer";
   "edits", typed "array"; "dependants", typed "array"; "dependantsChecked", typed "boolean";
-  "replaced", typed "array"; "replayed", typed "boolean"; "saved", typed "boolean"; "refreshed", typed "boolean";
-  "build", typed "string"; "trustedIdentity", typed "string"; "frontendIdentity", typed "string"]
+  "replaced", typed "array"; "removedDirectories", typed "array"; "replayed", typed "boolean"; "saved", typed "boolean"; "refreshed", typed "boolean";
+  "build", typed "string"; "trustedIdentity", typed "string"; "frontendIdentity", typed "string";
+  "buildMismatch", typed "boolean"; "clientBuild", typed "string"]
+
+(* The build of the bridge attached to this session, when it is not this
+   authority's. *)
+let other_build service (peer : Research_wire.peer option) = match peer with
+  | Some {build; _} when build <> service.environment.build -> Some build
+  | Some _ | None -> None
 
 (* A receipt names what checked it: the serving process's build, and the
    kernel and front end whose identities a theory image binds, so that a
-   client can tell an edit checked by a stale process from a current one. *)
-let checked_by service receipt =
+   client can tell an edit checked by a stale process from a current one;
+   and whether that build is not the attached bridge's, with the bridge's. *)
+let checked_by ?peer service receipt =
+  let mismatch = match other_build service peer with
+    | Some theirs -> ["buildMismatch", J.Bool true; "clientBuild", str theirs]
+    | None -> ["buildMismatch", J.Bool false] in
   obj (J.as_object receipt @ ["build", str service.environment.build;
                               "trustedIdentity", str Graded.Trusted_identity.digest;
-                              "frontendIdentity", str Graded.Frontend_identity.digest])
+                              "frontendIdentity", str Graded.Frontend_identity.digest] @ mismatch)
+
+(* Edits are prepared and applied by the authority's own rules for style,
+   structure and proof, so a bridge of another build that did not accept
+   that is refused before anything is checked or written. *)
+let admit_edits ?peer service =
+  match other_build service peer, peer with
+  | Some theirs, Some {allow_build_mismatch = false; _} ->
+      refuse Commit_build_mismatch
+        (Printf.sprintf "this research authority is build %s, but the attached graded_mcp is build %s, and the \
+                         authority's style, structure and proof rules would decide this edit: restart the authority \
+                         (the editor's language server, or graded_mcp --serve) from the agent's build, or start \
+                         graded_mcp with --allow-build-mismatch to accept its rules" service.environment.build theirs)
+  | Some _, Some {allow_build_mismatch = true; _} | Some _, None | None, _ -> ()
 
 let token = S.text "token" ~description:"Prepared edit or batch token"
+
+(* Which hints a receipt lists. *)
+let hint_scope = S.choice "hints"
+    ~description:"Which hints each file's receipt lists: changed (default), every hint except those wholly on lines the \
+                  edit carried over unchanged, which preexistingHintCounts counts by code instead; or all"
+    ["changed", Edits.Hint_scope.Changed; "all", Edits.Hint_scope.All]
 
 (* The member edits of a batch, each under its token. *)
 let edit_of service member = match get service member with
@@ -453,7 +607,10 @@ let validate_batch_size count =
   if count < 1 || count > max_batch_edits then
     Tool_failure.invalid_argument (Printf.sprintf "a batch contains between 1 and %d file edits" max_batch_edits)
 
-let commit_tool service =
+(* The most hints a page of [graded_commit]'s hints action lists. *)
+let max_hint_page = 500
+
+let commit_tool ?peer service =
   let edits = S.structured "edits"
       ~description:(Printf.sprintf "A batch of 1 to %d file edits, each with uri and one of text, textFile or replacements"
           max_batch_edits)
@@ -462,27 +619,32 @@ let commit_tool service =
             "items", obj ["type", str "object"; "properties", obj Edits.file_properties; "required", J.Array [str "uri"]]])
   and include_source = S.flag "includeSource" ~description:"Include exact before/after source with status (default false)"
   and hint_offset = S.integer "hintOffset" ~description:"Zero-based offset for action hints (default zero)"
+  and hint_code = S.text "hintCode"
+      ~description:"For action hints, list only the hints with this code, such as syntax.redundant_parentheses, and return in \
+                    fixEdits the first suggested fix of every one of them as one set of edits per file"
+  and hint_page_limit = S.bounded "hintLimit" ~minimum:1 ~maximum:max_hint_page
+      ~description:(Printf.sprintf "For action hints, the most hints in a page, from 1 to %d (default 20)" max_hint_page)
   and check_dependants = S.flag "checkDependants"
       ~description:"When preparing, also check every theory beneath the root that imports an edited one, refusing an edit that breaks one (default true)"
   and every_error = S.flag "everyError"
       ~description:"When preparing, check an edited file that fails past each failed command and refuse with code commit.errors, \
                     listing every failure in errors, those not checked since they need a failed command naming it; \
                     no token is issued (default false)" in
-  let discard created = List.iter (Handles.remove service.handles) created in
+  let discard created = List.iter (remove service) created in
   (* Tokens are issued only once every file has been accepted; a failure
      issuing one releases those already issued. *)
-  let issue ~dependants (prepared, report) =
+  let issue params ~dependants (prepared, report) =
     let created = ref [] in
     let hint_limit = Edits.batch_hint_limit (List.length prepared) in
     let receipts = try List.map (fun edit ->
         let token = add service (Edit edit) in
         created := token :: !created;
-        Edits.prepared_receipt ~hint_limit token edit) prepared
+        Edits.prepared_receipt ?hint_scope:(S.optional hint_scope params) ~hint_limit token edit) prepared
       with exn -> discard !created; raise exn in
     receipts, List.rev !created, ["dependantsChecked", J.Bool dependants; "dependants", J.Array report] in
   let prepare ?publication params files =
     let dependants = S.defaulted check_dependants ~default:true params in
-    issue ~dependants (Edits.prepare ?publication ~every_error:(S.defaulted every_error ~default:false params)
+    issue params ~dependants (Edits.prepare ?publication ~every_error:(S.defaulted every_error ~default:false params)
                          service.environment ~dependants files) in
   (* A refreshed token checks its importers as the stale one did, unless
      asked otherwise. *)
@@ -490,7 +652,7 @@ let commit_tool service =
     let dependants = match S.optional check_dependants params with
       | Some dependants -> dependants
       | None -> List.exists (fun (edit : Edits.edit) -> Option.is_some edit.verdict.importer_guard) edits in
-    issue ~dependants (Edits.refresh ~every_error:(S.defaulted every_error ~default:false params)
+    issue params ~dependants (Edits.refresh ~every_error:(S.defaulted every_error ~default:false params)
                          service.environment ~dependants edits) in
   let batch (receipts, created, checked) =
     try
@@ -501,17 +663,20 @@ let commit_tool service =
     with exn -> discard created; raise exn in
   (* A refreshed token replaces the stale one, which is released, a batch
      before its members, so that the stale edits' sources are not retained. *)
-  let retire ids = List.iter (Handles.remove service.handles) ids in
+  let retire ids = List.iter (remove service) ids in
   let status ?hint_limit params id edit =
-    Edits.status_with_source ?hint_limit service.environment id
+    Edits.status_with_source ?hint_scope:(S.optional hint_scope params) ?hint_limit service.environment id
       ~include_source:(S.defaulted include_source ~default:false params) edit in
   {properties = S.property commit_action :: Edits.file_properties
                 @ [S.property edits; S.property token; S.property include_source; S.property check_dependants;
-                   S.property every_error; S.property hint_offset];
+                   S.property every_error; S.property hint_scope; S.property hint_offset;
+                   S.property hint_code; S.property hint_page_limit];
    required = []; output = edit_output;
    call = (fun params ->
-     checked_by service @@
-     match S.defaulted commit_action ~default:Prepare params with
+     let action = S.defaulted commit_action ~default:Prepare params in
+     (match action with Prepare | Refresh -> admit_edits ?peer service | Status | Hints -> ());
+     checked_by ?peer service @@
+     match action with
      | Prepare when S.present edits params ->
          (* Validate the raw array before decoding its members. Apart from
             giving the client the batch diagnostic at either boundary, this
@@ -530,56 +695,56 @@ let commit_tool service =
          if S.present edits params
          || List.exists (fun ((name, _) : S.property) -> Option.is_some (J.member_opt name params)) Edits.file_properties then
            Tool_failure.invalid_argument "a refresh takes the stale token, not edits";
-         (match get service id with
-          | Batch members ->
+         (match expect Prepared service id with
+          | Batch_token members ->
               let refreshed = batch (refresh params (List.map (fun member -> snd (edit_of service member)) members)) in
               retire (id :: members);
               refreshed
-          | Edit {publication = Batch_member; _} ->
+          | Edit_token {publication = Batch_member; _} ->
               refuse Commit_batch "this edit belongs to a batch; refresh the batch token instead"
-          | Edit ({publication = Standalone; _} as edit) ->
+          | Edit_token ({publication = Standalone; _} as edit) ->
               let receipts, _, checked = refresh params [edit] in
               retire [id];
-              obj (J.as_object (List.hd receipts) @ checked)
-          | Context _ | Branch _ | Job _ -> refuse Handle_kind "expected a prepared edit token")
+              obj (J.as_object (List.hd receipts) @ checked))
      | Hints ->
          let id = S.required token params in
          let offset = S.defaulted hint_offset ~default:0 params in
          if offset < 0 then Tool_failure.invalid_argument "hintOffset must be nonnegative";
-         (match get service id with
-          | Edit edit -> Edits.hint_page service.environment id ~offset edit
-          | Batch _ | Context _ | Branch _ | Job _ -> refuse Handle_kind "expected a file edit token for hints")
+         Edits.hint_page service.environment id ~offset ~limit:(S.defaulted hint_page_limit ~default:20 params)
+           ?code:(S.optional hint_code params) (expect File_edit service id)
      | Status ->
          let id = S.required token params in
-         match get service id with
-         | Batch members ->
+         match expect Prepared service id with
+         | Batch_token members ->
              let hint_limit = Edits.batch_hint_limit (List.length members) in
              Edits.batch_receipt id (List.map (fun member -> let member, edit = edit_of service member in
                                                  edit, status ~hint_limit params member edit) members)
-         | Edit {publication = Batch_member; _} ->
+         | Edit_token {publication = Batch_member; _} ->
              refuse Commit_batch "this edit belongs to a batch; ask the status of the batch token instead"
-         | Edit ({publication = Standalone; _} as edit) -> status params id edit
-         | Context _ | Branch _ | Job _ -> refuse Handle_kind "expected a prepared edit token")}
+         | Edit_token ({publication = Standalone; _} as edit) -> status params id edit)}
 
 (* [graded_apply]: write a prepared edit or batch under an idempotency key,
    rechecking a stale one first. An application may load theories to
    recheck, so it is a bounded operation, which waits for capacity and may
    be submitted as a job. *)
-let apply_tool service =
-  let key = S.text "idempotencyKey" ~description:"Stable key for this application; retrying with it replays a success" in
-  {properties = [S.property token; S.property key]; required = ["token"; "idempotencyKey"]; output = edit_output;
+let apply_tool ?peer service =
+  let key = S.text "idempotencyKey" ~description:"Stable key for this application, unique among every agent working in this root, whose records are shared; retrying with it replays the recorded outcome" in
+  {properties = [S.property token; S.property key; S.property hint_scope]; required = ["token"; "idempotencyKey"];
+   output = edit_output;
    call = (fun params ->
      let id = S.required token params and key = S.required key params in
+     let hint_scope = S.optional hint_scope params in
      if key = "" then Tool_failure.invalid_argument "idempotencyKey: cannot be empty";
-     checked_by service @@
-     match get service id with
+     admit_edits ?peer service;
+     checked_by ?peer service @@
+     match expect Prepared service id with
      | exception (Tool_failure.Failed {code = Handle_unknown; _} as unknown) ->
          Apply.replay service.environment ~token:id ~key ~unknown
-     | Batch members -> Apply.apply_batch service.environment ~token:id ~key (List.map (edit_of service) members)
-     | Edit {publication = Batch_member; _} ->
+     | Batch_token members ->
+         Apply.apply_batch ?hint_scope service.environment ~token:id ~key (List.map (edit_of service) members)
+     | Edit_token {publication = Batch_member; _} ->
          refuse Commit_batch "this edit belongs to a batch; apply the batch token instead"
-     | Edit ({publication = Standalone; _} as edit) -> Apply.apply service.environment ~token:id ~key edit
-     | Context _ | Branch _ | Job _ -> refuse Handle_kind "expected a prepared edit token")}
+     | Edit_token ({publication = Standalone; _} as edit) -> Apply.apply ?hint_scope service.environment ~token:id ~key edit)}
 
 (* The server's load as the owner's calls report it. *)
 let load service ~owner =
@@ -620,11 +785,12 @@ let run_bounded ?indeterminate service ~tool ~budget ~spent ~cancelled work =
         ~activity:(fun event ->
           Research_progress.record progress event;
           (match event with
-           | Waiting holder -> Research_scheduler.waiting_for attempt ~key:"" ("the theory lock, held by " ^ holder)
+           | Waiting holder -> Research_scheduler.waiting_for attempt ~key:"" Research_scheduler.Work ("the theory lock, held by " ^ holder)
            | Acquired _ -> Research_scheduler.stopped_waiting attempt ~key:""
            | Awaiting (theory, requester) ->
-               Research_scheduler.waiting_for attempt ~key:(Theory_name.to_string theory) (Environment.check_of requester theory)
-           | Queued theory -> Research_scheduler.waiting_for attempt ~key:(Theory_name.to_string theory) (Environment.processor_for theory)
+               Research_scheduler.waiting_for attempt ~key:(Theory_name.to_string theory) Research_scheduler.Work (Environment.check_of requester theory)
+           | Queued theory -> Research_scheduler.waiting_for attempt ~key:(Theory_name.to_string theory) Research_scheduler.Processor
+                                 (Environment.processor_for theory)
            | Checking theory | Finished theory -> Research_scheduler.stopped_waiting attempt ~key:(Theory_name.to_string theory)
            | Discovering _ | Closure _ | Commands _ | Checked _ | Check_failed _ | Surveying _ | Warned _ -> ());
           activity event) (fun () ->
@@ -664,6 +830,10 @@ let usage_of meter ~elapsed =
 let usage_output = "usage", obj ["type", str "object"; "properties", obj (List.map (fun name -> name, typed "integer")
     ["searchSteps"; "theorySteps"; "queuedMilliseconds"; "elapsedMilliseconds"])]
 
+(* What a result too long to send was cut short of ({!Research_truncate}),
+   which any result may say. *)
+let truncated_output = "truncated", typed "array"
+
 (* The warnings a stopped call reports, the first of those it raised; the
    rest it only counts. *)
 let reported_warnings = 16
@@ -681,13 +851,14 @@ let client_tag = S.text "client"
    reach the job limit like those of the job itself. [prompt params] says
    whether the call must answer promptly however busy the call workers are,
    as status, polls, cancellations and releases must. *)
-let tool ~service ?wrap ?(dependent = []) ?(bounded = fun _ -> true) ?(submits = fun _ -> false) ?(prompt = fun _ -> false) ?(read_only = true)
+let tool ~service ?wrap ?(dependent = []) ?(exclusive = []) ?(bounded = fun _ -> true) ?(submits = fun _ -> false) ?(prompt = fun _ -> false) ?(read_only = true)
     ?(destructive = false) ?(idempotent = false) ?indeterminate name description {properties; required; output; call} : Mcp_server.tool =
   let call = match wrap with Some wrap -> wrap name call | None -> call in
   let properties = properties @ List.filter (fun (name, _) -> not (List.mem_assoc name properties))
                                   (Research_budget.properties @ [S.property client_tag]) in
-  {name; description; input_schema = S.object_schema ~required ~dependent properties;
-   output_schema = obj ["type", str "object"; "properties", obj (usage_output :: Research_load.output_schema :: output)];
+  let input_schema = S.object_schema ~required ~dependent ~exclusive properties in
+  {name; description; input_schema;
+   output_schema = obj ["type", str "object"; "properties", obj (usage_output :: Research_load.output_schema :: truncated_output :: output)];
    read_only; destructive; idempotent; prompt;
    call = (fun params ->
      let outer = Domain.DLS.get Environment.cancellation and request = Mcp_server.request_cancellation () in
@@ -723,14 +894,22 @@ let tool ~service ?wrap ?(dependent = []) ?(bounded = fun _ -> true) ?(submits =
        | count, kept when count > 0 && List.mem failure.code [Research_timeout; Research_cancelled; Request_resource_limit] ->
            let more = if count > reported_warnings then [Printf.sprintf "and %d more" (count - reported_warnings)] else [] in
            {failure with error = failure.error ^ "; before it stopped, checking warned: "
-                                 ^ String.concat "; " (List.rev_map Research_diagnostic.text kept @ more)}
+                                 ^ String.concat "; " (List.map Research_diagnostic.text
+                                                         (Research_diagnostic.misreadings_first (List.rev kept)) @ more)}
+       (* A proof that failed over a name read as a variable failed over a
+          statement more general than meant, which its errors do not say. *)
+       | _, kept when (match[@warning "-4"] failure.code with Diagnostic _ -> true | _ -> false)
+                      && List.exists Research_diagnostic.misreading kept ->
+           {failure with error = failure.error ^ "; checking warned: "
+                                 ^ String.concat "; " (List.rev_map Research_diagnostic.text
+                                                         (List.filter Research_diagnostic.misreading kept))}
        | _ -> failure in
      (* Every outcome reports its usage and the server's load, a failure as
         much as a result. *)
      let failed (failure : Tool_failure.t) =
        raise (Tool_failure.Failed {(stopped failure) with usage = Some (usage ()); load = Some (load ())}) in
      try
-       S.check properties required params;
+       S.check input_schema params;
        let budget = Research_budget.parse ~job:(background || submits params) params in
        seconds := budget.seconds;
        if stopped_or_expired () then raise Search_control.Cancelled;
@@ -786,12 +965,13 @@ let tool ~service ?wrap ?(dependent = []) ?(bounded = fun _ -> true) ?(submits =
          let failed (failure : Tool_failure.t) = failed {failure with
              trace = (match trace with Some _ -> trace | None -> failure.trace);
              profile = (match profile with Some _ -> profile | None -> failure.profile)} in
-         let fail ?diagnostic code error = failed (Tool_failure.make ?diagnostic code error) in
+         let fail ?diagnostic ?exhausted code error = failed (Tool_failure.make ?diagnostic ?exhausted code error) in
          match exn with
          | Environment.Traced_failure observed ->
              classify (Some observed.trace) (Some observed.profile) observed.cause observed.backtrace
          | Diagnostic.Rejected diagnostic ->
-             fail ~diagnostic:(Research_diagnostic.render diagnostic) (Tool_failure.Code.of_string (Diagnostic.code_name diagnostic.code)) (Research_diagnostic.text diagnostic)
+             fail ~diagnostic:(Research_diagnostic.render diagnostic) ~exhausted:diagnostic.exhausted
+               (Tool_failure.Code.of_string (Diagnostic.code_name diagnostic.code)) (Research_diagnostic.text diagnostic)
          | Search_control.Cancelled ->
              let consequence = match indeterminate with
                | None -> "input handles are preserved"
@@ -799,9 +979,15 @@ let tool ~service ?wrap ?(dependent = []) ?(bounded = fun _ -> true) ?(submits =
              if elapsed () >= float_of_int !seconds && not (cancelled ()) then
                fail Research_timeout (Printf.sprintf "the operation reached its %d s limit; %s%s" !seconds consequence
                                         (if checks_theories name then slow_checking_advice else ""))
+             (* A server that stops takes every handle it issued with it,
+                so the call is told so, as one its bridge lost would be. *)
+             else if Atomic.get service.stopping then
+               fail Research_authority_lost
+                 ("the research server is stopping, so this operation did not finish and every handle the server \
+                   issued is gone" ^ Option.fold ~none:"" ~some:(fun advice -> "; its outcome is indeterminate; " ^ advice) indeterminate)
              else fail Research_cancelled ("operation cancelled; " ^ consequence)
          | Search_control.Resource_limit {cause; message} ->
-             fail Request_resource_limit (match cause with
+             fail ~exhausted:true Request_resource_limit (match cause with
                  | Control_exception.Memory -> message ^ "; release unused research objects"
                  | Steps | Allowance -> message)
          | exn -> match Tool_failure.of_exception exn with
@@ -846,6 +1032,9 @@ let submit service find ~tool ~arguments ~profile_theories params =
   let target = match find tool with
     | Some (target, bounded) when bounded arguments -> target
     | _ -> Tool_failure.invalid_argument "only bounded research operations, commit preparation and applications can be submitted as jobs" in
+  (* Arguments the target would refuse are refused now, at [arguments], not
+     by a later poll of a job that could never run. *)
+  J.within "arguments" (fun () -> S.check target.Mcp_server.input_schema arguments);
   let budget = Research_budget.parse ~job:true arguments in
   let profile =
     if not profile_theories then None
@@ -867,7 +1056,7 @@ let submit service find ~tool ~arguments ~profile_theories params =
   let retain value = Handles.with_current owner (fun () ->
     let bytes = J.retained_bytes ~max_bytes:(Handles.owner_byte_limit - reserved)
         ~poll:(fun () -> if (!job_cancelled) () then raise Search_control.Cancelled) value in
-    Handles.resize service.handles !handle ~weight:(reserved + bytes)) in
+    Handles.resize service.handles (Handles.id service.handles !handle) ~weight:(reserved + bytes)) in
   let job = try Research_scheduler.start_job ~retain
       ~admit:(fun job ->
         let cancelled () = Research_scheduler.job_cancelled job in
@@ -883,8 +1072,8 @@ let submit service find ~tool ~arguments ~profile_theories params =
         ~cancelled:(fun () -> Research_scheduler.job_cancelled job) ~activity:(Research_progress.record progress) (fun () ->
           Research_scheduler.set_job_progress job (fun () -> Research_progress.json progress);
           try Ok (target.Mcp_server.call arguments) with
-          | Tool_failure.Failed failure -> Error (Tool_failure.to_json failure)))))
-    with exn -> if !owns_handle then Handles.remove service.handles !handle; raise exn in
+          | Tool_failure.Failed failure -> Error failure))))
+    with exn -> if !owns_handle then remove service !handle; raise exn in
   Research_scheduler.job_status !handle job
 
 (* The handles a release names: those given, or every handle but those
@@ -955,14 +1144,15 @@ let manage_tool service find =
                  S.property checkpoint; S.property older_than_days; S.property profile_theories;
                  S.property profile_offset; S.property profile_limit];
    required = ["action"];
-   output = ["status", typed "string"; "checkpointPath", typed "string"; "checkpoint", typed "object"; "branch", typed "string";
+   output = union branch_output ["status", typed "string"; "checkpointPath", typed "string"; "checkpoint", typed "object";
              "job", typed "string"; "state", typed "string"; "cancellationRequested", typed "boolean";
              "elapsedSeconds", typed "integer"; "queuedSeconds", typed "integer"; "admittedSeconds", typed "integer";
              "limitSeconds", typed "integer"; "deadlineSeconds", typed "integer"; "waitingFor", typed "array";
              "progress", nullable "object"; "result", typed "object"; "failure", typed "object";
              "theoryProfile", typed "object";
              "released", typed "array"; "removed", typed "integer";
-             "majorHeapBytes", typed "integer"; "liveBytesAtLastGC", typed "integer"; "compacted", typed "boolean"; "cacheTrim", typed "object"];
+             "majorHeapBytes", typed "integer"; "liveBytesAtLastGC", typed "integer"; "footprintBytes", nullable "integer";
+             "compacted", typed "boolean"; "compaction", typed "string"; "cacheTrim", typed "object"];
    call = (fun params ->
      match S.required manage_action params with
      | Checkpoint ->
@@ -982,19 +1172,16 @@ let manage_tool service find =
            ~profile_theories:(S.defaulted profile_theories ~default:false params) params
      | Profile ->
          let id = S.required handle params in
-         (match get service id with
-          | Job {job; profile = Some profile} ->
+         (match expect Background_job service id with
+          | {job; profile = Some profile} ->
               let page = Research_profile.page profile ~running:(Research_scheduler.job_running job)
                   ~offset:(S.defaulted profile_offset ~default:0 params)
                   ~limit:(S.defaulted profile_limit ~default:100 params) in
               obj ["job", str id; "theoryProfile", page]
-          | Job {profile = None; _} -> refuse Job_no_profile "this job was submitted without theoryProfile"
-          | Context _ | Branch _ | Edit _ | Batch _ -> refuse Handle_kind "expected a job handle")
+          | {profile = None; _} -> refuse Job_no_profile "this job was submitted without theoryProfile")
      | (Poll | Cancel) as action ->
          let id = S.required handle params in
-         let job = match get service id with
-           | Job {job; _} -> job
-           | Context _ | Branch _ | Edit _ | Batch _ -> refuse Handle_kind "expected a job handle" in
+         let {job; _} = expect Background_job service id in
          if action = Cancel then Research_scheduler.cancel_job job
          else (
            let cancelled = Domain.DLS.get Environment.cancellation in
@@ -1011,13 +1198,22 @@ let manage_tool service find =
             publication; report busy rather than silently claiming a trim. *)
          let renderings = Proof_tools.clear service.environment.renderings in
          let trimmed = Theory_loader.trim_caches service.environment.authority in
-         let compacted = Option.is_some trimmed && Runtime_memory.compact () in
+         let compacted = Option.is_some trimmed && Runtime_memory.compact ~reason:"an explicit collection request" in
+         (* A compaction beside other work cannot run while it computes; a
+            footprint retaining a passed peak is then compacted by a drain,
+            at the first moment no domain computes ({!Runtime_memory.request_drain}).
+            Other free space is not worth holding checks back for. *)
+         let compaction =
+           if compacted then "compacted"
+           else if Runtime_memory.retaining () then (Runtime_memory.request_drain (); "draining")
+           else "busy" in
          let memory = Runtime_memory.usage () in
          let status, hot, proposals, failures = match trimmed with
            | None -> "busy", 0, 0, 0
            | Some trimmed -> "trimmed", trimmed.hot, trimmed.proposals, trimmed.failures in
          obj ["majorHeapBytes", J.integer memory.heap_bytes; "liveBytesAtLastGC", J.integer memory.live_bytes;
-              "compacted", J.Bool compacted;
+              "footprintBytes", Option.fold ~none:J.Null ~some:J.integer memory.footprint_bytes;
+              "compacted", J.Bool compacted; "compaction", str compaction;
               "cacheTrim", obj ["status", str status; "renderings", J.integer renderings; "hot", J.integer hot;
                                 "proposals", J.integer proposals; "failures", J.integer failures]]
      | Prune_checkpoints ->
@@ -1025,13 +1221,16 @@ let manage_tool service find =
              ~older_than_days:(S.required older_than_days params) in
          obj ["removed", J.integer removed]
      | Release ->
-         let released = Handles.release service.handles
-             (release_plan ~given:(S.optional handles params) ~kept:(S.optional all_except params)) in
+         let plan tagged =
+           List.map (fun ((id : Handles.id), client, value) -> (id :> string), client, value) tagged
+           |> release_plan ~given:(S.optional handles params) ~kept:(S.optional all_except params)
+           |> List.map (Handles.id service.handles) in
+         let released = Handles.release service.handles plan in
          (* Job admission takes the scheduler lock before the handle lock.
             Join only after atomic selection/removal released the latter. *)
          List.iter Research_scheduler.join_job (jobs_of (List.map snd released));
          relieve_pressure service ~loads_theories:false;
-         obj ["released", J.Array (List.map (fun (id, _) -> str id) released)])}
+         obj ["released", J.Array (List.map (fun ((id : Handles.id), _) -> str (id :> string)) released)])}
 
 (* What the theory pool and authority are doing, across every load of the
    process, the editor's among them. *)
@@ -1049,7 +1248,7 @@ let theory_traffic service =
   ["theoryPool", obj ["checking", J.integer pool.running; "discovering", J.integer pool.assisting;
                       "queued", J.integer pool.queued; "queuedAwaited", J.integer pool.awaited;
                       "blocked", J.integer pool.blocked; "workers", J.integer pool.workers;
-                      "cores", J.integer pool.limit; "admitting", J.integer pool.admitting;
+                      "cores", J.integer pool.limit; "admitting", J.integer pool.admitting; "draining", J.Bool pool.draining;
                       "oldestQueuedSeconds", J.integer (int_of_float (Float.ceil pool.oldest_queued_seconds))];
    "theoryLock", (match traffic.holder with Some holder -> str holder | None -> J.Null);
    "theoryLoads", J.Array (List.map (fun (load, awaited) -> obj ["load", str load; "awaited", J.Bool awaited]) traffic.loads);
@@ -1057,11 +1256,20 @@ let theory_traffic service =
 
 let status_tool service =
   {properties = []; required = [];
-   output = ["workspace", typed "string"; "objects", typed "integer"; "connections", typed "integer";
-             "build", typed "string"; "ocamlVersion", typed "string";
-             "processId", typed "integer";
+   output = ["artefacts", typed "object"; "theoryCache", typed "object"; "memory", typed "object";
+             "workspace", typed "string"; "objects", typed "integer"; "workspaceObjects", typed "integer";
+             "retainedSourceBytes", typed "integer"; "connections", typed "integer";
+             "pendingHandleAttempts", typed "integer";
+             "operationCapacity", typed "integer"; "stepCapacity", typed "integer";
+             "activeOperations", typed "integer"; "queuedOperations", typed "integer";
+             "connectionCapacity", typed "integer"; "reservedSteps", typed "integer";
+             "abandonedOperations", typed "integer"; "workspaceAbandonedOperations", typed "integer";
+             "operations", typed "array"; "workspaceOperations", typed "array"; "typicalSeconds", typed "object";
+             "theoryPool", typed "object"; "theoryLock", nullable "string"; "theoryLoads", typed "array";
+             "theoryChecks", typed "array"; "liveDocuments", typed "integer";
              "engine", enumerated ["editor"; "shared-headless"; "standalone"]; "fallback", nullable "string";
-             "available", typed "boolean"];
+             "ocamlVersion", typed "string"; "processId", typed "integer"; "build", typed "string";
+             "theoryJobs", typed "integer"; "available", typed "boolean"];
    call = (fun _ ->
       let owner = Handles.session () and environment = service.environment in
       let pressure = Runtime_memory.confirmed_pressure () in
@@ -1073,7 +1281,8 @@ let status_tool service =
             "theoryCache", obj ["hot", J.integer cache.hot; "hotEstimatedBytes", J.integer cache.hot_bytes;
                                 "canonical", J.integer cache.canonical;
                                 "withResults", J.integer cache.with_results;
-                                "proposals", J.integer cache.proposals; "failures", J.integer cache.failures];
+                                "proposals", J.integer cache.proposals; "failures", J.integer cache.failures;
+                                "faults", J.Array (List.map str cache.faults)];
             "memory", obj ["majorHeapBytes", J.integer memory.heap_bytes;
                            "liveBytesAtLastGC", J.integer memory.live_bytes;
                            "estimatedLiveBytes", J.integer memory.estimated_live_bytes;
@@ -1100,7 +1309,7 @@ let status_tool service =
               "theoryJobs", J.integer environment.jobs;
               "available", J.Bool (not (Atomic.get service.stopping) && Research_scheduler.available service.scheduler && not pressure)]))}
 
-let tools ?wrap service =
+let tools ?wrap ?peer service =
   let pending = Handles.reserve_session service.handles in
   let owner = Handles.pending_owner pending in
   (* Every call runs as this session, and as the client it names, or else
@@ -1115,15 +1324,15 @@ let tools ?wrap service =
   let table = ref [] in
   let find name = List.assoc_opt name !table in
   let defined = ref [] in
-  let tool ?dependent ?bounded ?submits ?prompt ?read_only ?destructive ?idempotent ?indeterminate name description definition =
-    let tool = tool ~service ?wrap ?dependent ?bounded ?submits ?prompt ?read_only ?destructive ?idempotent ?indeterminate name description
+  let tool ?dependent ?exclusive ?bounded ?submits ?prompt ?read_only ?destructive ?idempotent ?indeterminate name description definition =
+    let tool = tool ~service ?wrap ?dependent ?exclusive ?bounded ?submits ?prompt ?read_only ?destructive ?idempotent ?indeterminate name description
         definition in
     let tool = {tool with call = in_session tool.call} in
     defined := (name, (tool, Option.value ~default:(fun _ -> true) bounded)) :: !defined;
     tool in
   let tools = [
   tool ~bounded:(fun _ -> false) ~prompt:(fun _ -> true) "graded_status" "Inspect the research authority and resource usage: every connection's operations with their tool, state and what they wait for, the theory pool's use against the cores, the loads and checks under way and who holds the theory lock, abandoned operations, and how long each tool's operations typically run (a graded_commit whose typical seconds are long is preparing theories with slow declarations: its receipts' slow lists name them and say what to do). Like every result, it carries load, the compact account to pace calls by." (status_tool service);
-  tool ~dependent:["uri", ["line"; "character"]]
+  tool ~dependent:["uri", ["line"; "character"]] ~exclusive:[["theory"; "imports"; "context"; "uri"]]
     "graded_context" "Open a pinned theory context, or extend a context privately with checked declarations. No source file changes. Omit theory and imports for the Foundation alone, which has no prelude until a declaration imports something."
     (context_tool service);
   tool "graded_formulate" "Prepare a conjecture or construction without publishing it. Supply a source declaration without its proof, e.g. lemma identity: shows p ==> p, or quotient/instance/specification/termination declaration. Warnings about the statement, such as a name read as a variable because the theory declaring it as a constant is not imported, come with the branch."
@@ -1139,14 +1348,14 @@ let tools ?wrap service =
   tool "graded_materialize" "Render a proved branch as source with its scratch declarations. No source file is changed."
     (materialize_tool service);
   tool ~bounded:(fun params -> S.defaulted commit_action ~default:Prepare params <> Status)
-    "graded_commit" "Prepare and recheck exact source text, returning a token that graded_apply writes; refresh a stale token; report a token's status; or page through one file edit's hints. Nothing is written here. Give each file as complete text, as textFile (a regular file you own under the system temporary directory, outside the theory root), or as replacements [{old, new}] applied in order, each old occurring exactly once; an edit may move a theory (moveFrom {uri, baseDigest}) or delete one ({uri, delete: {baseDigest}}). Preparation checks every edited file and every theory importing it, and refuses with a stable code, such as commit.breaks, commit.style, commit.documentation, commit.errors (with everyError) or commit.destination_changed, giving the diagnostics, as errors, that say what to change; a token's receipt lists warnings, hints and what was checked, and slow: each declaration that took 5 s or more to check, and a theory that takes a minute, with its slowest method call and an advice code (closing_call, spread, outside_methods or split_theory) repeated as performance.slow_proof and performance.slow_theory hints, advice that never refuses an edit and whose fields and limits docs/mcp.md describes. A stale token is rechecked by graded_apply itself, or by action refresh. A long prepare can be submitted as a job with graded_manage submit. The refusal codes, receipts, limits, moves and deletions are described in docs/mcp.md under Publish a checked edit."
-    (commit_tool service);
+    "graded_commit" "Prepare and recheck exact source text, returning a token that graded_apply writes; refresh a stale token; report a token's status; or page through one file edit's hints. Nothing is written here. Give each file as complete text, as textFile (a regular file you own under the system temporary directory, outside the theory root), or as replacements [{old, new}] applied in order, each old occurring exactly once; an edit may move a theory (moveFrom {uri, baseDigest}) or delete one ({uri, delete: {baseDigest}}). Preparation checks every edited file and every theory importing it, and refuses with a stable code, such as commit.breaks, commit.style, commit.documentation, commit.errors (with everyError) or commit.destination_changed, with diagnostics, as errors, that say what to change; a token's receipt lists warnings, what was checked, hints (only those on lines the edit changed unless hints is all; the rest are counted by code), and slow: each declaration that took 5 s or more to check, and a theory that takes a minute, with its slowest method call and an advice code (closing_call, spread, outside_methods or split_theory) repeated as performance.slow_proof and performance.slow_theory hints, advice that never refuses an edit. A stale token is rechecked by graded_apply itself, or by action refresh. Submit a long prepare as a job with graded_manage. The refusal codes, receipts, limits, moves and deletions are described in docs/mcp.md under Publish a checked edit."
+    (commit_tool ?peer service);
   tool ~read_only:false ~destructive:true ~idempotent:true
     ~indeterminate:"the application may have changed files, or may still change them; apply the token again \
                     with the same idempotency key, which waits for it, then replays a success, resumes a partial \
                     application or retries a refusal"
-    "graded_apply" "Write a prepared edit or batch token's files under an idempotency key; nothing else writes source. Each destination is atomically replaced and a move or deletion removes its digest-checked file; an unsaved editor change to an affected file, or a file changed since preparing, refuses the application. A stale token is rechecked first, with nothing changed if that fails. A batch is recoverable per file, not transactional. Retry with the same key: a success is replayed, a live refusal retried, and an outcome marked indeterminate, or a commit.indeterminate failure after a crash, means files may have changed, so re-read them. The receipt lists every file replaced or removed. See docs/mcp.md under Publish a checked edit."
-    (apply_tool service);
+    "graded_apply" "Write a prepared edit or batch token's files under an idempotency key; nothing else writes source. Each destination is atomically replaced and a move or deletion removes its digest-checked file; an unsaved editor change to an affected file, or a file changed since preparing, refuses the application. A stale token is rechecked first, with nothing changed if that fails. A batch is recoverable per file, not transactional. Retry with the same key: a success is replayed, a live refusal retried, an outcome marked indeterminate is settled by applying again, and an application a crash interrupted is settled from the files, or fails with commit.indeterminate when a file holds neither its old nor its new text, so re-read them. The receipt lists every file replaced or removed, and hints as graded_commit's do. See docs/mcp.md under Publish a checked edit."
+    (apply_tool ?peer service);
   (* A checkpoint writes a new file under .graded/checkpoints, never over one. *)
   tool ~bounded:(fun params -> List.mem (S.required manage_action params) [Checkpoint; Restore])
     ~submits:(fun params -> S.required manage_action params = Submit)
@@ -1165,14 +1374,43 @@ let tools ?wrap service =
 (* The factory transfers a freshly created private authority only after its
    session and every transport callback have been constructed. Static guards
    precede all post-acquisition allocation; cleanup precedes backtrace copying. *)
+(* Look after a service's memory every [maintenance_interval] from a domain
+   of its own, until the returned function stops and joins it: for a
+   bridge serving alone, whose loop waits on its agent's input. As for a
+   headless authority, only the service's own operations count as work.
+   A failed round is reported on standard error, the first only, and the
+   next round is tried as usual, so that a fault neither ends maintenance
+   for the rest of the session nor fails the service's close. *)
+let maintain_in_background service =
+  let stopped = Atomic.make false in
+  let maintainer = Graded.Domain_budget.spawn (fun () ->
+      let maintained = ref (Unix.gettimeofday ()) and reported = ref false in
+      while not (Atomic.get stopped) do
+        (try Unix.sleepf 0.2 with Unix.Unix_error (Unix.EINTR, _, _) -> ());
+        let now = Unix.gettimeofday () in
+        if not (Atomic.get stopped) && now -. !maintained >= maintenance_interval then (
+          maintained := now;
+          try maintain service ~busy:false ~swap_used_bytes:(Graded_host.Process_memory.swap_used_bytes ())
+          with error ->
+            if not !reported then (
+              reported := true;
+              try Graded.Stderr_line.print ("graded_mcp: looking after the standalone research service's memory failed, \
+                                             and is tried again every ten seconds without further reports: "
+                                            ^ Printexc.to_string error)
+              with _ -> ()))
+      done) in
+  fun () -> Atomic.set stopped true; Domain.join maintainer
+
 let standalone ?(before_handoff = ignore) create =
   let service = create () in
   match
     let session = tools service in
     match
       before_handoff session;
+      let stop_maintenance = maintain_in_background service in
       {Research_bridge.session; issued = issued service; marker = handle_marker service;
-       empty = (fun () -> empty service); close = (fun () -> close service)}
+       empty = (fun () -> empty service);
+       close = (fun () -> Fun.protect ~finally:(fun () -> close service) stop_maintenance)}
     with
     | owned -> owned
     | exception error ->

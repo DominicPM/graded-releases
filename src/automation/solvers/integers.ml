@@ -991,7 +991,9 @@ module Algebra_part_3 = struct
                  strict = false;
                  bound = Graded_rational.zero_integer;
                }
-                : (Graded_rational.natural, Graded_rational.integer) constraint_type)
+                : ( Graded_rational.natural,
+                    Graded_rational.integer )
+                  constraint_type)
           | product :: l ->
               let w = Stdlib.fst product in
               let c = Stdlib.snd product in
@@ -1085,7 +1087,10 @@ module Algebra_part_2 = struct
                  (Algebra_part_3.LinearInequalities.Sparse.Certificate.bound c)
                  k;
            }
-            : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type)
+            : ( 'a,
+                Graded_rational.integer )
+              Algebra_part_3.LinearInequalities.Sparse.Certificate
+              .constraint_type)
 
         (** Divide every listed coefficient using floored integer division. *)
         let divide_form d p =
@@ -1169,7 +1174,10 @@ module Algebra_part_2 = struct
                  (Algebra_part_3.LinearInequalities.Sparse.Certificate.bound c)
                  d;
            }
-            : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type)
+            : ( 'a,
+                Graded_rational.integer )
+              Algebra_part_3.LinearInequalities.Sparse.Certificate
+              .constraint_type)
 
         (** Replay one certificate instruction over the currently available
             rows. Besides reference and sign checks, replay requires positive
@@ -1261,7 +1269,10 @@ module Algebra_part_2 = struct
              Algebra_part_3.LinearInequalities.Sparse.Certificate.strict = false;
              Algebra_part_3.LinearInequalities.Sparse.Certificate.bound = k;
            }
-            : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type)
+            : ( 'a,
+                Graded_rational.integer )
+              Algebra_part_3.LinearInequalities.Sparse.Certificate
+              .constraint_type)
 
         (** The complementary non-strict right branch [k < p], written in the
             upper-bound convention as [-p ≤ -k - 1]. *)
@@ -1280,7 +1291,10 @@ module Algebra_part_2 = struct
                  (Arithmetic.Integer.Basic.negate k)
                  Graded_rational.one_integer;
            }
-            : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type)
+            : ( 'a,
+                Graded_rational.integer )
+              Algebra_part_3.LinearInequalities.Sparse.Certificate
+              .constraint_type)
       end
 
       module Normalization = struct
@@ -1304,7 +1318,10 @@ module Algebra_part_2 = struct
                 else
                   Algebra_part_3.LinearInequalities.Sparse.Certificate.bound c);
            }
-            : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type)
+            : ( 'a,
+                Graded_rational.integer )
+              Algebra_part_3.LinearInequalities.Sparse.Certificate
+              .constraint_type)
 
         (** Normalize every source row without changing its order or
             multiplicity. *)
@@ -1378,7 +1395,10 @@ module Algebra_part_2 = struct
              Algebra_part_3.LinearInequalities.Sparse.Certificate.bound =
                Algebra_part_3.LinearInequalities.Sparse.Certificate.bound row;
            }
-            : (Graded_rational.natural, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type)
+            : ( Graded_rational.natural,
+                Graded_rational.integer )
+              Algebra_part_3.LinearInequalities.Sparse.Certificate
+              .constraint_type)
 
         (** The represented integer constraint. *)
         let row_fact indexed_row = (indexed_row : 'a indexed_row).row_fact
@@ -2039,7 +2059,10 @@ module Algebra_part_2 = struct
                      Algebra_part_3.LinearInequalities.Sparse.Certificate.bound =
                        Arithmetic.Integer.Basic.negate (residue m c);
                    }
-                    : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type));
+                    : ( 'a,
+                        Graded_rational.integer )
+                      Algebra_part_3.LinearInequalities.Sparse.Certificate
+                      .constraint_type));
                Trace.row_index = i;
              }
               : 'a Trace.indexed_row)
@@ -2060,7 +2083,10 @@ module Algebra_part_2 = struct
                      Algebra_part_3.LinearInequalities.Sparse.Certificate.bound =
                        residue m c;
                    }
-                    : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type));
+                    : ( 'a,
+                        Graded_rational.integer )
+                      Algebra_part_3.LinearInequalities.Sparse.Certificate
+                      .constraint_type));
                Trace.row_index = k;
              }
               : 'a Trace.indexed_row)
@@ -2579,10 +2605,10 @@ module Algebra_part_2 = struct
             | None -> Result.GaveUp
             | Some row -> (
                 match
-                  (let operand = proof_state state in
-                   Trace.append_combination_nat operand
-                     (Trace.weighted Graded_rational.one_integer row :: [])
-                     Graded_rational.zero_integer)
+                  let operand = proof_state state in
+                  Trace.append_combination_nat operand
+                    (Trace.weighted Graded_rational.one_integer row :: [])
+                    Graded_rational.zero_integer
                 with
                 | None -> Result.GaveUp
                 | Some p ->
@@ -3223,12 +3249,12 @@ module Algebra_part_2 = struct
             | [] -> None
             | variables :: orders -> (
                 match
-                  (let operand_1 = Selection.branch_fuel request in
-                   let operand = Selection.request_form request in
-                   GreyShadow.grey_search_nat operand_1 elimination_fuel
-                     variables rows operand
-                     (Selection.initial_pivot request)
-                     None)
+                  let operand_1 = Selection.branch_fuel request in
+                  let operand = Selection.request_form request in
+                  GreyShadow.grey_search_nat operand_1 elimination_fuel
+                    variables rows operand
+                    (Selection.initial_pivot request)
+                    None
                 with
                 | Result.Refuted tree -> Some tree
                 | Result.Satisfiable _ ->
@@ -3512,12 +3538,12 @@ module Algebra_part_2 = struct
                       selection_rows variables
                 | Some request -> (
                     match
-                      (let operand_1 = Selection.branch_fuel request in
-                       let operand = Selection.request_form request in
-                       GreyShadow.grey_search_nat operand_1 elimination_fuel
-                         order source_rows operand
-                         (Selection.initial_pivot request)
-                         None)
+                      let operand_1 = Selection.branch_fuel request in
+                      let operand = Selection.request_form request in
+                      GreyShadow.grey_search_nat operand_1 elimination_fuel
+                        order source_rows operand
+                        (Selection.initial_pivot request)
+                        None
                     with
                     | Result.Refuted tree -> Some tree
                     | Result.Satisfiable _ ->
@@ -4074,28 +4100,28 @@ module Algebra_part_2 = struct
           let dark_families_search_nat limits variable remaining_variables rows
               families unaffected uppers =
             match
-              (let operand_2 = dark_pair_fuel limits in
-               let operand_1 = dark_table_rows limits in
-               let operand = Pugh.maximum_upper_coefficient_nat variable rows in
-               DarkShadow.append_dark_families_nat operand_2 operand_1 variable
-                 operand families
-                 (Trace.initial_normalised_state rows)
-                 uppers)
+              let operand_2 = dark_pair_fuel limits in
+              let operand_1 = dark_table_rows limits in
+              let operand = Pugh.maximum_upper_coefficient_nat variable rows in
+              DarkShadow.append_dark_families_nat operand_2 operand_1 variable
+                operand families
+                (Trace.initial_normalised_state rows)
+                uppers
             with
             | None -> Result.GaveUp
             | Some progress -> (
                 match
-                  (let operand_4 = dark_elimination_fuel limits in
-                   Elimination.eliminate_variables_nat operand_4
-                     remaining_variables
-                     (let operand_3 = DarkShadow.dark_state progress in
-                      ({
-                         Elimination.proof_state = operand_3;
-                         Elimination.active_rows =
-                           Data_part_4.List.Basic.append unaffected
-                             (DarkShadow.produced_dark_rows progress);
-                       }
-                        : Graded_rational.natural Elimination.elimination_state)))
+                  let operand_4 = dark_elimination_fuel limits in
+                  Elimination.eliminate_variables_nat operand_4
+                    remaining_variables
+                    (let operand_3 = DarkShadow.dark_state progress in
+                     ({
+                        Elimination.proof_state = operand_3;
+                        Elimination.active_rows =
+                          Data_part_4.List.Basic.append unaffected
+                            (DarkShadow.produced_dark_rows progress);
+                      }
+                       : Graded_rational.natural Elimination.elimination_state))
                 with
                 | None -> Result.GaveUp
                 | Some eliminated ->
@@ -4347,10 +4373,10 @@ module Algebra_part_2 = struct
           *)
           let pugh_dark_families_tree_for_nat limits variables variable rows =
             match
-              (let operand = DarkBranch.dark_pugh_cases limits in
-               Pugh.pugh_family_requests_for_nat operand
-                 (DarkBranch.dark_pugh_constraints limits)
-                 variable rows)
+              let operand = DarkBranch.dark_pugh_cases limits in
+              Pugh.pugh_family_requests_for_nat operand
+                (DarkBranch.dark_pugh_constraints limits)
+                variable rows
             with
             | None -> None
             | Some requests ->
@@ -4525,7 +4551,10 @@ module Algebra_part_1 = struct
                      Algebra_part_2.LinearInequalities.Integer.Search.Dominance
                      .upper_limit r;
                  }
-                  : ('a, Graded_rational.integer) Algebra_part_3.LinearInequalities.Sparse.Certificate.constraint_type))
+                  : ( 'a,
+                      Graded_rational.integer )
+                    Algebra_part_3.LinearInequalities.Sparse.Certificate
+                    .constraint_type))
               (Algebra_part_2.LinearInequalities.Integer.Search.Elimination
                .active_rows state)
 
@@ -4820,18 +4849,18 @@ module Algebra = struct
               terminates this search. Each method checks its own tree. *)
           let branch_search_nat limits variables rows =
             match
-              (let operand = unary_fuel limits in
-               first_grey_refutation_nat operand
-                 (branch_elimination_fuel limits)
-                 variables rows variables)
+              let operand = unary_fuel limits in
+              first_grey_refutation_nat operand
+                (branch_elimination_fuel limits)
+                variables rows variables
             with
             | None -> (
                 match
-                  (let operand_2 = pugh_cases limits in
-                   let operand_1 = pugh_constraints limits in
-                   Pugh.pugh_search_nat operand_2 operand_1
-                     (branch_elimination_fuel limits)
-                     variables rows None)
+                  let operand_2 = pugh_cases limits in
+                  let operand_1 = pugh_constraints limits in
+                  Pugh.pugh_search_nat operand_2 operand_1
+                    (branch_elimination_fuel limits)
+                    variables rows None
                 with
                 | Result.Refuted tree -> Some tree
                 | Result.Satisfiable _ -> (

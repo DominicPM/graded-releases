@@ -143,6 +143,21 @@ let () =
         with Control_exception.Cancelled -> true in
       check "fix-group scanning polls after lexing" interrupted);
 
+  run "an unfolding line between a claim and its proof is no part of the claim" (fun () ->
+      (* Isabelle's [unfolding] is no Graded step. Read as mathematics it
+         continues the claim, and after [?thesis] it made an existential over
+         [thesis unfolding double] with the body [def]; the proof reports it. *)
+      let parse text = Proof_text.parse (Source.whole (Source.make ~uri:"file:///Proof.grd" ~version:1 text)) in
+      let message = "unfolding is not a proof command; rewrite with a method, as in by (simp only: f.def; rule …)" in
+      rejected "the claim stops at the line and the proof refuses it" ~code:"proof.syntax" ~message
+        (parse "proof -\n  show ?thesis\n    unfolding double.def\n    by (rule refl)\nqed");
+      rejected "after using the facts stop at the line" ~code:"proof.syntax" ~message
+        (parse "proof -\n  have x = y\n    using h\n    unfolding double.def\n    by simp\n  then show ?thesis by simp\nqed");
+      check "the word within a claim's own line is mathematics"
+        (Result.is_ok (parse "proof -\n  show unfolding double = x\n    by simp\nqed"));
+      check "a claim continued on a following line keeps its continuation"
+        (Result.is_ok (parse "proof -\n  show f x =\n    g y\n    by simp\nqed")));
+
   run "long alternative parameter groups poll after boundary discovery" (fun () ->
       let names = List.init 5000 (fun index -> "v" ^ string_of_int index) in
       let input = Source.whole (Source.make ~uri:"file:///Alternative.grd" ~version:1

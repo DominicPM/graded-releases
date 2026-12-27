@@ -5,6 +5,19 @@ exception Rejected of Diagnostic.t
     [proof.fact_transformation], lies at the failing transformation inside
     its brackets and names it: [of: the 2nd term has a type ...]. *)
 
+val shorter_citation : Theory.t -> bound:World.t -> local:(string -> bool) -> written:Ident.t -> Source.range ->
+  Theory.fact -> string option
+(** [shorter_citation theory ~bound ~local ~written site fact], for a proof's
+    citation of the theory fact [fact] by the name [written] at [site]: the
+    shortest spelling the theory's scope resolves to [fact]'s name
+    ({!Namespace.shorten}), where it is shorter than the name as written,
+    the citation resolves it, at the grade [bound], to the same fact
+    ({!Theory.cite}), it names no simplification procedure, which a rule
+    section would read instead ({!Theory.resolve_procedure}), and no fact
+    local to the proof ([local]) takes it; [None] otherwise, and where the
+    text at [site] is not [written]. The [name.shorter] hint asks for it
+    ({!Parser.Fact_name}). *)
+
 val ordinal : int -> string
 (** [ordinal 2] is ["2nd"], as a diagnostic counts supplied facts. *)
 

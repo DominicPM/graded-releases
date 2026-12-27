@@ -144,7 +144,21 @@ manifest. The lead reviews and republishes the exact batch on `main`.
   subject prefixes when choosing new names; use `Basic` for foundational
   definitions and laws. Avoid one-file directories for coherent standalone
   theories and avoid creating a separate tiny theory for every proof step.
-- A theory's qualified name matches its path below `src/mathematics`.
+- A theory's qualified name matches its path below its library's root:
+  `src/mathematics`, or `src/libraries/<name>` for the libraries built on it
+  (complexity theory, physics, machine learning, economics, parsing, SQL,
+  programming-language theory, the OCaml model, the Sail language, the Arm
+  and RISC-V models generated from Sail, the Arm program logic, the Arm
+  cryptography implementations, cryptography and privacy).
+- Each library root holds a `library.json` naming the library, the libraries
+  it requires and the namespaces it owns ([libraries](docs/libraries.md)).
+  `src/mathematics/library.json` lists each top-level subject as a namespace
+  of the `mathematics` library. A new top-level subject directory adds its
+  namespace there in the same change. A library's directories above its
+  namespaces, such as `Language/` in `src/libraries/sail`, have no umbrella.
+- Work on a library beneath `src/libraries` from an MCP or editor session
+  rooted at it, with `--library-path src/mathematics`: a session rooted at
+  `src/mathematics` does not see the libraries built on it.
 - Every directory has an umbrella theory named after the directory. It publicly
   re-exports every sibling theory and subdirectory umbrella in alphabetical
   order and declares nothing else. For example, `Sets/ZFC/Pairs/Pairs.grd`
@@ -174,6 +188,12 @@ manifest. The lead reviews and republishes the exact batch on `main`.
 - Every declaration has useful `///` documentation that explains its
   mathematical meaning, conventions, edge cases, grade, and proof idea where
   helpful.
+- The declaration that proves a notable, named result ends its documentation
+  with a tag paragraph: `#notable-result`, plus the tag of every external list
+  that contains the result, such as `#1000theorems:Q1188392`. A notable result in
+  none of the lists carries `#notable-result` alone. Supporting lemmas and
+  conditional reductions are not tagged. Do not mention external lists in the
+  prose. The registry is in `docs/library/catalogue.md`.
 - Follow the statement alignment and structured-proof indentation rules in the
   library style guide exactly. Existing nonconforming files are not precedents.
 - Group variables of the same type, and put different type groups on separate
@@ -280,6 +300,70 @@ manifest. The lead reviews and republishes the exact batch on `main`.
 - Keep implementation details out of reader-facing exposition unless they help
   explain a mathematical or semantic choice.
 
+## Performance
+
+- A theory checks in at most 60 seconds once its imports are loaded. A
+  theory that takes longer is too large or needs restructuring: split it
+  into a subject directory, or make its slow proofs explicit, before adding
+  to it.
+- Measure before restructuring. Use a traced MCP experiment or the slow-proof
+  and slow-theory reports, and read where the time goes: inside proof methods,
+  or outside them in reading statements and instantiating locales.
+- A declaration whose time is mostly outside its proof methods, and which
+  checks quickly in a scratch context with only its direct imports, is slow
+  because of the theory's ambient imports and locale context, not its proof.
+  The fix is to split the theory into small-import theories in a subject
+  directory with an umbrella, moving each declaration next to the material it
+  needs. Rewriting the proof does not help. `Algebra.Matrix.Symmetric.PrincipalAxis`
+  had a lemma that took 36.6 s in the full theory and 2.4 s in a 19-import
+  context.
+- A closing `auto`, `blast` or `iprover` that takes seconds is replaced by
+  explicit cases or by a short named list of facts, as in
+  `Language.OCaml.Semantics.Step.Floats` (96 s to 14 s). Raise no budget.
+- Keep each theory's imports to the theories that own what it uses. A broad
+  import set slows every declaration in the theory, including the cheap ones.
+- Report a slow result with the measurement that showed it, so that the next
+  worker can start at the heaviest declaration.
+
+## Proof-writing pitfalls
+
+These are current tooling limits and frequent causes of lost time, as found on
+2026-12-23. Remove an item when the tool is fixed.
+
+- Lists are written `[a; b]`. `[a, b]` is the closed interval and needs
+  `Order.Bounds`, so a parse failure on a list literal means a comma was used.
+- Imports that are easy to miss: `Order.Bounds` for `[a, b]` terms,
+  `Order.Linear`, `Data.Boolean.Basic` and `Arithmetic.Natural.Decision` for
+  `x <? y`, `Arithmetic.Natural.Subtraction` for `omega` on `-`,
+  `Arithmetic.Natural.Comparison` for `arith` on ℕ, and
+  `Arithmetic.Real.Addition`, `Multiplication` and `Classical` for ℝ. Without
+  `Data.Boolean.Basic`, a written `False` is read as a proposition variable, so
+  write `⊥`.
+- An undeclared statement variable named like a locale parameter or a constant
+  denotes that parameter or constant. An undeclared `z` in the proximal-gradient
+  locale made a reference point the zero vector, and an undeclared `width` was
+  `Data.Word.Type.width`. Declare locals with `fixes` and name them
+  descriptively. Declared locals that reuse a parameter's name are refused.
+- `ring` treats a literal division as an atom, so use `field`. `simp` on ℕ
+  rewrites `2 ⋅ 3 ^ n` to `3 ^ n + 3 ^ n`, and on large numerals it can exhaust
+  its budget: use `simp only` with the facts it needs, and split an `omega` goal
+  with `2 ^ d` and nested `div` and `mod` into bounds lemmas.
+- `[OF …]` accepts no `_` placeholder, so name each fact. The arguments of
+  `[of …]` follow the first occurrence in the statement.
+- `cases (p ∈ xs)` is classical and rejected at grade I: split on
+  `member_append` with a disjunction instead. A comprehension takes at most
+  three generators. `cases y; iprover` on a triple can loop, so destructure in
+  two steps.
+- `interpretation … for` takes only type variables with sorts. Greek letters are
+  rejected as term variables.
+- Do not prove an identity by brute force over many coordinates. The Moufang
+  identities exhausted the simplifier on 24 variables and fell to the structure
+  of the Cayley-Dickson doubling.
+- Failed prepares return very large diagnostics, so prepare small batches. The
+  shared handle pool is limited (about 27 files in a batch), so release handles
+  you created after each apply. A direct prepare works when a managed job is
+  refused for memory. Use the digest the server reports for a moved file.
+
 ## Validation
 
 - Check the exact theory from its declared imports; a broad scratch context can
@@ -296,6 +380,43 @@ manifest. The lead reviews and republishes the exact batch on `main`.
   exposed it. Do not dismiss a red result as pre-existing or flaky.
 - Use the repository's opam switch for compiled tools: prefix relevant Dune and
   executable commands with `opam exec --` when a build is actually required.
+
+### Prover changes must not break the library
+
+The library takes hours to check, so an automation change that breaks it is
+very costly. A change to automation (the simplifier, `auto`, `blast`,
+`iprover`, `ring`, `field`, `arith`, `omega`, SMT and solver tactics, and the
+selection of rules and facts they use) does not land on `main` until it has
+passed the canary set. Other prover changes, including the kernel, the loader,
+images, elaboration and the compiler options, land after their build and
+focused tests.
+
+- `tests/canary/theories.txt` lists library theories chosen to cover every
+  method and feature that proofs use, including every theory that a prover
+  change has ever broken. Extend it whenever a change breaks a theory, and when
+  a new method or feature gains library users.
+- The author runs `make canary BASELINE=<unchanged _build>`, which checks each
+  canary theory with the unchanged build and the changed build through
+  standalone MCP servers ([contributing guide](docs/contributing.md#prover-changes)),
+  and reports its table, each library's verdict and its results directory. A
+  theory that passes before and fails after blocks the change. A theory whose
+  charged steps or uncharged work grows by half again also blocks it; the
+  runner fails in both cases.
+- The run also checks the theories the change may affect: those whose
+  recorded proofs used an engine or method of a changed module, as
+  `tests/canary/mechanisms.txt` maps them, and a deterministic sample, within
+  a bound on their recorded cost. It reads the change from the two builds'
+  sources, or with `SINCE=<revision>`. Every module beneath the table's gated
+  directories needs a row: add one with each new automation module, naming
+  the narrowest engines and methods it serves. The run refuses a changed
+  module without one.
+- A change that cannot be shown safe on the canary set is reworked, not landed
+  with a note. The lead does not cherry-pick an engine commit that lacks this
+  evidence.
+- A change meant to improve automation for one proof is judged by what it does
+  to every other proof. Prefer the narrowest rule that fixes the reported case.
+- Unit tests with inline theories still accompany every change. They do not
+  replace the canary run.
 
 ## Multi-agent work
 

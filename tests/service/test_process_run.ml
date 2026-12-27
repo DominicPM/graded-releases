@@ -7,8 +7,16 @@ open Check
 let () =
   match Sys.argv with
   | [|_; "--spin"; seconds|] ->
+      helper ();
       let seconds = float_of_string seconds in
       while Sys.time () < seconds do ignore (Sys.opaque_identity (ref 0)) done;
+      exit 0
+  | [|_; "--dispositions"|] ->
+      (* Whether SIGPIPE was ignored and SIGUSR1 blocked when it started. *)
+      helper ();
+      let ignored = Sys.signal Sys.sigpipe Sys.Signal_default = Sys.Signal_ignore in
+      let blocked = List.mem Sys.sigusr1 (Unix.sigprocmask Unix.SIG_BLOCK []) in
+      print_string (Printf.sprintf "ignored=%b blocked=%b" ignored blocked);
       exit 0
   | _ -> ()
 
@@ -140,6 +148,17 @@ let () =
      its work: a fifth of a second of processor time, on any machine. The
      leader stays a shell while it is measured, since a process caught in
      exec cannot be inspected and would count nothing. *)
+  run "a child starts with default signal actions and nothing blocked" (fun () ->
+      let previous = Sys.signal Sys.sigpipe Sys.Signal_ignore in
+      let mask = Unix.sigprocmask Unix.SIG_BLOCK [Sys.sigusr1] in
+      Fun.protect ~finally:(fun () -> ignore (Unix.sigprocmask Unix.SIG_SETMASK mask); Sys.set_signal Sys.sigpipe previous)
+        (fun () ->
+          let program = built (Filename.basename Sys.executable_name) in
+          match Process_run.run_recorded ~limit:(Process_run.elapsed (Deadline.after patience))
+                  ~description:"signal probe" ~program ~arguments:["--dispositions"] () with
+          | Ok result -> check_eq "the child inherits neither the ignored nor the blocked signal" ~show:Fun.id
+                           "ignored=false blocked=false" result.output
+          | Error refusal -> check ("the probe ran: " ^ refusal.message) false));
   run "a group's processor time includes the descendants it has reaped" (fun () ->
       let input = Unix.openfile "/dev/null" [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
       let output, child_output = Unix.pipe ~cloexec:true () in

@@ -12,8 +12,13 @@ let () =
       fails_reporting "the handler is named" "register: there is no handler unheard_of"
         (fun () -> success (checked "register unheard_of where\n  star = subset\n")));
   run "register is an ordinary name outside its declaration" (fun () ->
-      ignore (success (checked "def register : set α → set α where\n  register A = A\n\n\
-                                lemma register_identity:\n  shows register A = A\nby (simp add: register.def)\n")));
+      let theory = (success (checked "def register : set α → set α where\n  register A = A\n\n\
+                                      lemma register_identity:\n  shows register A = A\nby (simp add: register.def)\n")).theory in
+      check "a definition named register is declared and used as any other name"
+        (Option.is_some (Theory.find_fact theory (Ident.of_string "Example.register.def"))
+         && List.exists closed_constructive
+              (Option.fold ~none:[] ~some:(fun (fact : Theory.fact) -> fact.theorems)
+                 (Theory.find_fact theory (Ident.of_string "Example.register_identity")))));
   run "a locale with assumptions and no parameters registers facts over its condition" (fun () ->
       let absurd = Kernel.assume ~context:(Kernel.Context.of_terms []) Syntax.falsity_term in
       let ({terms; facts} : Derivation_registry.bindings) =

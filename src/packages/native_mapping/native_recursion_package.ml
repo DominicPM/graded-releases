@@ -120,7 +120,9 @@ let validate ?control signature entry =
 let admit ?control ~bound signature entry =
   let control = Search_control.resolve control in
   Search_control.observe control (fun () -> check ~bound control signature entry)
-let find (entry : entry) role = List.find (fun law -> law.role = role) entry.laws
+let find (entry : entry) role = match List.find_opt (fun law -> law.role = role) entry.laws with
+  | Some law -> law
+  | None -> invalid_arg ("Native_recursion_package.find: the entry has no " ^ role_keyword role ^ " law")
 let map_origins control relocate (entry : entry) =
   Search_control.step control;
   {entry with origin = Option.map relocate entry.origin;
@@ -160,7 +162,9 @@ let validate_branching ?control signature entry =
 let admit_branching ?control ~bound signature entry =
   let control = Search_control.resolve control in
   Search_control.observe control (fun () -> check_branching ~bound control signature entry)
-let find_branching (entry : branching) role = List.find (fun law -> law.role = role) entry.laws
+let find_branching (entry : branching) role = match List.find_opt (fun law -> law.role = role) entry.laws with
+  | Some law -> law
+  | None -> invalid_arg ("Native_recursion_package.find_branching: the model has no " ^ role_keyword role ^ " law")
 let branching_provider = Target_mapping_package.provider ~name:"checked-branching-model"
     ~describe:(fun (entry : branching) ->
         {Target_mapping_package.name = entry.name; origin = entry.origin; types = []; terms = [];

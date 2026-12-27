@@ -38,13 +38,20 @@ type frozen
 
 val freeze :
   ?jobs:int -> ?catalogue:Graded_presentation.Catalogue.area list -> ?tags:Graded_presentation.Tag_registry.t ->
-  ?asset_root:string -> ?cache:Graded_presentation.Fragment_cache.t -> base:Graded.Theory.t -> roots:Graded.Theory_name.t list ->
-  (Graded.Theory_name.t * Graded.Theory_document.Presentation.t) list -> frozen
+  ?asset_root:(Graded.Theory_name.t -> string option) -> ?cache:Graded_presentation.Fragment_cache.t ->
+  ?published:(Graded.Theory_name.t -> string option) -> ?early_roots:bool -> base:Graded.Theory.t ->
+  roots:Graded.Theory_name.t list -> (Graded.Theory_name.t * Graded.Theory_document.Presentation.t) list -> frozen
 (** Freeze the theories. The publication's source inventory is a private
     directory of its own, so that no fixture needs a library on disk.
-    Raises {!Graded_presentation.Figure_assets.Rejected} for an unacceptable
-    figure asset. With a [cache], theories' pages are reused and stored as
-    {!Graded_presentation.Documentation_snapshot_extraction.start} says. *)
+    A theory's figures are read beneath the root [asset_root] gives for
+    it, as {!Graded_presentation.Documentation_snapshot_extraction.start}
+    says. Raises {!Graded_presentation.Figure_assets.Rejected} for an
+    unacceptable figure asset. With a [cache], theories' pages are reused
+    and stored as {!Graded_presentation.Documentation_snapshot_extraction.start}
+    says, as are the theories another site [published].
+    With [early_roots], the roots' pages are written as soon as every
+    theory is added, before the rest of the snapshot, as [graded_cli html]
+    writes them. *)
 
 type summary = {
   page_count : int;
@@ -66,7 +73,8 @@ val render :
 val write :
   ?jobs:int -> ?draw:(string -> (string, Graded_presentation.Tikz.failure) result) ->
   ?catalogue:Graded_presentation.Catalogue.area list -> ?tags:Graded_presentation.Tag_registry.t ->
-  ?asset_root:string -> ?cache:Graded_presentation.Fragment_cache.t -> ?accept:(report -> bool) ->
+  ?asset_root:(Graded.Theory_name.t -> string option) -> ?cache:Graded_presentation.Fragment_cache.t -> ?published:(Graded.Theory_name.t -> string option) ->
+  ?early_roots:bool -> ?accept:(report -> bool) ->
   base:Graded.Theory.t -> output:string ->
   roots:Graded.Theory_name.t list -> (Graded.Theory_name.t * Graded.Theory_document.Presentation.t) list -> report
 (** {!freeze} followed by {!render}. *)

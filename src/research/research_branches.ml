@@ -164,7 +164,7 @@ let extend_with ?(argument = "declarations") ~reading ~load context text =
             | Some old when old.digest <> fresh.digest -> Some (Theory_name.to_string fresh.name)
             | _ -> None) read in
         let theory = try Theory.join ?control context.theory theories with
-          | Graded.Refusal.Refused message when changed <> [] ->
+          | Graded.Refusal.Refused {reason = message; _} when changed <> [] ->
               refuse Context_stale (message ^ "; this context was opened before " ^ String.concat ", " changed
                         ^ " changed, so open a new context to import " ^ String.concat ", "
                           (List.map (fun (import : Theory_syntax.import) -> Theory_name.to_string import.path) imports)) in
@@ -296,30 +296,34 @@ let capture ?(configured = true) (environment : Environment.t) ~read ~sources na
                      ?on_steps:(Environment.count_theory_steps ()) ~on_activity:(Domain.DLS.get Environment.activity_sink)
                      ~requester:Environment.requester ~publish:configured ~on_failure:(fun p -> prefix := Some p)
                      ?backend environment.authority ~read name with
-    | Ok (_, entry) ->
-        let missing = Option.exists (fun (checked : Theory_document.checked) ->
-            List.length checked.results <> List.length checked.document.commands) entry.checked in
-        Queries.checked entry, if missing then Some entry else None
+    | Ok (_, entry) -> Queries.checked entry, Some entry
     | Error diagnostic -> (match !prefix with
         | Some prefix when Theory_name.to_string prefix.document.name = Theory_name.to_string name -> Queries.prefix prefix, None
         | _ -> raise (Diagnostic.Rejected diagnostic)) in
   let source = match read name with Ok source -> source | Error message -> refuse Source_unavailable message in
   let cursor = Queries.at_offset (Document_text.make source) offset in
+  let snapshot = Queries.snapshot ?control:(Environment.active_control ()) view cursor in
   let theory = match final with
-    | Some {checked = Some checked; theory; _} ->
-        (* Whole images and released metadata retain the exact final theory,
-           but not necessarily the lexical contexts between its commands.
-           Re-elaborating would create fresh nominal declarations. *)
+    | Some {held = Whole checked | Without_results checked; theory; _} ->
+        (* After its last command, outside any proof, the capture is of the
+           theory importers hold: an image's, or the one a later check kept
+           because importers could observe no change ({!Theory_loader}). The
+           theory its commands' results reach may be a re-elaboration, with
+           fresh nominal declarations. An image keeps no lexical contexts
+           between its commands at all. *)
         let stop = List.fold_left (fun stop (command : Theory_syntax.command) -> max stop command.range.stop)
             0 checked.document.commands in
-        if offset >= stop then theory
-        else refuse Source_context_unavailable
+        let enclosed = match snapshot with Some {context = Some _; _} -> true | Some _ | None -> false in
+        if offset >= stop && not enclosed then theory
+        else if List.length checked.results <> List.length checked.document.commands then
+          refuse Source_context_unavailable
             ("the checked source has no retained command contexts at this position: " ^ Source.uri source)
-    | Some {checked = None; _} | None -> Queries.context ?control:(Environment.active_control ()) view cursor in
+        else Queries.context ?control:(Environment.active_control ()) view cursor
+    | Some {held = Base | Released; _} | None -> Queries.context ?control:(Environment.active_control ()) view cursor in
   let context = {kind = Captured; theory; anchor = theory; imports = []; sources = List.map pin (sources ());
                  declarations = []; origin = Some (source, offset); warnings = [];
                  footprint = [Research_handles.part ~bytes:(context_bytes + reflection_bytes theory)]} in
-  let branch = match Queries.snapshot ?control:(Environment.active_control ()) view cursor with
+  let branch = match snapshot with
     | Some ({continuation = Some state; _} as snapshot) ->
         (* A claim's input is observed over its statement, which precedes its proof. *)
         let stop = match snapshot.phase with After | Finalised _ -> snapshot.range.stop | Before | Failed -> max snapshot.proof.start snapshot.range.start in

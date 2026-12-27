@@ -545,6 +545,32 @@ data boot α = Empty | Boot α (skew_tree (boot α))
       states theory "Example.boot.member.simps" 1
         "∀y x1 x2. Example.boot.member y (Example.Boot x1 x2) ⇔ y = x1 ∨ (∃t. Example.skew_tree.member t x2 ∧ Example.boot.member y t)";
       check "both are registered as container interfaces beside the list's" (interfaces theory = 3));
+  run "a datatype stored in a registered datatype reuses its certified container" (fun () ->
+      (* A nested occurrence of a datatype whose interface was registered
+         reads the container reconstructed when it was registered, renamed
+         to the occurrence's hole: the datatype is certified once, not again
+         for each datatype that stores it. *)
+      let base, imports = Lazy.force listed in
+      let nested text = check_document ~imports base (registrations ^ text) in
+      let shrub = {|data shrub σ = Bush (Data.List.Basic.list (shrub σ)) | Bud σ ℕ
+  deriving (map, member, every, related)
+
+|} in
+      let twig = {|data twig τ = Tip τ | Fork (shrub (twig τ)) (twig τ)
+|} in
+      let _, alone = work (fun () -> success (nested shrub)) in
+      let result, together = work (fun () -> success (nested (shrub ^ twig))) in
+      check "the datatype stored in shrubs is declared"
+        (Option.is_some (Kernel.type_symbol_opt (Theory.signature result.theory) "Example.twig"));
+      check "storing it costs under a fifth of certifying the shrubs" (5 * (together - alone) < alone));
+  run "a datatype's laws cost the square of its constructors, not the cube" (fun () ->
+      let wide count =
+        let text = "data spread α = " ^ String.concat " | " (List.init count (fun index -> Printf.sprintf "Spread%d α" index))
+                   ^ "\n  deriving related\n" in
+        snd (work (fun () -> success (checked text))) in
+      let narrow = wide 6 and broad = wide 12 in
+      check "doubling the constructors less than quintuples the work of the relator's laws" (broad < 5 * narrow));
+
   run "a datatype of many constructors derives its operations in bounded work" (fun () ->
       (* The relation lift's preservation is proved by a search over the
          positions of the datatype's container; handed the pairwise
@@ -560,7 +586,7 @@ data boot α = Empty | Boot α (skew_tree (boot α))
         (Option.is_some (Container_interface_registry.find (Theory.environment result.theory).container_interfaces
                            ~value_type:(Kernel.make_type (Theory.signature result.theory) ("Example.wide", [ Kernel.make_type_variable "α" ]))
                            ~parameter:(Kernel.make_type_variable "α")));
-      check "the derivation charges under ninety million steps, where it once charged 140 million"
-        (charged < 90_000_000));
+      check "the derivation charges under fifty-five million steps, where it once charged 140 million"
+        (charged < 55_000_000));
 
   finish ()

@@ -6,7 +6,11 @@ val close : ?dictionaries:Dictionary_matching.dictionaries -> control:Search_con
     A beta-normal exported result can close an unreduced obligation; a checked
     conversion reconstructs the obligation's exact original conclusion.
     A theorem whose dictionaries reach the goal's along other routes of
-    [dictionaries]' coercions concludes it as the coherence laws show. *)
+    [dictionaries]' coercions, or through an instance's equations,
+    concludes it as the coherence laws and those equations show: the whole
+    conclusion is compared so before the goal is decomposed, and an
+    introduced premise discharges an exported assumption that differs from
+    it only so. *)
 
 val refinements : ?dictionaries:Dictionary_matching.dictionaries -> control:Search_control.t -> Kernel.thm ->
   Tactics.goal -> Tactics.goalstate list

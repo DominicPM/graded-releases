@@ -8,9 +8,9 @@ val written : Parser.occurrence -> bool
 (** Whether an occurrence is an application written with its constant's name
     ({!Parser.Application}), a term written with notation another might
     write more of ({!Parser.Notated}), a lambda written with its binder
-    alone ({!Parser.Lambda}) or a constant written with a qualified name
-    ({!Parser.Qualified}), which a checker of commands turns into hints and
-    does not keep. *)
+    alone ({!Parser.Lambda}) or a constant or fact written with a qualified
+    name ({!Parser.Qualified}), which a checker of commands turns into hints
+    and does not keep. *)
 
 val hints : Parser.occurrence list -> Diagnostic.t list
 (** A [notation.available] hint, of information severity, at each written
@@ -26,7 +26,14 @@ val hints : Parser.occurrence list -> Diagnostic.t list
     [name.shorter] hint at each constant written with a qualified name that a
     shorter spelling writes, the shortest that the scope resolves to the same
     constant and that is no literal of the notation in scope, with that
-    spelling as its fix. The display is hinted only where it reads in the
+    spelling as its fix, and at each fact a proof cites with a qualified
+    name, in a method's arguments or a fact expression, that a shorter
+    spelling names there ({!Parser.Fact_name}), with that spelling as its
+    fix. A fact's spelling is checked by resolving it as the citation
+    resolves its name, not by reading the source again, so it costs no
+    display or reading; a fact cited more than once at one place, as a
+    method's arguments are on each goal, is hinted only with a spelling
+    every citation allows. The display is hinted only where it reads in the
     term's place as the term: the source it was read from, with the display
     written in place of the term's own text, within any parentheses around it,
     is read again whole, as it was read, and the display must read there, in
@@ -37,7 +44,20 @@ val hints : Parser.occurrence list -> Diagnostic.t list
     names, and where the term's text is itself parenthesised, one group whose
     first parenthesis its last closes, the display keeps those parentheses, so
     that a hint changes notation only and the parenthesis hints decide whether
-    the grouping is needed; a section is already parenthesised. So notation
+    the grouping is needed; a section is already parenthesised. The fix
+    writes the display with the line breaks of the term's own text: where
+    that spans lines, the tokens it shares with the display at either end
+    stay as written, blanks between them included, and only those between
+    are replaced, keeping a line break written on either side of them, so
+    that [∀x. a ≤ x ⇒] ending a line becomes [∀x ≥ a.] ending it and the
+    lines after it stay. Where a line the fix writes would then be over 120
+    characters, the style guide's limit, and no line there already was, the
+    fix breaks it at a blank, preferring one that moves more than a word, a
+    continuation of the term's first line indented as the term's next line
+    where that is deeper and otherwise four columns past it; text whose line
+    breaks so changed is read in place again, since a step's word beginning
+    a line begins a step there, and a hint whose fix would not read or not
+    keep within the limit carries none. So notation
     the position cannot use, being hidden there or in a bundle not included,
     is never hinted, nor is a display the rest of the source reads otherwise,
     as it may where a binder's type was fixed only by the constant's name. A
@@ -53,7 +73,7 @@ val hints : Parser.occurrence list -> Diagnostic.t list
     constant's own defining equations name it as the definition's variable,
     not as the constant, so they are never hinted. At most {!attempts} terms
     of one call are displayed, whether or not they are hinted, and each
-    display is read in place at most twice, so that hints cost no more than a
+    display is read in place at most four times, so that hints cost no more than a
     bounded number of displays and readings of what a command writes. A lambda
     is displayed only where {!Printer.prints_as_section} finds the shape of a
     section, which costs no display, and a lambda that is not displayed is not

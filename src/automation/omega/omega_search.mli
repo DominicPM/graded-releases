@@ -44,7 +44,10 @@
     or only upper bounds drops its constraints.  A constraint combining more
     than [k + 1] of those a run of eliminations began with, after [k]
     variables are eliminated, is implied by the others (Chernikov, Kohler) and
-    is dropped.  A variable whose lower
+    is dropped.  That holds only while every constraint is the combination
+    of those the run began with that it is counted as, so a run ends, and
+    its constraints begin another, as soon as a constraint is divided or
+    one is dropped for a stronger with the same variable part.  A variable whose lower
     coefficients are all one, or whose upper coefficients are all one, is
     eliminated {e exactly} by pairing each lower with each upper bound, the
     real shadow.  Where no variable is exact, the real shadow is tried first,

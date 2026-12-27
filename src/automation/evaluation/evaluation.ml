@@ -142,6 +142,31 @@ type prepared_test = { x : term; y : term; same_rule : thm option; prepared : pr
     compared as {!Algebra_terms.Terms} compares them. *)
 module Memo = Term_memo.Make (struct let equal = term_equal end)
 
+(** What a memo of terms knows of a term: that its value is being sought,
+    so that meeting it again is a cycle; that it has none; or its value. A
+    search that an exception other than {!Not_evaluable} stops, such as an
+    exhausted budget or a refusal a caller recovers from, leaves its terms
+    [Abandoned], sought again in full when next met, so that what a later
+    search finds does not depend on where an earlier one was stopped. *)
+type 'a entry = Sought | Unevaluable | Value of 'a | Abandoned
+
+(** [seek table t ~cycle find]: the value [find ()] gives [t], recorded in
+    [table] with [t] marked {!Sought} meanwhile. A term met again while it
+    is sought, or recorded {!Unevaluable}, is [cycle ()]. *)
+let seek table t ~cycle find =
+  match Memo.find_opt table t with
+  | Some (Value value) -> value
+  | Some (Sought | Unevaluable) -> cycle ()
+  | Some Abandoned | None ->
+      Memo.replace table t Sought;
+      match find () with
+      | value -> Memo.replace table t (Value value); value
+      | exception Not_evaluable -> Memo.replace table t Unevaluable; raise Not_evaluable
+      | exception stopped ->
+          let backtrace = Printexc.get_raw_backtrace () in
+          Memo.replace table t Abandoned;
+          Printexc.raise_with_backtrace stopped backtrace
+
 (** The slots of the latest views of natural numerals and verdicts. *)
 let latest_count = 1024
 
@@ -190,10 +215,10 @@ type state = {
           one level at a time ({!natural_bitwise}): each level is the same
           few terms on halved numerals, so it is work within the operation,
           charged to the {!Work_budget} rather than as search steps. *)
-  evaluated : ev option Memo.t;
-  folded : ev option Memo.t;
-      (** The terms evaluated recently or still in use, and [None] for
-          those that are not evaluable, without and with [simplify_atoms]: a
+  evaluated : ev entry Memo.t;
+  folded : ev entry Memo.t;
+      (** The terms evaluated recently or still in use, and those that are
+          not evaluable, without and with [simplify_atoms] ({!seek}): a
           closed term met again, as the operand of an operation that is not
           evaluable, as a subterm repeated, or as an operation rebuilt on
           the same values, is evaluated once while it is remembered. *)
@@ -212,17 +237,17 @@ type state = {
       (** The laws of each Boolean test head met, specialised to it once
           ({!prepare_test}), so that deciding the test at values
           instantiates one of them rather than matching its law again. *)
-  values : thm option Memo.t;
-  folded_values : thm option Memo.t;
+  values : thm entry Memo.t;
+  folded_values : thm entry Memo.t;
       (** The values of data found for the terms met recently or still in
-          use ({!value}), and [None] for a term whose value is being sought,
-          without and with [simplify_atoms]. *)
+          use ({!value}), and those whose value is being sought, without and
+          with [simplify_atoms] ({!seek}). *)
   mutable data : bool;
       (** Whether a closed term at no carrier is evaluated as data where
           the goal states it ({!walk}): set by the evaluation of a goal, not
           by the folding of a law's instance, whose atoms must still match
           the goal's. *)
-  reflections : (string, thm list) Hashtbl.t Lazy.t;
+  reflections : (string, thm list) Hashtbl.t Shared_lazy.t;
       (** The simplifier's laws [(r x y = c) ⇔ P], by the head constant
           of [r] ({!reflections_of}), read when a test is first met. *)
 }
@@ -272,7 +297,7 @@ and carrier = {
       (** The laws proved so far, and those that cannot be. *)
   converses : (law, term list * thm) Hashtbl.t;
       (** The laws read from right to left so far ({!converse}). *)
-  registered : (string list * thm) list Lazy.t;
+  registered : (string list * thm) list Shared_lazy.t;
       (** The [[algebra]] laws that hold at the carrier, specialised to its
           dictionaries, each with the operations it mentions. *)
 }
@@ -342,8 +367,9 @@ let make_carrier st ty =
              shr_f = op (operations ^ "shift_right") 1;
              modulus = None; transport = None;
              laws = Hashtbl.create 64; converses = Hashtbl.create 8;
-             registered = lazy (Algebra_laws.registered ~resolve:st.env.resolve ~is_class:st.env.is_class
-                                  ~dictionaries:st.env.dictionaries ~scope:st.scope ty st.env.laws) }
+             registered = Shared_lazy.make (fun () ->
+                 Algebra_laws.registered ~resolve:st.env.resolve ~is_class:st.env.is_class
+                   ~dictionaries:st.env.dictionaries ~scope:st.scope ty st.env.laws) }
   | _ -> None
 
 let get = function Some x -> x | None -> raise Not_evaluable
@@ -385,7 +411,7 @@ let by_facts c names statement =
     (* Function equations are published in conjunction bundles. Match their
        individual clauses before introducing unrelated arithmetic rewrites. *)
     let fixed = List.concat_map (fun name -> List.concat_map Logic.conjuncts (facts c name)) names in
-    fixed, Algebra_laws.relevant (Lazy.force c.registered) (statement :: List.map conclusion fixed) in
+    fixed, Algebra_laws.relevant (Shared_lazy.force c.registered) (statement :: List.map conclusion fixed) in
   match Algebra_laws.establish c.st.env c.st.simp ~bound:c.st.goal.bound laws statement with
   | Some th -> th
   | None -> raise Not_evaluable
@@ -399,7 +425,7 @@ let prove_law c (vars, statement, proof) =
          | Some th -> th
          | None -> raise Not_evaluable)
     | Identity ->
-        let laws () = [], Algebra_laws.relevant (Lazy.force c.registered) [statement] in
+        let laws () = [], Algebra_laws.relevant (Shared_lazy.force c.registered) [statement] in
         (match Algebra_laws.establish st.env st.simp ~bound:st.goal.bound laws statement with
          | Some th -> th
          | None ->
@@ -1190,9 +1216,13 @@ let test_rules ~reflections simplifier name =
   let same th = match shape th with
     | Some (None, x, y) -> alpha_equal x y
     | _ -> false in
-  (* A premise relating the two arguments, or its negation. *)
+  (* A premise relating the two arguments, or its negation.  Only a
+     comparison at a carrier decides a premise, and it relates two values
+     of the carrier's one type: a law relating arguments of two types, as
+     [contains x xs = True ⇔ x ∈ xs] does an element and a list, can never
+     be decided, and would only make every call of its head an attempt. *)
   let decisive th = match shape th with
-    | Some (Some premise, x, y) when not (alpha_equal x y) ->
+    | Some (Some premise, x, y) when not (alpha_equal x y) && type_equal (type_of x) (type_of y) ->
         let compared = match as_negation premise with Some shape -> shape | None -> premise in
         (match compared with
          | Application (Application (_, a, _), b, _) ->
@@ -1204,14 +1234,14 @@ let test_rules ~reflections simplifier name =
   (* The laws reflecting the test are read only for a test that has no
      decisive rewrite of its own, such as [x <? y]. *)
   let stated = match List.filter decisive rules with
-    | [] -> List.filter decisive (List.map reflected (Option.value ~default:[] (Hashtbl.find_opt (Lazy.force reflections) name)))
+    | [] -> List.filter decisive (List.map reflected (Option.value ~default:[] (Hashtbl.find_opt (Shared_lazy.force reflections) name)))
     | stated -> stated in
   match stated with
   | [] -> None
   | decisive -> Some { same = List.find_opt same rules; decisive }
 
 let boolean_test_laws simplifier =
-  let reflections = lazy (reflections_of simplifier) in
+  let reflections = Shared_lazy.make (fun () -> reflections_of simplifier) in
   fun name -> match test_rules ~reflections simplifier name with
     | Some laws -> laws.decisive
     | None -> []
@@ -1238,17 +1268,10 @@ let inspected_positions st name eqs arity =
 let rec eval c t : ev =
   let st = c.st in
   let table = if st.simplify_atoms then st.folded else st.evaluated in
-  match Memo.find_opt table t with
-  | Some (Some e) -> e
-  | Some None -> raise Not_evaluable
-  | None ->
-      (* A registered equation may form a cycle with another equation. Mark
-         this term before descending, so a repeated active term is refused.
-         Nonrepeating expansion is still charged to the shared search budget. *)
-      Memo.replace table t None;
-      match reduce c (eval_exact c t) with
-      | e -> Memo.replace table t (Some e); e
-      | exception Not_evaluable -> Memo.replace table t None; raise Not_evaluable
+  (* A registered equation may form a cycle with another equation. The term
+     is marked before descending, so a repeated active term is refused.
+     Nonrepeating expansion is still charged to the shared search budget. *)
+  seek table t ~cycle:(fun () -> raise Not_evaluable) (fun () -> reduce c (eval_exact c t))
 
 (** The value of a term at its carrier, exactly: at a carrier of finite
     characteristic {!reduce} then brings it below the modulus. *)
@@ -2305,14 +2328,7 @@ and predicate ty =
     value is sought, as a cycle of equations meets it, is left as it is. *)
 and value st t =
   let table = if st.simplify_atoms then st.folded_values else st.values in
-  match Memo.find_opt table t with
-  | Some (Some th) -> th
-  | Some None -> reflexive t
-  | None ->
-      Memo.replace table t None;
-      let th = value_of st t in
-      Memo.replace table t (Some th);
-      th
+  seek table t ~cycle:(fun () -> reflexive t) (fun () -> value_of st t)
 
 and value_of st t =
   Search_control.step st.env.control;
@@ -2459,7 +2475,7 @@ let state ?(atoms : Simp.simpset option) (env : environment) (goal : Tactics.goa
     natural_views = Memo.Recent.create latest_count;
     tests = Hashtbl.create 8; verdicts = Memo.Recent.create latest_count;
     prepared_tests = Algebra_terms.Terms.create 8;
-    reflections = lazy (reflections_of env.simplifier);
+    reflections = Shared_lazy.make (fun () -> reflections_of env.simplifier);
     values = Memo.create (); folded_values = Memo.create (); data = false } in
   let first_arg l = match strip_applications l with _, a :: _ -> Some a | _ -> None in
   let head_is c l = match first_arg l with
@@ -2515,6 +2531,7 @@ let decided st t =
       Some (th >> tidy)
 
 let decide_conversion (env : environment) goal t =
+  Mechanism_usage.(note_engine Numeral_evaluation);
   match decided (state env goal) t with
   | None -> fail "nothing here evaluates"
   | Some th -> th
@@ -2528,20 +2545,34 @@ let decide_conversion (env : environment) goal t =
 let arithmetic_operations =
   List.map (fun name -> operations ^ name) [ "add"; "multiply"; "subtract"; "pow"; "quotient"; "remainder" ]
 
-let rec arithmetic st t =
-  alpha_equal t zero_term
-  || (is_suc t && arithmetic st (operand t))
-  || match strip_applications t with
-     | Constant ({ name; _ }, _), (_ :: _ as args) ->
-         (match List.rev args with
-          | last :: rest ->
-              name = operations ^ "zero_value" || name = operations ^ "one_value"
-              || (name = operations ^ "numeral" && Option.is_some (Numeral.bits st.digits last))
-              || (name = operations ^ "negate" && arithmetic st last)
-              || (List.mem name arithmetic_operations
-                  && (match rest with first :: _ -> arithmetic st first && arithmetic st last | [] -> false))
-          | [] -> false)
-     | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> false
+let arithmetic st t =
+  (* A subterm shared within the term is read once, each node read
+     charging a step, so that a sum [x + x] nested many times costs the
+     size of its graph. *)
+  let read = Term_nodes.create 8 in
+  let rec arithmetic t =
+    match Term_nodes.find_opt read t with
+    | Some known -> known
+    | None ->
+        Work_budget.step ();
+        let known = shape t in
+        Term_nodes.add read t known;
+        known
+  and shape t =
+    alpha_equal t zero_term
+    || (is_suc t && arithmetic (operand t))
+    || match strip_applications t with
+       | Constant ({ name; _ }, _), (_ :: _ as args) ->
+           (match List.rev args with
+            | last :: rest ->
+                name = operations ^ "zero_value" || name = operations ^ "one_value"
+                || (name = operations ^ "numeral" && Option.is_some (Numeral.bits st.digits last))
+                || (name = operations ^ "negate" && arithmetic last)
+                || (List.mem name arithmetic_operations
+                    && (match rest with first :: _ -> arithmetic first && arithmetic last | [] -> false))
+            | [] -> false)
+       | (Variable _ | Constant _ | Application _ | Abstraction _), _ -> false in
+  arithmetic t
 
 (* An operation of closed arithmetic, rather than a literal: what there is
    to evaluate. *)
@@ -2560,18 +2591,24 @@ let operation_of st t =
    which heads are tests and casts and by which laws: a rule of the
    ancestry that no import makes visible, such as [[m ..< m] = []], would
    make the interval a test, decided to [Nil] where the visible rules
-   would have rewritten the term around it first. *)
+   would have rewritten the term around it first. A state that a budget or
+   a cancellation stopped while it was being made is made again when next
+   wanted ({!Shared_lazy}): the procedures outlive one search, as a nested
+   search that runs out of its own allowance is refused and its caller goes
+   on. *)
 let literal_state env =
   let goal = { Tactics.ctx = []; asl = []; ambient = []; w = truth_term; bound = World.intuitionistic } in
-  lazy (try Some (state { (Algebra_laws.with_ancestry env) with simplifier = env.simplifier } goal) with Refusal.Refused _ -> None)
+  Shared_lazy.make (fun () ->
+      try Some (state { (Algebra_laws.with_ancestry env) with simplifier = env.simplifier } goal) with Refusal.Refused _ -> None)
 
 let literal_comparison_name = "literal_comparison"
 
 let literal_comparison (env : environment) =
   let st = literal_state env in
   fun _ t ->
-    match t, Lazy.force st with
+    match t, Shared_lazy.force st with
     | Application (Application (_, x, _), y, _), Some st when arithmetic st x && arithmetic st y ->
+        Mechanism_usage.(note_engine Numeral_evaluation);
         (try
            match comparison st t with
            | Some (c, rel, r, x, y) -> decide c rel r x y
@@ -2617,8 +2654,9 @@ let literal_arithmetic_name = "literal_arithmetic"
 let literal_arithmetic (env : environment) =
   let st = literal_state env in
   fun ss t ->
-    match Lazy.force st with
+    match Shared_lazy.force st with
     | Some st when operation_of st t ->
+        Mechanism_usage.(note_engine Numeral_evaluation);
         (try
            match carrier_of st (type_of t) with
            | Some c ->
@@ -2782,9 +2820,10 @@ let numeral_successor (env : environment) =
         equations in
   fun ss t ->
     (* Only a constant's call can meet its own equations. *)
-    match[@warning "-4"] Lazy.force st, strip_applications t with
+    match[@warning "-4"] Shared_lazy.force st, strip_applications t with
     | Some st, ((Constant ({ name; _ }, _) as head), (_ :: _ as arguments))
       when List.exists (fun a -> type_equal (type_of a) nat_type && numeral_literal st a) arguments ->
+        Mechanism_usage.(note_engine Numeral_evaluation);
         let held = List.map conclusion (Simp.rules_for ss name) in
         let attempt (equation, rules) =
           if not (List.exists (fun rule -> List.exists (alpha_equal rule) held) rules) then None
@@ -2894,35 +2933,51 @@ let numeral_decimal st t =
   with Not_evaluable | Refusal.Refused _ -> None
 
 let fold_conversion env goal =
-  let st = lazy (let st = state env goal in st.simplify_atoms <- true; st) in
+  let st = Shared_lazy.make (fun () -> let st = state env goal in st.simplify_atoms <- true; st) in
   fun t ->
-    match walk (Lazy.force st) ~closed:false t with
+    Mechanism_usage.(note_engine Numeral_evaluation);
+    match walk (Shared_lazy.force st) ~closed:false t with
     | None -> fail "nothing here evaluates"
     | Some th -> th
 
 (* The definitions applied in a term that evaluation leaves opaque: the
    constants with a [def]'s equation and no equation that evaluation
-   computes them by, neither a [fun]'s nor a registered law.  A dictionary,
-   such as the [one_nat] and [plus_nat] that a numeral at ℕ takes, is an
-   instance's evidence, which evaluation reads through the class's laws, so
-   none of its constants is named. *)
+   computes them by, neither a [fun]'s nor a registered law. They are
+   sought through the right sides of the equations of the registered
+   definitions among them, so that one stuck on a definition that is not
+   registered is named for the one that blocks it. A dictionary, such as the [one_nat]
+   and [plus_nat] that a numeral at ℕ takes, is an instance's evidence,
+   which evaluation reads through the class's laws, so none of its
+   constants is named. *)
 let opaque_definitions st t =
   (* A symbol such as [=] names no fact, and is not asked about: the
      callback's refusal of a name that is none would not stop here. *)
   let defined name =
     Option.is_some (Ident.of_string_opt (name ^ ".def")) && st.env.facts (name ^ ".def") <> [] in
+  let seen = Hashtbl.create 16 in
   let rec visit found t =
     if st.env.is_class (type_of t) then found
     else match t with
       | Application (f, x, _) -> visit (visit found f) x
       | Abstraction (_, body, _) -> visit found body
       | Constant ({ name; _ }, _) ->
-          if List.mem name found || not (defined name) || equations st name <> [] then found
-          else name :: found
+          if Hashtbl.mem seen name then found
+          else begin
+            Hashtbl.add seen name ();
+            if not (defined name) then found
+            else match equations st name with
+            | [] -> name :: found
+            | laws ->
+                List.fold_left (fun found law ->
+                    match as_equation (snd (strip_implications (snd (strip_forall (conclusion law))))) with
+                    | Some (_, right) -> visit found right
+                    | None -> found) found laws
+          end
       | Variable _ -> found in
   List.rev_map Ident.short_spelling (visit [] t)
 
 let evaluate_conversion (env : environment) goal t =
+  Mechanism_usage.(note_engine Numeral_evaluation);
   let st = state ~atoms:env.simplifier (Algebra_laws.with_ancestry env) goal in
   let th = match decided st t with
     | Some th -> th
@@ -2939,11 +2994,11 @@ let evaluate_conversion (env : environment) goal t =
   th
 
 (* The goal's own refusals, of a grade above its bound or of hypotheses it
-   does not make, are the method's.  Any other kernel refusal here is a
-   defect of the evaluator, not an answer about the goal, and says so under
-   the method's name. *)
+   does not make, are the method's.  A kernel refusal here is a defect of the
+   evaluator, not an answer about the goal, and says so under the method's
+   name. *)
 let evaluate_tactic env goal =
   Proof_trace.span Proof_trace.Engine "evaluate" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->
   try Tactics.conv_as "evaluate" (evaluate_conversion env goal) goal with
-  | Refusal.Refused message when not (String.starts_with ~prefix:"evaluate: " message) ->
-      fail "internal inference failed: %s" message
+  | Refusal.Refused {origin = Kernel_condition; reason} ->
+      Refusal.refuse_as Fault ("evaluate: internal inference failed: " ^ reason)

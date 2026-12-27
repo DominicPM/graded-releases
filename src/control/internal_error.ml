@@ -25,4 +25,8 @@ let code = "internal.exception"
 
 let describe = function
   | Violated fault -> "internal invariant violated: " ^ fault
+  | Refusal.Refused {origin; reason} as exn ->
+      (match origin with
+       | Fault -> reason
+       | Kernel_condition | Grade_exceeded | Not_applicable -> Printexc.to_string exn)
   | exn -> Printexc.to_string exn

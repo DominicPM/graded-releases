@@ -6,7 +6,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
+open Codegen_check
 let theory, contexts = Library_fixture.load_export (Foundation.create (Bootstrap.create ())) "DataClient" ({|theory DataClient where
 import Data.List.Basic
 import Data.List.Interleave
@@ -41,9 +41,6 @@ let generate backend =
   Option.get generated.candidate
 let source (candidate : Native.candidate) =
   (List.find (fun (artifact : Native.artifact) -> artifact.role = Source) candidate.artifacts).contents
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let () =
   (* A recursive call under two case splits, the inner one on the value an
      optional result carries: the certificate's induction step meets a

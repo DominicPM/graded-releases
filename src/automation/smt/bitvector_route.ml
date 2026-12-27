@@ -31,6 +31,7 @@ let numeric_expression (environment : Computation.environment) goal term =
       read term
 
 let calculate ?limit ?work ?reflect (environment : Computation.environment) (goal : Tactics.goal) =
+  Mechanism_usage.(note_engine Bitvector_compilation);
   let operation = "bitvector" in
   let refuse message = Error (operation ^ ": " ^ message) in
   let algebra = environment.algebra in
@@ -50,7 +51,7 @@ let calculate ?limit ?work ?reflect (environment : Computation.environment) (goa
   let attempt conversion =
     match converted conversion with
     | theorem -> Ok theorem
-    | exception Refusal.Refused message -> Error message in
+    | exception Refusal.Refused {origin = Not_applicable | Grade_exceeded; reason = message} -> Error message in
   if not (Signature.admits_term algebra.signature goal.w) then
     refuse "the goal uses declarations outside the current signature"
   else match as_equation goal.w with

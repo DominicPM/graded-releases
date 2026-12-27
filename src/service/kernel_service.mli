@@ -7,7 +7,10 @@ type t
 type kind = Type_kind | Term_kind | Theorem_kind
 
 type error = { code : string; message : string; step : int option }
-(** Every operation reports failure as an [error]; an exception with no
+(** Every operation reports failure as an [error]. A refusal is reported by
+    its origin: a kernel rule's condition under [kernel.rejected], a refusal
+    of an inapplicable step or for grade under [request.refused], and a
+    procedure's fault as an internal error. An exception with no
     specific code, such as {!Internal_error.Violated}, is reported under
     {!Internal_error.code} with {!Internal_error.describe}'s text. A control
     exception ({!Control_exception.is_control}) propagates. A caller's poll

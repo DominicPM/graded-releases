@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 open Graded
 open Rust_ir
 
@@ -151,7 +153,10 @@ let rec whole id = function
   | Closure closure ->
       List.exists (fun (_, value) -> whole id value) closure.initializers
       || not (List.exists (fun ((local : local), _) -> local.id = id) closure.initializers) && whole id closure.body
-  | value -> List.exists (whole id) (children value)
+  | (Borrow _ | Dereference _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _
+    | Conjoin _ | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _
+    | Construct _ | List_cons _ | List_empty | List_match _ | Project _ | Observation _ | Call _ | Invoke_value _
+    | Box _ | Shared_callable _ | Let _ | Match _ | Vector _) as value -> List.exists (whole id) (children value)
 
 (* The faults of the types an item writes: each generated type at its number
    of arguments, and only type parameters the item declares. *)
@@ -192,7 +197,7 @@ let check_datatype ~fault items (datatype : datatype) =
    | Some Deque_alias, _ ->
        fault_unless (List.sort compare arities = [0; 2]) "a deque alias has not one constructor without fields and one of two fields"
    | Some Vec_alias, _ ->
-       fault_unless (match datatype.constructors with [_, [Named (_, [_])], _] -> true | _ -> false)
+       fault_unless (match[@warning "-4"] datatype.constructors with [_, [Named (_, [_])], _] -> true | _ -> false)
          "a vector alias has not one constructor of one deque"
    | None, Some fields ->
        let names = List.map (fun (field : Functional_native.datatype_field) -> field.name) fields
@@ -207,7 +212,7 @@ let check_datatype ~fault items (datatype : datatype) =
     List.iter (fun ty -> if (known items ~parameter:(fun _ -> unknown) datatype.destination ty).owned then
         fault Declaration "a type deriving Copy has a field that is not Copy") types;
   if Option.is_none datatype.alias then begin
-    let used = List.concat_map types_in types |> List.filter_map (function Rust_ir.Parameter name -> Some name | _ -> None) in
+    let used = List.concat_map types_in types |> List.filter_map (function Rust_ir.Parameter name -> Some name | Named _ | Tuple _ | Boxed _ | Shared _ | Slice _ | Callable _ | Opaque _ -> None) in
     let marked = Option.fold ~none:[] ~some:snd datatype.phantom in
     List.iter (fun name -> if not (List.mem name used || List.mem name marked) then
         fault Declaration ("the type parameter " ^ name ^ " is used by no field")) datatype.parameters
@@ -276,7 +281,7 @@ let check_definition ~control ~fault items (definition : definition) =
       moved := Ids.add local.id !moved
     end;
     known in
-  let linked ty (value : expression) = match ty, value with
+  let linked ty (value : expression) = match[@warning "-4"] ty, value with
     | Boxed _, (Construct _ | Boolean _ | List_cons _ | List_empty) -> fault Shape "a recursive field is given a value without its link"
     | (Rust_ir.Parameter _ | Named _ | Tuple _ | Shared _ | Slice _ | Callable _ | Opaque _), Box _ ->
         fault Shape "a field that holds no link is given one"
@@ -407,7 +412,7 @@ let check_definition ~control ~fault items (definition : definition) =
          | Unknown -> unknown
          | Nominal path ->
              let layer = Option.bind (Paths.find_opt (destination.file, path) items.datatypes) (fun (codata : datatype) ->
-                 match codata.lazy_layer with
+                 match[@warning "-4"] codata.lazy_layer with
                  | Some (Named (layer, _), _) -> Paths.find_opt (resolve codata.destination layer) items.datatypes
                  | _ -> None) in
              (match layer with
@@ -419,7 +424,10 @@ let check_definition ~control ~fault items (definition : definition) =
                    | None -> lacks ())
               | _ -> lacks ())
          | Truth | Optional | Deque | Array | Product _ | Function _ -> lacks ())
-    | value -> go scope value
+    | (Borrow _ | Reference _ | Boolean _ | Decimal_string _ | Integer_literal _ | Negate _ | Conjoin _
+      | Disjoin _ | Equal _ | Conditional _ | Convert _ | Normalize_unsigned _ | Word _ | Clone _ | Construct _
+      | List_cons _ | List_empty | List_match _ | Call _ | Invoke _ | Invoke_value _ | Box _ | Shared_callable _
+      | Closure _ | Let _ | Match _ | Vector _) as value -> go scope value
   and construct scope constructor arguments =
     let given = List.map (fun argument -> go scope argument) arguments in
     match form items destination constructor with
@@ -507,7 +515,7 @@ let check_definition ~control ~fault items (definition : definition) =
                 fields_named constructor datatype name;
                 if List.compare_lengths types fields = 0 then
                   List.iter2 (fun ty (field : local) ->
-                      let link = match ty with Boxed _ -> true | _ -> false in
+                      let link = match ty with Boxed _ -> true | Parameter _ | Named _ | Tuple _ | Shared _ | Slice _ | Callable _ | Opaque _ -> false in
                       if link <> field.boxed then
                         fault Shape ("the field " ^ field.name ^ " of " ^ name ^
                           if link then " is bound without its link" else " is bound as a link and holds none")) types fields;
@@ -594,7 +602,7 @@ let check_definition ~control ~fault items (definition : definition) =
   let scope = List.fold_left (fun scope ((local : local), ty) ->
       let once = match ty with
         | Rust_ir.Parameter name -> Option.fold ~none:false ~some:(fun (callback : callable) -> not callback.repeated) (callable name)
-        | _ -> false in
+        | Named _ | Tuple _ | Boxed _ | Shared _ | Slice _ | Callable _ | Opaque _ -> false in
       Calls.add local.name {id = local.id; known = written ty; hidden = false; fixed = false; once} scope)
       Calls.empty definition.parameters in
   let rec converted scope = function
@@ -641,21 +649,21 @@ let problems ~control (program : program) =
             if Kernel.term_equal definition.code.source source then
               Option.map (fun document -> Documentation.span (Documentation.source document)) definition.symbol.documentation
             else None) input.source.order) in
-    Option.map Symbol_reference.name source, primary in
+    source, Option.map Symbol_reference.name source, primary in
   let datatype destination =
     let native = List.find_map (fun (binding : Functional_native.datatype_binding) ->
         if binding.destination = destination then Some (Symbol_reference.type_text binding.source, binding.layout_source) else None)
         input.datatypes in
     match native with
-    | Some (source, primary) -> Some source, primary
-    | None -> List.find_map (fun (binding : Functional_native.codata_binding) ->
+    | Some (source, primary) -> None, Some source, primary
+    | None -> None, List.find_map (fun (binding : Functional_native.codata_binding) ->
         if binding.destination = destination || binding.layer = destination then Some (Symbol_reference.type_text binding.source)
         else None) input.codata, None in
   List.map (fun {item; message; _} ->
-      let kind, destination, (source, primary) = match item with
+      let kind, destination, (constant, source, primary) = match item with
         | Datatype destination -> "type", destination, datatype destination
         | Definition destination -> "function", destination, definition destination in
-      Problem.make ?primary Problem.RustForm
+      constant, Problem.make ?primary Problem.RustForm
         ("the generated Rust " ^ kind ^ " " ^ Layout.qualified ~separator:"::" destination ^ " in " ^ destination.file ^
          Option.fold ~none:"" ~some:(fun source -> ", for " ^ source ^ ",") source ^ " is malformed: " ^ message))
     (faults ~control ~aliases:(List.map (fun (destination, _, _) -> destination) program.field_aliases)

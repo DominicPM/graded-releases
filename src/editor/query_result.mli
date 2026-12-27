@@ -99,7 +99,11 @@ val rendered_json : rendered -> Graded_wire.Json.t
 val grade_json : World.t -> Graded_wire.Json.t
 val goals_json : goal list -> Graded_wire.Json.t
 val context_json : context -> Graded_wire.Json.t
-val proof_state_json : proof_state -> Graded_wire.Json.t
+
+val proof_state_fields : proof_state -> (string * Graded_wire.Json.t) list
+(** The fields by which a [graded/goals] reply ({!Goals_reply}) describes the
+    proof state, in the order its schema lists them. *)
+
 val locations_json : Source.range list -> Graded_wire.Json.t
 val highlights_json : site list -> Graded_wire.Json.t
 (** LSP DocumentHighlights: a declaration as a write, a use as a read. *)

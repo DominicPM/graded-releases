@@ -176,12 +176,18 @@ let ground_dictionaries_conversion dictionaries tm =
   let tm' = right_side (conclusion canonical) in
   (* Only a coercion applied to an instance has an instance's equation to
      meet, whether or not the instance's context is closed, so a term
-     without one is left as it is, cheaply. *)
-  let rec ground = function
-    | Application (f, x, _) when is_coercion dictionaries f && not (is_variable (fst (chain dictionaries x))) -> true
-    | Application (f, x, _) -> ground f || ground x
-    | Abstraction (_, b, _) -> ground b
-    | Variable _ | Constant _ -> false in
+     without one is left as it is, cheaply. A shared subterm is searched
+     once, each node searched charging a step. *)
+  let searched = Term_nodes.create 32 in
+  let rec ground tm =
+    not (Term_nodes.mem searched tm)
+    && (Work_budget.step ();
+        Term_nodes.add searched tm ();
+        match tm with
+        | Application (f, x, _) when is_coercion dictionaries f && not (is_variable (fst (chain dictionaries x))) -> true
+        | Application (f, x, _) -> ground f || ground x
+        | Abstraction (_, b, _) -> ground b
+        | Variable _ | Constant _ -> false) in
   if not (ground tm') then with_instance_equations dictionaries [] canonical
   else
     let coercing = List.filter (fun th ->

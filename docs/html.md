@@ -34,6 +34,17 @@ graded_cli book --root docs --output _build/book-raw \
   --repository-directory-url https://github.com/DominicPM/graded-releases/tree/main
 ```
 
+| Option | Meaning |
+| --- | --- |
+| `--root DIR` | The directory holding `book.json` and the chapters |
+| `--output DIR` | Where the rendered book is written |
+| `--publication-output DIR` | The book's final place, when `--output` is a stage that is typeset before it is published; it is validated before anything is rendered |
+| `--asset-root DIR` | Where interactive figures' scripts and SVG files are found; defaults to `--root` |
+| `--repository-root DIR` | Links to files outside the book must lead beneath `DIR` |
+| `--repository-url URL` | Web address that such file links are given, which `--repository-root` requires |
+| `--repository-directory-url URL` | Web address for directory links; defaults to `--repository-url` |
+| `--repository-anchor-style graded\|github` | How the host names heading fragments; defaults to `github` for a `https://github.com/` address |
+
 The rendering command leaves placeholders for equations. `make book`
 typesets them with MathJax and publishes the site. If you run the stages
 yourself, pass the rendered directory to `src/presentation/typeset-site.js`,
@@ -53,7 +64,19 @@ To publish a theory and its imports, run
 graded_cli html --root my-theories --output _build/example-site Example
 ```
 
-Every rendered theory gets a declaration page and a linked source page. The
+| Option | Meaning |
+| --- | --- |
+| `--output DIR` | Where the site is written; required |
+| `--publication-output DIR` | The site's final place, when `--output` is a stage that is typeset before it is published, as `make html` does; it is validated before any theory is checked |
+| `--jobs N` | Concurrent theory checks, as for `check` |
+| `--render-jobs N` | Concurrent page writers in the rendering process, which holds no checked theory; default 1 |
+| `--tikz-jobs N` | Concurrent TeX and Poppler jobs drawing TikZ figures; default 1 |
+| `--require-documentation` | Fail on undocumented declarations, as for `check` |
+| `--validate-library` | Check the whole library, treating warnings as errors; see [Check publication diagnostics](#check-publication-diagnostics) |
+| `--documentation-url LIBRARY=ADDRESS` | Link a required library's declarations to its own site at `ADDRESS` instead of publishing its pages; see [Link to a required library's own site](#link-to-a-required-librarys-own-site) |
+
+`--root`, `--library-path`, `--memory-limit`, `--artefacts` and the other
+checking options are those of `check`. Every rendered theory gets a declaration page and a linked source page. The
 site also provides subject navigation, search, declaration pop-ups and a guide
 to grades. Umbrella theories introduce their subjects and link to the original
 declarations.
@@ -64,21 +87,92 @@ through locale interpretations. Search loads a small index first and fetches
 statements and documentation as needed. If a file fails to load, search reports
 the failure.
 
+### Publish several libraries in one site
+
+When the root holds a [library](libraries.md), the site spans it and every
+library on the library path, with the libraries each requires: the
+directories given with `--library-path`, the libraries
+[fetched](libraries.md#fetch-the-libraries-yours-requires) into the root, those
+of `GRADED_LIBRARY_PATH`, and the directory holding the root. The theories named may belong to any of
+them. Each theory is read from the root of the library that owns it, and its
+imports are admitted as that library's own check admits them, so a theory
+has the verdict its library gives it. One site keeps one search, one library
+tree and one catalogue, and links across the libraries, without publishing
+a required library's pages again for each library built on it.
+
+Without a theory named, the site documents the root's library and each
+library that a `--library-path` entry offers, whole: it documents the
+theories from which the
+[wiring audit](libraries.md#keep-the-manifest-in-step-with-the-sources)
+requires every theory of the library to be reachable, the library's owner or
+its namespaces' owners. A subset site names its theories and still reads
+every library, so that a catalogue fact of a library it does not show is
+found where it belongs and omitted, not reported as missing.
+
+```sh
+graded_cli html --root src/mathematics --library-path src/libraries \
+  --output _build/site
+```
+
+The documentation metadata comes from the root's library. A catalogue fact
+is found in the theory of the library that owns it, and a `Subject:` may be
+a directory beneath any of the libraries' roots.
+
+A theory's interactive figures are read from `assets/diagrams` beneath the
+root of the library that owns the theory, so each library keeps its own
+figures. The site publishes the figures of every library it spans in one
+`assets/diagrams` directory, each at the path its documentation names, and
+pages refer to them by that path. Two libraries may therefore hold a file at
+the same path only if its contents are identical, when the site publishes
+it once. A file that differs from another library's at the same path stops
+publication with a `documentation.asset` error at the figure, naming both
+roots: give one of the figures a path of its own, such as a subdirectory
+named after its subject. Namespacing the published paths by library would
+instead tie every figure's address, and every cached page referring to it,
+to the library that holds it.
+
+### Link to a required library's own site
+
+A library published on its own site links the declarations of the libraries
+it requires to their sites, rather than publishing their pages again. A
+required library gives the address of its site in the `documentation` field
+of its [manifest](libraries.md#describe-the-library-in-a-manifest), and
+`--documentation-url LIBRARY=ADDRESS` gives or replaces it for one build:
+
+```sh
+graded_cli html --root knots \
+  --documentation-url mathematics=https://example.org/graded/ --output _build/knots-site
+```
+
+The theories of such a library are checked, as the root's imports need
+them, but have no page, card or search row in this site. A link to one of
+their declarations or theories leads to the page of the same name beneath
+the address, `https://example.org/graded/Algebra.Group.Basic.html#…`, as
+the site of that library's release lays its pages out; it opens no popup,
+whose card is not in this site. A required library with no address, and
+every library of the repository, which it publishes in one site, keeps its
+pages here. `--documentation-url` names a library the site reads; the
+root's own library is always documented here.
+
 ### Reuse theory images
 
-Run `make html` to publish the library. The default target checks `Standard`
-and its imports. For a smaller site, try `make html HTML_THEORIES=Prelude.Unit`.
+Run `make html` to publish the library. The default target checks the
+mathematics library, from its owner `Standard`, every library beneath
+`src/libraries` (`HTML_LIBRARIES`), and their imports. For a smaller site,
+try `make html HTML_THEORIES=Prelude.Unit`.
 
 | Make variable | Default | Purpose |
 | --- | --- | --- |
 | `HTML` | `_build/html` | Output directory |
+| `HTML_LIBRARIES` | `src/libraries` | Directory of the libraries built on the mathematics library that the site spans |
+| `HTML_THEORIES` | none | Theories documented with their imports, in place of every library |
 | `HTML_ARTEFACTS` | `cache` | Theory image policy |
 | `HTML_ARTEFACT_CACHE` | `_build/cache/graded/proofs` | Store shared with the editor and MCP server |
 | `HTML_CHECK_JOBS` | 4 | Concurrent theory checks, with half as many additional domains preparing pages |
 | `HTML_RENDER_JOBS` | 4 | Concurrent page writers |
 | `HTML_TIKZ_JOBS` | 2 | Concurrent TeX and Poppler jobs |
 | `HTML_MATHJAX_JOBS` | 4 | Concurrent formula typesetting jobs |
-| `HTML_MEMORY_LIMIT_MB` | 14000 | Live-data budget in MiB for checking. Zero disables the budget |
+| `HTML_MEMORY_LIMIT_MB` | none | Live-data budget in MiB for checking. Zero disables the budget and the footprint stop |
 
 The lower-level command defaults to images off. To opt into caching, run
 
@@ -167,8 +261,12 @@ whose vocabulary exceeds that stops publication with a message rather than
 writing a truncated index.
 
 Each phase reports live data after collection, heap size, process footprint,
-peak sizes and host swap usage. The checker prints progress regularly.
-Send `SIGUSR1` to request an immediate report.
+peak sizes, host swap usage and the budget in force. The checker prints
+progress regularly. Send `SIGUSR1` to the `graded_cli html` process to
+request an immediate report, which includes the same memory figures; it
+passes the request to the phase that is running. A checking phase whose
+`graded_cli html` process has gone, as when that process was killed
+outright, stops within a few seconds.
 
 At 45% of physical memory, the checker collects garbage more often and
 compacts the heap at most once a minute. Checking, page preparation and
@@ -180,12 +278,24 @@ page writing each reduce concurrency to one under any of these conditions.
 - The process footprint reaches 85% of physical memory.
 - The host reports less than 20% of memory available.
 
+The checker prints a line when memory begins to hold work back, saying
+which condition holds, and another when it no longer does.
+
 When checking is held back for memory, a server also drops the warm theories
 it retains, a quarter at a time, at most once a second, since running fewer
 tasks frees none of them.
 
-Checking stops if confirmed live data reaches the full budget. This budget
-does not cover every allocation or the memory used by other processes.
+Without `--memory-limit`, `GRADED_MEMORY_LIMIT_MB` or `HTML_MEMORY_LIMIT_MB`
+there is no budget. Under one, checking stops with exit status 4 if confirmed
+live data reaches the full budget, or if the process footprint reaches twice the
+budget or 80% of physical memory, whichever is less, and stays there after
+a compaction. The message says how many theories of the closure were
+checked. Their images are written before the process exits, so a second
+run with the same proof cache takes them from their images and checks only
+the rest. `HTML_MEMORY_LIMIT_MB` (or `--memory-limit`) sets the budget,
+and 0 removes both limits. The budget does not cover the memory used by
+other processes. `graded_cli check` and `graded_cli audit` have the same
+default budget and footprint stop.
 
 ### Reuse rendered pages
 
@@ -229,7 +339,8 @@ registry, while source and figure assets stay under `src/mathematics`.
 Without this configuration, Graded looks for a root `README.md`. If the
 configuration names missing or invalid metadata, publication fails.
 
-Keep `Subject:` names relative to the theory root. Catalogue fact names and
+Keep `Subject:` names relative to the theory root, or to the root of a
+library the site spans. Catalogue fact names and
 listed grades must match declarations in the checked closure. A subset site can
 omit known owners outside its closure, but misspellings and broken references
 inside the closure remain failures. Add theorem-list badges only when the

@@ -44,7 +44,7 @@ let make ~ty ~observations ~coinduct ~representation_coinduct ~inhabited ~unfold
       | None -> []
       | Some mapping -> mapping_theorems mapping) observations);
   {ty;observations;coinduct;representation_coinduct;inhabited;unfold;unfold_simps;state_ty;layer_ty}
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 type state = t Names.t
 let empty = Names.empty
 let entries state = List.map (fun (name, entry) -> Ident.of_string name, entry) (Names.bindings state)

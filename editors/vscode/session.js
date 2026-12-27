@@ -495,7 +495,7 @@ class Sessions {
         if (this.silent.delete(key)) this.hooks.health(key);
         if (session.isCurrent() && !this.disposed && session.epoch === epoch) session.beat = this.timers.setTimeout(beat, watching.every);
       };
-      Promise.resolve(session.client.sendRequest(heartbeatRequest, { query: '' })).then(done, done);
+      Promise.resolve(session.client.sendRequest(heartbeatRequest, {})).then(done, done);
     };
     session.beat = this.timers.setTimeout(beat, watching.every);
   }

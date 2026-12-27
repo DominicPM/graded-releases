@@ -12,6 +12,10 @@ const { isMainThread, parentPort } = require('node:worker_threads');
 const maths = require('./maths');
 
 if (!isMainThread && parentPort) {
+  // A thread that cannot load MathJax ends with an error naming what is
+  // missing, which the extension reports, rather than answering every
+  // formula as if its TeX were invalid.
+  maths.load();
   const port = parentPort;
   port.on('message', ({ id, tex, display, colour, exPixels }) => {
     let uri = null;

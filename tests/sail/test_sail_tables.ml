@@ -14,7 +14,7 @@ open Graded
 open Check
 
 let translator = "../bin/sail_to_graded"
-let library = "../src/mathematics"
+let mathematics = "../src/mathematics"
 
 let read path = In_channel.with_open_bin path In_channel.input_all
 
@@ -118,13 +118,17 @@ let theory_path theory =
     if String.starts_with ~prefix theory then
       String.sub theory (String.length prefix) (String.length theory - String.length prefix)
     else theory in
-  let path = Filename.concat library (String.concat "/" (String.split_on_char '.' theory) ^ ".grd") in
-  if Sys.file_exists path then path else failwith ("the binding table names no theory at " ^ path)
+  let relative = String.concat "/" (String.split_on_char '.' theory) ^ ".grd" in
+  match Repository_libraries.root (Theory_name.of_string theory) with
+  | None -> failwith ("no library owns the theory " ^ theory ^ " that the binding table names")
+  | Some root ->
+      let path = Filename.concat root relative in
+      if Sys.file_exists path then path else failwith ("the binding table names no theory at " ^ path)
 
 (* The theories of the prelude, which every theory imports, and so the
    owners of a notation the binding table gives no owner for. *)
 let prelude () =
-  let directory = Filename.concat library "Prelude" in
+  let directory = Filename.concat mathematics "Prelude" in
   Sys.readdir directory |> Array.to_list |> List.filter (fun file -> Filename.check_suffix file ".grd")
   |> List.sort String.compare |> List.map (Filename.concat directory)
 

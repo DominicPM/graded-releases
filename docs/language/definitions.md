@@ -183,7 +183,10 @@ A well-founded construction supplies its equations and uniqueness theorem,
 `f.equations` and `f.unique`, as well as the normal function interface. A
 termination clause for a definition already accepted by automatic subterm
 search is unnecessary and produces `recursion.unnecessary_termination`.
-Polymorphic recursion is not supported in functions. A
+Polymorphic recursion is not supported in functions: every recursive call is at
+the type of the header. A call at another instance, such as `depth [(x, x)]` in
+the definition of `depth : list α → ℕ`, is refused with a diagnostic naming the
+function, its declared type and the type at which the call was made. A
 [nonuniform datatype](types-and-data.md#nonuniform-datatypes) offers case
 analysis and its case principle, which do not recurse across its instances.
 

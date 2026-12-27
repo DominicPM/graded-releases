@@ -781,7 +781,7 @@ let () =
           trace = Some (fun event -> events := event.Search_control.message :: !events)} in
       let result = match Resolution.resolution ~control ~limits:{given = 10; retained = 2} [] goal with
         | _ -> "proved"
-        | exception Refusal.Refused message -> message
+        | exception Refusal.Refused {reason = message; _} -> message
         | exception Search_control.Resource_limit _ -> "shared budget exhausted" in
       check ("the shared formula is counted and named before the clause cap: " ^ result)
         (contains result "clausification made more than the 2 clauses"

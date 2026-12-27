@@ -407,7 +407,7 @@ let left_out left =
 let replaying span stage =
   match Proof_trace.span Proof_trace.Engine span stage with
   | result -> result
-  | exception (Refusal.Refused reason | Invalid_argument reason | Internal_error.Violated reason) -> defect reason
+  | exception (Refusal.Refused {reason; _} | Invalid_argument reason | Internal_error.Violated reason) -> defect reason
   | exception Certificate_replay.Lacking_laws reason -> refused reason
   | exception Linear_weights.Beyond_allowance reason ->
       refused ("the refutation exceeds the allowances of its replay: " ^ reason)
@@ -578,7 +578,7 @@ let rec refute ?extensional ~control ~signature ~(goal : Tactics.goal) ?arithmet
   let types = types ~control (ground @ facts) in
   let words = match words ~control ~goal ?computation interfaces types with
     | words -> words
-    | exception Refusal.Refused reason -> refused reason in
+    | exception Refusal.Refused {reason; _} -> refused reason in
   (* Machine words that only the interface of sat's word route registers
      would be uninterpreted: the engine would only find a model of their
      abstraction, at the cost of a search. *)
@@ -650,7 +650,10 @@ let rec refute ?extensional ~control ~signature ~(goal : Tactics.goal) ?arithmet
      asserted to be [0] when [x ≤ y] and to restore [x] when [y] is added
      otherwise. It reads a quotient [n / d] or an inverse [d⁻¹] of a field
      as an uninterpreted term too, which is asserted to give [n] when
-     multiplied by a nonzero [d], and [0] at [d = 0]. *)
+     multiplied by a nonzero [d], and [0] at [d = 0]. A product with a
+     negated factor is an uninterpreted term unrelated to the product of the
+     factors without it, so each is asserted to be the negation of that
+     product. *)
   let derived = match arithmetic, carrier with
     | Some environment, Some read_once ->
         let numeral argument = match Graded_rational.natural_index argument with
@@ -673,13 +676,25 @@ let rec refute ?extensional ~control ~signature ~(goal : Tactics.goal) ?arithmet
             (List.init (Smt_terms.size quotation) Fun.id) in
         let at kind = List.filter_map (fun ((c : Linear_arithmetic.ordered_carrier), k, term) ->
             if kind c k then Some term else None) terms in
+        let negated argument = match Graded_rational.natural_index argument with
+          | Some k -> (match[@warning "-4"] (Smt_terms.node quotation k).operator with
+              | SMT.Terms.Operator.Negate -> true
+              | _ -> false)
+          | None -> false in
+        let signed (c : Linear_arithmetic.ordered_carrier) k = Option.is_some c.negate
+          && match[@warning "-4"] Smt_terms.node quotation k with
+          | {SMT.Terms.Table.operator = SMT.Terms.Operator.Multiply; arguments = [x; y]; _} ->
+              negated x || negated y
+          | _ -> false in
         let naturals = at (fun c _ -> c.natural)
         and fields = at (fun c _ -> Option.is_some c.invert)
-        and underived = at (fun c k -> c.natural && not (derivable k)) in
+        and underived = at (fun c k -> c.natural && not (derivable k))
+        and signed = at signed in
         let context = goal.ctx and bound = goal.bound in
         Linear_arithmetic.nonnegative environment ~context ~bound underived
         @ Linear_arithmetic.truncated_differences environment ~context ~bound naturals
         @ Linear_arithmetic.quotient_laws environment ~context ~bound fields
+        @ Linear_arithmetic.negated_products environment ~context ~bound signed
     | _ -> [] in
   let positioned = assert_new positioned derived in
   match search.propose (Smt_terms.problem quotation (List.map fst positioned)) with
@@ -1347,11 +1362,11 @@ let rec attempt ~pointwise ~control ~signature ?arithmetic ?computation ~interfa
   let run () =
     match opened ~classical:!classical ~goal (List.concat_map (prenex ~classical:!classical) premises) start with
     | exception Stopped outcome -> outcome
-    | exception Refusal.Refused reason -> Defect reason
+    | exception Refusal.Refused {reason; _} -> Defect reason
     | theorem ->
         match Proof_state.certify signature goal ~operation:"smt" theorem with
         | certified -> if World.leq (grade certified) premised then Proved certified else Classical certified
-        | exception Refusal.Refused reason -> Defect reason in
+        | exception Refusal.Refused {reason; _} -> Defect reason in
   (* A denied universal premise, or one that the goal assumes, is read as
      an existential only by reductio, so only when the bound admits C and
      the goal is not proved without it. *)
@@ -1386,6 +1401,7 @@ let stale_engine = Fun.flip Option.bind (fun (computation : Computation.environm
 
 let prove ~control ~signature ?arithmetic ?computation ?(interfaces = Reflection_registry.empty) ?datatypes
     ?vocabulary ~search facts goal =
+  Mechanism_usage.(note_engine Smt_engine);
   match stale_engine computation with
   | Some reason -> Refused reason
   | None ->

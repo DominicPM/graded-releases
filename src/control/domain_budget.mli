@@ -12,7 +12,8 @@ val total : int
 val reserved : int
 (** Those kept for the few domains no limit here counts: the main domain,
     the research socket's listener, a bridged agent's reader and its output
-    writer, the headless authority's shutdown watchdog and the language
+    writer, the headless authority's shutdown watchdog or the memory
+    maintenance of a bridge's standalone service, and the language
     server's two check workers, one for open documents and one for closed
     theories, and a command-line run's heartbeat: 8. *)
 

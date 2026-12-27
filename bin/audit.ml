@@ -153,17 +153,31 @@ let context_mutants pre (command : Theory_syntax.command) (lemma : Theory_syntax
           singles @ together @ dropped) names))
     (constraint_groups statement)
 
-(* The number of statements left unaudited because their changes could not
-   be made, each reported on standard error: a statement with nothing to
-   change has no changes, and anything else is a defect of the audit, never
-   a statement that is as strong as it can be. *)
+(* What an audit of a theory found: the findings it printed, and the
+   statements it left unaudited because their changes could not be made. *)
+type tally = { found : int; unaudited : int }
+
+let file = Graded_editor.Workspace.file
+
+(* A finding is printed on standard output; one the watchdog left unjudged
+   is a note, and is no finding. *)
+let print_finding ~found theory line severity message =
+  if severity = Check_output.Warning then incr found;
+  print_endline (Check_output.finding ~file:(file theory) ~line severity message);
+  flush stdout
+
+(* The statements left unaudited are each reported on standard error: a
+   statement with nothing to change has no changes, and anything else is a
+   defect of the audit, never a statement that is as strong as it can be. *)
 let audit_theory mode name (checked : Theory_document.checked) =
+  let found = ref 0 in
   let commands = Array.of_list checked.document.commands and results = Array.of_list checked.results in
   if Array.length commands <> Array.length results then begin
-    Printf.eprintf "%s: its %d commands have %d results, so it was not audited\n%!" (Theory_name.to_string name)
-      (Array.length commands) (Array.length results);
-    Array.fold_left (fun count (command : Theory_syntax.command) ->
-        match command.node with Theory_syntax.Lemma _ -> count + 1 | _ -> count) 0 commands
+    prerr_endline (Check_output.finding ~file:(file name) Error
+                     (Printf.sprintf "its %d commands have %d results, so it was not audited"
+                        (Array.length commands) (Array.length results)));
+    {found = 0; unaudited = Array.fold_left (fun count (command : Theory_syntax.command) ->
+        match command.node with Theory_syntax.Lemma _ -> count + 1 | _ -> count) 0 commands}
   end else begin
     let unaudited = ref 0 in
     Array.iteri (fun index (command : Theory_syntax.command) ->
@@ -178,21 +192,21 @@ let audit_theory mode name (checked : Theory_document.checked) =
               | mutants -> mutants
               | exception exn when not (Control_exception.is_control exn) ->
                   incr unaudited;
-                  Printf.eprintf "%s:%d: %s: its changes could not be made: %s\n%!" (Theory_name.to_string name) line
-                    (Ident.to_string lemma.name)
-                    (match exn with Graded.Refusal.Refused message -> message | exn -> Printexc.to_string exn);
+                  prerr_endline (Check_output.finding ~file:(file name) ~line Error
+                                   (Printf.sprintf "%s: its changes could not be made: %s" (Ident.to_string lemma.name)
+                                      (match exn with Graded.Refusal.Refused {reason = message; _} -> message | exn -> Printexc.to_string exn)));
                   [] in
-            let report finding =
-              Printf.printf "%s:%d: %s: %s\n%!" (Theory_name.to_string name) line (Ident.to_string lemma.name) finding in
+            let report severity finding =
+              print_finding ~found name line severity (Ident.to_string lemma.name ^ ": " ^ finding) in
             List.iter (fun (changed, finding) ->
                 match recheck pre changed with
-                | Checks -> report finding
+                | Checks -> report Warning finding
                 | Inconclusive ->
-                    report (Printf.sprintf "inconclusive, since the recheck ran past the %g s watchdog: %s"
-                              watchdog_seconds finding)
+                    report Note (Printf.sprintf "inconclusive, since the recheck ran past the %g s watchdog: %s"
+                                   watchdog_seconds finding)
                 | Fails -> ()) mutants
         | _ -> ()) commands;
-    !unaudited
+    {found = !found; unaudited = !unaudited}
   end
 
 (* An import is not needed when its theory still checks without it. Only the
@@ -204,6 +218,7 @@ let audit_theory mode name (checked : Theory_document.checked) =
    check of it does, and the watchdog stops it once one command has run
    longer than a statement's recheck may, leaving that import unjudged. *)
 let audit_imports (options : Runtime_options.t) backend loader read wanted =
+  let found = ref 0 in
   let memo = Hashtbl.create 512 in
   let read name =
     let key = Theory_name.to_string name in
@@ -227,25 +242,28 @@ let audit_imports (options : Runtime_options.t) backend loader read wanted =
                 let control = Search_control.start
                     {Search_control.default with cancelled = (fun () -> Deadline.expired (Atomic.get quiet_until))} in
                 Search_control.quiet control;
-                let report finding =
-                  let line = (Source.position source import.site.start).line + 1 in
-                  Printf.printf "%s:%d: %s\n%!" (Theory_name.to_string theory) line finding in
+                let report severity finding =
+                  print_finding ~found theory ((Source.position source import.site.start).line + 1) severity finding in
                 let finding = Printf.sprintf "import %s is not needed" (Theory_name.to_string import.path) in
                 match Theory_loader.load ~jobs:options.Runtime_options.jobs ~control ~backend loader ~read:read' theory
                         ~on_activity:(fun _ -> Atomic.set quiet_until (Deadline.after watchdog_seconds)) with
-                | Ok _ -> report finding
+                | Ok _ -> report Warning finding
                 | Error _ -> ()
                 | exception Search_control.Cancelled ->
-                    report (Printf.sprintf "inconclusive, since a command of the reload ran past the %g s watchdog: %s"
-                              watchdog_seconds finding)
-              end) checked.document.imports) entry.checked) (Theory_loader.entries loader)
+                    report Note (Printf.sprintf "inconclusive, since a command of the reload ran past the %g s watchdog: %s"
+                                   watchdog_seconds finding)
+              end) checked.document.imports) (Theory_loader.checked entry)) (Theory_loader.entries loader);
+  !found
 
 let run ?against (options : Runtime_options.t) mode names =
   let documentation_inputs = if mode = Tags then Some (Graded_presentation.Library_documentation.capture options.root) else None in
+  (* The list is read before any theory is loaded, so that a list that
+     cannot be read is found at once. *)
+  let against = Option.map Tag_audit.read_list against in
   let setup = Runtime_options.setup options in
   let {Runtime_options.base; read; display; backend; _} = setup in
   (* Several theories are loaded together, through a theory of their own. *)
-  let name, read = Runtime_options.roots read names in
+  let name, read, admit = Runtime_options.roots ?admit:setup.admit read names in
   let control = Search_control.start Search_control.default in
   Search_control.quiet control;
   let backend = backend () in
@@ -254,7 +272,7 @@ let run ?against (options : Runtime_options.t) mode names =
   let wanted = Runtime_options.reexported setup.read names in
   let whole theory = not (List.mem (Theory_name.to_string theory) wanted) in
   let loaded = Theory_loader.load ~jobs:options.jobs ~control ~backend
-      (Theory_loader.create ?verifier:(Runtime_options.verifier ~whole setup) base) ~read name in
+      (Theory_loader.create ?verifier:(Runtime_options.verifier ~whole setup) ?recorded:(Runtime_options.recorded setup) ?admit base) ~read name in
   Runtime_options.report_artefacts setup;
   match loaded with
   | Error diagnostic ->
@@ -262,15 +280,17 @@ let run ?against (options : Runtime_options.t) mode names =
   | Ok (loader, _) ->
       let entries = Theory_loader.entries loader in
       let audited = List.filter_map (fun (theory, (entry : Theory_loader.entry)) ->
-          if List.mem (Theory_name.to_string theory) wanted then Option.map (fun checked -> theory, checked) entry.checked else None) entries in
+          if List.mem (Theory_name.to_string theory) wanted then Option.map (fun checked -> theory, checked) (Theory_loader.checked entry) else None) entries in
       (match mode with
        | Tags -> Tag_audit.run (Option.get documentation_inputs) ~against audited
-       | Imports -> audit_imports options backend loader read wanted; 0
+       | Imports -> if audit_imports options backend loader read wanted = 0 then 0 else 1
        | Premises | Context ->
-           let unaudited = List.fold_left (fun unaudited (theory, checked) ->
+           let tally = List.fold_left (fun tally (theory, checked) ->
                Printf.eprintf "auditing %s\n%!" (Theory_name.to_string theory);
-               unaudited + audit_theory mode theory checked) 0 audited in
-           if unaudited = 0 then 0 else begin
-             Printf.eprintf "graded_cli: %d statement%s could not be audited\n%!" unaudited (if unaudited = 1 then "" else "s");
-             1
-           end)
+               let theory = audit_theory mode theory checked in
+               {found = tally.found + theory.found; unaudited = tally.unaudited + theory.unaudited})
+               {found = 0; unaudited = 0} audited in
+           if tally.unaudited > 0 then
+             Printf.eprintf "graded_cli: %d statement%s could not be audited\n%!" tally.unaudited
+               (if tally.unaudited = 1 then "" else "s");
+           if tally.found = 0 && tally.unaudited = 0 then 0 else 1)

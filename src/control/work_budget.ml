@@ -16,10 +16,38 @@ let with_leave leave action =
   | value -> Domain.DLS.set leaving outer; value
   | exception error -> Domain.DLS.set leaving outer; raise error
 
+(* The units counted by the innermost {!measured_uncharged} open on this
+   domain. *)
+let tallies : int ref option Domain.DLS.key = Domain.DLS.new_key (fun () -> None)
+
+(* A section is counted by a scope of its own below its observers, which
+   neither polls nor bounds anything, so it changes no charge or cadence.
+   The trusted section leaves out every scope that does not observe, a
+   count of an enclosing section's included, so the units of a section
+   within another are counted once, by the inner one. *)
+let section action =
+  match Domain.DLS.get tallies with
+  | Some tally ->
+      let value, units = Graded_trusted.Work_budget.uncharged (fun () -> Graded_trusted.Work_budget.measured action) in
+      tally := !tally + units;
+      value
+  | None -> Graded_trusted.Work_budget.uncharged action
+
 let uncharged action =
-  let value = Graded_trusted.Work_budget.uncharged action in
+  let value = section action in
   List.iter (fun leave -> leave ()) (Domain.DLS.get leaving);
   value
+
+let measured_uncharged action =
+  let outer = Domain.DLS.get tallies in
+  let tally = ref 0 in
+  let finish () =
+    Domain.DLS.set tallies outer;
+    Option.iter (fun outer -> outer := !outer + !tally) outer in
+  Domain.DLS.set tallies (Some tally);
+  match action () with
+  | value -> finish (); value, !tally
+  | exception error -> finish (); raise error
 
 let with_limit ~steps ?poll_every ?observe ?leave ~poll action =
   let owner = Callback_guard.poll_owner () in

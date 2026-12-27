@@ -20,10 +20,16 @@ let run () =
     "N Maximum number of CDCL steps (default 1000000000)";
     "--lrat", Arg.String (fun path -> proof := Some path),
     "FILE Write a refutation to a new file if the problem is unsatisfiable"] in
-  let _, arguments = Runtime_options.parse ~extra ~usage:synopsis () in
+  (* The generated solver reads no theory, so takes none of the checking options. *)
+  let _, arguments = Runtime_options.parse ~common:[] ~extra ~usage:synopsis () in
   let path = match arguments with
     | ["sat"; path] -> path
     | _ -> raise (Runtime_options.Usage "sat takes one DIMACS file") in
+  (* A refutation is written only to a new file: one already there is found
+     before the search rather than after it. *)
+  Option.iter (fun file ->
+      if (try ignore (Unix.lstat file); true with Unix.Unix_error (Unix.ENOENT, _, _) -> false) then
+        Graded.Refusal.refuse (file ^ ": the file exists, and a refutation is written only to a new file")) !proof;
   try
     let contents = In_channel.with_open_bin path In_channel.input_all in
     Solver_control.unbudgeted (fun () ->

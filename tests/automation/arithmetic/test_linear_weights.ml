@@ -18,15 +18,12 @@ let strict_inputs () = [|constraint_ ~strict:true [0, 1] 0; constraint_ [0, -1] 
 let root = function C.Absurd root -> root | C.Cases _ -> failwith "weights introduced a case split"
 let convert ?(limits = limits) ?(variables = 1) inputs weights =
   W.of_weights ~control:(control ()) ~limits ~variables ~inputs weights
-let reject action = match action () with
-  | _ -> check "invalid numeric evidence was rejected" false
-  | exception W.Invalid_certificate _ -> ()
-let exhausted action = match action () with
-  | _ -> check "capacity exhaustion is explicit" false
-  | exception W.Beyond_allowance _ -> ()
-let spent action = match action () with
-  | _ -> check "the request's step budget ends the conversion" false
-  | exception Search_control.Resource_limit _ -> ()
+let reject action = check "invalid numeric evidence was rejected"
+    (match action () with _ -> false | exception W.Invalid_certificate _ -> true)
+let exhausted action = check "capacity exhaustion is explicit"
+    (match action () with _ -> false | exception W.Beyond_allowance _ -> true)
+let spent action = check "the request's step budget ends the conversion"
+    (match action () with _ -> false | exception Search_control.Resource_limit _ -> true)
 
 let () =
   run "native input preflight owns a separate bounded numeric snapshot" (fun () ->
@@ -104,10 +101,11 @@ let () =
       spent (fun () -> W.of_weights
           ~control:(Search_control.start {Search_control.default with max_steps = 1})
           ~limits ~variables:1 ~inputs:(strict_inputs ()) [0, weight 1 1; 1, weight 1 1]);
-      (match Work_budget.with_limit ~steps:1 ~poll:ignore (fun () ->
-           convert (strict_inputs ()) [0, weight 1 1; 1, weight 1 1]) with
-       | _ -> check "the parent's work allowance remains authoritative" false
-       | exception Work_budget.Exhausted -> ()));
+      check "the parent's work allowance remains authoritative"
+        (match Work_budget.with_limit ~steps:1 ~poll:ignore (fun () ->
+             convert (strict_inputs ()) [0, weight 1 1; 1, weight 1 1]) with
+         | _ -> false
+         | exception Work_budget.Exhausted -> true));
   run "balanced recipes do not amplify repeated selections into a deep tree" (fun () ->
       let result = root (convert ~variables:0 ~limits:{limits with max_weights = 2048}
           [|constraint_ [] (-1)|] (List.init 1024 (fun _ -> 0, weight 1 1))) in

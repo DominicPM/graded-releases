@@ -69,7 +69,7 @@ let settle_locked pool worker failure =
   Condition.broadcast pool.settled
 
 let execute worker =
-  match worker.work () with
+  match Graded.Runtime_memory.working worker.work with
   | () -> None
   | exception error -> Some (error, Printexc.get_raw_backtrace ())
 

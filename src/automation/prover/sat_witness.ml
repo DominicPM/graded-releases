@@ -258,7 +258,7 @@ let tactic ?conflicts ~control ~datatypes (env : Computation.environment) (goal 
   let proved =
     let theorem = match normal instance with
       | theorem -> theorem
-      | exception Refusal.Refused message ->
+      | exception Refusal.Refused {reason = message; _} ->
           refuse ("the witnesses read from the native model do not compute the body to ⊤: " ^ message) in
     if alpha_equal (right_side (conclusion theorem)) truth_term then Logic.from_equals_truth theorem
     else refuse "the witnesses read from the native model do not compute the body to ⊤" in

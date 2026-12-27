@@ -5,56 +5,78 @@ open Kernel
 
 let () = Printexc.record_backtrace true
 
-let failures = ref 0
+(* Every counter is atomic, so that assertions made in several domains are
+   all counted. *)
+let failures = Atomic.make 0
 
-(* The block running now, which names each failure inside it: an
-   assertion's own name need only be unique within its block. *)
-let block = ref None
+let assertions = Atomic.make 0
 
-let qualified name = match !block with None -> name | Some outer -> outer ^ ": " ^ name
+let fail () = Atomic.incr failures
 
-let assertions = ref 0
+(* A block running now: its qualified name, which names each failure inside
+   it, the assertions made in it and in the blocks it encloses, and the block
+   enclosing it. An assertion's own name need only be unique within its
+   block. Each domain has its own innermost block, and one spawned inside a
+   block counts its assertions to that block. *)
+type frame = { name : string; asserted : int Atomic.t; outer : frame option }
+
+let block = Domain.DLS.new_key ~split_from_parent:Fun.id (fun () -> None)
+
+let current () = Option.map (fun frame -> frame.name) (Domain.DLS.get block)
+
+let qualified name = match current () with None -> name | Some outer -> outer ^ ": " ^ name
+
+let asserted () =
+  Atomic.incr assertions;
+  let rec count = function
+    | None -> ()
+    | Some frame -> Atomic.incr frame.asserted; count frame.outer in
+  count (Domain.DLS.get block)
 
 let check name cond =
-  incr assertions;
+  asserted ();
   if not cond then (
-    incr failures;
+    fail ();
     Printf.printf "FAIL: %s\n%!" (qualified name))
 
 (* A failure reporting what was expected and what happened instead, so it is
    diagnosable from the log alone. *)
 let mismatch name ~expected ~actual =
-  incr failures;
+  fail ();
   Printf.printf "FAIL: %s\n  expected: %s\n  actual:   %s\n%!" (qualified name) expected actual
 
 let check_eq ?(equal = ( = )) name ~show expected actual =
-  incr assertions;
+  asserted ();
   if not (equal expected actual) then mismatch name ~expected:(show expected) ~actual:(show actual)
 
 let verbose = match Sys.getenv_opt "GRADED_TEST_VERBOSE" with None | Some ("" | "0") -> false | Some _ -> true
 
 let measure format = Printf.ksprintf (fun text -> if verbose then Printf.printf "%s\n%!" text) format
 
-(* The names of the blocks that ran, and of those no assertion ran in. *)
-let blocks = ref 0
+(* How many blocks ran, and the names of those no assertion ran in. *)
+let blocks = Atomic.make 0
 
-let unasserted = ref []
+let unasserted = Atomic.make []
+
+let rec note_unasserted name =
+  let seen = Atomic.get unasserted in
+  if not (Atomic.compare_and_set unasserted seen (name :: seen)) then note_unasserted name
 
 (* Every exception is counted and reported, so an unexpected one fails its own
    block rather than aborting the executable and hiding later blocks. *)
 let run name f =
-  let outer = !block in
-  block := Some (match outer with None -> name | Some outer -> outer ^ ": " ^ name);
-  incr blocks;
-  let before = !assertions in
+  let outer = Domain.DLS.get block in
+  let frame = { name = qualified name; asserted = Atomic.make 0; outer } in
+  Domain.DLS.set block (Some frame);
+  Atomic.incr blocks;
   (match f () with
    | () -> ()
    | exception error ->
-       incr failures;
-       Printf.printf "FAIL (exception in %s): %s\n%s%!" (Option.get !block) (Printexc.to_string error)
+       fail ();
+       Printf.printf "FAIL (exception in %s): %s\n%s%!" frame.name (Printexc.to_string error)
          (Printexc.get_backtrace ()));
-  if !assertions = before then unasserted := Option.get !block :: !unasserted;
-  block := outer
+  if Atomic.get frame.asserted = 0 then note_unasserted frame.name;
+  Domain.DLS.set block outer
 
 (* The seed every randomised test of this executable mixes into its own,
    from [GRADED_TEST_SEED] when that is set, and whether one was used. *)
@@ -64,44 +86,13 @@ let seed = lazy (match Sys.getenv_opt "GRADED_TEST_SEED" with
       | Some seed -> Some seed
       | None -> failwith ("GRADED_TEST_SEED is not an integer: " ^ text))
 
-let randomised = ref false
+let randomised = Atomic.make false
 
 let random_state default =
-  randomised := true;
+  Atomic.set randomised true;
   Random.State.make (match Lazy.force seed with
       | Some seed -> Array.append [|seed|] default
       | None -> default)
-
-let finished = ref false
-
-let report () =
-  Printf.printf "%d failure(s)\n" !failures;
-  if !randomised then
-    Printf.printf "randomised tests ran with %s\n"
-      (match Sys.getenv_opt "GRADED_TEST_SEED" with
-       | Some text when text <> "" -> Printf.sprintf "GRADED_TEST_SEED=%s, which repeats this run" text
-       | _ -> "their fixed seeds, as every run without GRADED_TEST_SEED does")
-
-let finish () =
-  finished := true;
-  if !assertions = 0 && !blocks = 0 then (
-    incr failures;
-    print_endline "FAIL: the executable finished without an assertion or a block");
-  measure "%d assertion(s) in %d block(s)" !assertions !blocks;
-  List.iter (measure "no assertion ran in: %s") (List.rev !unasserted);
-  if !failures > 0 then (report (); exit 1)
-
-(* An executable that ends without [finish], by returning or by [exit], still
-   fails when an assertion failed: its exit status never hides a failure.
-   Raising from the exit hook makes the runtime report the exception and exit
-   with status 2, and leaves an exception that is already ending the
-   executable to be reported in its place. *)
-let () =
-  at_exit (fun () ->
-      if not !finished && !failures > 0 then (
-        finished := true;
-        report ();
-        failwith "an assertion failed and the executable ended without Check.finish"))
 
 (* The watchdog counts the processor time of this process alone, so that
    neither the load of the machine nor a wait on another process, which
@@ -113,16 +104,87 @@ let watchdog_seconds = match Sys.getenv_opt "GRADED_TEST_TIMEOUT" with
     | Some seconds when seconds >= 0. && Float.is_finite seconds -> seconds
     | Some _ | None -> failwith ("GRADED_TEST_TIMEOUT is not a number of seconds: " ^ text)
 
+(* Each test module has the whole limit: [finish] sets the timer again. *)
+let arm_watchdog () =
+  if watchdog_seconds > 0. then
+    ignore (Unix.setitimer Unix.ITIMER_PROF {Unix.it_interval = 0.; it_value = watchdog_seconds})
+
 let () =
   if watchdog_seconds > 0. then (
     Sys.set_signal Sys.sigprof (Sys.Signal_handle (fun _ ->
         let report = Printf.sprintf
             "FAIL: %s\n  used %g seconds of processor time without finishing; GRADED_TEST_TIMEOUT sets the limit, and 0 removes it\n%s"
-            (Option.value !block ~default:"outside any block") watchdog_seconds
+            (Option.value (current ()) ~default:"outside any block") watchdog_seconds
             (Printexc.raw_backtrace_to_string (Printexc.get_callstack 40)) in
         (try ignore (Unix.write_substring Unix.stderr report 0 (String.length report)) with Unix.Unix_error _ -> ());
         Unix._exit 3));
-    ignore (Unix.setitimer Unix.ITIMER_PROF {Unix.it_interval = 0.; it_value = watchdog_seconds}))
+    arm_watchdog ())
+
+(* How many assertions and blocks had run when the last test module
+   finished, or [-1] before the first did. *)
+let finished_at = Atomic.make (-1)
+
+let progress () = Atomic.get assertions + Atomic.get blocks
+
+(* A test module in which neither an assertion nor a block ran checked
+   nothing, and each block no assertion ran in is named, since such a block
+   checks something only if it raises when that fails. *)
+(* The source file of [finish]'s caller, from the call stack, when the
+   executable carries its debugging information. *)
+let caller_file () =
+  match Printexc.backtrace_slots (Printexc.get_callstack 3) with
+  | Some slots when Array.length slots > 2 ->
+      Option.map (fun (location : Printexc.location) -> location.filename) (Printexc.Slot.location slots.(2))
+  | _ -> None
+
+(* The processor time used when the last test module finished. *)
+let finished_time = Atomic.make 0.
+
+let finish () =
+  let seconds = Sys.time () in
+  measure "%s: %.1f s of processor time" (Option.value (caller_file ()) ~default:"a test module")
+    (seconds -. Atomic.exchange finished_time seconds);
+  let now = progress () in
+  if now = max 0 (Atomic.get finished_at) then (
+    fail ();
+    print_endline "FAIL: a test ended without an assertion or a block");
+  Atomic.set finished_at now;
+  List.iter (Printf.printf "no assertion ran in: %s\n") (List.rev (Atomic.exchange unasserted []));
+  flush stdout;
+  arm_watchdog ()
+
+let helping = Atomic.make false
+
+let helper () = Atomic.set helping true
+
+(* The verdict is given as the executable ends, by returning or by [exit],
+   so that every test module linked into it runs whatever the ones before it
+   found, and its exit status never hides a failure. What ran after the last
+   test module finished, or in an executable in which none did, is a test
+   module that ended without [finish]. The hook raises rather than exiting:
+   the runtime then exits with status 2, and an exception already ending the
+   executable, which the runtime reports after the exit hooks, is reported
+   in its place instead of hidden. *)
+let () =
+  at_exit (fun () ->
+      if not (Atomic.get helping) then begin
+        if Atomic.get finished_at < 0 || progress () > Atomic.get finished_at then finish ();
+        measure "%d assertion(s) in %d block(s)" (Atomic.get assertions) (Atomic.get blocks);
+        let failed = Atomic.get failures in
+        if failed > 0 then begin
+          if Atomic.get randomised then
+            Printf.printf "randomised tests ran with %s\n"
+              (match Sys.getenv_opt "GRADED_TEST_SEED" with
+               | Some text when text <> "" -> Printf.sprintf "GRADED_TEST_SEED=%s, which repeats this run" text
+               | _ -> "their fixed seeds, as every run without GRADED_TEST_SEED does");
+          flush stdout;
+          (* The backtrace through the exit hooks says nothing; an exception
+             already ending the executable keeps its own, captured before
+             the hooks ran. *)
+          Printexc.record_backtrace false;
+          failwith (Printf.sprintf "%d failure(s)" failed)
+        end
+      end)
 
 let is_constructive th = World.equal (grade th) World.intuitionistic
 
@@ -217,21 +279,12 @@ let reporting ?(permitted = []) expected action =
                 (List.exists (fun line -> contains line fragment) lines)) expected;
   result
 
-(* A directory tree, its symbolic links unlinked rather than followed. *)
-let rec remove path =
-  match Unix.lstat path with
-  | { Unix.st_kind = Unix.S_DIR; _ } ->
-      Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path);
-      Unix.rmdir path
-  | _ -> Sys.remove path
-  | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
-
 let succeeds_in_child ?permitted reports body =
   match Unix.fork () with
   | 0 ->
-      let before = !failures in
+      let before = Atomic.get failures in
       (match reporting ?permitted reports body with
-       | () -> Unix._exit (if !failures > before then 1 else 0)
+       | () -> Unix._exit (if Atomic.get failures > before then 1 else 0)
        | exception error -> prerr_endline (Printexc.to_string error); Unix._exit 1)
   | pid ->
       let deadline = patient_deadline () in
@@ -242,16 +295,13 @@ let succeeds_in_child ?permitted reports body =
         | _ -> false in
       wait ()
 
-let temporary_directory prefix =
-  let directory = Filename.temp_dir prefix "" |> Unix.realpath in
-  at_exit (fun () -> remove directory);
-  directory
+let temporary_directory = Scratch.directory
 
 (* Unix socket paths are bounded at about 100 bytes, which a directory beneath
    macOS's per-user temporary directory exceeds, so this one is in /tmp. *)
 let private_sockets () =
   let directory = Filename.temp_dir ~temp_dir:"/tmp" "graded-sockets-" "" in
-  at_exit (fun () -> remove directory);
+  at_exit (fun () -> Scratch.remove directory);
   Unix.putenv "XDG_RUNTIME_DIR" directory
 
 (* Read once, before a test can change directory. *)
@@ -267,11 +317,17 @@ let built path = Filename.concat executable_directory path
    that [accepted] holds of, described by [expected]; any other outcome,
    including another exception, is reported beside it. *)
 let raises name ~expected accepted f =
-  incr assertions;
+  asserted ();
   match f () with
   | _ -> mismatch name ~expected ~actual:"no exception"
   | exception error when accepted error -> ()
   | exception error -> mismatch name ~expected ~actual:(Printexc.to_string error)
+
+let succeeds name f =
+  asserted ();
+  match f () with
+  | () -> ()
+  | exception error -> mismatch name ~expected:"it returns" ~actual:(Printexc.to_string error)
 
 let fails_with name expected f =
   raises name ~expected:(Printexc.to_string (Failure expected))
@@ -279,8 +335,8 @@ let fails_with name expected f =
 
 (* An expected refusal by a kernel operation, pinned like [fails_with]. *)
 let refused_by_kernel name expected f =
-  raises name ~expected:(Printexc.to_string (Kernel.Refused expected))
-    (function Kernel.Refused actual -> actual = expected | _ -> false) f
+  raises name ~expected:(Printexc.to_string (Kernel.Refused {origin = Kernel.Kernel_condition; reason = expected}))
+    (function Kernel.Refused {reason = actual; _} -> actual = expected | _ -> false) f
 
 (* An expected conflict between joined contexts, pinned like [fails_with]. *)
 let conflicts_with name expected f =
@@ -290,8 +346,8 @@ let conflicts_with name expected f =
 
 (* An expected refusal of what a reader wrote, pinned like [fails_with]. *)
 let refused_with name expected f =
-  raises name ~expected:(Printexc.to_string (Refusal.Refused expected))
-    (function Refusal.Refused actual -> actual = expected | _ -> false) f
+  raises name ~expected:(Printexc.to_string (Refusal.Refused {origin = Refusal.Not_applicable; reason = expected}))
+    (function Refusal.Refused {reason = actual; _} -> actual = expected | _ -> false) f
 
 (* An expected Invalid_argument, pinned like [fails_with]. *)
 let invalid_with name expected f =
@@ -307,7 +363,7 @@ let fails_reporting name expected f =
 
 let refused_reporting name expected f =
   raises name ~expected:(Printf.sprintf "Refused containing %S" expected)
-    (function Refusal.Refused actual -> contains actual expected | _ -> false) f
+    (function Refusal.Refused {reason = actual; _} -> contains actual expected | _ -> false) f
 
 (* A string reader's refusal is pinned by the first line of its report: the
    position [at] (line:column) and the reason with its code at the end of the
@@ -318,7 +374,7 @@ let refused_at name ~at expected f =
   let prefix = "<input>:" ^ at ^ ": " in
   raises name ~expected:(Printf.sprintf "Refused whose first line starts %S and ends %S" prefix expected)
     (function
-      | Refusal.Refused actual ->
+      | Refusal.Refused {reason = actual; _} ->
           let first = List.hd (String.split_on_char '\n' actual) in
           String.starts_with ~prefix first && String.ends_with ~suffix:expected first
       | _ -> false) f
@@ -350,7 +406,7 @@ let check_document ?control ?extensions ?(imports = []) ?(uri = "memory:///Examp
 
 (* An outcome that must succeed, reporting the diagnostic where it does not. *)
 let check_ok name outcome =
-  incr assertions;
+  asserted ();
   match outcome with
   | Ok _ -> ()
   | Error diagnostic -> check (name ^ ": " ^ Diagnostic.to_string diagnostic) false

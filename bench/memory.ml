@@ -55,7 +55,7 @@ let () =
   Printf.printf "live=%.0f MiB\n%!" (mib live);
   let size name value = Printf.printf "%-34s %8.1f MiB\n%!" name (mib (Obj.reachable_words (Obj.repr value))) in
   size "all entries" entries;
-  let checked = List.filter_map (fun (entry : Theory_loader.entry) -> entry.checked) entries in
+  let checked = List.filter_map (fun (entry : Theory_loader.entry) -> Theory_loader.checked entry) entries in
   let results = List.concat_map (fun (checked : Theory_document.checked) -> checked.results) checked in
   Printf.printf "commands=%d\n" (List.length results);
   size "theories (final)" (List.map (fun (entry : Theory_loader.entry) -> entry.theory) entries);
@@ -71,13 +71,13 @@ let () =
   (* What the requested theory's entry holds in observations, forced or not. *)
   (match List.rev (Theory_loader.entries cache) with
    | (_, root) :: _ ->
-       let results = (Option.get root.checked).results in
+       let results = (Option.get (Theory_loader.checked root)).results in
        size "root entry" root;
        size "root observations (as kept)" (List.map (fun (r : Theory_document.result) -> Obj.repr r.proof) results)
    | [] -> ());
   if phase = "presentation" then begin
     let presentations = List.filter_map (fun (name, (entry : Theory_loader.entry)) ->
-        Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) entry.checked)
+        Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) (Theory_loader.checked entry))
         (Theory_loader.entries cache) in
     let projected = List.map snd presentations in
     let results = List.concat_map (fun (theory : Theory_document.Presentation.t) -> theory.results) projected in
@@ -96,7 +96,7 @@ let () =
     ignore presentations
   end else if phase = "html" then begin
     let theories = List.filter_map (fun (name, (entry : Theory_loader.entry)) ->
-        Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) entry.checked)
+        Option.map (fun checked -> name, Theory_document.presentation_of_checked checked) (Theory_loader.checked entry))
         (Theory_loader.entries cache) in
     let output = Filename.temp_file "graded-memory-site-" "" in
     Sys.remove output;
@@ -105,7 +105,7 @@ let () =
       Gc.compact ();
       report "before raw html";
       let started = Unix.gettimeofday () in
-      let rendered = Site_fixture.write ~jobs ~asset_root:library ~base
+      let rendered = Site_fixture.write ~jobs ~asset_root:(fun _ -> Some library) ~base
           ~output ~roots:[Theory_name.of_string root] theories in
       Printf.printf "rendered pages=%d declarations=%d seconds=%.1f\n%!"
         rendered.pages rendered.declarations (Unix.gettimeofday () -. started);

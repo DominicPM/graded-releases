@@ -14,7 +14,11 @@
       matched, by the unconditional rules of its head and the procedures
       keyed on that head or on none: a rule stated in successors, such as
       [(n + n) mod Suc (Suc Zero) = Zero], meets [(n + n) mod 2], whose
-      numeral the folding of closed arithmetic keeps whole.
+      numeral the folding of closed arithmetic keeps whole.  So is a
+      numeral at a carrier of the left side that holds no variable the rule
+      matches, as the [2] of a goal's fact [c ⋅ l / 2 = k], which a goal
+      meets as [c ⋅ l / (1 + 1)] where the numeral's equations are in the
+      simpset.
     - {e congruence rules}, which say how to descend into the subterms of a
       term and what may be assumed while doing so.  With the standard
       {!conj_cong} and {!imp_cong}, the left conjunct of a conjunction is
@@ -74,14 +78,28 @@ val basic_ss : simpset
 (** Add the rewrite rules a theorem yields: its conjuncts are split, its
     antecedents become conditions, and a conclusion that is not an
     equation becomes one, with [¬p] giving [p = ⊥] and anything else
-    [p = ⊤].  A rule that cannot rewrite is ignored — one whose left side
-    is a variable, or is contained in its right side, or that leaves a
-    variable of its right side or conditions undetermined, or whose right
-    side or conditions have a type variable its left side lacks — and each
-    one ignored is reported to the trace of {!configure}. *)
+    [p = ⊤].  A local fact, resting on hypotheses, is also read through
+    the simpset's readings, [∀x ← c. Q x] as [∀x. x ∈ c ⇒ Q x].
+
+    A rule cannot rewrite when its left side is a variable, or occurs in
+    its right side, or when it leaves a variable of its right side or
+    conditions undetermined, gives its right side or conditions a type
+    variable its left side lacks, has a quantified condition that matches
+    its left side again, rewrites a closed term to a local variable or a
+    constant to a term on one, or would close a cycle with the simpset's
+    rules.  Of these, an equation whose left side is a variable, or that
+    loops, closes a cycle, or rewrites a closed term or a constant so, may
+    be the wrong way round, and is read from right to left if that can
+    rewrite.  Otherwise the rule is dropped, and a conjunct whose
+    statement is a quantification, implication or equation gives instead
+    the rule [statement = ⊤], which closes that statement where the goal
+    says it outright.  Each reversal, rule and dropped rule is reported to
+    the trace of {!configure}. *)
 val addsimps : ?strict:bool -> simpset -> thm list -> simpset
-(** With [strict:true], reject unusable rewrite rules rather than ignoring them.
-    Explicit source attributes use this mode to report failed registrations. *)
+(** With [strict:true], register every rule exactly as it is written,
+    neither reversed nor replaced by its statement, and raise
+    {!Refusal.Refused} for one that cannot rewrite. Explicit source
+    attributes use this mode to report failed registrations. *)
 
 (** [addsimps_opened ss variables theorems] adds the rules of each
     [∀variables. th], read from [th] itself, the statement already
@@ -493,6 +511,22 @@ val merge : simpset list -> simpset
     congruences or solver policies are refused with {!Context_merge.Conflict}. Resource limits take the
     stricter value. Active per-invocation state cannot be imported. *)
 
+val rejoin : before:simpset -> joined:simpset -> simpset -> simpset -> simpset
+(** [rejoin ~before ~joined simpset other], where [joined] is
+    [merge [before; other]], is [merge [simpset; other]], made from [joined]
+    by joining again only what [simpset] changed of [before]: the rules of
+    the heads at which the two differ, and each other field the two do not
+    share physically. A theory's successive simpsets each joined with one
+    other, as support joins them with the hidden theories', cost
+    what each adds rather than the whole join. *)
+
+val disagreement : simpset -> simpset -> string option
+(** The first part at which two simpsets differ, or [None]: their rules,
+    congruences, split rules, procedures, readings, avoided variables and
+    dictionaries compared physically and in order, their dictionary types
+    in order, and their limits. A validation compares a join made in two
+    ways with it. *)
+
 val forget_indexes : simpset -> unit
 (** Drop the discrimination nets the simpset's rewrites have been indexed
     by so far, as built on first use; a later use builds them again.
@@ -503,3 +537,13 @@ val difference : simpset -> simpset -> simpset
 (** The rewrites, split rules, congruences, procedures and dictionary
     registrations of the first simpset absent from the second, which it
     extends; every other setting is the first's. *)
+
+val same_registrations : simpset -> simpset -> bool
+(** Whether two simpsets hold the same rules, splits, congruences,
+    procedures, readings and dictionary equations, in the same order, the
+    theorems compared structurally ({!Syntax.compare_thm}) and procedures by
+    name: what {!difference} keeps. *)
+
+val same_whole : simpset -> simpset -> bool
+(** Whether two simpsets know the same class dictionary types and class
+    operations, by name: what {!difference} keeps whole. *)

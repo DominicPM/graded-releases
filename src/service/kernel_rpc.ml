@@ -4,7 +4,7 @@ open Graded_wire
 open Kernel_request
 open Codec
 
-let name = map (fun parts -> try Ident.make parts with Refusal.Refused message -> reject message) Ident.components (list string)
+let name = map (fun parts -> try Ident.make parts with Refusal.Refused {reason = message; _} -> reject message) Ident.components (list string)
 
 let world = {
   encode = (fun value -> Json.String (World_name.name value));

@@ -43,6 +43,27 @@ let () =
       let compatibility = Work_budget.with_limit ~steps:1000000 ~poll:(fun () -> ()) (fun () ->
         Container_compatibility.relator source ~derived:relator.constant ~rules:relator.equations ~constant:related
           ~equations:related_equations) in
+      (* The proof does some tens of thousands of units of work, none of
+         them charged to the budget of the proof that wants it. *)
+      check "a compatibility proof works on a count of its own, not the budget of the proof that wants it"
+        (match Work_budget.with_limit ~steps:5000 ~poll:(fun () -> ()) (fun () ->
+             Container_compatibility.relator source ~derived:relator.constant ~rules:relator.equations ~constant:related
+               ~equations:related_equations) with
+         | _ -> true
+         | exception Work_budget.Exhausted -> false);
+      (* Uncharged work still runs the observations of the scopes around
+         it, so a request that is cancelled stops the proof. All the work
+         charged outside the proof is less than 5,000 units, under 80 polls
+         at one in 64, and the proof makes some 340: the 151st poll falls
+         within it. *)
+      let polls = ref 0 in
+      let control = Search_control.start { Search_control.default with cancelled = (fun () -> incr polls; !polls > 150) } in
+      check "a compatibility proof stops when the request that wants it is cancelled"
+        (match Search_control.observe control (fun () ->
+             Container_compatibility.relator source ~derived:relator.constant ~rules:relator.equations ~constant:related
+               ~equations:related_equations) with
+         | _ -> false
+         | exception Search_control.Cancelled -> true);
       let preserves = Container_recursive_datatype.relation_preserves prepared relator in
       let preserves = Rewrite.pure_rewrite_rule [compatibility] preserves in
       let related_monotone = Work_budget.with_limit ~steps:1000000 ~poll:(fun () -> ()) (fun () ->

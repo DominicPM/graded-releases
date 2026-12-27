@@ -57,5 +57,6 @@ val code : string
 
 val describe : exn -> string
 (** The text a boundary reports for an exception it treats as an internal
-    error: [internal invariant violated: fault] for [Violated fault], and
+    error: [internal invariant violated: fault] for [Violated fault], the
+    reason of a refusal of origin {!Refusal.Fault}, and
     [Printexc.to_string]'s text for any other exception. *)

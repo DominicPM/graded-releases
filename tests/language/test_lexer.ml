@@ -437,6 +437,17 @@ let record = { contents = { contents = '}' } }
       check "the innermost unclosed comment is the one reported" (match failure "/* a /* b" with
           | Some diagnostic -> diagnostic.primary.start = 5
           | None -> false);
+      List.iter (fun (text, literal) ->
+          check ("an unclosed " ^ literal ^ " literal is reported at its opening quote, with where the input ends: " ^ text)
+            (match failure text with
+             | Some diagnostic ->
+                 (Diagnostic.code_name diagnostic.code) = "lex.unterminated" && diagnostic.primary.start = 2
+                 && diagnostic.primary.stop = 3 && diagnostic.message = "unterminated " ^ literal ^ " literal"
+                 && (match diagnostic.related with
+                     | [{range; message = "the input ends here"}] -> range.start = String.length text && range.stop = range.start
+                     | _ -> false)
+             | None -> false))
+        ["x \"a long\nstring", "string"; "x \"ends in an escape \\", "string"; "x '", "character"];
       List.iter (fun (character, description, replacement) ->
           check ("an invisible character is rejected: " ^ description) (match failure ("x" ^ character ^ "y") with
               | Some diagnostic ->
@@ -454,7 +465,10 @@ let record = { contents = { contents = '}' } }
           "\u{2003}", "a typographic space (U+2003)", " ";
           "\u{3000}", "an ideographic space (U+3000)", " ";
           "\u{2028}", "a line separator (U+2028)", "";
-          "\u{E000}", "a private-use character (U+E000)", "" ];
+          "\u{E000}", "a private-use character (U+E000)", "";
+          "\b", "a control character (U+0008)", "";
+          "\012", "a control character (U+000C)", " ";
+          "\127", "a control character (U+007F)", "" ];
       check "an invisible character in a comment is the comment's own" (failure "/* \u{00A0} */ x" = None);
       (* One spelling for each name: a precomposed letter is refused with
          the decomposed spelling that reads as the name or type variable. *)

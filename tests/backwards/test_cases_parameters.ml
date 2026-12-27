@@ -7,6 +7,7 @@ open import Arithmetic.Natural.Basic
 open import Arithmetic.Natural.Comparison
 import Arithmetic.Natural.Decision
 open import Data.Boolean.Basic
+open import Data.List.Basic
 open import Order.Linear
 
 /// Two distinct cases with a constructive exhaustive split.
@@ -82,6 +83,28 @@ next
   then show ?thesis
     by simp
 qed
+
+/// A case analysis on a Boolean test rewrites nothing: the goal keeps the
+/// call [length (a # xs)] that [length]'s equation would write as a
+/// successor, so a fact stated with that call closes it by assumption.
+lemma boolean_test_keeps_goal:
+  fixes a b : ℕ
+    and xs : list ℕ
+    and P : ℕ → prop
+  assumes P (length (a # xs))
+  shows P (length (a # xs))
+using assms by (cases (a ≤? b)) assumption
+
+/// A fact whose left side the simplifier would rewrite does not rewrite the
+/// simplified goal when it is cited as a rule, but it does as a premise, which
+/// is simplified as the goal is.
+lemma boolean_test_premise:
+  fixes a b : ℕ
+    and xs : list ℕ
+    and P : ℕ → prop
+  assumes P (length (a # xs))
+  shows P (length (if a ≤? b then a # xs else a # xs))
+using assms by (cases (a ≤? b)) simp
 |}
 
 let theory = checked.theory

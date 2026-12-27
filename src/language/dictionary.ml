@@ -182,7 +182,7 @@ let resolve ?(coherent_parents = false) (context : Syntax_context.t) ~scope targ
       | Type_variable _ | Type_application _ -> Error (show target ^ " is not a class") in
   (* A registry that disagrees with the signature makes the kernel's
      constructors fail; that is still an answer of this function's type. *)
-  try find 0 [] target with Refusal.Refused message ->
+  try find 0 [] target with Refusal.Refused {reason = message; _} ->
     Error ("cannot resolve a dictionary for " ^ show target ^ ": " ^ message)
 
 let coherence (context : Syntax_context.t) dictionaries =
@@ -250,7 +250,7 @@ let requirements (context : Syntax_context.t) target =
                       | [] -> Error ("there is no instance " ^ Ident.basename type_class ^ " " ^ head)
                       | _ -> Error ("more than one generic instance can resolve " ^ show target))))
       | Type_variable _ | Type_application _ -> Error (show target ^ " is not a class") in
-  try find 0 [] target with Refusal.Refused message ->
+  try find 0 [] target with Refusal.Refused {reason = message; _} ->
     Error ("cannot resolve a dictionary for " ^ show target ^ ": " ^ message)
 
 let hidden_route (context : Syntax_context.t) tm =
@@ -285,7 +285,7 @@ let rank = function Visible -> 2 | Hidden_only -> 1 | Impossible -> 0
 let better left right = if rank left >= rank right then left else right
 let worse left right = if rank left <= rank right then left else right
 
-let satisfiable (context : Syntax_context.t) ~scope target =
+let satisfiable ?(determined = fun _ -> false) (context : Syntax_context.t) ~scope target =
   let state = context.Syntax_context.classes in
   (* A dictionary of the scope at a compound carrier gives the class there,
      as {!resolve} takes it before any instance. *)
@@ -297,15 +297,21 @@ let satisfiable (context : Syntax_context.t) ~scope target =
             | Unique _ -> true
             | Unreachable -> false)
         | (Some _ | None), (Type_variable _ | Type_application _) -> false) scope in
+  (* A type variable nothing can solve any more stays what it is. *)
+  let undetermined = function
+    | Type_variable name -> not (determined name)
+    | Type_application _ -> false in
   (* An instance at a closed compound type is found only at that type, so a
-     type with its head constructor and a variable in its arguments may yet
-     reach it. *)
+     type with its head constructor and an undetermined variable in its
+     arguments may yet reach it. *)
   let closed_ahead type_class argument = match argument with
-    | Type_application ({ name = head; _ }, _, _) when type_variables argument <> [] ->
+    | Type_application ({ name = head; _ }, _, _) when List.exists undetermined (type_variables argument) ->
         Class_registry.closed_at_head state ~type_class ~head
     | Type_variable _ | Type_application _ -> false in
-  (* A type variable can be given a dictionary by the scope, and anything
-     resolution cannot settle, such as a cycle, is left possible. *)
+  (* An undetermined type variable can be given a dictionary by a scope;
+     a determined one only by this scope or by an instance at every type,
+     as {!resolve} gives it. Anything resolution cannot settle, such as a
+     cycle, is left possible. *)
   let rec possible depth visiting target =
     Work_budget.step ();
     if depth > depth_limit || List.exists (type_equal target) visiting then Visible
@@ -324,8 +330,9 @@ let satisfiable (context : Syntax_context.t) ~scope target =
               List.fold_left (fun found instance -> better found (applies instance)) Impossible
                 (Class_registry.generic_instances state ~type_class) in
             match argument with
-            | Type_variable _ -> Visible
-            | Type_application _ when scoped type_class argument -> Visible
+            | Type_variable _ when undetermined argument -> Visible
+            | Type_variable _ | Type_application _ when scoped type_class argument -> Visible
+            | Type_variable _ -> generic ()
             | Type_application _ -> (
                 match Class_registry.find_at state ~type_class argument with
                 | Some instance -> applies instance

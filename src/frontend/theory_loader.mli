@@ -17,33 +17,71 @@ type navigation
     they last resolved to: a cache, so that a warm entry whose links resolve
     as before is neither lexed nor resolved again. *)
 
+(** What an entry holds of its theory's check. An entry released
+    ({!release}) serves importers, but no load that requests its theory,
+    which is checked again; one released whole serves no later load at
+    all. *)
+type held =
+  | Base  (** The built-in base, which has no checked document. *)
+  | Whole of Theory_document.checked  (** The checked document with its commands' results. *)
+  | Without_results of Theory_document.checked
+      (** The checked document without its commands' results
+          ({!Theory_document.without_results}), as the entries a session
+          keeps for importers are. *)
+  | Released
+      (** Released whole, keeping only its identity and, as its [theory],
+          what importers read of it ({!Theory.for_importers}). *)
+
 type entry = private {
-  checked : Theory_document.checked option;
-  (** [None] for the built-in base, and for an entry released whole
-      ({!release}). *)
-  released : bool;
-  (** Whether [checked] went without its commands' results
-      ({!Theory_document.without_results}), as the entries a session keeps
-      for importers do, or went entirely: such an entry serves importers,
-      but no load that requests its theory, which is checked again, and one
-      without its checked document serves no later load at all. *)
+  held : held;
   theory : Theory.t;
   dependencies : (Theory_name.t * Theory.t) list;
   identity : import_identity;
   navigation : navigation;
+  interface : string option Deferred.t;
+      (** The interface digest of the theory the entry publishes
+          ({!Theory_interface.digest}), taken when first needed. A recheck
+          whose digest equals it keeps publishing that theory, under its
+          identity, so that importers are not checked again; the entry then
+          holds the recheck's document, and its [theory] is still the one
+          published before. *)
 }
+
+val checked : entry -> Theory_document.checked option
+(** The checked document an entry holds, with or without its commands'
+    results: [None] for the base and for an entry released whole. *)
 
 type identity_view =
   | Builtin_source of Theory_name.t
-  | Checked_source of { name : Theory_name.t; source : Source.t; imports : import_identity list; reusable : bool }
+  | Checked_source of { name : Theory_name.t; source : Source.t; imports : import_identity list; reusable : bool;
+                        interface : string option option }
+      (** [interface] is the theory's interface digest
+          ({!Theory_interface.digest}) once taken: [None] until then, and
+          [Some None] for a theory with none. A load takes the digests of a
+          theory's imports before asking its verifier about the theory. *)
 
 val identity_view : import_identity -> identity_view
 (** Read-only source inputs for a portable input key. This is not proof
     evidence and exposes no way to manufacture a checked identity. *)
 
+val closure_lookup : (Theory_name.t -> Source.t -> 'key) -> import_identity list ->
+  'key -> (Theory_name.t * Source.t) option
+(** [closure_lookup project imports key] is the checked theory of the
+    transitive import closure of [imports], themselves included, that
+    [project] gives [key], with its source: the first such theory a
+    breadth-first walk from [imports] reaches, each key once. The walk goes
+    only as far as each lookup needs, so a near import is found without
+    crossing the ancestry of another, and a key the closure lacks costs one
+    walk of it. Built-in theories are not looked at. Safe to call from
+    several domains. *)
+
 type verification_input = {
   verification_base : Theory.t * import_identity;
   verification_document : Theory_syntax.t;
+  (** Its name and source, which a session keys on; in a check releasing
+      {!Documents}, perhaps only the header of an import ({!create}'s
+      [vouched]), whose whole document {!install} is then given if it is
+      wanted. *)
   verification_imports : (Theory_name.t * Theory.t * import_identity) list;
   verification_control : Search_control.t;
 }
@@ -53,11 +91,36 @@ type verification_session = {
   (** Stored theorems for the theory's obligations ({!Theory_document.image}).
       The loader offers them only to a theory it loads as an import, never to
       a requested root, whose authored proofs always execute. *)
+  interface : string option option;
+  (** The interface digest of the theory {!install} installs, as the pack
+      its image was read from records it ({!Pack.interface}), or [None] when
+      none does. The loader names the installed theory by it in its
+      importers' keys in place of taking {!Theory_interface.digest} of it,
+      which gives the same digest. *)
+  exportable : bool;
+  (** Whether the theory's image reads alike over {!Theory.export_join} of
+      its imports as over the theory its imports joined. The loader then
+      installs an import that keeps no document past its importers, and
+      whose [interface] is known, over that join ({!install_exported}),
+      and lets no other load share it: what the theory exports, its own
+      declarations, is what it would have been, but its imports' facts are
+      not joined into it. *)
+  install_exported : linked:(string -> bool) -> Theory_syntax.t -> Theory.t -> Theory_document.checked option;
+  (** [install_exported ~linked document view] is the theory installed
+      whole from its image over [view], {!Theory.export_join} of its
+      imports, with its documentation resolved as its image records, or
+      [None] where that is not how resolving it again with the theories
+      [linked] names would resolve it, or the image is not
+      [exportable]. *)
   observe_proved : Theory_document.proved_obligation -> unit;
-  install : Theory.t -> Theory_document.checked option;
-  (** The theory installed whole from its image over the theory its imports
-      joined, elaborating none of its commands, or [None] to check it. The
-      loader asks only for an import, never for a requested root. *)
+  install : Theory_syntax.t -> Theory.t -> Theory_document.checked option;
+  (** [install document initial] is the theory installed whole from its
+      image over the theory [initial] its imports joined, elaborating none
+      of its commands, or [None] to check it. The loader asks only for an
+      import, never for a requested root. [document] is the session's own,
+      or, for a session opened on an import's header, either that header,
+      when the import keeps no document past its importers and [interface]
+      is known, or its whole document. *)
   complete_theory : Theory_document.checked -> unit;
   close_verification : unit -> unit;
 }
@@ -83,8 +146,27 @@ type verifier = verification_input -> verification_session option
     open a session again. A verifier must treat a bad or missing image as a
     fallback to source and preserve cancellation and resource exhaustion. *)
 
-val create : ?verifier:verifier -> Theory.t -> t
-(** The supplied base is a built-in theory and needs no source resolver. *)
+val create : ?verifier:verifier -> ?recorded:(Theory_name.t -> float option) ->
+  ?admit:(importer:Theory_name.t -> Theory_name.t -> (unit, string) result) ->
+  ?vouched:(Theory_name.t -> Source.t -> bool) -> Theory.t -> t
+(** The supplied base is a built-in theory and needs no source resolver.
+    [admit] says whether a theory may import another, as the libraries of a
+    library path do ([Graded_editor.Library.admits]); by default every
+    import is admitted. Discovery asks it about every import, the prelude's
+    implicit one included, and rejects one it refuses with an
+    [import.boundary] diagnostic at the import, giving its reason.
+    [vouched] says whether an image store vouches that this front end read
+    exactly this source of the named theory without failure, as a pack of
+    its images does ({!Theory_image.vouches}); by default none is. A check
+    releasing {!Documents} then reads only the import's header until it
+    wants the rest, so a caller that reads an import's commands from what
+    [on_checked] shows it gives none. [recorded] says how many seconds a
+    theory's latest check took, where that is known, as
+    {!Theory_image.recorded_seconds} does; by default nothing is. A load
+    dispatches first the theory with the longest path of checking still to
+    do above it to the load's roots, each theory on it weighing its recorded
+    seconds, or without a record its source's size at the rate at which the
+    recorded theories of the load were checked. *)
 
 val entries : t -> (Theory_name.t * entry) list
 (** The checked theories of the current dependency closure, by name. *)
@@ -114,6 +196,9 @@ type profile_command = {
   heading : string;
   seconds : float;
   outcome : Theory_document.command_outcome;
+  methods : string list;
+  (** The methods its proofs called and the engines they entered, as
+      {!Theory_document.timing.methods} names them; none if it was interrupted. *)
   phases : (string * float) list;
   counts : (string * int) list;
 }
@@ -133,6 +218,8 @@ type profile_timing = {
   image_read_seconds : float;
   document_seconds : float;
   image_record_seconds : float;
+  document_steps : int;
+  document_uncharged_steps : int;
 }
 
 type profile_event =
@@ -157,7 +244,21 @@ type profile_event =
     were used. The slowest executed command, if any, is timed at the
     execution boundary and identified by its zero-based source line.
     Ties retain the first command. Values in different rows may overlap
-    in real time. *)
+    in real time.
+
+    [document_steps] counts the work units ({!Work_budget}) that checking
+    the theory's commands charged on its checking domain, and is zero when
+    no command ran. When no stored proof certificate discharged an
+    obligation it depends on the theory, its imports and the prover, not
+    on the machine, so it compares the cost of a check across builds.
+    [document_uncharged_steps] counts the work units charged on that domain
+    within the uncharged sections of the check
+    ({!Work_budget.measured_uncharged}): computing values that are shared
+    or cached, such as deferred values and a theory's tables, which
+    [document_steps] leaves out. Which theory computes a shared value first
+    depends on what was checked before it, so this count varies with the
+    order of a closure's checks, but a markedly larger count across builds
+    shows work the charged count cannot. *)
 
 type profile_observer = {
   now : unit -> float;
@@ -230,7 +331,7 @@ val consume : ?jobs:int -> t -> read:(Theory_name.t -> (Source.t, string) result
 val load : ?jobs:int -> ?max_theories:int -> ?max_depth:int -> ?control:Search_control.t -> ?on_steps:(int -> unit) ->
   ?backend:Theory_document.backend -> ?on_failure:(Theory_document.prefix -> unit) ->
   ?on_progress:(Theory_document.progress -> unit) -> ?on_activity:(activity -> unit) -> ?concurrent_reads:bool ->
-  t -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t ->
+  ?fork_proofs:bool -> t -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t ->
   (t * entry, Diagnostic.t) result
 (** Check independent theories concurrently after all imports succeed. [jobs]
     defaults to {!Theory_scheduler.default_jobs}, the processor's cores; one
@@ -258,6 +359,9 @@ val load : ?jobs:int -> ?max_theories:int -> ?max_depth:int -> ?control:Search_c
     closure used under its allowance; a reused theory uses none. [on_failure]
     receives the commands that checked of the first canonical failure, the
     one the load is rejected with. Cancellation joins all workers.
+    [fork_proofs] (default [false]) forks proofs as for {!check}; only the
+    editor's checks of its documents ask for it, never a research
+    session's loads, whose every result must be final when it is read.
     Reuse requires unchanged source and checked dependency identities. A
     metadata-only revision relocation preserves identity only when its source
     text, actual nominal declarations and checked import identities agree.
@@ -297,17 +401,35 @@ type release =
           the document, the theories and the identity, which importers and
           warm reuse need. *)
   | Documents
-      (** Only the theories and the identity, which the importers of this
-          check need: a caller that will not load again over the returned
-          loader, as a site build, holds no theory's parsed document. An
-          ancestor of a theory an extension host checks keeps its document,
-          as with {!Results}, for the host. A later load checks a theory
-          released so again, and so the theories importing it. *)
+      (** Only what the importers of this check read of its theory
+          ({!Theory.for_importers}), and its identity, until they have all
+          taken it: a caller that will not load again over the returned
+          loader, as a site build or a command-line check, holds no theory's
+          parsed document, nor the tables its imports joined, nor any theory
+          no importer still needs. The returned loader keeps only the
+          requested theory, released so. An ancestor of a theory an
+          extension host checks keeps its document, as with {!Results}, for
+          the host. A later load checks a theory released so again, and so
+          the theories importing it.
+
+          Such a check reads only the header ({!Theory_syntax.parse_header})
+          of an import that {!create}'s [vouched] accepts and that is
+          neither requested nor edited, and installs it over that header when
+          its whole image is current and the pack it is read from records its
+          interface digest; otherwise it reads the import whole before
+          checking it. [on_checked] is then shown that import's document as
+          its header. Where its image reads alike over the join of what its
+          imports declare themselves ({!Theory.export_join}), as most do, it
+          is installed over that join, with its documentation resolved as
+          its image records: [on_checked] is shown a theory that holds its
+          own declarations and what its imports join of their classes,
+          locales and signatures, but not their facts or registrations, and
+          its importers join what it exports, as they would have. *)
 
 val check : ?jobs:int -> ?max_theories:int -> ?max_depth:int -> ?control:Search_control.t -> ?on_steps:(int -> unit) ->
   ?backend:Theory_document.backend -> ?on_activity:(activity -> unit) -> ?concurrent_reads:bool ->
-  ?on_checked:(Theory_name.t -> Theory_document.checked -> unit) -> ?release:release ->
-  t -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t ->
+  ?on_checked:(Theory_name.t -> Theory_document.checked -> unit) -> ?on_profile:profile_observer -> ?release:release ->
+  ?fork_proofs:bool -> t -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t ->
   (t * (Theory_name.t * status) list, Diagnostic.t) result
 (** Check a theory and everything it imports as {!load} does, except that a
     theory that fails blocks only the theories importing it, directly or not:
@@ -331,16 +453,22 @@ val check : ?jobs:int -> ?max_theories:int -> ?max_depth:int -> ?control:Search_
     running embedded OCaml keeps everything for the extension hosts of its
     importers. A later load over the returned loader reuses an entry
     released to its {!Results} without checking it again, unless it requests
-    that theory; [on_checked] does not see it again. *)
+    that theory; [on_checked] does not see it again. [on_profile] observes
+    the closure's timings and work, as for {!shared_check}, and must be
+    thread-safe. [fork_proofs] (default [false]) lets each theory checked from
+    source fork its proofs onto the places of the load its theories leave
+    idle, as {!Theory_document.check} does with [places], never using more
+    domains than [jobs] in all. *)
 
 val check_publication : ?jobs:int -> ?control:Search_control.t -> ?on_steps:(int -> unit) ->
   ?backend:Theory_document.backend -> ?on_activity:(activity -> unit) ->
   ?on_imports:(Theory_name.t -> Theory_name.t list -> unit) ->
   on_checked:(Theory_name.t -> Theory_document.checked -> unit) -> ?verifier:verifier ->
+  ?recorded:(Theory_name.t -> float option) -> ?admit:(importer:Theory_name.t -> Theory_name.t -> (unit, string) result) ->
   Theory.t -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t ->
   ((Theory_name.t * status) list, Diagnostic.t) result
 (** A fresh check for publication, with the callbacks and canonical verdicts
-    of {!check}. Without extension hosts, a checked entry is kept only until
+    of {!check}, admitting imports as {!create} does. Without extension hosts, a checked entry is kept only until
     its last direct importer acquires it. Hosted closures retain their
     ordinary document lifetime until the check returns. [on_imports] reports
     a passing theory's direct imports on the coordinator before publishing it. *)
@@ -362,7 +490,13 @@ type authority
     diagnostic is {!Diagnostic.t.exhausted}, or whose category is internal,
     is never retained: neither is a verdict on the source, so it retries.
     A retained failure reached over a theory since superseded, and a
-    proposal over a superseded identity, are dropped. Overlapping checks of
+    proposal over a superseded identity, are dropped; so is every warm entry
+    checked over a superseded identity, directly or through other warm
+    entries, since no load takes it again. Only the theories most recently
+    asked about their commands, at most 16, keep their commands' results;
+    every other entry keeps what importers and later loads read of it, and a
+    load asking about its commands checks it again, keeping the theory and
+    identity its importers hold while the interface they observe is unchanged. Overlapping checks of
     one theory at different sources or dependencies are each awaited by the
     loads sharing them; an import read at another revision of the same text
     is shared, a root only at its own revision. A shared check belongs to
@@ -375,8 +509,9 @@ type authority
     own. A load whose control was cancelled while it led a check others
     await ends with its cancellation once the check has ended. *)
 
-val authority : ?verifier:verifier -> ?source_exists:(Theory_name.t -> bool) -> ?retention:int -> ?retained_bytes:int ->
-  Theory.t -> authority
+val authority : ?verifier:verifier -> ?recorded:(Theory_name.t -> float option) ->
+  ?admit:(importer:Theory_name.t -> Theory_name.t -> (unit, string) result) -> ?source_exists:(Theory_name.t -> bool) ->
+  ?retention:int -> ?retained_bytes:int -> Theory.t -> authority
 (** [source_exists] is a server-owned diagnostic resolver. It must not
     capture an invocation, sources, proposals, overlays or request controls.
     Its default reports unavailable. A load's diagnostics know whether each
@@ -384,12 +519,16 @@ val authority : ?verifier:verifier -> ?source_exists:(Theory_name.t -> bool) -> 
     the resolver never reads through a load's reader, so a diagnostic adds
     nothing to what the load depends on. These scalar observations survive
     for deferred proof diagnostics, while the reader is released.
-    [retention], default 8192, bounds the canonical entries the authority
-    owns strongly: it keeps those a load published or reused most
-    recently, evicting the least recently used beyond it. [retained_bytes]
+    [retention], default 65,536, a safety cap, bounds the canonical entries the authority
+    owns strongly. Owning an entry owns the entries of the imports it holds
+    too, so that the entries owned are those kept reachable. Beyond the
+    bound it evicts the least recently used entry that no owned entry
+    imports, since an import an owned entry holds frees nothing when it
+    goes; only where every other entry is imported, as by a chain of
+    imports longer than the bound, the least recently used. [retained_bytes]
     bounds what they hold in memory, as estimated from the size of each
     theory's source and whether it keeps its commands' results; by default
-    a quarter of physical memory, when the host reports it, else nothing.
+    40% of physical memory, when the host reports it, else nothing.
     The entry most recently used is kept whatever its size. *)
 
 type trimmed = { hot : int; proposals : int; failures : int }
@@ -404,19 +543,24 @@ val trim_caches : authority -> trimmed option
     entries no longer owned elsewhere. Revision advances if roots were
     removed, without changing any checked theorem. *)
 
-val relieve_pressure : ?keep_proposals:bool -> authority -> trimmed option
+val relieve_pressure : ?keep_proposals:bool -> ?all:bool -> authority -> trimmed option
 (** As {!trim_caches}, under confirmed memory pressure, but incrementally:
-    drop the least recently used quarter of the hot entries, other than the
-    roots of the latest loads, and the oldest quarter of the proposals and
+    drop up to a quarter of the hot entries, each the least recently used
+    that no hot entry imports and that is not a root of the latest loads
+    (so never one such a root imports), and the oldest quarter of the proposals and
     failed prefixes, reporting how many of each went. [keep_proposals]
-    leaves checked proposals available for promotion during an application. *)
+    leaves checked proposals available for promotion during an application.
+    With [all], every hot entry goes, those of the latest roots included, as
+    the authority's registered relief asks while a full collection confirms
+    live data near exhausting the host ({!Runtime_memory.live_confirmed_dangerous}). *)
 
 val on_publish : authority -> (unit -> unit) -> unit
 (** [on_publish authority listener] calls [listener] after each outcome, checked
     or failed, that a load publishes into the authority, on the publishing
     domain while it holds the authority. [listener] must be brief and must not
     use the authority; it may, for instance, wake another domain to read
-    {!observations}. *)
+    {!observations}. A defect it raises is recorded in {!usage.faults}, and
+    the other listeners still run. *)
 
 val revision : authority -> int
 (** How many times loads have changed the outcomes the authority retains, by
@@ -452,7 +596,7 @@ val workspace : authority -> read:(Theory_name.t -> (Source.t, string) result) -
 val shared_load : ?jobs:int -> ?publish:bool -> ?max_theories:int -> ?max_depth:int -> ?control:Search_control.t -> ?on_steps:(int -> unit) ->
   ?backend:Theory_document.backend -> ?on_failure:(Theory_document.prefix -> unit) ->
   ?on_progress:(Theory_document.progress -> unit) -> ?on_activity:(activity -> unit) -> ?requester:string ->
-  ?concurrent_reads:bool -> authority -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t ->
+  ?concurrent_reads:bool -> ?fork_proofs:bool -> authority -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t ->
   (t * entry, Diagnostic.t) result
 (** Load with retained warm closures and ordinary source/dependency
     validation, against an immutable snapshot of the authority. Evicted
@@ -467,16 +611,21 @@ val shared_load : ?jobs:int -> ?publish:bool -> ?max_theories:int -> ?max_depth:
     for a theory this load checks is told of [requester] (default
     ["another request"]). [publish:false] checks a private source proposal
     without publishing anything. The load has the demand of its caller
-    ({!Theory_scheduler.within}). Discovery, and [concurrent_reads], are
-    as for {!load}. *)
+    ({!Theory_scheduler.within}). Discovery, [concurrent_reads] and
+    [fork_proofs] are as for {!load}: a theory published from a check that
+    forked proofs is the one an ordered check publishes, so a research
+    session reading it reads a final result. *)
 
 val shared_check : ?jobs:int -> ?max_theories:int -> ?max_depth:int -> ?control:Search_control.t -> ?on_steps:(int -> unit) ->
   ?backend:Theory_document.backend -> ?on_activity:(activity -> unit) ->
-  ?on_profile:profile_observer -> ?requester:string -> ?concurrent_reads:bool ->
+  ?on_profile:profile_observer -> ?requester:string -> ?concurrent_reads:bool -> ?root_results:bool ->
   proposals:Theory_name.t list -> authority -> read:(Theory_name.t -> (Source.t, string) result) -> Theory_name.t list ->
   ((Theory_name.t * (entry, Diagnostic.t * Theory_document.prefix option) result) list, Diagnostic.t) result
 (** Check several roots in one load over the warm cache, each theory of the
-    union of their closures at most once. [on_profile] may observe an
+    union of their closures at most once. With [root_results] false (default
+    true), a root answers no query about its commands: it is taken from, and
+    leaves, an entry without command results ([Without_results]), as an import
+    does, and only [proposals] keep theirs. [on_profile] may observe an
     ordinary closure when [proposals] is empty and must be thread-safe.
     [read] supplies the private source
     of each of [proposals]; those theories and every theory importing one are
@@ -499,8 +648,8 @@ val shared_check : ?jobs:int -> ?max_theories:int -> ?max_depth:int -> ?control:
     cancelled. An entry is retained only while its dependency identities and
     its previous canonical entry still match; a competing publication of the
     same name wins, while unrelated preparations do not discard warm imports.
-    Under memory pressure, proposal checks drop command results for reusable
-    theories checked only as imports. A canonical copy of the same document
+    Every check keeps only importer form for a reusable theory checked only as
+    an import: no command results. A canonical copy of the same document
     with its results already available keeps them. Requested roots, edited
     theories and the private imports between edited theories keep their
     results, so that promotion can also record their presentation images.
@@ -548,7 +697,9 @@ val shared_check_joining : ?jobs:int -> ?max_theories:int -> ?max_depth:int -> ?
     unresolved there. Nothing joined here is published. [joins] must be
     imports-only theories that are not roots; one may be among [proposals],
     so that a root importing it checks its proposed text privately, and its
-    join reads that text through [read].
+    join reads that text through [read]. A join refuses an import that the
+    authority's admission rule refuses ({!authority}'s [admit]), at the
+    import with [import.boundary], as discovery does.
 
     Edited imports-only roots are instead complete joins: every import must
     have a current checked entry, or the root follows ordinary checking.
@@ -566,6 +717,11 @@ type usage = {
       beyond its theory. *)
   proposals : int;  (** Retained speculative proposals, at most 64. *)
   failures : int;  (** Retained failed prefixes, at most 64. *)
+  faults : string list;
+  (** The latest defects, newest first and at most 16, that a deferred
+      publication or a {!on_publish} listener raised. Each is isolated: it
+      stops neither the other publications nor listeners, and does not
+      reach the load that happened to run it. *)
 }
 
 val cache_usage : authority -> usage

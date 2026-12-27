@@ -64,7 +64,7 @@ let () =
     let evaluator = Computation.evaluator stronger frame [] in
     check "unchanged mode retains stronger-grade diagnostics"
       (match Computation.evaluate ~allow_unchanged:true evaluator (parse "wrap True") with
-       | _ -> false | exception Refusal.Refused message -> contains message "grade above");
+       | _ -> false | exception Refusal.Refused {reason = message; _} -> contains message "grade above");
     let request = Search_control.start {Search_control.default with max_steps = 1} in
     check "unchanged mode does not suppress the caller's resource bound"
       (resources (fun () -> Computation.evaluate ~allow_unchanged:true

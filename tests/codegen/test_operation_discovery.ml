@@ -3,22 +3,10 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 module F = Functional_operation
 module I = Functional_ir
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 600.)
-        ~description:"operation discovery" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in find 0
 let source ~model = Printf.sprintf {|theory OperationDiscovery where
 import Arithmetic.Natural.Addition
 open import Arithmetic.Natural.Basic
@@ -102,11 +90,8 @@ let width operation = (Unsigned_addition_reference.entry (Option.get (F.addition
    independently reduced sums. *)
 let native (generated : Generation.t) =
   let candidate = Option.get generated.candidate in
-  let directory = Filename.temp_file "graded-operation-discovery-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun out -> output_string out text) in
-  Fun.protect ~finally:(fun () -> Array.iter (fun name -> Sys.remove (Filename.concat directory name))
-      (Sys.readdir directory); Unix.rmdir directory) (fun () ->
+  Scratch.within "graded-operation-discovery-" (fun directory ->
+    let write name text = Out_channel.with_open_bin (Filename.concat directory name) (fun out -> output_string out text) in
     let source = List.find (fun (artifact : Native.artifact) -> artifact.role = Source) candidate.Native.artifacts in
     write "discovered.rs" source.contents;
     let reduce width value = value land ((1 lsl width) - 1) in

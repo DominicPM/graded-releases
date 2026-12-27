@@ -165,8 +165,26 @@ let observe syntax (spec : Corec_spec.t) =
                       right = Syntax.right_side (conclusion (push clause.right)) } in
       Some ({ spec with clauses = List.map observe clauses }, view)
 
+(* [⊢ t = t'], each observation [T.view u] within [t] carried inward as
+   {!push} carries it. A completed equation may observe a value its
+   pattern constructs, as [T.view (More x r)] where a clause returns its
+   input [r], which reads back as the value and is carried to the layer. *)
+let carry syntax (view : Codata_view.t) =
+  let push = push syntax view and observation = constant_name view.observation in
+  let rec carry term =
+    let head, arguments = Syntax.strip_applications term in
+    match arguments with
+    | [ value ] when constant_name head = observation -> push value
+    | _ ->
+        if Syntax.is_application term then
+          let f, x = Syntax.destruct_application term in
+          application_congruence (carry f) (carry x)
+        else if Syntax.is_abstraction term then Conversion.abstraction_conversion carry term
+        else reflexivity term in
+  carry
+
 let restate syntax (view : Codata_view.t) equations =
-  let push = push syntax view in
+  let push = push syntax view and carry = carry syntax view in
   List.map (fun equation ->
       let variables, body = Syntax.strip_forall (conclusion equation) in
       let premises, observation = Syntax.strip_implications body in
@@ -175,10 +193,10 @@ let restate syntax (view : Codata_view.t) equations =
       let left, right = Syntax.destruct_equation observation in
       let value = snd (Syntax.destruct_application left) in
       let written = pull syntax view (type_of value) right in
-      let carried = push written in
-      if not (Kernel.alpha_equal (Syntax.right_side (conclusion carried)) right) then
+      let carried = push written and observed = carry right in
+      if not (Kernel.alpha_equal (Syntax.right_side (conclusion carried)) (Syntax.right_side (conclusion observed))) then
         refuse "an equation in constructor form could not be restated";
-      let equal = transitivity assumed (Conversion.sym carried) in
+      let equal = transitivity assumed (transitivity observed (Conversion.sym carried)) in
       let stated = Logic.modus_ponens (Logic.specialise_matching_list [ value; written ] view.extensional) equal in
       Logic.generalise_list variables (List.fold_right Logic.discharge premises stated))
     equations

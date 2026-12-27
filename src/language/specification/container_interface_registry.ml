@@ -190,4 +190,6 @@ let merge states =
   let all = Context_merge.named ~kind:"container interface" ~key:entry_key ~equal:same (List.map entries states) in
   List.fold_left register empty all
 
-let difference left right = Names.filter (fun key _ -> not (Names.mem key right)) left
+let difference left right = if left == right then Names.empty else Names.filter (fun key _ -> not (Names.mem key right)) left
+let same_entries left right =
+  List.equal (fun (key, a) (key', b) -> String.equal key key' && same a b) (Names.bindings left) (Names.bindings right)

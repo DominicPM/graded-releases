@@ -19,15 +19,27 @@ let () =
         (fun () -> prove ~bound:World.choice (prop "∀n:nat. n = n") refl_tac);
       refused_with "different sides" "refl: the two sides of the equation are not the same"
         (fun () -> prove ~bound:World.choice (prop "Zero = Suc Zero") refl_tac));
-  run "grade-refusal inspection observes work limits" (fun () ->
-      let message = String.make 1000 'x' in
-      check "a long message is scanned under the work budget"
-        (match Work_budget.with_limit ~steps:50 ~poll:ignore (fun () -> is_grade_refusal message) with
-         | exception Work_budget.Exhausted -> true
-         | _ -> false);
-      check "the phrase is recognised inside a diagnostic"
-        (is_grade_refusal "rule: grade C exceeds the goal's grade I");
-      check "an unrelated diagnostic is not a grade refusal" (not (is_grade_refusal message)));
+  run "a grade above the goal's bound is refused for grade" (fun () ->
+      let goal = mk_goal ~bound:World.intuitionistic (prop "p") in
+      check "admitting a classical grade to an intuitionistic goal is refused for grade"
+        (match admit_grade "rule" goal World.classical with
+         | () -> false
+         | exception Refusal.Refused {origin = Refusal.Grade_exceeded; reason} ->
+             reason = "rule: grade C exceeds the goal's grade I"
+         | exception Refusal.Refused _ -> false));
+  run "alternatives recover from a refusal of the step, never from a fault" (fun () ->
+      let goal = mk_goal ~bound:World.intuitionistic (prop "p") in
+      let refusing origin _ = Refusal.refuse_as origin "step: refused" in
+      List.iter (fun origin ->
+          check "an inapplicable, grade or kernel refusal falls through to the next alternative"
+            (match (refusing origin <|> all_tac) goal with ([_], _) -> true | _ -> false
+                                                         | exception Refusal.Refused _ -> false))
+        [Refusal.Not_applicable; Refusal.Grade_exceeded; Refusal.Kernel_condition];
+      let faulted action = match action () with
+        | _ -> false | exception Refusal.Refused {origin = Refusal.Fault; _} -> true in
+      check "a fault passes orelse" (faulted (fun () -> (refusing Refusal.Fault <|> all_tac) goal));
+      check "and first" (faulted (fun () -> first [refusing Refusal.Fault; all_tac] goal));
+      check "and try" (faulted (fun () -> try_ (refusing Refusal.Fault) goal)));
   run "a goal's variables cost each assumption once" (fun () ->
       (* A large locale's facts contain many separately built copies of
          common subterms. Each conclusion read anew is such a copy. *)

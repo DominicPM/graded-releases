@@ -82,7 +82,7 @@ let () =
       let target = goal "∃a : ℕ. a + 1 = 0" in
       (match Smt_witness.existential ~find attempt target with
        | _ -> check "the attempt fails" false
-       | exception Refusal.Refused message ->
+       | exception Refusal.Refused {reason = message; _} ->
            check ("the failure names both: " ^ message)
              (String.length message > 0 && Kernel.alpha_equal (List.hd !attempted) target.w)));
   run "smt refuses an existential whose body has no model" (fun () ->

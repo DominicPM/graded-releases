@@ -1,3 +1,5 @@
+[@@@warning "+4"]
+
 (* Human-readable export progress; see the interface. *)
 
 module Constants = Hashtbl.Make (struct

@@ -1,0 +1,518 @@
+/// The sampling process of the CVM estimator of the number of distinct elements.
+///
+/// The estimator of Chakraborty, Vinodchandran and Meel reads a stream once and
+/// keeps a buffer of elements and a level $k$, sampling at rate $f^k$. On reading
+/// an element it removes it from the buffer and puts it back with probability
+/// $f^k$. When the buffer reaches $n$ entries, a random subsample of it is kept
+/// and the level rises.
+///
+/// The process is described by expectations: [`cvm_run`] applies a test to the
+/// final state and averages over all random choices, so no sample space is
+/// built. Streams are listed with the most recent element first. A *transition*
+/// rewrites the test to account for what happens to the buffer after each
+/// insertion; [`cvm_subsample`] is the estimator itself, [`cvm_capped`] stops
+/// raising the level at a cap, and [`cvm_failing`] is the original algorithm,
+/// which fails when subsampling removes nothing.
+theory Analysis.Probability.Finite.DistinctElements.Process where
+
+open import Algebra.BigOperators.List
+open import Algebra.BigOperators.Weighted.Basic
+open import Algebra.BigOperators.Weighted.Ordered
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Repetition
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Comparison
+open import Arithmetic.Natural.Decision
+open import Data.Boolean.Basic
+open import Data.List.Basic
+open import Data.List.Deduplicate
+open import Data.List.Distinct
+open import Data.List.Sublists
+open import Data.Nat.Equality
+open import Data.Product.Basic
+open import Foundations.DecidableEquality
+open import Order.Linear
+
+/// The state of the estimator and the transitions of one step.
+section Process
+
+/// Read `a` in a state with buffer `buffer` and level `k`: drop any earlier copy of
+/// `a`, then keep `a` with probability $f^k$.
+def cvm_step : (eq α, ring γ) ⇒ γ → α → (list α → ℕ → γ) → list α → ℕ → γ where
+  cvm_step f a G buffer k =
+    f ^ k ⋅ G (a # filter (λy. notb y == a) buffer) k +
+      (1 - f ^ k) ⋅ G (filter (λy. notb y == a) buffer) k
+
+/// The expected value of `F` on the final state, reading the stream from its
+/// last entry to its first and applying the transition `T` after each insertion.
+fun cvm_run : (eq α, ring γ) ⇒
+    γ → ((list α → ℕ → γ) → list α → ℕ → γ) → list α → (list α → ℕ → γ) → γ where
+  cvm_run f T [] F = F [] Zero |
+  cvm_run f T (a # past) F = cvm_run f T past (cvm_step f a (T F))
+
+/// When the buffer holds `n` entries, replace it by a subsample drawn from the
+/// weighted list `S buffer` and raise the level.
+def cvm_subsample : semiring γ ⇒ ℕ → (list α → list (γ × list α)) →
+    (list α → ℕ → γ) → list α → ℕ → γ where
+  cvm_subsample n S F buffer k =
+    if length buffer == n then weighted_list_sum (S buffer) (λkept. F kept (Suc k)) else F buffer k
+
+/// Subsample only while the level is below the cap `K`.
+def cvm_capped : semiring γ ⇒ ℕ → ℕ → (list α → list (γ × list α)) →
+    (list α → ℕ → γ) → list α → ℕ → γ where
+  cvm_capped n K S F buffer k =
+    if length buffer == n && k <? K
+    then weighted_list_sum (S buffer) (λkept. F kept (Suc k))
+    else F buffer k
+
+/// The original algorithm: a subsample which keeps all `n` entries is a
+/// failure, on which the test takes the value one.
+def cvm_failing : semiring γ ⇒ ℕ → (list α → list (γ × list α)) →
+    (list α → ℕ → γ) → list α → ℕ → γ where
+  cvm_failing n S F buffer k =
+    if length buffer == n
+    then weighted_list_sum (S buffer) (λkept. if length kept == n then 1 else F kept (Suc k))
+    else F buffer k
+
+/// A random subsampling rule keeping at most the fraction `f`: on a buffer of
+/// `n` distinct elements it has nonnegative weights of total one, it returns
+/// sublists, and for factors attached to membership it gives no more than
+/// keeping every element independently with probability `f` would.
+def cvm_subsampler : (eq α, ordered_comm_semiring γ, minus γ) ⇒
+    ℕ → γ → (list α → list (γ × list α)) → prop where
+  cvm_subsampler n f S =
+    ∀buffer. distinct buffer ⇒ length buffer = n ⇒
+      (∀p. p ∈ S buffer ⇒ 0 ≤ fst p ∧ snd p ∈ sublists buffer) ∧
+      weighted_list_sum (S buffer) (λkept. 1) = 1 ∧
+      ∀g : bool → γ. ∀T. (∀b. 0 ≤ g b) ⇒ distinct T ⇒ (∀s. s ∈ T ⇒ s ∈ buffer) ⇒
+        weighted_list_sum (S buffer) (λkept. ∏s ← T. g (contains s kept)) ≤
+          (f ⋅ g True + (1 - f) ⋅ g False) ^ length T
+
+/// A subsampling rule keeping each element with probability exactly `f`.
+def cvm_marginal : (eq α, semiring γ) ⇒ ℕ → γ → (list α → list (γ × list α)) → prop where
+  cvm_marginal n f S =
+    ∀buffer. distinct buffer ⇒ length buffer = n ⇒ ∀s. s ∈ buffer ⇒
+      weighted_list_sum (S buffer) (λkept. if contains s kept then 1 else 0) = f
+
+/// A transition is monotone on the states which the stream can reach, with
+/// levels satisfying `L`.
+def cvm_monotone : ordered_comm_semiring γ ⇒
+    ((list α → ℕ → γ) → list α → ℕ → γ) → (ℕ → prop) → prop where
+  cvm_monotone T L =
+    ∀past F G.
+      (∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ past) ⇒ L j ⇒ F kept j ≤ G kept j) ⇒
+      ∀buffer k. distinct buffer ⇒ (∀y. y ∈ buffer ⇒ y ∈ past) ⇒ L k ⇒ T F buffer k ≤ T G buffer k
+
+/// Monotonicity, additivity and homogeneity of expectations.
+section Expectations
+
+/// The buffer after reading an element is still a duplicate-free list of
+/// elements of the stream.
+lemma cvm_step_states:
+    fixes α : {eq}
+      and a : α
+      and buffer past : list α
+  assumes unique: distinct buffer
+      and held: ∀y. y ∈ buffer ⇒ y ∈ past
+    shows distinct (a # filter (λy. notb y == a) buffer) ∧
+      (∀y. y ∈ a # filter (λy. notb y == a) buffer ⇒ y ∈ a # past) ∧
+      distinct (filter (λy. notb y == a) buffer) ∧
+      ∀y. y ∈ filter (λy. notb y == a) buffer ⇒ y ∈ a # past
+using assms
+by (auto simp: distinct_filter)
+
+/// Inserting an element preserves pointwise inequalities between tests.
+lemma cvm_step_mono:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f : γ
+      and G H : list α → ℕ → γ
+      and past buffer : list α
+      and L : ℕ → prop
+  assumes nonnegative: 0 ≤ f
+      and at_most_one: f ≤ 1
+      and pointwise: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ a # past) ⇒ L j ⇒ G kept j ≤ H kept j
+      and unique: distinct buffer
+      and held: ∀y. y ∈ buffer ⇒ y ∈ past
+      and level: L k
+    shows cvm_step f a G buffer k ≤ cvm_step f a H buffer k
+proof -
+  note states = cvm_step_states[OF unique held, of a]
+  have rate: 0 ≤ f ^ k
+    by (rule power_nonneg[OF nonnegative])
+  have rest: 0 ≤ 1 - f ^ k
+    using power_decay_bound[OF nonnegative at_most_one, of k]
+    by auto
+  have first: f ^ k ⋅ G (a # filter (λy. notb y == a) buffer) k ≤
+      f ^ k ⋅ H (a # filter (λy. notb y == a) buffer) k
+    using states pointwise level rate
+    by (auto intro: mul_left_mono)
+  have second: (1 - f ^ k) ⋅ G (filter (λy. notb y == a) buffer) k ≤
+      (1 - f ^ k) ⋅ H (filter (λy. notb y == a) buffer) k
+    using states pointwise level rest
+    by (auto intro: mul_left_mono)
+  show ?thesis
+    using first second
+    by (simp only: cvm_step.def; rule add_mono)
+qed
+
+/// A monotone transition gives a monotone expectation.
+lemma cvm_run_mono:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f : γ
+      and T : (list α → ℕ → γ) → list α → ℕ → γ
+      and F G : list α → ℕ → γ
+      and past : list α
+      and L : ℕ → prop
+  assumes nonnegative: 0 ≤ f
+      and at_most_one: f ≤ 1
+      and monotone: cvm_monotone T L
+      and start: L Zero
+      and pointwise: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ past) ⇒ L j ⇒ F kept j ≤ G kept j
+    shows cvm_run f T past F ≤ cvm_run f T past G
+using pointwise
+proof (induct past arbitrary: F G)
+  case (Nil first second)
+  show ?case
+    using Nil.prems start
+    by (simp add: cvm_run.simps)
+next
+  case (Cons a rest first second)
+  have transition: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ a # rest) ⇒ L j ⇒
+      T first kept j ≤ T second kept j
+    using monotone Cons.prems
+    by (simp only: cvm_monotone.def) blast
+  have step: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ rest) ⇒ L j ⇒
+      cvm_step f a (T first) kept j ≤ cvm_step f a (T second) kept j
+    using cvm_step_mono[OF nonnegative at_most_one transition]
+    by iprover
+  show ?case
+    using Cons.IH[OF step]
+    by (simp only: cvm_run.simps)
+qed
+
+/// The expectation is additive when the transition is.
+lemma cvm_run_add:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f : γ
+      and T : (list α → ℕ → γ) → list α → ℕ → γ
+      and F G : list α → ℕ → γ
+      and past : list α
+  assumes additive: ∀H K buffer k. T (λkept j. H kept j + K kept j) buffer k = T H buffer k + T K buffer k
+    shows cvm_run f T past (λbuffer k. F buffer k + G buffer k) = cvm_run f T past F + cvm_run f T past G
+proof (induct past arbitrary: F G)
+  case (Nil first second)
+  show ?case
+    by (simp add: cvm_run.simps)
+next
+  case (Cons a rest first second)
+  have transition: T (λkept j. first kept j + second kept j) =
+      (λkept j. T first kept j + T second kept j)
+  proof ext
+    fix buffer
+    show T (λkept j. first kept j + second kept j) buffer =
+        (λj. T first buffer j + T second buffer j)
+      by (ext; simp only: additive)
+  qed
+  have split: cvm_step f a (λkept j. T first kept j + T second kept j) =
+      (λbuffer k. cvm_step f a (T first) buffer k + cvm_step f a (T second) buffer k)
+  proof ext
+    fix buffer
+    show cvm_step f a (λkept j. T first kept j + T second kept j) buffer =
+        (λk. cvm_step f a (T first) buffer k + cvm_step f a (T second) buffer k)
+      by (ext; simp only: cvm_step.def; ring)
+  qed
+  show ?case
+    by (simp only: cvm_run.simps transition split Cons.IH)
+qed
+
+/// The expectation is homogeneous when the transition is.
+lemma cvm_run_scale:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f c : γ
+      and T : (list α → ℕ → γ) → list α → ℕ → γ
+      and F : list α → ℕ → γ
+      and past : list α
+  assumes homogeneous: ∀H buffer k. T (λkept j. c ⋅ H kept j) buffer k = c ⋅ T H buffer k
+    shows cvm_run f T past (λbuffer k. c ⋅ F buffer k) = c ⋅ cvm_run f T past F
+proof (induct past arbitrary: F)
+  case (Nil test)
+  show ?case
+    by (simp add: cvm_run.simps)
+next
+  case (Cons a rest test)
+  have transition: T (λkept j. c ⋅ test kept j) = (λkept j. c ⋅ T test kept j)
+  proof ext
+    fix buffer
+    show T (λkept j. c ⋅ test kept j) buffer = (λj. c ⋅ T test buffer j)
+      by (ext; simp only: homogeneous)
+  qed
+  have split: cvm_step f a (λkept j. c ⋅ T test kept j) =
+      (λbuffer k. c ⋅ cvm_step f a (T test) buffer k)
+  proof ext
+    fix buffer
+    show cvm_step f a (λkept j. c ⋅ T test kept j) buffer =
+        (λk. c ⋅ cvm_step f a (T test) buffer k)
+      by (ext; simp only: cvm_step.def; ring)
+  qed
+  show ?case
+    by (simp only: cvm_run.simps transition split Cons.IH)
+qed
+
+/// Subsampling is additive in the test.
+lemma cvm_capped_add:
+  fixes γ : {comm_semiring}
+    and S : list α → list (γ × list α)
+    and F G : list α → ℕ → γ
+  shows cvm_capped n K S (λkept j. F kept j + G kept j) buffer k =
+    cvm_capped n K S F buffer k + cvm_capped n K S G buffer k
+by (cases (length buffer == n && k <? K); simp add: cvm_capped.def weighted_list_sum_add)
+
+/// Subsampling is homogeneous in the test.
+lemma cvm_capped_scale:
+  fixes γ : {comm_semiring}
+    and c : γ
+    and S : list α → list (γ × list α)
+    and F : list α → ℕ → γ
+  shows cvm_capped n K S (λkept j. c ⋅ F kept j) buffer k = c ⋅ cvm_capped n K S F buffer k
+by (cases (length buffer == n && k <? K); simp add: cvm_capped.def weighted_list_sum_scale)
+
+/// The uncapped estimator is additive in the test.
+lemma cvm_subsample_add:
+  fixes γ : {comm_semiring}
+    and S : list α → list (γ × list α)
+    and F G : list α → ℕ → γ
+  shows cvm_subsample n S (λkept j. F kept j + G kept j) buffer k =
+    cvm_subsample n S F buffer k + cvm_subsample n S G buffer k
+by (cases (length buffer == n); simp add: cvm_subsample.def weighted_list_sum_add)
+
+/// The outcomes of a subsampling rule on a full buffer.
+lemma cvm_subsampler_outcomes:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f : γ
+      and S : list α → list (γ × list α)
+      and buffer : list α
+  assumes rule: cvm_subsampler n f S
+      and unique: distinct buffer
+      and full: length buffer = n
+      and listed: p ∈ S buffer
+    shows 0 ≤ fst p ∧ distinct (snd p) ∧ ∀y. y ∈ snd p ⇒ y ∈ buffer
+proof -
+  have sound: 0 ≤ fst p ∧ snd p ∈ sublists buffer
+    using rule unique full listed
+    by (simp only: cvm_subsampler.def) blast
+  have distinct (snd p)
+    using distinct_sublists[OF unique] sound
+    by blast
+  moreover have ∀y. y ∈ snd p ⇒ y ∈ buffer
+    using member_sublists_member sound
+    by blast
+  ultimately show ?thesis
+    using sound
+    by iprover
+qed
+
+/// The capped estimator is monotone below its cap.
+lemma cvm_capped_monotone:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f : γ
+      and S : list α → list (γ × list α)
+  assumes rule: cvm_subsampler n f S
+    shows cvm_monotone (cvm_capped n K S) (· ≤ K)
+proof (simp only: cvm_monotone.def; intro)
+     fix past buffer : list α
+     and F G : list α → ℕ → γ
+     and k : ℕ
+  assume pointwise: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ past) ⇒ j ≤ K ⇒ F kept j ≤ G kept j
+     and unique: distinct buffer
+     and held: ∀y. y ∈ buffer ⇒ y ∈ past
+     and level: k ≤ K
+  show cvm_capped n K S F buffer k ≤ cvm_capped n K S G buffer k
+  proof (cases (length buffer == n && k <? K))
+    case True
+    then have full: length buffer = n and below: k < K
+      by auto
+    have next_level: Suc k ≤ K
+      using below
+      by omega
+    have outcomes: weighted_list_sum (S buffer) (λkept. F kept (Suc k)) ≤
+        weighted_list_sum (S buffer) (λkept. G kept (Suc k))
+    proof (rule weighted_list_sum_mono)
+      show ∀p. p ∈ S buffer ⇒ 0 ≤ fst p
+        using cvm_subsampler_outcomes[OF rule unique full]
+        by blast
+      show ∀p. p ∈ S buffer ⇒ F (snd p) (Suc k) ≤ G (snd p) (Suc k)
+        using cvm_subsampler_outcomes[OF rule unique full] pointwise held next_level
+        by blast
+    qed
+    show ?thesis
+      using outcomes True
+      by (simp add: cvm_capped.def)
+  next
+    case False
+    show ?thesis
+      using pointwise unique held level False
+      by (simp add: cvm_capped.def)
+  qed
+qed
+
+/// The estimator itself is monotone at every level.
+lemma cvm_subsample_monotone:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f : γ
+      and S : list α → list (γ × list α)
+  assumes rule: cvm_subsampler n f S
+    shows cvm_monotone (cvm_subsample n S) (λj. 0 ≤ j)
+proof (simp only: cvm_monotone.def; intro)
+     fix past buffer : list α
+     and F G : list α → ℕ → γ
+     and k : ℕ
+  assume pointwise: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ past) ⇒ 0 ≤ j ⇒ F kept j ≤ G kept j
+     and unique: distinct buffer
+     and held: ∀y. y ∈ buffer ⇒ y ∈ past
+     and 0 ≤ k
+  show cvm_subsample n S F buffer k ≤ cvm_subsample n S G buffer k
+  proof (cases (length buffer == n))
+    case True
+    then have full: length buffer = n
+      by simp
+    have outcomes: weighted_list_sum (S buffer) (λkept. F kept (Suc k)) ≤
+        weighted_list_sum (S buffer) (λkept. G kept (Suc k))
+    proof (rule weighted_list_sum_mono)
+      show ∀p. p ∈ S buffer ⇒ 0 ≤ fst p
+        using cvm_subsampler_outcomes[OF rule unique full]
+        by blast
+      show ∀p. p ∈ S buffer ⇒ F (snd p) (Suc k) ≤ G (snd p) (Suc k)
+      proof intro
+           fix p
+        assume listed: p ∈ S buffer
+        have distinct (snd p) ∧ ∀y. y ∈ snd p ⇒ y ∈ past
+          using cvm_subsampler_outcomes[OF rule unique full listed] held
+          by blast
+        then show F (snd p) (Suc k) ≤ G (snd p) (Suc k)
+          using pointwise
+          by auto
+      qed
+    qed
+    show ?thesis
+      using outcomes True
+      by (simp add: cvm_subsample.def)
+  next
+    case False
+    show ?thesis
+      using pointwise unique held False
+      by (simp add: cvm_subsample.def)
+  qed
+qed
+
+/// The original algorithm is monotone at every level.
+lemma cvm_failing_monotone:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f : γ
+      and S : list α → list (γ × list α)
+  assumes rule: cvm_subsampler n f S
+    shows cvm_monotone (cvm_failing n S) (λj. 0 ≤ j)
+proof (simp only: cvm_monotone.def; intro)
+     fix past buffer : list α
+     and F G : list α → ℕ → γ
+     and k : ℕ
+  assume pointwise: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ past) ⇒ 0 ≤ j ⇒ F kept j ≤ G kept j
+     and unique: distinct buffer
+     and held: ∀y. y ∈ buffer ⇒ y ∈ past
+     and 0 ≤ k
+  show cvm_failing n S F buffer k ≤ cvm_failing n S G buffer k
+  proof (cases (length buffer == n))
+    case True
+    then have full: length buffer = n
+      by simp
+    have outcomes: weighted_list_sum (S buffer) (λkept. if length kept == n then 1 else F kept (Suc k)) ≤
+        weighted_list_sum (S buffer) (λkept. if length kept == n then 1 else G kept (Suc k))
+    proof (rule weighted_list_sum_mono)
+      show ∀p. p ∈ S buffer ⇒ 0 ≤ fst p
+        using cvm_subsampler_outcomes[OF rule unique full]
+        by blast
+      show ∀p. p ∈ S buffer ⇒ (if length (snd p) == n then 1 else F (snd p) (Suc k)) ≤
+          (if length (snd p) == n then 1 else G (snd p) (Suc k))
+      proof intro
+           fix p
+        assume listed: p ∈ S buffer
+        have inside: distinct (snd p) ∧ ∀y. y ∈ snd p ⇒ y ∈ past
+          using cvm_subsampler_outcomes[OF rule unique full listed] held
+          by blast
+        show (if length (snd p) == n then 1 else F (snd p) (Suc k)) ≤
+            (if length (snd p) == n then 1 else G (snd p) (Suc k))
+          using pointwise inside
+          by (cases (length (snd p) == n)) auto
+      qed
+    qed
+    show ?thesis
+      using outcomes True
+      by (simp add: cvm_failing.def)
+  next
+    case False
+    show ?thesis
+      using pointwise unique held False
+      by (simp add: cvm_failing.def)
+  qed
+qed
+
+/// A transition which does not raise a constant above itself keeps the
+/// expectation of that constant below it.
+lemma cvm_run_constant_le:
+    fixes α : {eq}
+      and γ : {linear_ordered_field}
+      and f c : γ
+      and T : (list α → ℕ → γ) → list α → ℕ → γ
+      and past : list α
+      and L : ℕ → prop
+  assumes nonnegative: 0 ≤ f
+      and at_most_one: f ≤ 1
+      and monotone: cvm_monotone T L
+      and start: L Zero
+      and constant: ∀buffer k. distinct buffer ⇒ L k ⇒ T (λkept j. c) buffer k ≤ c
+    shows cvm_run f T past (λbuffer k. c) ≤ c
+proof (induct past)
+  case Nil
+  show ?case
+    by (simp add: cvm_run.simps)
+next
+  case (Cons a rest)
+  have step: ∀buffer k. distinct buffer ⇒ (∀y. y ∈ buffer ⇒ y ∈ rest) ⇒ L k ⇒
+      cvm_step f a (T (λkept j. c)) buffer k ≤ c
+  proof intro
+       fix buffer k
+    assume unique: distinct buffer
+       and held: ∀y. y ∈ buffer ⇒ y ∈ rest
+       and level: L k
+    have below: ∀kept j. distinct kept ⇒ (∀y. y ∈ kept ⇒ y ∈ a # rest) ⇒ L j ⇒
+        T (λkept j. c) kept j ≤ (λkept j. c) kept j
+      using constant
+      by auto
+    have cvm_step f a (T (λkept j. c)) buffer k ≤ cvm_step f a (λkept j. c) buffer k
+      by (rule cvm_step_mono[OF nonnegative at_most_one below unique held level])
+    also have ... = c
+      by (simp only: cvm_step.def; ring)
+    finally show cvm_step f a (T (λkept j. c)) buffer k ≤ c
+      by (exact this)
+  qed
+  have cvm_run f T rest (cvm_step f a (T (λkept j. c))) ≤ cvm_run f T rest (λbuffer k. c)
+    by (rule cvm_run_mono[OF nonnegative at_most_one monotone start step])
+  then show ?case
+    using Cons.IH
+    by (simp only: cvm_run.simps) (rule le_trans; assumption)
+qed

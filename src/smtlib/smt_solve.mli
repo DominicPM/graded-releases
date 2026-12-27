@@ -27,14 +27,40 @@ module Model : sig
       arguments in one application. *)
 end
 
+(** How far the runner checked a model that the engine gives. *)
+type model_check =
+  | Passed  (** Every formula is true in it, and nothing was read on trust. *)
+  | Partial of int
+      (** Every formula is true in it, given the values of this many terms
+          that the check read from the model as leaves, on trust. *)
+  | Unchecked of int  (** This many formulas have no value in it. *)
+
+(** The answer that a script's last query claims, with how far it was
+    checked. *)
+type answer =
+  | Unsat of string option
+      (** A refutation that the generated checker of the engine's export
+          accepted, with [None] when the independent checker
+          ({!Smt_independent}) accepted it as well, or why it judged
+          nothing: it did not finish within {!independent_limit}, or the
+          two exports are out of date with each other. *)
+  | Sat of model_check  (** A model that the runner's check does not refute. *)
+  | Unknown of string  (** The engine leaves the query undecided, for this reason. *)
+  | Invalid_model  (** A model in which a formula is false or a function has two values. *)
+  | Invalid_refutation of string
+      (** A refutation that the independent checker refuses, or cannot read,
+          as described. *)
+  | Timeout  (** The deadline passed. *)
+  | Unsupported of string  (** The front end refuses the script, with its error. *)
+
+val answer_text : answer -> string
+(** The answer as the SMT benchmarks record it: ["sat"], ["unsat"] or
+    ["unknown"] for the engine's claim, however far it was checked, which
+    the [fields] of {!run} give; ["invalid-model"]; ["invalid-refutation"];
+    ["timeout"]; or ["unsupported"]. *)
+
 type run = {
-  answer : string;
-      (** The answer the script's last query claims: ["sat"], ["unsat"] or
-          ["unknown"]; ["invalid-model"] for a model that fails the check of
-          {!run}; ["invalid-refutation"] for a refutation that the independent
-          checker ({!Smt_independent}) refuses or cannot read; ["timeout"] at
-          the deadline; or ["unsupported"] when the front end refuses the
-          script. *)
+  answer : answer;
   expected : string option;  (** The status declared for that query, ["sat"] or ["unsat"]. *)
   logic : string option;  (** The logic the script sets. *)
   seconds : float;  (** Solving, on the run's clock; the independent check is apart. *)
@@ -55,7 +81,7 @@ type run = {
           refused script, the error's constructor, its offset and the front
           end's response to it. *)
   model : Model.entry list option;
-      (** For a ["sat"] answer whose model check is ["passed"], the value
+      (** For a [Sat Passed] answer, the value
           the model gives each declared symbol at each application in the
           script, each once, when every such value has a {!Model.value}
           form: the truth values, integers, reals, bit-vectors and the
@@ -69,12 +95,13 @@ val run : ?clock:(unit -> float) -> ?eager_blasting:bool -> ?solve_equations:boo
     [eager_blasting] says, the assertions solved for their definitions when
     [solve_equations] holds (a model then gives each eliminated constant the
     value of its right side), and the engine's default limits otherwise. An
-    ["unsat"] answer's certificate has passed the generated checker of the
+    [Unsat] answer's certificate has passed the generated checker of the
     engine's export. Once solving ends, outside its deadline, the independent
     checker of {!Smt_independent} judges it again within
     {!independent_limit} seconds of the process's processor time: an
-    ["unsat"] answer whose [independent] verdict is ["timeout"] was not
-    checked again, and one it refuses is ["invalid-refutation"]. A model
+    [Unsat] answer whose [independent] verdict is ["timeout"] or ["stale"]
+    was not checked again and says why, and one the checker refuses or
+    cannot read is [Invalid_refutation]. A model
     is checked here, untrusted, against the query's assertions and
     assumptions. The Boolean connectives, equality, distinctness,
     conditionals, arithmetic and comparisons, division and SMT-LIB's [div]
@@ -97,9 +124,10 @@ val run : ?clock:(unit -> float) -> ?eager_blasting:bool -> ?solve_equations:boo
     on a longer word the model's value is taken on trust, and the check is
     partial.
     [model_check] is ["failed"] when a formula is false or a function has
-    two values, and the answer is then ["invalid-model"];
+    two values, and the answer is then [Invalid_model];
     otherwise it is ["unchecked"] when a formula has no value, ["partial"]
-    when leaves were read, and ["passed"] otherwise, with the counts
+    when leaves were read, and ["passed"] otherwise, as the answer's
+    {!model_check} says, with the counts
     [model_violations], [model_unchecked] and [model_leaves], and
     [model_unvalued], the terms left without a value by their operators,
     when there are any. With [models], the field [model] gives the value of
@@ -111,10 +139,6 @@ val run : ?clock:(unit -> float) -> ?eager_blasting:bool -> ?solve_equations:boo
 val independent_limit : float
 (** The processor seconds, 60, within which the independent checker judges a
     refutation once solving ends. *)
-
-val answer : ?clock:(unit -> float) -> ?eager_blasting:bool -> ?solve_equations:bool ->
-  steps:int -> deadline:float -> string -> string
-(** The answer of {!run}. *)
 
 (** {1 The front end's data} *)
 

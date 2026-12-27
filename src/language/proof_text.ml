@@ -121,9 +121,14 @@ let parse ?(cancelled = fun () -> false) ?on_failure input =
         | "." -> !cursor = first + 1 || Lexer.spelling tokens.(!cursor - 2) <> "."
         | _ -> false in
       let spelled i = if i < count then Some (Lexer.spelling tokens.(i)) else None in
+      (* Isabelle's [unfolding] begins a line between a claim and its proof.
+         Graded has no such step, and read as mathematics the line continues
+         the claim, a [?thesis] before it an existential over its words. A
+         claim is therefore cut before the line, where the proof reports it. *)
+      let unfolding () = List.mem "by" stops && word () = "unfolding" && !cursor > first && line_initial !cursor in
       let stop () =
         let w = word () in
-        List.mem w stops
+        List.mem w stops || unfolding ()
         || (steps && (List.mem w ["qed"; "{"; "}"] || (Keywords.is_proof_step w && boundary first))) in
       (match Fragment.scan ~cancelled ~spelling:spelled ~stop:(fun ~arms:_ i ->
           cursor := i; not (mathematical_brace ()) && stop () && not (mathematical_name ())) first with
@@ -251,6 +256,8 @@ let parse ?(cancelled = fun () -> false) ?on_failure input =
               let terminal = script () in
               steps := {node = Apply terminal; range = terminal.range} :: !steps);
             Block (List.rev !steps)
+        | "unfolding" ->
+            reject (here ()) "unfolding is not a proof command; rewrite with a method, as in by (simp only: f.def; rule …)"
         | _ -> reject (here ()) "expected by or proof" in
       {node; range = span first}
     and step depth =

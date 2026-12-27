@@ -14,10 +14,11 @@ const { GoalsView } = require('./views/goals');
 const { registerTrace } = require('./views/trace');
 const { LibraryView } = require('./views/library');
 const { SymbolsView } = require('./views/symbols');
+const { symbols: mathematicalSymbols } = require('./mathematical-symbols');
 const { registerEditing } = require('./editing');
 const { createDocumentation } = require('./documentation');
 const { createNotation } = require('./notation');
-const { createStatusBar } = require('./status-bar');
+const { createStatusBar, outsideWorkspace } = require('./status-bar');
 const themeColours = require('./theme-colours');
 const { messages, states } = require('./media/protocol');
 const { createProofActions, entityKinds } = require('./proof-actions');
@@ -27,7 +28,7 @@ const { createProofReader } = require('./proof-reader');
 const largeFolder = 500;
 
 /** The settings a server reads when it starts. */
-const serverSettings = ['graded.serverPath', 'graded.jobs', 'graded.memoryLimit', 'graded.artefacts', 'graded.artefactCache', 'graded.ocamlc', 'graded.mlSdk', 'graded.theoryRoot'];
+const serverSettings = ['graded.serverPath', 'graded.jobs', 'graded.memoryLimit', 'graded.artefacts', 'graded.artefactCache', 'graded.ocamlc', 'graded.mlSdk', 'graded.theoryRoot', 'graded.libraryPath'];
 
 let stopAll = async () => {};
 
@@ -218,8 +219,19 @@ function activate(context) {
     await vscode.window.showTextDocument(target.document, { viewColumn: target.viewColumn, preserveFocus: stay });
   }
 
-  /** Insert [symbol]; [stay] keeps the focus in the Symbols view, to insert several from the keyboard. */
+  /**
+   * Insert [symbol]; [stay] keeps the focus in the Symbols view, to insert
+   * several from the keyboard. From the Command Palette, which gives no
+   * symbol, the symbol is chosen by its name or an abbreviation.
+   */
   async function insertSymbol(symbol, stay = false) {
+    if (symbol === undefined) {
+      const chosen = await vscode.window.showQuickPick(Object.values(mathematicalSymbols).map(entry => ({
+        label: `${entry.symbol}  ${entry.name}`, description: entry.abbreviations.map(name => `\\${name}`).join(' '), symbol: entry.symbol })),
+      { title: 'Insert Symbol', placeHolder: 'A symbol, by its name or an abbreviation', matchOnDescription: true });
+      if (!chosen) return;
+      symbol = chosen.symbol;
+    }
     if (typeof symbol !== 'string' || !symbol || symbol.length > 16) return;
     await insertText(symbol, stay === true);
     await symbols.used(symbol);
@@ -277,7 +289,7 @@ function activate(context) {
     if (isTheory(active)) {
       if (!vscode.workspace.getWorkspaceFolder(active.document.uri)) {
         lastEditor = undefined;
-        clearProof('The theory is outside the open workspace. Open its workspace to inspect its proof state.');
+        clearProof(outsideWorkspace(vscode));
         statusBar.update();
         return;
       }
@@ -355,7 +367,7 @@ function activate(context) {
       const active = editor();
       const key = active && sessions.keyOf(active.document);
       if (!key) {
-        notify('Information', active ? 'This theory is outside the open workspace, so no server checks it. Open its folder to check it.'
+        notify('Information', active ? outsideWorkspace(vscode)
           : 'Open a Graded theory to restart the server that checks it.');
         return;
       }
@@ -418,7 +430,7 @@ function activate(context) {
       const active = editor();
       if (active && !vscode.workspace.getWorkspaceFolder(active.document.uri)) {
         lastEditor = undefined;
-        clearProof('The theory is outside the open workspace. Open its workspace to inspect its proof state.');
+        clearProof(outsideWorkspace(vscode));
       }
       tracking.track();
       select(vscode.window.activeTextEditor);

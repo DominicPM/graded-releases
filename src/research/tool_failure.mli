@@ -3,7 +3,7 @@
     source, and whether the same call may succeed if retried later
     ([retryable]), and after how long ([retryAfterSeconds]) where the server
     can say. A failed call's result is this value as JSON,
-    [{code, error, diagnostic?, errors?, retryable?, retryAfterSeconds?}],
+    [{code, outcome, error, diagnostic?, errors?, retryable?, retryAfterSeconds?}],
     where [errors] lists every failure of one that has several, beside the
     call's [usage] when the research service measured it and the server's
     [load] when it reported it. A requested failed proof trace can also carry
@@ -16,6 +16,10 @@
       handle that this connection does not hold, one of another kind than
       the argument takes, one still needed by another, and a session that
       holds as many handles as it may;
+    - [handle.lost]: a handle that a shared research authority issued to
+      this session before a bridge lost it, as when the editor restarted its
+      language server, which is gone whatever serves the session now; the
+      text names the lost handles the call gave;
     - [branch.proved], [branch.open], [branch.foreign]: a proof operation on
       a branch already proved, one that needs a finished proof, and a helper
       whose declarations the destination cannot see;
@@ -50,11 +54,19 @@
       limits, an application whose receipt would exceed its record's limit,
       and the theories beneath the root that could not be indexed for their
       imports (retryable when a file changed or vanished while it was read);
-    - [commit.indeterminate]: an application replayed from the record of one
+    - [commit.read_only]: an edit, move source or deletion of a theory
+      that the session's library does not own, as one of a library it
+      requires, whose files the session reads but does not change;
+    - [commit.build_mismatch]: a preparation or application asked of an
+      authority of another build than the bridge attached to it, whose
+      style, structure and proof rules would decide it, by a bridge that did
+      not allow that ([--allow-build-mismatch]);
+    - [commit.indeterminate]: an application replayed from the intent of one
       that was interrupted before its end was recorded, as when the server
-      ended during it: which of its files were replaced is unknown, with the
-      files as [errors], and the caller prepares the edit again against their
-      current content (retryable);
+      ended during it, in which a file holds neither its text before the
+      application nor the text it intended, with the files and their
+      outcomes as [errors]; applying again cannot settle it, so the caller
+      prepares the edit again against their current content;
     - [checkpoint.source_changed], [checkpoint.format],
       [checkpoint.unresumable]: a checkpoint's source changed since it was
       saved, a recipe of another format, and a resumed checkpoint whose
@@ -67,6 +79,10 @@
       one's wait for a place and its tool's typical run would exceed its
       limit; retry after
       [retryAfterSeconds], or submit it as a job, which waits its turn;
+    - [research.authority_lost]: a call that a bridge relayed to a shared
+      authority which went away before answering it, or that a server
+      stopping cancelled, so that whether it ran, and what it changed, is
+      unknown, and the handles that authority issued are gone;
     - [research.timeout], [research.cancelled]: an operation that reached
       its time limit (retryable with a longer one) or was cancelled;
     - [workspace.io]: the file system refused an operation;
@@ -94,6 +110,7 @@ module Code : sig
     | Commit_applied  (** [commit.applied] *)
     | Commit_batch  (** [commit.batch] *)
     | Commit_breaks  (** [commit.breaks] *)
+    | Commit_build_mismatch  (** [commit.build_mismatch] *)
     | Commit_dependency_changed  (** [commit.dependency_changed] *)
     | Commit_destination_changed  (** [commit.destination_changed] *)
     | Commit_documentation  (** [commit.documentation] *)
@@ -105,6 +122,7 @@ module Code : sig
     | Commit_indeterminate  (** [commit.indeterminate] *)
     | Commit_key_conflict  (** [commit.key_conflict] *)
     | Commit_links  (** [commit.links] *)
+    | Commit_read_only  (** [commit.read_only] *)
     | Commit_record_too_large  (** [commit.record_too_large] *)
     | Commit_refused  (** [commit.refused] *)
     | Commit_replacement  (** [commit.replacement] *)
@@ -120,6 +138,7 @@ module Code : sig
     | Handle_in_use  (** [handle.in_use] *)
     | Handle_kind  (** [handle.kind] *)
     | Handle_limit  (** [handle.limit] *)
+    | Handle_lost  (** [handle.lost] *)
     | Handle_memory_limit  (** [handle.memory_limit] *)
     | Handle_shared  (** [handle.shared] *)
     | Handle_unknown  (** [handle.unknown] *)
@@ -130,6 +149,7 @@ module Code : sig
     | Operation_failed  (** [operation.failed] *)
     | Request_resource_limit  (** [request.resource_limit] *)
     | Research_aborted  (** [research.aborted] *)
+    | Research_authority_lost  (** [research.authority_lost] *)
     | Research_cancelled  (** [research.cancelled] *)
     | Research_timeout  (** [research.timeout] *)
     | Research_unavailable  (** [research.unavailable] *)
@@ -151,8 +171,46 @@ module Code : sig
   val to_string : t -> string
   (** The code as it appears in a failed call's result. *)
 
+  val all : t list
+  (** Every code but {!Diagnostic}, whose spellings {!of_string} reads. *)
+
   val of_string : string -> t
-  (** The code a wire text names; total. *)
+  (** The code a wire text names, the inverse of {!to_string} on {!all}, and
+      otherwise a {!Diagnostic}; total. *)
+end
+
+(** What a failure says of the work it stopped, one word whatever its code,
+    so that a client tells a verdict from a computation that did not finish
+    without knowing every code. Every result a call returns is final: no
+    research call returns while proof work it started still runs, so no
+    outcome is pending. *)
+module Outcome : sig
+  type t =
+    | Failed
+        (** [failed]: checking ran to its end and decided that the input
+            fails, as a method that does not prove its goal, a source error
+            or an edit that breaks an importer: a verdict on the input. *)
+    | Exhausted
+        (** [exhausted]: a step, work, size, stack or memory budget ran out
+            before checking decided, as a method that spent its [maxSteps]:
+            no verdict; another budget or a smaller step may decide. *)
+    | Timeout
+        (** [timeout]: the call's [seconds] ran out while it ran, as a method
+            that does not terminate: no verdict; the error names what was
+            running. *)
+    | Cancelled
+        (** [cancelled]: the call was cancelled, or the server stopped or was
+            lost, before the call ended: no verdict. *)
+    | Defect  (** [defect]: a fault of Graded, not of the input. *)
+    | Refused
+        (** [refused]: the call did not run as asked, for its arguments, its
+            handles, a guard on the source or the server's capacity; the work
+            it names was not attempted. *)
+
+  val to_string : t -> string
+  (** The word, as a failed call's result spells it. *)
+
+  val all : t list
 end
 
 type t = {
@@ -164,6 +222,9 @@ type t = {
       the first one's. *)
   retryable : bool;
   retry_after : int option;  (** Seconds after which a retry may succeed, where the server can say. *)
+  exhausted : bool;
+  (** Whether the failure is a budget that ran out before checking decided,
+      as a source diagnostic's {!Graded.Diagnostic.t.exhausted} says. *)
   usage : Graded_wire.Json.t option;  (** What the call used, where the service measured it. *)
   trace : Graded_wire.Json.t option;  (** Bounded plain events, only for a requested failed trace. *)
   profile : Graded_wire.Json.t option;  (** A renderer-free failed profile, only when requested. *)
@@ -171,9 +232,21 @@ type t = {
 }
 
 val make : ?diagnostic:Graded_wire.Json.t -> ?errors:Graded_wire.Json.t list -> ?retryable:bool -> ?retry_after:int ->
-  Code.t -> string -> t
-(** [make code error], with no usage or load; [errors] defaults to none and [retryable] to
-    [false], except that a failure with [retry_after] is retryable. *)
+  ?exhausted:bool -> Code.t -> string -> t
+(** [make code error], with no usage or load; [errors] defaults to none and [retryable] and
+    [exhausted] to [false], except that a failure with [retry_after] is retryable. *)
+
+val outcome : t -> Outcome.t
+(** What the failure says of its work: a source diagnostic's code is
+    {!Outcome.Exhausted} when [exhausted] and otherwise {!Outcome.Failed};
+    [request.resource_limit] and the [resource.*_exhausted] codes are
+    exhausted; [research.timeout] a timeout; [research.cancelled],
+    [research.aborted], [research.authority_lost] and [commit.indeterminate]
+    cancelled; [internal.exception] a defect; the refusals of a checked
+    edit ([commit.breaks], [commit.errors], [commit.importers],
+    [commit.documentation], [commit.links], [commit.structure],
+    [commit.style]) and [operation.failed] failed; and every other code
+    refused. *)
 
 exception Failed of t
 (** A tool call's failure, raised by the tool and answered at the call's
@@ -192,14 +265,15 @@ val of_exception : exn -> t option
     {!Graded.Refusal.Refused}, as [operation.failed]; [Sys_error] and
     [Unix.Unix_error] as [workspace.io]; an exhausted resource under its own
     code, retryable when it is {!Graded.Control_exception.exhaustion}'s
-    [transient]; and any other exception that a call's boundary confines
+    [transient] and always [exhausted]; and any other exception that a call's boundary confines
     ({!Graded.Control_exception.confined}), [Invalid_argument] among them,
     as [internal.exception]: a tool refuses its arguments with
     {!invalid_argument}, never [Invalid_argument]. [None] for an exception
     the boundary does not confine, which propagates. *)
 
 val to_json : t -> Graded_wire.Json.t
-(** The failure as a tool result's value. The [diagnostic],
+(** The failure as a tool result's value, its [outcome] spelt by
+    {!Outcome.to_string}. The [diagnostic],
     [retryAfterSeconds], [usage], [load], [trace] and [profile] members are
     present only when there is one, [errors] only when there are some, and [retryable] only
     when it is [true]. Optional trace/profile data is omitted if it would exceed

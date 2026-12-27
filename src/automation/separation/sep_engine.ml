@@ -426,7 +426,7 @@ let attempts s depth candidates attempt =
         match attempt candidate with
         | result -> Some result
         | exception Dead_end -> s.left <- left; go rest
-        | exception Refusal.Refused reason ->
+        | exception Refusal.Refused {reason; _} ->
             s.left <- left;
             (try fail s depth reason with Dead_end -> ());
             go rest in
@@ -894,6 +894,7 @@ let report s =
   "sep: " ^ match s.report with Some (_, reason) -> reason | None -> "no proof found"
 
 let tactic ?(wp = fun _ -> None) ?(defer_wp = fun _ -> false) config syntax (goal : Tactics.goal) =
+  Mechanism_usage.(note_engine Separation);
   Proof_trace.span Proof_trace.Engine "sep" ~detail:(fun () -> config.show goal.w) (fun () ->
       let assumptions = List.map (fun (_, theorem) -> conclusion theorem) (goal.asl @ goal.ambient) in
       let instance = match Sep_vocabulary.find ~assumptions syntax goal.w with
@@ -911,7 +912,7 @@ let tactic ?(wp = fun _ -> None) ?(defer_wp = fun _ -> false) config syntax (goa
             Ok (prove s lhs rhs)
           with
           | Dead_end -> Error (report s)
-          | Refusal.Refused reason -> Error ("sep: " ^ reason) in
+          | Refusal.Refused {reason; _} -> Error ("sep: " ^ reason) in
         s, proof in
       let s, proof = match attempt false with
         | _, Ok _ as found -> found

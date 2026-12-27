@@ -212,7 +212,7 @@ let () =
             List.map (lift World.classical) (env.definitions name) else env.definitions name)} in
       check "a stronger equation cannot supply head reduction under I"
         (match Computation.evaluate_head ~allow_unchanged:true (Computation.evaluator stronger frame []) (parse "identity Input") with
-         | _ -> false | exception Refusal.Refused message -> contains message "grade");
+         | _ -> false | exception Refusal.Refused {reason = message; _} -> contains message "grade");
       refused_with "unchanged values return only explicitly requested reflexivity"
         "compute: nothing here computes"
         (fun () -> Computation.evaluate_head (Computation.evaluator env frame []) (parse "Input"));

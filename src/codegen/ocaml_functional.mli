@@ -103,4 +103,4 @@
     unselected operations, composite values and callable boundaries are refused. Source type and package documentation
     remains in the companion documentation without inventing datatype metadata.
     This is an external-contract candidate backend, not native proof evidence. *)
-include Generator.S with type settings = Ocaml_backend.settings
+include Generator.S with type settings = Ocaml_backend.settings and type program = Ocaml_ir.program

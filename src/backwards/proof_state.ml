@@ -65,15 +65,113 @@ let remember validation facts =
         end
       end)
 
-type t = {
+(* Pending obligations and the theorems that reconstruct them are lists whose
+   length is in their type, so that every refinement which replaces, reorders
+   or defers obligations rearranges their theorems alike, and a
+   reconstruction can receive neither too few theorems nor too many. *)
+module Counted = struct
+  type zero = |
+  type 'n succ = |
+
+  type (_, _) t =
+    | [] : ('a, zero) t
+    | ( :: ) : 'a * ('a, 'n) t -> ('a, 'n succ) t
+
+  (* [(m, n, k) sum] witnesses that [m + n = k]. *)
+  type (_, _, _) sum =
+    | Zero : (zero, 'n, 'n) sum
+    | Succ : ('m, 'n, 'k) sum -> ('m succ, 'n, 'k succ) sum
+
+  (* [(n, m) removal] takes one member from a list of length [n], leaving [m]. *)
+  type (_, _) removal =
+    | Here : ('n succ, 'n) removal
+    | There : ('n, 'm) removal -> ('n succ, 'm succ) removal
+
+  type 'a any = Any : ('a, 'n) t -> 'a any
+
+  type ('a, 'm, 'n) appended = Appended : ('m, 'n, 'k) sum * ('a, 'k) t -> ('a, 'm, 'n) appended
+
+  type ('a, 'k) parted = Parted : ('m, 'n, 'k) sum * ('a, 'm) t * ('a, 'n) t -> ('a, 'k) parted
+
+  type 'n position = Position : ('n, 'm) removal -> 'n position
+
+  let rec of_list : 'a list -> 'a any = function
+    | List.[] -> Any []
+    | List.(value :: values) -> let Any rest = of_list values in Any (value :: rest)
+
+  let rec to_list : type n. ('a, n) t -> 'a list = function
+    | [] -> List.[]
+    | value :: rest -> List.(value :: to_list rest)
+
+  let rec map : type n. ('a -> 'b) -> ('a, n) t -> ('b, n) t = fun f -> function
+    | [] -> []
+    | value :: rest -> Work_budget.step (); let value = f value in value :: map f rest
+
+  let rec append : type m n. ('a, m) t -> ('a, n) t -> ('a, m, n) appended = fun front back ->
+    match front with
+    | [] -> Appended (Zero, back)
+    | value :: rest -> let Appended (sum, joined) = append rest back in Appended (Succ sum, value :: joined)
+
+  let rec split : type m n k. (m, n, k) sum -> ('a, k) t -> ('a, m) t * ('a, n) t = fun sum values ->
+    match sum, values with
+    | Zero, values -> [], values
+    | Succ sum, value :: rest -> Work_budget.step (); let front, back = split sum rest in value :: front, back
+
+  let rec join : type m n k. (m, n, k) sum -> ('a, m) t -> ('a, n) t -> ('a, k) t = fun sum front back ->
+    match sum, front with
+    | Zero, [] -> back
+    | Succ sum, value :: rest -> value :: join sum rest back
+
+  (* The longest prefix whose members satisfy [wanted], and the rest. *)
+  let rec prefix : type k. ('a -> bool) -> ('a, k) t -> ('a, k) parted = fun wanted values ->
+    match values with
+    | value :: rest when wanted value ->
+        Work_budget.step ();
+        let Parted (sum, front, back) = prefix wanted rest in
+        Parted (Succ sum, value :: front, back)
+    | [] | _ :: _ -> Parted (Zero, [], values)
+
+  let rec take : type n m. (n, m) removal -> ('a, n) t -> 'a * ('a, m) t = fun removal values ->
+    match removal, values with
+    | Here, value :: rest -> value, rest
+    | There removal, value :: rest -> Work_budget.step (); let taken, others = take removal rest in taken, value :: others
+
+  let rec put : type n m. (n, m) removal -> 'a -> ('a, m) t -> ('a, n) t = fun removal taken values ->
+    match removal, values with
+    | Here, values -> taken :: values
+    | There removal, value :: rest -> Work_budget.step (); value :: put removal taken rest
+
+  (* The first position whose member satisfies [wanted]. *)
+  let rec find : type n. ('a -> bool) -> ('a, n) t -> n position option = fun wanted -> function
+    | [] -> None
+    | value :: rest ->
+        Work_budget.step ();
+        if wanted value then Some (Position Here)
+        else Option.map (fun (Position removal) -> Position (There removal)) (find wanted rest)
+
+  (* Each member with its position, built only for the members asked. *)
+  let positions : type n. ('a, n) t -> ((unit -> n position) * 'a) list = fun values ->
+    let rec go : type m. (m position -> n position) -> ('a, m) t -> ((unit -> n position) * 'a) list =
+      fun outer -> function
+        | [] -> List.[]
+        | value :: rest ->
+            Work_budget.step ();
+            List.(((fun () -> outer (Position Here)), value)
+                  :: go (fun (Position removal) -> outer (Position (There removal))) rest) in
+    go Fun.id values
+end
+
+type 'n state = {
   signature : Kernel.signature;
   validation : validation;
   original : Tactics.goal;
-  pending : obligation list;
-  justify : Tactics.justification;
+  pending : (obligation, 'n) Counted.t;
+  justify : (Kernel.thm, 'n) Counted.t -> Kernel.thm;
   next_deferred : int;
   next_scope : int;
 }
+
+type t = State : 'n state -> t
 
 let check_goal (validation : validation) (goal : Tactics.goal) =
   let signature = validation.signature in
@@ -98,31 +196,42 @@ let start ?validation:provided signature goal =
     | Some (validation : validation) when validation.signature == signature -> validation
     | Some _ -> invalid_arg "proof: validation belongs to another signature" in
   check_goal validation goal;
-  { signature; validation; original = goal; pending = [{goal; case = None; scope = None; hidden = []; priority = Immediate}];
-    justify = Tactics.one_just; next_deferred = 0; next_scope = 0 }
+  State { signature; validation; original = goal;
+          pending = Counted.[{goal; case = None; scope = None; hidden = []; priority = Immediate}];
+          justify = (fun Counted.[theorem] -> theorem); next_deferred = 0; next_scope = 0 }
 
-let start_beside state =
+let start_beside (State state) =
   let signature = state.signature and validation = state.validation in
   fun goal -> start ~validation signature goal
 
-let goals state = List.map (fun obligation -> Work_budget.step (); obligation.goal) state.pending
+let goals (State state) = Counted.to_list (Counted.map (fun obligation -> obligation.goal) state.pending)
 
-let cases state = List.map (fun obligation -> Work_budget.step (); Option.map (fun case -> case.Proof_case.name) obligation.case) state.pending
+let cases (State state) =
+  Counted.to_list (Counted.map (fun obligation -> Option.map (fun case -> case.Proof_case.name) obligation.case) state.pending)
 
-let deferred state = List.mapi (fun index obligation -> Work_budget.step (); match obligation.priority with
-    | Deferred _ -> Some index | Immediate -> None) state.pending |> List.filter_map Fun.id
+let deferred (State state) = List.mapi (fun index obligation -> Work_budget.step (); match obligation.priority with
+    | Deferred _ -> Some index | Immediate -> None) (Counted.to_list state.pending) |> List.filter_map Fun.id
 
-let refinement state = goals state, state.justify
+(* The pending goals and their reconstruction, for a caller holding them as
+   lists, which must give the reconstruction one theorem for each goal. *)
+let refinement (State state) =
+  let rec counted : type n. (obligation, n) Counted.t -> Kernel.thm list -> (Kernel.thm, n) Counted.t =
+    fun pending theorems -> match pending, theorems with
+      | Counted.[], [] -> Counted.[]
+      | Counted.(_ :: pending), theorem :: theorems -> Counted.(theorem :: counted pending theorems)
+      | Counted.[], _ :: _ | Counted.(_ :: _), [] ->
+          Internal_error.violated "a proof state's reconstruction received another number of theorems than its goals" in
+  goals (State state), fun theorems -> state.justify (counted state.pending theorems)
 
 (* The branches a rule names are new, and come first among the pending
    obligations. A name may repeat only over adjacent branches, a group whose
    members selection by name finds in turn; a name an older pending branch
    also has is shadowed until the new branches are done, since selection by
    name finds the first pending branch that has it. *)
-let name_goals cases state =
+let name_goals cases (State state) =
   let length values = List.fold_left (fun count _ -> Work_budget.step (); count + 1) 0 values in
   let count = length cases in
-  if count > length state.pending then Refusal.refuse "case metadata has more branches than the rule";
+  if count > length (Counted.to_list state.pending) then Refusal.refuse "case metadata has more branches than the rule";
   let names = Hashtbl.create count in
   ignore (List.fold_left (fun previous case ->
       Work_budget.step ();
@@ -132,57 +241,36 @@ let name_goals cases state =
         Hashtbl.add names name ()
       end;
       Some name) None cases);
-  let rec name_prefix scope named names pending = match names, pending with
-    | [], rest -> List.rev_append named rest
-    | case :: names, obligation :: rest ->
-        Work_budget.step ();
-        name_prefix (scope + 1) ({obligation with case = Some case; scope = Some scope} :: named) names rest
-    | _ -> Refusal.refuse "case metadata has more branches than the rule" in
-  {state with pending = name_prefix state.next_scope [] cases state.pending;
-              next_scope = state.next_scope + count}
+  let rec name_prefix : type n. int -> Proof_case.t list -> (obligation, n) Counted.t -> (obligation, n) Counted.t =
+    fun scope names pending -> match names, pending with
+      | [], rest -> rest
+      | case :: names, Counted.(obligation :: rest) ->
+          Work_budget.step ();
+          Counted.({obligation with case = Some case; scope = Some scope} :: name_prefix (scope + 1) names rest)
+      | _ :: _, Counted.[] -> Refusal.refuse "case metadata has more branches than the rule" in
+  State {state with pending = name_prefix state.next_scope cases state.pending;
+                    next_scope = state.next_scope + count}
 
 let named name obligation = match obligation.case with
   | Some case -> case.Proof_case.name = name
   | None -> false
 
-let case name state =
-  match List.find_opt (fun obligation -> Work_budget.step (); named name obligation) state.pending with
+let case name (State state) =
+  match List.find_opt (fun obligation -> Work_budget.step (); named name obligation) (Counted.to_list state.pending) with
   | Some {case = Some case; _} -> case
   | _ -> Refusal.refuse ("no pending case named " ^ name)
 
-let focus_index index state =
-  let reorder xs =
-    let rec select remaining before = function
-      | [] -> Internal_error.violated "case focus selected an absent obligation"
-      | selected :: rest when remaining = 0 -> selected :: List.rev_append before rest
-      | item :: rest -> Work_budget.step (); select (remaining - 1) (item :: before) rest in
-    select index [] xs in
-  let pending, justify = state.pending, state.justify in
-  let restore proofs =
-    Work_budget.step ();
-    match proofs with
-    | [] -> Internal_error.violated "case reconstruction has no theorem"
-    | selected :: rest ->
-        let before = List.filteri (fun i _ -> Work_budget.step (); i < index) rest in
-        let after = List.filteri (fun i _ -> Work_budget.step (); i >= index) rest in
-        justify (before @ [selected] @ after) in
-  {state with pending = reorder pending; justify = restore}
+(* Bring the obligation at a position to the front, and its theorem back to
+   that position in the reconstruction. *)
+let focus_position (type n) (state : n state) (Counted.Position removal : n Counted.position) =
+  let selected, others = Counted.take removal state.pending and justify = state.justify in
+  let restore Counted.(theorem :: theorems) = Work_budget.step (); justify (Counted.put removal theorem theorems) in
+  State {state with pending = Counted.(selected :: others); justify = restore}
 
-let focus name state =
-  let rec find i = function
-    | [] -> Refusal.refuse ("no pending case named " ^ name)
-    | obligation :: rest ->
-        Work_budget.step ();
-        if named name obligation then i else find (i + 1) rest in
-  focus_index (find 0 state.pending) state
-
-let split_at count values =
-  let rec split n prefix rest =
-    if n = 0 then List.rev prefix, rest
-    else match rest with
-      | value :: tail -> Work_budget.step (); split (n - 1) (value :: prefix) tail
-      | [] -> Internal_error.violated "a proof state's justification received too few theorems" in
-  split count [] values
+let focus name (State state) =
+  match Counted.find (named name) state.pending with
+  | Some position -> focus_position state position
+  | None -> Refusal.refuse ("no pending case named " ^ name)
 
 type unfinished =
   | Unsolved
@@ -195,51 +283,61 @@ exception Refused_justification of Source.range option * string
 let attributed origin step theorems =
   match step theorems with
   | theorem -> theorem
-  | exception Refusal.Refused reason ->
+  | exception Refusal.Refused {reason; _} ->
       raise (Refused_justification (origin, reason))
 
-let apply ?origin tactic state =
+(* The obligations a refinement of one obligation leaves, counted. *)
+let refined obligation subgoals =
+  let case = match subgoals with [_] -> obligation.case | _ -> None in
+  Counted.of_list (List.map (fun goal -> {obligation with goal; case}) subgoals)
+
+let apply ?origin tactic (State state) =
   match state.pending with
-  | [] -> Refusal.refuse "proof: no remaining goals"
-  | obligation :: rest ->
+  | Counted.[] -> Refusal.refuse "proof: no remaining goals"
+  | Counted.(obligation :: rest) ->
       let subgoals, step = tactic obligation.goal in
       let step = attributed origin step in
       List.iter (check_goal state.validation) subgoals;
+      let Counted.Any subgoals = refined obligation subgoals in
+      let Counted.Appended (sum, pending) = Counted.append subgoals rest in
       (* The reconstruction keeps the justification it extends, not the
          state, whose pending obligations it no longer needs. *)
       let justify = state.justify in
       let reconstruct theorems =
         Work_budget.step ();
-        let mine, others = split_at (List.length subgoals) theorems in
-        justify (step mine :: others) in
-      let case = match subgoals with [_] -> obligation.case | _ -> None in
-      let pending = List.map (fun goal -> {obligation with goal; case}) subgoals @ rest in
-      {state with pending; justify = reconstruct}
+        let mine, others = Counted.split sum theorems in
+        justify Counted.(step (Counted.to_list mine) :: others) in
+      State {state with pending; justify = reconstruct}
 
-let apply_all ?origin tactic state =
-  let refinements = List.map (fun obligation ->
-      Work_budget.step ();
-      let goals, justify = tactic obligation.goal in
-      let justify = attributed origin justify in
-      List.iter (check_goal state.validation) goals;
-      let case = match goals with [_] -> obligation.case | _ -> None in
-      List.map (fun goal -> {obligation with goal; case}) goals,
-      (List.length goals, justify)) state.pending in
-  let pending = List.concat_map fst refinements and justify = state.justify in
-  let reconstruct theorems =
-    Work_budget.step ();
-    let proofs, remaining = List.fold_left (fun (proofs, remaining) (_, (count, justify)) ->
+(* Obligations refined, and the reconstruction of the original ones' theorems
+   from theirs. *)
+type 'n refinements =
+  | Refinements : (obligation, 'k) Counted.t * ((Kernel.thm, 'k) Counted.t -> (Kernel.thm, 'n) Counted.t) -> 'n refinements
+
+let apply_all ?origin tactic (State state) =
+  let rec refine : type n. (obligation, n) Counted.t -> n refinements = function
+    | Counted.[] -> Refinements (Counted.[], fun Counted.[] -> Counted.[])
+    | Counted.(obligation :: rest) ->
         Work_budget.step ();
-        let mine, rest = split_at count remaining in
-        justify mine :: proofs, rest) ([], theorems) refinements in
-    if remaining <> [] then Internal_error.violated "a proof state's justification received too many theorems";
-    justify (List.rev proofs) in
-  {state with pending; justify = reconstruct}
+        let goals, justify = tactic obligation.goal in
+        let justify = attributed origin justify in
+        List.iter (check_goal state.validation) goals;
+        let Counted.Any goals = refined obligation goals in
+        let Refinements (later, reconstruct_later) = refine rest in
+        let Counted.Appended (sum, pending) = Counted.append goals later in
+        Refinements (pending, fun theorems ->
+            Work_budget.step ();
+            let mine, others = Counted.split sum theorems in
+            let proof = justify (Counted.to_list mine) in
+            Counted.(proof :: reconstruct_later others)) in
+  let Refinements (pending, reconstruct) = refine state.pending in
+  let justify = state.justify in
+  State {state with pending; justify = (fun theorems -> Work_budget.step (); justify (reconstruct theorems))}
 
-let defer ?origin ?(hidden = []) tactic state =
+let defer ?origin ?(hidden = []) tactic (State state) =
   match state.pending with
-  | [] -> Refusal.refuse "proof: no remaining goal for a presumption"
-  | obligation :: rest ->
+  | Counted.[] -> Refusal.refuse "proof: no remaining goal for a presumption"
+  | Counted.(obligation :: rest) ->
       let subgoals, step = tactic obligation.goal in
       let step = attributed origin step in
       List.iter (check_goal state.validation) subgoals;
@@ -247,29 +345,23 @@ let defer ?origin ?(hidden = []) tactic state =
       | [main; deferred] ->
           (* A presumption made inside a case joins that case's obligations;
              one made outside every case waits after all of them. *)
-          let rec within count = function
-            | other :: rest when other.scope = obligation.scope -> Work_budget.step (); within (count + 1) rest
-            | _ -> count in
-          let position = if obligation.scope = None then
-              List.fold_left (fun count _ -> Work_budget.step (); count + 1) 0 rest
-            else within 0 rest in
-          let before, after = split_at position rest in
+          let within other = obligation.scope = None || other.scope = obligation.scope in
+          let Counted.Parted (sum, before, after) = Counted.prefix within rest in
           let delayed = {goal = deferred; case = None; scope = obligation.scope;
                          hidden = hidden @ obligation.hidden; priority = Deferred state.next_deferred} in
-          let pending = {obligation with goal = main} :: before @ delayed :: after and justify = state.justify in
-          let reconstruct proofs =
+          let Counted.Appended (sum', later) = Counted.append before Counted.(delayed :: after) in
+          let justify = state.justify in
+          let reconstruct Counted.(main_proof :: theorems) =
             Work_budget.step ();
-            match proofs with
-            | main :: remaining ->
-                let before, remaining = split_at position remaining in
-                (match remaining with
-                 | proof :: after -> justify (step [main; proof] :: before @ after)
-                 | [] -> Internal_error.violated "a presumption's justification received no deferred proof")
-            | [] -> Internal_error.violated "a presumption's justification received no main proof" in
-          {state with pending; justify = reconstruct; next_deferred = state.next_deferred + 1}
+            let before, after = Counted.split sum' theorems in
+            let Counted.(deferred_proof :: after) = after in
+            let proof = step List.[main_proof; deferred_proof] in
+            justify Counted.(proof :: join sum before after) in
+          State {state with pending = Counted.({obligation with goal = main} :: later); justify = reconstruct;
+                            next_deferred = state.next_deferred + 1}
       | _ -> Internal_error.violated "a presumption's tactic produced other than a main and a deferred obligation"
 
-let hidden state = match state.pending with obligation :: _ -> obligation.hidden | [] -> []
+let hidden (State state) = match state.pending with Counted.(obligation :: _) -> obligation.hidden | Counted.[] -> []
 
 (* Goals are the same when nothing a proof could use tells them apart:
    their conclusions, variables, allowance, labelled assumptions and
@@ -285,17 +377,18 @@ let rec same_goals a b =
 
 exception Unmatched
 
-let refine_unique ?origin alternatives state =
-  let indexed = List.mapi (fun index obligation -> Work_budget.step (); index, obligation) state.pending in
+let refine_unique ?origin alternatives (State state) =
+  let indexed = Counted.positions state.pending in
   let candidates = match state.pending with
-    | {scope = Some scope; _} :: _ -> List.filter (fun (_, obligation) -> Work_budget.step (); obligation.scope = Some scope) indexed
-    | _ -> indexed in
+    | Counted.({scope = Some scope; _} :: _) ->
+        List.filter (fun (_, obligation) -> Work_budget.step (); obligation.scope = Some scope) indexed
+    | Counted.({scope = None; _} :: _) | Counted.[] -> indexed in
   let candidates = List.stable_sort (fun (_, a) (_, b) -> Work_budget.step (); compare a.priority b.priority) candidates in
   let ambiguous () = Refusal.refuse "show matches more than one obligation; prove the combined claim or select a case explicitly" in
   (* Every match at the first priority that has one, in pending order. *)
   let rec choose selected = function
     | [] -> List.rev selected
-    | (index, obligation) :: rest ->
+    | (position, obligation) :: rest ->
         Work_budget.step ();
         match selected with
         | (first, _, _) :: _ when first.priority <> obligation.priority -> List.rev selected
@@ -307,21 +400,21 @@ let refine_unique ?origin alternatives state =
                obligations, as closing either half of p ∧ p does, cannot be
                told apart; which is taken is immaterial. *)
             if not (List.for_all (fun (goals, _) -> Work_budget.step (); same_goals (fst refinement) goals) others) then ambiguous ();
-            choose ((obligation, index, refinement) :: selected) rest in
-  match choose [] candidates with
-  | [] when state.pending = [] -> Refusal.refuse "there is nothing left to show: every obligation has been discharged"
-  | [] -> raise Unmatched
-  | (first, index, refinement) :: others ->
+            choose ((obligation, position, refinement) :: selected) rest in
+  match choose [] candidates, state.pending with
+  | [], Counted.[] -> Refusal.refuse "there is nothing left to show: every obligation has been discharged"
+  | [], Counted.(_ :: _) -> raise Unmatched
+  | (first, position, refinement) :: others, _ ->
       (* Obligations that are alpha-equivalent, as the two halves of p ∧ p
          are, cannot be told apart, so which is discharged is immaterial. *)
       if not (List.for_all (fun (other, _, _) -> Work_budget.step (); same first.goal other.goal) others) then ambiguous ();
-      apply ?origin (fun _ -> refinement) (focus_index index state)
+      apply ?origin (fun _ -> refinement) (focus_position state (position ()))
 
-let finish state =
+let finish (State state) =
   match state.pending with
-  | _ :: _ -> Error Unsolved
-  | [] ->
-      match state.justify [] with
+  | Counted.(_ :: _) -> Error Unsolved
+  | Counted.[] ->
+      match state.justify Counted.[] with
       | exception Refused_justification (origin, reason) -> Error (Unjustified {origin; reason})
       | theorem ->
           match Tactics.finalisation_failure state.original theorem with

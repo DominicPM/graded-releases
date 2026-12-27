@@ -13,8 +13,8 @@ let leading count body =
 
 let lower_all program ~lower =
   let control = control (Rust_program.context program) and input = input (Rust_program.context program) in
-  let {Rust_program.values; constants; clone_requirements; static_requirements; callable_requirements; lent_parameters;
-       lent_callback_arguments; callable_results; parameter_types; opaque_results; settled; _} = Rust_program.tables program in
+  let {Rust_program.values; constants; clone_requirements; static_requirements; callable_requirements;
+       shared_parameters; lent_parameters; lent_callback_arguments; callable_results; parameter_types; opaque_results; settled; _} = Rust_program.tables program in
   (* The functions of a call cycle are lowered together, until the Clone
      and static bounds each of them requires of the others' type variables
      settle; a call's arity and result are known before any is lowered. *)
@@ -40,6 +40,8 @@ let lower_all program ~lower =
     static_requirements := Terms.add instance (carried (Terms.find generic !static_requirements)) !static_requirements;
     Option.iter (fun requirements -> callable_requirements := Terms.add instance requirements !callable_requirements)
       (Terms.find_opt generic !callable_requirements);
+    Option.iter (fun shared -> shared_parameters := Terms.add instance shared !shared_parameters)
+      (Terms.find_opt generic !shared_parameters);
     Option.iter (fun lent -> lent_parameters := Terms.add instance lent !lent_parameters)
       (Terms.find_opt generic !lent_parameters);
     Option.iter (fun lent -> lent_callback_arguments := Terms.add instance lent !lent_callback_arguments)

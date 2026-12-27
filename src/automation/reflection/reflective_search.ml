@@ -189,35 +189,42 @@ let certificate ?limit ~why environment (goal : Tactics.goal) search problem =
   let candidate = make_application (search, problem) in
   match Computation.evaluate ~allow_unchanged:true evaluator candidate with
   | equation -> right_side (conclusion equation)
-  | exception Refusal.Refused message -> refuse ("the registered search computes no certificate: " ^ message)
+  | exception Refusal.Refused {reason = message; _} -> refuse ("the registered search computes no certificate: " ^ message)
   | exception Search_control.Resource_limit limit when Computation.exhausted evaluator ->
       let backtrace = Printexc.get_raw_backtrace () in
       Printexc.raise_with_backtrace
         (Search_control.Resource_limit (Control_exception.extend limit ("; the kernel computed the search " ^ why))) backtrace
 
 (* Check a certificate proposed by the native providers of the search, and,
-   when none is accepted, one the kernel's search computes. The kernel's
-   search never silently replaces a native one: where a provider generated
-   for the search's equations was registered and could not run, a
-   [proof.fallback] warning says, before the kernel starts, why. Where none
-   is registered, the same warning says so, unless [route] is [In_kernel]:
-   then the kernel's search is the registration's declared route, as for a
-   search no export implements, however long it runs. A kernel search that
-   exceeds its bound says why the kernel computed it. Where every
-   provider was generated for other equations, the build is out of date:
-   the claim fails at once, naming the export and the theories whose
-   equations changed, rather than running a kernel search whose length
-   would decide the outcome. With the environment variable [GRADED_NATIVE]
-   set to [strict], the two silent routes to a slow kernel search, a search
-   without a registered provider and one whose providers could not run, are
-   refused instead of warned, so that a check run cannot quietly take the
-   kernel's hour-long path. A provider that ran and spent its allowance
-   has no fallback: the kernel's evaluation of the same search on the same
-   problem would take longer still. Nor has one generated for the search's
-   own equations whose certificate the checker refuses: the kernel would
-   compute the same certificate, only slower, so the claim fails at once
-   with what the search computed. *)
-let strict_native () = Sys.getenv_opt "GRADED_NATIVE" = Some "strict"
+   when none is accepted, one the kernel's search computes where the route
+   allows it. A provider that ran and spent its allowance has no fallback:
+   the kernel's evaluation of the same search on the same problem would
+   take longer still. Nor has one generated for the search's own equations
+   whose certificate the checker refuses: the kernel would compute the same
+   certificate, only slower, so the claim fails at once with what the
+   search computed. Where every provider was generated for other
+   equations, the build is out of date: the claim fails at once, naming the
+   export and the theories whose equations changed. Where no provider is
+   registered and the route is [In_kernel], the kernel's search is the
+   registration's declared route, as for a search no export implements,
+   however long it runs. The two remaining routes to a slow kernel search,
+   a [Native] search without a registered provider and one whose providers
+   could not run, are refused with what to do ({!native_policy}), unless
+   [GRADED_NATIVE=fallback] allows them, when a [proof.fallback] warning
+   says, before the kernel starts, why. A kernel search that exceeds its
+   bound says why the kernel computed it. *)
+type native_policy = Strict | Fallback
+
+let native_variable = "GRADED_NATIVE"
+
+(* Read at each fallback, not once, so that a run that sets it applies at
+   once; an empty value is no setting, since it is how a process clears it. *)
+let native_policy () = match Sys.getenv_opt native_variable with
+  | None | Some "" | Some "strict" -> Strict
+  | Some "fallback" -> Fallback
+  | Some other -> refuse (Printf.sprintf "%s must be strict or fallback, not %S" native_variable other)
+
+let allowance = native_variable ^ "=fallback"
 
 let checked ?limit ~work ~route environment goal search problem check =
   let kernel ~why note =
@@ -225,7 +232,17 @@ let checked ?limit ~work ~route environment goal search problem check =
     Proof_trace.event Proof_trace.Engine "kernel search computed" (fun () ->
         Proof_trace.summary (Trace_printing.term certificate));
     try check certificate with
-    | Refusal.Refused message -> refuse ("the checker refuses the certificate the search proposed: " ^ message ^ note) in
+    | Refusal.Refused {reason = message; _} -> refuse ("the checker refuses the certificate the search proposed: " ^ message ^ note) in
+  let fall_back ~why ~remedy note =
+    match native_policy () with
+    | Strict ->
+        refuse ("the kernel would compute the search " ^ why ^ ", which can take far longer than a native search, and does so only where "
+                ^ allowance ^ " allows it; " ^ remedy ^ ", or set " ^ allowance ^ " to let the kernel compute it")
+    | Fallback ->
+        Proof_trace.warn Proof_trace.Fallback ("certify: the kernel is computing the search " ^ why
+                                               ^ ", which can take far longer than a native search, since " ^ allowance
+                                               ^ " allows it; " ^ remedy);
+        kernel ~why note in
   Native_providers.install ();
   match Native_search.propose ~allowance:work ~accept:check environment goal ~search problem with
   | Proposed (theorem, _) -> theorem
@@ -238,19 +255,13 @@ let checked ?limit ~work ~route environment goal search problem check =
       match route with
       | In_kernel -> kernel ~why:(search_name search ^ ", which its registration computes in the kernel") ""
       | Native ->
-          let why = search_name search ^ " since no native provider of it is registered" in
-          if strict_native () then
-            refuse ("certify: GRADED_NATIVE=strict forbids the kernel computing the search " ^ why);
-          Proof_trace.warn Proof_trace.Fallback ("certify: the kernel is computing the search " ^ why
-                                                 ^ ", which can take far longer than a native search; export the search and rebuild the prover, or declare it by the role kernel_search where the kernel's computation is its route");
-          kernel ~why "")
+          fall_back ~why:(search_name search ^ " since no native provider of it is registered")
+            ~remedy:"export the search with term codecs and rebuild the prover, declare it by the role kernel_search where the kernel's computation is its route"
+            "")
   | Unavailable reason ->
-      let why = search_name search ^ " since no native certificate was accepted: " ^ reason in
-      if strict_native () then
-        refuse ("certify: GRADED_NATIVE=strict forbids the kernel computing the search " ^ why);
-      Proof_trace.warn Proof_trace.Fallback ("certify: the kernel is computing the search " ^ why
-                                             ^ ", which can take far longer than the native search");
-      kernel ~why ("; no native certificate was accepted, since " ^ reason)
+      fall_back ~why:(search_name search ^ " since no native certificate was accepted: " ^ reason)
+        ~remedy:"correct what stopped the native provider, regenerating its export and rebuilding the prover where the provider is at fault"
+        ("; no native certificate was accepted, since " ^ reason)
 
 (* The search applied to the value of each option the registration
    declares, in order: the value the call gives, or else the default. *)
@@ -290,6 +301,7 @@ let prove ?limit ~work ~options:given environment (entry : Reflection_registry.e
   Proof_state.certify environment.algebra.signature goal ~operation:"certify" proved
 
 let tactic ?limit ?work ?(options = []) environment entries goal =
+  Mechanism_usage.(note_engine Certified_search);
   let work = Option.value work ~default:Native_search.default_allowance in
   Computation.protect_callbacks environment @@ fun environment ->
   List.iter (fun (entry : Reflection_registry.entry) ->
@@ -309,6 +321,6 @@ let tactic ?limit ?work ?(options = []) environment entries goal =
         match prove ?limit ~work ~options environment entry instance goal with
         | theorem -> Tactics.accept_as handler theorem goal
         | exception Search_exhausted reason -> refuse reason
-        | exception Refusal.Refused message ->
+        | exception Refusal.Refused {reason = message; _} ->
             attempt (match first with None -> Some message | Some _ -> first) rest in
   attempt None (List.concat_map (fun entry -> List.map (fun instance -> entry, instance) (instances environment entry goal)) entries)

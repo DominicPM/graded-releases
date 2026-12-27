@@ -419,10 +419,6 @@ let () =
       check "within a small budget"
         (match Blast.blast ~control ~introductions:[ rule ] [ rule ] goal with [], _ -> true | _ -> false));
   run "a search that spends its budget says how far it went" (fun () ->
-      let contains text part =
-        let n = String.length part in
-        let rec at i = i + n <= String.length text && (String.sub text i n = part || at (i + 1)) in
-        at 0 in
       let control = Search_control.start { Search_control.default with max_steps = 150 } in
       match prove ~bound:classical
               (prop "(∀x:α. P x ⇒ Q x) ⇒ (∀x. Q x ⇒ P x) ⇒ (∀x. R x ⇒ P x) ⇒ ∀x. R x ⇒ (Tg:prop)")

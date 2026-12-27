@@ -54,4 +54,5 @@ let () =
       check "a record has a field for each label"
         (List.length (faults [datatype (Record_type ["a", None; "b", None]) ["R", [Variable "a"], None]]) = 1);
       check "a record with its fields is well formed"
-        (faults [datatype (Record_type ["a", None]) ["R", [Variable "a"], None]] = []))
+        (faults [datatype (Record_type ["a", None]) ["R", [Variable "a"], None]] = []));
+  finish ()

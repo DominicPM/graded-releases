@@ -5,7 +5,10 @@ type t
 val make : Kernel.signature -> parameters:Kernel.term list ->
   assumptions:(string * Kernel.term) list -> t
 (** Parameters have distinct names. Every assumption is a proposition whose
-    free variables are among those parameters and belongs to the signature. *)
+    free variables are among those parameters and belongs to the signature.
+    The locale keeps its parameters and assumptions made of interned nodes
+    ({!Kernel.share_term}), equal to those given, so that it is represented
+    alike however it was obtained, from source or from a theory image. *)
 
 val parameters : t -> Kernel.term list
 val assumptions : t -> (string * Kernel.term) list

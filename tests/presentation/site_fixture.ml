@@ -42,15 +42,30 @@ let source_root () =
     (fun channel -> output_string channel "theory Inventory where\n");
   root
 
-let freeze ?jobs ?catalogue ?tags ?asset_root ?cache ~base ~roots theories =
+let freeze ?jobs ?catalogue ?tags ?asset_root ?cache ?published ?(early_roots = false) ~base ~roots theories =
   let root = source_root () in
-  let source_fingerprint = Library_validation.fingerprint (Library_validation.snapshot_sources root) in
+  let source_fingerprint = Library_validation.fingerprint (Library_validation.snapshot_sources [root]) in
   let documentation_fingerprint = Library_documentation.fingerprint (Library_documentation.capture root) in
   let store_directory = Unix.realpath (Filename.temp_dir "graded-site-bodies-" "") in
   at_exit (fun () -> if Graded_host.File_tree.exists store_directory then Graded_host.File_tree.remove store_directory);
   let bodies = Filename.concat store_directory "documentation.bodies" in
-  let snapshot = Documentation_snapshot_extraction.freeze ?jobs ?catalogue ?tags ?asset_root ?cache ~bodies ~base ~roots
-      ~diagnostic_source:(Filename.concat root "README.md") ~source_fingerprint ~documentation_fingerprint theories in
+  let diagnostic_source = Filename.concat root "README.md" in
+  let snapshot =
+    if not early_roots then
+      Documentation_snapshot_extraction.freeze ?jobs ?catalogue ?tags ?asset_root ?cache ?published ~bodies ~base ~roots
+        ~diagnostic_source ~source_fingerprint ~documentation_fingerprint theories
+    else
+      (* As graded_cli html does: the roots' pages as soon as every theory
+         is added, and the rest afterwards. *)
+      let module Extraction = Documentation_snapshot_extraction in
+      let extraction = Extraction.start ?jobs ?catalogue ?tags ?asset_root ?cache ?published ~bodies ~base ~roots
+          ~diagnostic_source ~source_fingerprint ~documentation_fingerprint () in
+      match
+        List.iter (fun (name, checked) -> Extraction.add extraction name checked) (Extraction.order theories);
+        Extraction.write_roots ?catalogue extraction
+      with
+      | () -> Extraction.finish ?catalogue extraction
+      | exception error -> Extraction.abandon extraction; raise error in
   {snapshot; root}
 
 type summary = {
@@ -79,8 +94,8 @@ let render ?jobs ?draw ?accept ~output {snapshot; root} =
   Snapshot.Reader.with_file path (fun snapshot ->
       Documentation_snapshot_site.write ?jobs ?draw ?accept ~root ~output snapshot)
 
-let write ?jobs ?draw ?catalogue ?tags ?asset_root ?cache ?accept ~base ~output ~roots theories =
-  render ?jobs ?draw ?accept ~output (freeze ?jobs ?catalogue ?tags ?asset_root ?cache ~base ~roots theories)
+let write ?jobs ?draw ?catalogue ?tags ?asset_root ?cache ?published ?early_roots ?accept ~base ~output ~roots theories =
+  render ?jobs ?draw ?accept ~output (freeze ?jobs ?catalogue ?tags ?asset_root ?cache ?published ?early_roots ~base ~roots theories)
 
 let files directory =
   let rec walk path =

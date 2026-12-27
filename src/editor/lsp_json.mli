@@ -8,10 +8,13 @@ val read_position : Graded_wire.Json.t -> Graded.Source.position
     malformed. *)
 
 val range : Graded.Source.range -> Graded_wire.Json.t
-(** An LSP [Range] in the UTF-16 coordinates of the range's own source. *)
+(** An LSP [Range] in the UTF-16 coordinates of the range's source, or of
+    the source that succeeds it where a recheck left its theory's interface
+    unchanged ({!Graded.Source_forwarding}). *)
 
 val location : Graded.Source.range -> Graded_wire.Json.t
-(** An LSP [Location]: the range's source URI and {!range}. *)
+(** An LSP [Location]: the URI and {!range} of the range, moved as {!range}
+    moves it. *)
 
 val sentence : string -> string
 (** The editor-facing message style: a sentence starting with a capital
@@ -39,7 +42,23 @@ val diagnostic : related:bool -> Graded.Diagnostic.t -> Graded_wire.Json.t
 val response : Graded_wire.Json.t -> Graded_wire.Json.t -> Graded_wire.Json.t
 (** [response id result] is a JSON-RPC success response. *)
 
-val error : Graded_wire.Json.t -> int -> string -> Graded_wire.Json.t
+(** The JSON-RPC and LSP error codes the server answers with; see
+    [docs/editor-protocol.md]. *)
+type error_code =
+  | Parse_error  (** -32700: the message is not JSON. *)
+  | Invalid_request  (** -32600: not a valid JSON-RPC message, or the server has shut down. *)
+  | Method_not_found  (** -32601: no such request, or one this server cannot answer. *)
+  | Invalid_params  (** -32602: the parameters are malformed or name nothing the server has. *)
+  | Internal_error  (** -32603: a defect of the server; the session remains open. *)
+  | Server_not_initialized  (** -32002: the client has yet to initialise the server. *)
+  | Request_cancelled  (** -32800: the client cancelled the request. *)
+  | Content_modified  (** -32801: the source or proof state has changed since it was asked about. *)
+  | Request_failed  (** -32803: a valid request the server cannot carry out; the message says why. *)
+
+val error_number : error_code -> int
+(** The code's number on the wire. *)
+
+val error : Graded_wire.Json.t -> error_code -> string -> Graded_wire.Json.t
 (** [error id code message] is a JSON-RPC error response. *)
 
 val notification : string -> Graded_wire.Json.t -> Graded_wire.Json.t

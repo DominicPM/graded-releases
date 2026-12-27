@@ -8,14 +8,6 @@ open Check
 open Kernel
 module I = Functional_ir
 
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 600.)
-        ~description:"codata IR" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "CodataIR" {|theory CodataIR where
 import Codata.LazyList.Basic as LazyList
 open import Codata.Stream.Basic

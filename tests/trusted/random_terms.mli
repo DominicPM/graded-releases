@@ -69,6 +69,19 @@ val nameless_subst : (term * var) list -> term -> nameless
 (** Type instantiation of the nameless form, which cannot capture. *)
 val nameless_inst : (simple_type * type_variable) list -> term -> nameless
 
+(** {1 Free variables} *)
+
+(** The free variables of a term by a walk of its tree, independent of the
+    kernel's summaries and caches, sorted by {!Kernel.term_compare}. *)
+val reference_free_variables : term -> term list
+
+(** Whether the filter every subterm of a term records of its free
+    variables ({!Kernel.Summary}) holds the bit of every variable that
+    {!reference_free_variables} finds free in it. [exact] and [over] count
+    the subterms whose filter holds those bits alone and those whose
+    filter holds more. *)
+val summary_agrees : ?exact:int ref -> ?over:int ref -> term -> bool
+
 (** {1 Display} *)
 
 (** A type, fully bracketed. *)

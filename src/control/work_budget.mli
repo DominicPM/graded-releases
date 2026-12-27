@@ -27,3 +27,16 @@ val uncharged : (unit -> 'a) -> 'a
 (** The trusted [uncharged]; then, once [action] has returned, the [leave]
     callbacks of the scopes open around it, innermost first. A section that
     raises runs none of them. *)
+
+val measured_uncharged : (unit -> 'a) -> 'a * int
+(** [measured_uncharged action] is [action ()] with the number of work units
+    charged on this domain within the uncharged sections ({!uncharged}) it
+    ran, nested scopes' charges included: the work that {!measured} leaves
+    out, such as computing a deferred value or a theory's cached tables.
+    Counting changes no charge, budget or cadence of observation. A section
+    within another is counted once; a section that raises adds nothing, and
+    neither do the sections that the kernel opens itself, which bypass this
+    module. Charges are counted while no scope is active too. An enclosing
+    count also counts what a nested one does. Unlike charged work, what is
+    counted depends on what was computed before, on this domain or another,
+    since a cache filled once is not computed again. *)

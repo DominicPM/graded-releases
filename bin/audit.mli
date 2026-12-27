@@ -30,9 +30,13 @@ type mode =
 val run : ?against:string -> Runtime_options.t -> mode -> Graded.Theory_name.t list -> int
 (** [run options mode names] loads the theories [names] and their imports,
     audits each and the theories it re-exports, transitively, so that a directory
-    theory audits its directory and [Standard] the library, prints one line per finding as [Theory.Name:line: lemma:
-    finding], or [Theory.Name:line: import X is not needed], and returns the
-    exit status: 0 once the audit has run, whatever it found; 1 when a
-    statement's changes could not be made, which is reported on standard
-    error and is a defect of the audit, never a finding; but for [Tags],
-    {!Tag_audit.run}'s, which [against] names the list for. *)
+    theory audits its directory and [Standard] the library, prints one line
+    per finding on standard output, in {!Check_output.finding}'s form, as
+    [File.grd:line: warning: lemma: finding] or
+    [File.grd:line: warning: import X is not needed], with a [note] for one
+    the watchdog left inconclusive, and returns the exit status: 0 when it
+    found nothing; 1 when it found something, or when a statement's changes
+    could not be made, which is reported on standard error as an [error] and
+    is a defect of the audit, never a finding; but for [Tags],
+    {!Tag_audit.run}'s, which [against] names the list for. That list is
+    read, with {!Tag_audit.read_list}, before any theory is loaded. *)

@@ -1,0 +1,711 @@
+/// Adaptive gradient methods: Adam, RMSprop and Adagrad.
+///
+/// Adam (Kingma and Ba, *Adam: a method for stochastic optimisation*, 2015)
+/// keeps exponential moving averages of the gradient and of its square, each
+/// started at zero. With decay rates $\beta_1,\beta_2$ the moments after the
+/// gradient $g$ are
+/// $$m \leftarrow \beta_1 m + (1-\beta_1)g,\qquad v \leftarrow \beta_2 v + (1-\beta_2)g^2$$
+/// ([`adam_update`]). Because they start at zero, after $t$ steps they
+/// are scaled down by $1-\beta^t$, and Adam divides this factor out
+/// ([`corrected`]). The parameter then moves against
+/// $\hat m/(\sqrt{\hat v}+\varepsilon)$ at the learning rate $\eta$
+/// ([`adam_direction`], [`adam_step`]). The square root is supplied as a
+/// function, so that the algorithm runs over $\mathbb{Q}$ with any chosen
+/// rational approximation. Adam acts on each coordinate separately, so a vector
+/// is handled by running one such state per coordinate.
+///
+/// The first moment after $n$ gradients bounded in $[-G,G]$ lies in
+/// $[-(1-\beta_1^n)G,(1-\beta_1^n)G]$, and the second moment of the squares in
+/// $[0,(1-\beta_2^n)G^2]$ ([`first_moment_bounds`], [`second_moment_bounds`]).
+/// So the corrected moments lie in $[-G,G]$ and $[0,G^2]$ ([`corrected_first_bounds`],
+/// [`corrected_second_bounds`]): the correction is exactly the factor that makes
+/// the bounds independent of the number of steps. For a constant gradient the
+/// moments are exactly $(1-\beta^n)g$ and $(1-\beta^n)g^2$ ([`constant_first_moment`],
+/// [`constant_second_moment`]), so the corrected first moment returns the gradient
+/// itself ([`corrected_constant`]). A step never moves a coordinate by more
+/// than $\eta G/\varepsilon$ ([`direction_bound`]) when the root is nonnegative.
+///
+/// **RMSprop** keeps only the second moment, a decaying average of squared
+/// gradients ([`rmsprop_after`]), and **Adagrad** keeps their running sum
+/// ([`adagrad_after`]); each divides the gradient by the root of its statistic
+/// plus $\varepsilon$ ([`normalised_gradient`]). The RMSprop average is Adam's
+/// second moment ([`rmsprop_second_moment`]) and obeys the same bounds
+/// ([`rmsprop_bounds`]); the Adagrad sum is nonnegative, monotone and at most
+/// $nG^2$ ([`adagrad_nonneg`], [`adagrad_monotone`], [`adagrad_bound`]), so its
+/// effective rate $\eta/(\sqrt{G_t}+\varepsilon)$ never increases
+/// ([`adagrad_rate_antitone`]). Both normalised gradients lie in
+/// $[-G/\varepsilon,G/\varepsilon]$ ([`normalised_gradient_bound`]). A vector is
+/// handled by one state per coordinate, combined entrywise
+/// ([`adam_vector_move`]).
+///
+/// The decay rates lie in $[0,1)$, and everything holds at grade `I` over an
+/// ordered field. Nothing is claimed about the convergence of these methods;
+/// Adam fails to converge on some convex problems.
+theory Analysis.Optimisation.Adaptive where
+
+open import Algebra.Field.Basic
+open import Algebra.Field.Ordered
+open import Algebra.Group.Basic
+open import Algebra.Monoid
+open import Algebra.OrderedSemiring
+open import Algebra.Ring.Basic
+open import Algebra.Ring.Ordered
+open import Algebra.Ring.Power
+open import Algebra.Semiring
+open import Arithmetic.Natural.Basic
+open import Arithmetic.Natural.Cast
+open import Arithmetic.Natural.Comparison
+open import Data.List.Basic
+open import Data.List.Snoc
+open import Data.Product.Basic
+open import Function.Basic
+
+/// The state and its update.
+section Moments
+
+/// The settings of Adam: the learning rate, the decay rates of the two moments,
+/// and the constant added to the denominator.
+structure adam_settings α = AdamSettings
+  /// The learning rate $\eta$.
+  rate : α,
+  /// The decay rate $\beta_1$ of the first moment.
+  first_decay : α,
+  /// The decay rate $\beta_2$ of the second moment.
+  second_decay : α,
+  /// The constant $\varepsilon$ that keeps the denominator away from zero.
+  epsilon : α
+
+/// The moments at one coordinate, and the number of gradients seen.
+structure adam_state α = AdamState
+  /// The exponential moving average of the gradients.
+  first_moment : α,
+  /// The exponential moving average of the squared gradients.
+  second_moment : α,
+  /// The number of gradients included.
+  steps : ℕ
+
+/// The state before any gradient.
+def adam_start : zero α ⇒ adam_state α where
+  adam_start = AdamState 0 0 0
+
+/// The moving average with decay rate $\beta$: $\beta\cdot\mathrm{old}+(1-\beta)\cdot\mathrm{new}$.
+def blend : (plus α, times α, minus α, one α) ⇒ α → α → α → α where
+  blend decay old new = decay ⋅ old + (1 - decay) ⋅ new
+
+/// Include one gradient in both moments.
+def adam_update : (plus α, times α, minus α, one α) ⇒
+    adam_settings α → adam_state α → α → adam_state α where
+  adam_update settings state gradient =
+    AdamState (blend (first_decay settings) (first_moment state) gradient)
+      (blend (second_decay settings) (second_moment state) (gradient ⋅ gradient))
+      (Suc (steps state))
+
+/// The state after the first `n` gradients of a sequence.
+fun adam_after : (zero α, plus α, times α, minus α, one α) ⇒
+    adam_settings α → (ℕ → α) → ℕ → adam_state α where
+  adam_after settings gradient Zero = adam_start |
+  adam_after settings gradient (Suc n) = adam_update settings (adam_after settings gradient n) (gradient n)
+
+/// The number of gradients seen is the number of steps taken.
+lemma steps_after:
+  fixes α : {zero, plus, times, minus, one}
+  shows steps (adam_after settings gradient n) = n
+by (induct n) (auto simp: adam_update.def adam_start.def)
+
+/// Bounds on the moments.
+section Bounds
+
+/// A moving average of values at most `high` and `above` is at most the same
+/// moving average of those bounds.
+lemma blend_upper:
+    fixes α : {linear_ordered_comm_ring}
+  assumes decay: 0 ≤ decay
+      and decay_le: decay ≤ 1
+      and old: old ≤ high
+      and new: new ≤ above
+    shows blend decay old new ≤ blend decay high above
+proof -
+  have complement: 0 ≤ 1 - decay
+    using decay_le
+    by simp
+  have decay ⋅ old ≤ decay ⋅ high
+    by (rule mul_left_mono[OF old decay])
+  moreover have (1 - decay) ⋅ new ≤ (1 - decay) ⋅ above
+    by (rule mul_left_mono[OF new complement])
+  ultimately show ?thesis
+    by (simp only: blend.def; rule add_mono)
+qed
+
+/// A moving average of values at least `low` and `below` is at least the same
+/// moving average of those bounds.
+lemma blend_lower:
+    fixes α : {linear_ordered_comm_ring}
+  assumes decay: 0 ≤ decay
+      and decay_le: decay ≤ 1
+      and old: low ≤ old
+      and new: below ≤ new
+    shows blend decay low below ≤ blend decay old new
+proof -
+  have complement: 0 ≤ 1 - decay
+    using decay_le
+    by simp
+  have decay ⋅ low ≤ decay ⋅ old
+    by (rule mul_left_mono[OF old decay])
+  moreover have (1 - decay) ⋅ below ≤ (1 - decay) ⋅ new
+    by (rule mul_left_mono[OF new complement])
+  ultimately show ?thesis
+    by (simp only: blend.def; rule add_mono)
+qed
+
+/// A moving average from zero of values within $G$ stays within $(1-\beta^n)G$ of zero.
+lemma first_moment_bounds:
+    fixes α : {linear_ordered_comm_ring}
+      and settings : adam_settings α
+      and gradient : ℕ → α
+  assumes decay: 0 ≤ first_decay settings
+      and decay_le: first_decay settings ≤ 1
+      and bounded: ∀k. -bound ≤ gradient k ∧ gradient k ≤ bound
+    shows -((1 - first_decay settings ^ n) ⋅ bound) ≤ first_moment (adam_after settings gradient n) ∧
+      first_moment (adam_after settings gradient n) ≤ (1 - first_decay settings ^ n) ⋅ bound
+proof (induct n)
+  case Zero
+  show ?case
+    by (simp add: adam_start.def)
+next
+  case (Suc k)
+  have current: -bound ≤ gradient k ∧ gradient k ≤ bound
+    using bounded[of k]
+    by simp
+  have hypothesis: -((1 - first_decay settings ^ k) ⋅ bound) ≤
+        first_moment (adam_after settings gradient k) ∧
+      first_moment (adam_after settings gradient k) ≤ (1 - first_decay settings ^ k) ⋅ bound
+    using Suc.IH
+    by auto
+  have identity: blend (first_decay settings) ((1 - first_decay settings ^ k) ⋅ bound) bound =
+      (1 - first_decay settings ^ Suc k) ⋅ bound
+    by (simp add: blend.def; ring)
+  have mirror: blend (first_decay settings) (-((1 - first_decay settings ^ k) ⋅ bound)) (-bound) =
+      -((1 - first_decay settings ^ Suc k) ⋅ bound)
+    by (simp add: blend.def; ring)
+  have upper: first_moment (adam_after settings gradient (Suc k)) ≤
+      blend (first_decay settings) ((1 - first_decay settings ^ k) ⋅ bound) bound
+    using blend_upper[OF decay decay_le] hypothesis current
+    by (simp add: adam_update.def)
+  have lower: blend (first_decay settings) (-((1 - first_decay settings ^ k) ⋅ bound)) (-bound) ≤
+      first_moment (adam_after settings gradient (Suc k))
+    using blend_lower[OF decay decay_le] hypothesis current
+    by (simp add: adam_update.def)
+  show ?case
+    using upper lower identity mirror
+    by simp
+qed
+
+/// The moving average of squares from zero stays between zero and $(1-\beta^n)G^2$.
+lemma second_moment_bounds:
+    fixes α : {linear_ordered_comm_ring}
+      and settings : adam_settings α
+      and gradient : ℕ → α
+  assumes decay: 0 ≤ second_decay settings
+      and decay_le: second_decay settings ≤ 1
+      and bounded: ∀k. -bound ≤ gradient k ∧ gradient k ≤ bound
+    shows 0 ≤ second_moment (adam_after settings gradient n) ∧
+      second_moment (adam_after settings gradient n) ≤ (1 - second_decay settings ^ n) ⋅ (bound ⋅ bound)
+proof (induct n)
+  case Zero
+  show ?case
+    by (simp add: adam_start.def)
+next
+  case (Suc k)
+  have current: -bound ≤ gradient k ∧ gradient k ≤ bound
+    using bounded[of k]
+    by simp
+  have square: gradient k ⋅ gradient k ≤ bound ⋅ bound
+    using current
+    by (auto intro: square_le_bound)
+  have hypothesis: 0 ≤ second_moment (adam_after settings gradient k) ∧
+      second_moment (adam_after settings gradient k) ≤ (1 - second_decay settings ^ k) ⋅ (bound ⋅ bound)
+    using Suc.IH
+    by auto
+  have identity: blend (second_decay settings) ((1 - second_decay settings ^ k) ⋅ (bound ⋅ bound))
+        (bound ⋅ bound) = (1 - second_decay settings ^ Suc k) ⋅ (bound ⋅ bound)
+    by (simp add: blend.def; ring)
+  have zero: blend (second_decay settings) 0 0 = 0
+    by (simp add: blend.def)
+  have upper: second_moment (adam_after settings gradient (Suc k)) ≤
+      blend (second_decay settings) ((1 - second_decay settings ^ k) ⋅ (bound ⋅ bound)) (bound ⋅ bound)
+    using blend_upper[OF decay decay_le] hypothesis square
+    by (simp add: adam_update.def)
+  have lower: blend (second_decay settings) 0 0 ≤ second_moment (adam_after settings gradient (Suc k))
+    using blend_lower[OF decay decay_le] hypothesis
+    by (simp add: adam_update.def)
+  show ?case
+    using upper lower identity zero
+    by simp
+qed
+
+/// A constant gradient gives the first moment exactly $(1-\beta^n)g$.
+lemma constant_first_moment:
+    fixes α : {comm_ring}
+      and settings : adam_settings α
+      and gradient : ℕ → α
+  assumes constant: ∀k. gradient k = given
+    shows first_moment (adam_after settings gradient n) = (1 - first_decay settings ^ n) ⋅ given
+proof (induct n)
+  case Zero
+  show ?case
+    by (simp add: adam_start.def)
+next
+  case (Suc k)
+  have current: gradient k = given
+    using constant[of k]
+    by simp
+  show ?case
+    using Suc.IH current
+    by (simp add: adam_update.def blend.def; ring)
+qed
+
+/// A constant gradient gives the second moment exactly $(1-\beta^n)g^2$.
+lemma constant_second_moment:
+    fixes α : {comm_ring}
+      and settings : adam_settings α
+      and gradient : ℕ → α
+  assumes constant: ∀k. gradient k = given
+    shows second_moment (adam_after settings gradient n) = (1 - second_decay settings ^ n) ⋅ (given ⋅ given)
+proof (induct n)
+  case Zero
+  show ?case
+    by (simp add: adam_start.def)
+next
+  case (Suc k)
+  have current: gradient k = given
+    using constant[of k]
+    by simp
+  show ?case
+    using Suc.IH current
+    by (simp add: adam_update.def blend.def; ring)
+qed
+
+/// Bias correction.
+section Correction
+
+/// Divide a moment by $1-\beta^t$, undoing the pull towards the zero start.
+def corrected : field α ⇒ α → ℕ → α → α where
+  corrected decay count moment = moment / (1 - decay ^ count)
+
+/// After at least one step the correcting factor is positive for a decay rate in $[0,1)$.
+lemma correction_positive:
+    fixes α : {linear_ordered_comm_ring}
+  assumes decay: 0 ≤ decay
+      and decay_less: decay < 1
+      and started: 0 < count
+    shows 0 < 1 - decay ^ count
+proof -
+  have started_one: 1 ≤ count
+    using started
+    by arith
+  have power_le: decay ^ count ≤ decay
+    using power_exponent_antitone[OF decay less_le[OF decay_less] started_one]
+    by simp
+  have decay ^ count < 1
+    by (rule le_less_trans[OF power_le decay_less])
+  then show ?thesis
+    by simp
+qed
+
+/// A constant gradient is recovered exactly by the corrected first moment.
+lemma corrected_constant:
+    fixes α : {linear_ordered_field}
+      and settings : adam_settings α
+      and gradient : ℕ → α
+  assumes decay: 0 ≤ first_decay settings
+      and decay_less: first_decay settings < 1
+      and started: 0 < n
+      and constant: ∀k. gradient k = given
+    shows corrected (first_decay settings) n (first_moment (adam_after settings gradient n)) = given
+proof -
+  have positive: 0 < 1 - first_decay settings ^ n
+    by (rule correction_positive[OF decay decay_less started])
+  have nonzero: 1 - first_decay settings ^ n ≠ 0
+    using positive
+    by (auto simp: less.def)
+  show ?thesis
+    using constant_first_moment[OF constant] nonzero
+    by (simp add: corrected.def; field)
+qed
+
+/// The corrected first moment lies within the bound on the gradients.
+lemma corrected_first_bounds:
+    fixes α : {linear_ordered_field}
+      and settings : adam_settings α
+      and gradient : ℕ → α
+  assumes decay: 0 ≤ first_decay settings
+      and decay_less: first_decay settings < 1
+      and started: 0 < n
+      and bounded: ∀k. -bound ≤ gradient k ∧ gradient k ≤ bound
+    shows -bound ≤ corrected (first_decay settings) n (first_moment (adam_after settings gradient n)) ∧
+      corrected (first_decay settings) n (first_moment (adam_after settings gradient n)) ≤ bound
+proof -
+  have positive: 0 < 1 - first_decay settings ^ n
+    by (rule correction_positive[OF decay decay_less started])
+  have moment: -((1 - first_decay settings ^ n) ⋅ bound) ≤ first_moment (adam_after settings gradient n) ∧
+      first_moment (adam_after settings gradient n) ≤ (1 - first_decay settings ^ n) ⋅ bound
+    by (rule first_moment_bounds[OF decay less_le[OF decay_less] bounded])
+  have rearrange: -bound ⋅ (1 - first_decay settings ^ n) = -((1 - first_decay settings ^ n) ⋅ bound)
+    by ring
+  have lower: -bound ≤ first_moment (adam_after settings gradient n) / (1 - first_decay settings ^ n)
+    using moment
+    by (simp only: le_fraction_iff[OF positive] rearrange; simp)
+  have upper: first_moment (adam_after settings gradient n) / (1 - first_decay settings ^ n) ≤ bound
+    using moment
+    by (simp only: fraction_le_iff[OF positive]; smt)
+  show ?thesis
+    using lower upper
+    by (simp add: corrected.def)
+qed
+
+/// The corrected second moment lies between zero and the square of the bound.
+lemma corrected_second_bounds:
+    fixes α : {linear_ordered_field}
+      and settings : adam_settings α
+      and gradient : ℕ → α
+  assumes decay: 0 ≤ second_decay settings
+      and decay_less: second_decay settings < 1
+      and started: 0 < n
+      and bounded: ∀k. -bound ≤ gradient k ∧ gradient k ≤ bound
+    shows 0 ≤ corrected (second_decay settings) n (second_moment (adam_after settings gradient n)) ∧
+      corrected (second_decay settings) n (second_moment (adam_after settings gradient n)) ≤ bound ⋅ bound
+proof -
+  have positive: 0 < 1 - second_decay settings ^ n
+    by (rule correction_positive[OF decay decay_less started])
+  have moment: 0 ≤ second_moment (adam_after settings gradient n) ∧
+      second_moment (adam_after settings gradient n) ≤ (1 - second_decay settings ^ n) ⋅ (bound ⋅ bound)
+    by (rule second_moment_bounds[OF decay less_le[OF decay_less] bounded])
+  have lower: 0 ≤ second_moment (adam_after settings gradient n) / (1 - second_decay settings ^ n)
+    using moment positive
+    by (auto intro: divide_nonneg less_le)
+  have upper: second_moment (adam_after settings gradient n) / (1 - second_decay settings ^ n) ≤
+      bound ⋅ bound
+    using moment
+    by (simp only: fraction_le_iff[OF positive]; smt)
+  show ?thesis
+    using lower upper
+    by (simp add: corrected.def)
+qed
+
+/// The update direction and the step.
+section Steps
+
+/// The direction of Adam's step, given a square root: the corrected first moment
+/// over the root of the corrected second moment plus $\varepsilon$.
+def adam_direction : (field α) ⇒
+    adam_settings α → (α → α) → adam_state α → α where
+  adam_direction settings root state =
+    corrected (first_decay settings) (steps state) (first_moment state) /
+      (root (corrected (second_decay settings) (steps state) (second_moment state)) + epsilon settings)
+
+/// The parameter after one step of Adam: it moves against the direction at the learning rate.
+def adam_step : (field α) ⇒
+    adam_settings α → (α → α) → adam_state α → α → α where
+  adam_step settings root state parameter = parameter - rate settings ⋅ adam_direction settings root state
+
+/// A quotient whose numerator lies in $[-G,G]$ and whose denominator is at least
+/// $\varepsilon>0$ lies in $[-G/\varepsilon,G/\varepsilon]$.
+lemma quotient_bound:
+    fixes α : {linear_ordered_field}
+      and margin limit top bottom : α
+  assumes positive: 0 < margin
+      and denominator: margin ≤ bottom
+      and lower: -limit ≤ top
+      and upper: top ≤ limit
+    shows -(limit / margin) ≤ top / bottom ∧ top / bottom ≤ limit / margin
+proof -
+  have bottom_positive: 0 < bottom
+    by (rule less_le_trans[OF positive denominator])
+  have nonzero: margin ≠ 0
+    using positive
+    by (auto simp: less.def)
+  have limit_nonneg: 0 ≤ limit
+    using lower upper
+    by smt
+  have ratio_nonneg: 0 ≤ limit / margin
+    by (rule divide_nonneg[OF limit_nonneg less_le[OF positive]])
+  have restore: (limit / margin) ⋅ margin = limit
+    using nonzero
+    by (simp add: fraction.def)
+  have scaled: (limit / margin) ⋅ margin ≤ (limit / margin) ⋅ bottom
+    by (rule mul_left_mono[OF denominator ratio_nonneg])
+  have upper_bound: top ≤ (limit / margin) ⋅ bottom
+    using upper scaled restore
+    by smt
+  have flip: -(limit / margin) ⋅ bottom = -((limit / margin) ⋅ bottom)
+    by ring
+  have lower_bound: -(limit / margin) ⋅ bottom ≤ top
+    using lower scaled restore flip
+    by smt
+  have first: top / bottom ≤ limit / margin
+    by (simp only: fraction_le_iff[OF bottom_positive]; rule upper_bound)
+  have second: -(limit / margin) ≤ top / bottom
+    by (simp only: le_fraction_iff[OF bottom_positive]; rule lower_bound)
+  show ?thesis
+    using first second
+    by simp
+qed
+
+/// **The step size is bounded.** If the corrected first moment lies in $[-G,G]$,
+/// the root is nonnegative on the corrected second moment and $\varepsilon>0$, the
+/// direction lies in $[-G/\varepsilon,G/\varepsilon]$, so a step moves a coordinate
+/// by at most $\eta G/\varepsilon$.
+lemma direction_bound:
+    fixes α : {linear_ordered_field}
+      and settings : adam_settings α
+      and root : α → α
+      and state : adam_state α
+  assumes positive: 0 < epsilon settings
+      and root_nonneg: 0 ≤ root (corrected (second_decay settings) (steps state) (second_moment state))
+      and lower: -bound ≤ corrected (first_decay settings) (steps state) (first_moment state)
+      and upper: corrected (first_decay settings) (steps state) (first_moment state) ≤ bound
+    shows -(bound / epsilon settings) ≤ adam_direction settings root state ∧
+      adam_direction settings root state ≤ bound / epsilon settings
+proof -
+  have denominator: epsilon settings ≤
+      root (corrected (second_decay settings) (steps state) (second_moment state)) + epsilon settings
+    using root_nonneg
+    by smt
+  show ?thesis
+    using quotient_bound[OF positive denominator lower upper]
+    by (simp only: adam_direction.def)
+qed
+
+/// RMSprop and Adagrad.
+section Normalised gradients
+
+/// The gradient divided by the root of an accumulated squared-gradient statistic
+/// plus the constant $\varepsilon$. Adam, RMSprop and Adagrad differ only in the
+/// statistic and in the numerator.
+def normalised_gradient : field α ⇒ (α → α) → α → α → α → α where
+  normalised_gradient root margin accumulator gradient = gradient / (root accumulator + margin)
+
+/// **The normalised gradient is bounded.** If the gradient lies in $[-G,G]$, the
+/// root is nonnegative on the statistic and $\varepsilon>0$, the normalised gradient
+/// lies in $[-G/\varepsilon,G/\varepsilon]$.
+lemma normalised_gradient_bound:
+    fixes α : {linear_ordered_field}
+      and root : α → α
+      and margin accumulator gradient limit : α
+  assumes positive: 0 < margin
+      and root_nonneg: 0 ≤ root accumulator
+      and lower: -limit ≤ gradient
+      and upper: gradient ≤ limit
+    shows -(limit / margin) ≤ normalised_gradient root margin accumulator gradient ∧
+      normalised_gradient root margin accumulator gradient ≤ limit / margin
+proof -
+  have denominator: margin ≤ root accumulator + margin
+    using root_nonneg
+    by smt
+  show ?thesis
+    using quotient_bound[OF positive denominator lower upper]
+    by (simp only: normalised_gradient.def)
+qed
+
+/// The RMSprop average of squared gradients with decay rate $\rho$ after the
+/// first `n` gradients, started at zero.
+fun rmsprop_after : (zero α, plus α, times α, minus α, one α) ⇒ α → (ℕ → α) → ℕ → α where
+  rmsprop_after decay gradient Zero = 0 |
+  rmsprop_after decay gradient (Suc n) = blend decay (rmsprop_after decay gradient n) (gradient n ⋅ gradient n)
+
+/// The RMSprop average is the second moment of Adam with the same decay rate.
+lemma rmsprop_second_moment:
+  fixes α : {zero, plus, times, minus, one}
+    and step_size first_rate decay margin : α
+    and gradient : ℕ → α
+    and n : ℕ
+  shows second_moment (adam_after (AdamSettings step_size first_rate decay margin) gradient n) =
+    rmsprop_after decay gradient n
+by (induct n) (auto simp: adam_update.def adam_start.def)
+
+/// The RMSprop average of gradients bounded by $G$ lies between zero and $(1-\rho^n)G^2$.
+lemma rmsprop_bounds:
+    fixes α : {linear_ordered_comm_ring}
+      and gradient : ℕ → α
+  assumes decay: 0 ≤ decay
+      and decay_le: decay ≤ 1
+      and bounded: ∀k. -bound ≤ gradient k ∧ gradient k ≤ bound
+    shows 0 ≤ rmsprop_after decay gradient n ∧
+      rmsprop_after decay gradient n ≤ (1 - decay ^ n) ⋅ (bound ⋅ bound)
+proof -
+  have decay_start: 0 ≤ second_decay (AdamSettings 0 0 decay 0)
+    using decay
+    by simp
+  have decay_start_le: second_decay (AdamSettings 0 0 decay 0) ≤ 1
+    using decay_le
+    by simp
+  have moment: 0 ≤ second_moment (adam_after (AdamSettings 0 0 decay 0) gradient n) ∧
+      second_moment (adam_after (AdamSettings 0 0 decay 0) gradient n) ≤
+        (1 - second_decay (AdamSettings 0 0 decay 0) ^ n) ⋅ (bound ⋅ bound)
+    by (rule second_moment_bounds[OF decay_start decay_start_le bounded])
+  show ?thesis
+    using moment rmsprop_second_moment[of 0 0 decay 0 gradient n]
+    by simp
+qed
+
+/// The Adagrad accumulator: the sum of the squares of the first `n` gradients.
+fun adagrad_after : (zero α, plus α, times α) ⇒ (ℕ → α) → ℕ → α where
+  adagrad_after gradient Zero = 0 |
+  adagrad_after gradient (Suc n) = adagrad_after gradient n + gradient n ⋅ gradient n
+
+/// The Adagrad accumulator is nonnegative.
+lemma adagrad_nonneg:
+  fixes α : {linear_ordered_comm_ring}
+  shows 0 ≤ adagrad_after gradient n
+proof (induct n)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc k)
+  have square: 0 ≤ gradient k ⋅ gradient k
+    by (rule square_nonneg)
+  show ?case
+    by (simp; rule add_nonneg[OF Suc.IH square])
+qed
+
+/// The Adagrad accumulator never decreases.
+lemma adagrad_monotone:
+  fixes α : {linear_ordered_comm_ring}
+  shows adagrad_after gradient m ≤ adagrad_after gradient (m + k)
+proof (induct k)
+  case Zero
+  show ?case
+    by simp
+next
+  case (Suc j)
+  have square: 0 ≤ gradient (m + j) ⋅ gradient (m + j)
+    by (rule square_nonneg)
+  have adagrad_after gradient (m + j) ≤ adagrad_after gradient (m + j) + gradient (m + j) ⋅ gradient (m + j)
+    using square
+    by smt
+  then show ?case
+    using Suc.IH
+    by (simp; smt)
+qed
+
+context includes Notation where
+  /// The Adagrad accumulator of gradients bounded by $G$ is at most $nG^2$.
+  lemma adagrad_bound:
+      fixes α : {linear_ordered_comm_ring}
+        and gradient : ℕ → α
+    assumes bounded: ∀k. -bound ≤ gradient k ∧ gradient k ≤ bound
+      shows adagrad_after gradient n ≤ ↑n ⋅ (bound ⋅ bound)
+  proof (induct n)
+    case Zero
+    show ?case
+      by simp
+  next
+    case (Suc k)
+    have square: gradient k ⋅ gradient k ≤ bound ⋅ bound
+      using bounded[of k]
+      by (auto intro: square_le_bound)
+    have expand: (↑k + 1 : α) ⋅ (bound ⋅ bound) = ↑k ⋅ (bound ⋅ bound) + bound ⋅ bound
+      by ring
+    show ?case
+      using Suc.IH square expand
+      by (simp; smt)
+  qed
+end
+
+/// **Adagrad's effective rate never increases.** For a monotone, nonnegative
+/// root, nonnegative rate and positive $\varepsilon$, the rate
+/// $\eta/(\sqrt{G_t}+\varepsilon)$ falls as the accumulator grows.
+lemma adagrad_rate_antitone:
+    fixes α : {linear_ordered_field}
+      and root : α → α
+      and gradient : ℕ → α
+  assumes step_size: 0 ≤ step_size
+      and positive: 0 < margin
+      and root_nonneg: ∀x ≥ 0. 0 ≤ root x
+      and root_monotone: ∀x y. x ≤ y ⇒ root x ≤ root y
+    shows step_size / (root (adagrad_after gradient (m + k)) + margin) ≤
+      step_size / (root (adagrad_after gradient m) + margin)
+proof -
+  have start_nonneg: 0 ≤ adagrad_after gradient m
+    by (rule adagrad_nonneg)
+  have grown: adagrad_after gradient m ≤ adagrad_after gradient (m + k)
+    by (rule adagrad_monotone)
+  have roots: root (adagrad_after gradient m) ≤ root (adagrad_after gradient (m + k))
+    using root_monotone[of (adagrad_after gradient m) (adagrad_after gradient (m + k))] grown
+    by simp
+  have denominator: root (adagrad_after gradient m) + margin ≤ root (adagrad_after gradient (m + k)) + margin
+    using roots
+    by smt
+  have root_start: 0 ≤ root (adagrad_after gradient m)
+    using root_nonneg[of (adagrad_after gradient m)] start_nonneg
+    by simp
+  have denominator_positive: 0 < root (adagrad_after gradient m) + margin
+    using root_start positive
+    by smt
+  have inverse: (root (adagrad_after gradient (m + k)) + margin)⁻¹ ≤ (root (adagrad_after gradient m) + margin)⁻¹
+    by (rule inverse_le_inverse[OF denominator_positive denominator])
+  show ?thesis
+    using inverse
+    by (simp only: fraction.def; rule mul_left_mono[OF inverse step_size])
+qed
+
+/// Vector Adam.
+section Vectors
+
+/// The states of Adam on a vector of the given dimension before any gradient.
+def adam_vector_start : zero α ⇒ ℕ → list (adam_state α) where
+  adam_vector_start dimension = replicate dimension adam_start
+
+/// Include one gradient vector in the states, coordinate by coordinate.
+def adam_vector_update : (plus α, times α, minus α, one α) ⇒
+    adam_settings α → list (adam_state α) → list α → list (adam_state α) where
+  adam_vector_update settings states gradients = zip_with (adam_update settings) states gradients
+
+/// The parameter vector after one step of Adam, coordinate by coordinate.
+def adam_vector_step : field α ⇒
+    adam_settings α → (α → α) → list (adam_state α) → list α → list α where
+  adam_vector_step settings root states parameters = zip_with (adam_step settings root) states parameters
+
+/// One iteration of Adam on a vector: include the gradient in the states, then move the parameters.
+fun adam_vector_move : field α ⇒
+    adam_settings α → (α → α) → list (adam_state α) × list α → list α → list (adam_state α) × list α where
+  adam_vector_move settings root (states, parameters) gradients =
+    let updated = adam_vector_update settings states gradients in
+    (updated, adam_vector_step settings root updated parameters)
+
+/// The update of a vector with a head coordinate is the update at that coordinate followed by the rest.
+lemma adam_vector_update_cons [simp]:
+  fixes α : {plus, times, minus, one}
+  shows adam_vector_update settings (state # states) (gradient # gradients) =
+    adam_update settings state gradient # adam_vector_update settings states gradients
+by (simp add: adam_vector_update.def)
+
+/// The step of a vector with a head coordinate is the step at that coordinate followed by the rest.
+lemma adam_vector_step_cons [simp]:
+  fixes α : {field}
+  shows adam_vector_step settings root (state # states) (parameter # parameters) =
+    adam_step settings root state parameter # adam_vector_step settings root states parameters
+by (simp add: adam_vector_step.def)
+
+/// The initial states have one entry per coordinate.
+lemma length_adam_vector_start:
+  fixes α : {zero}
+  shows length (adam_vector_start dimension : list (adam_state α)) = dimension
+by (simp add: adam_vector_start.def)
+
+/// Updating preserves the number of coordinates.
+lemma length_adam_vector_update:
+    fixes α : {plus, times, minus, one}
+  assumes lengths: length states = length gradients
+    shows length (adam_vector_update settings states gradients) = length states
+using lengths
+by (simp add: adam_vector_update.def length_zip_with)
+
+/// Stepping preserves the number of coordinates.
+lemma length_adam_vector_step:
+    fixes α : {field}
+  assumes lengths: length states = length parameters
+    shows length (adam_vector_step settings root states parameters) = length states
+using lengths
+by (simp add: adam_vector_step.def length_zip_with)

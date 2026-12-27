@@ -57,14 +57,23 @@ type property = string * Graded_wire.Json.t
 
 val property : 'a field -> property
 
-val object_schema : ?required:string list -> ?dependent:(string * string list) list -> property list -> Graded_wire.Json.t
+val object_schema : ?required:string list -> ?dependent:(string * string list) list -> ?exclusive:string list list ->
+  property list -> Graded_wire.Json.t
 (** An object of the given properties and no others. Each [(name, names)] of
     [dependent] states that the properties [names] are required whenever
-    [name] is present, as JSON Schema's [dependentRequired]. *)
+    [name] is present, as JSON Schema's [dependentRequired]. Each group of
+    [exclusive] admits at most one of its properties, stated as JSON Schema's
+    [not] of an [anyOf] that requires each pair of them. *)
 
-val check : property list -> string list -> Graded_wire.Json.t -> unit
-(** Check a call's arguments against a tool's properties and required
-    names before it runs: every argument is a property, of the type and
-    among the names its schema states, and every required one is present.
-    A failure raises {!Graded_wire.Json.Schema} at the argument's name, or
-    [Invalid_argument] for an unknown argument. *)
+val check : Graded_wire.Json.t -> Graded_wire.Json.t -> unit
+(** [check schema arguments] checks a call's arguments against a tool's
+    {!object_schema} before it runs: every argument is a property, of the
+    type and among the names its schema states, no two of an [exclusive]
+    group are given, every required one is present, and so is every one a
+    present argument requires, checked in that order, so that a conflict is
+    refused as one, as [uri: supply one of theory or uri, not both], before
+    what either argument would require. A failure
+    raises {!Graded_wire.Json.Schema} at the argument's name. An unknown
+    argument's message suggests the accepted names spelt nearest it
+    ({!Graded.Text.nearest}) and lists every accepted name, as
+    [job: unknown argument; did you mean jobs? Accepted: handle, jobs]. *)

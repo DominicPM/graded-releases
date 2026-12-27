@@ -41,17 +41,17 @@ val parse : string -> area list
     [Result | Fact | Grade] table, in order, with the subject its section
     names. Other headings and tables are not part of it. *)
 
-val within : root:string -> theories:string list -> area list -> area list
+val within : roots:string list -> theories:string list -> area list -> area list
 (** The catalogue a site of the named [theories] can link. A fact's name
     belongs to the longest dot-separated prefix of it that is a theory file
-    under [root]; an entry with a fact belonging to a theory outside
+    under one of [roots], those of the libraries the site spans; an entry with a fact belonging to a theory outside
     [theories] is dropped, and so is an area left empty. A name that no
     theory file owns is kept, so that a misspelling still reaches the
     catalogue's missing-name report. *)
 
-val unknown_subjects : root:string -> area list -> area list
-(** The areas whose [Subject:] names no directory directly under [root]:
-    the subject must be one path component, and a directory. *)
+val unknown_subjects : roots:string list -> area list -> area list
+(** The areas whose [Subject:] names no directory directly under any of
+    [roots]: the subject must be one path component, and a directory. *)
 
 type misgraded = {
   names : string list;  (** The names in the fact cell, as written. *)

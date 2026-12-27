@@ -18,7 +18,9 @@ class MemoryRecoveryTests(unittest.TestCase):
                 context = client.call("graded_context")["context"]
                 branch = client.call("graded_formulate", context=context,
                                      declaration="lemma identity: shows p ⇒ p")["branch"]
-                result = client.call("graded_experiment", branch=branch, method="fragment")
+                # The probe's result has members of its own, which no tool declares.
+                result = client.request("tools/call", {"name": "graded_experiment", "arguments": {
+                    "branch": branch, "method": "fragment"}})["structuredContent"]
                 self.assertGreater(result["heapBytes"], result["limitBytes"])
                 self.assertLess(result["liveBytes"], result["limitBytes"] * 3 // 4)
                 status = client.call("graded_status")

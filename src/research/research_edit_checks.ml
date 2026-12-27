@@ -27,18 +27,43 @@ let already_failing previous name (diagnostic : Diagnostic.t) (prefix : Theory_d
       && Source.slice earlier_prefix.failed_command = Source.slice prefix.failed_command
   | None -> false
 
+(* The items in the order first met, each with the later items that [same]
+   as it: a failure repeated at many places, or in many theories, is told
+   once with its count. *)
+let group same items =
+  List.fold_left (fun groups item ->
+      if List.exists (fun (first, _) -> same first item) groups
+      then List.map (fun (first, rest) -> if same first item then (first, rest @ [item]) else (first, rest)) groups
+      else groups @ [item, []]) [] items
+
+(* The places of the later failures that repeat a first, at most [limit]
+   named, as [at a:1:2, b:3:4 and 7 more]. *)
+let places ?(limit = 5) repeats =
+  let named = List.filter_map Research_diagnostic.place repeats in
+  let shown = List.filteri (fun index _ -> index < limit) named in
+  let rest = List.length repeats - List.length shown in
+  String.concat ", " shown ^ (if rest = 0 then "" else Printf.sprintf "%s%d more" (if shown = [] then "" else " and ") rest)
+
 (* Every theory an edit breaks, each with its diagnostic and why it counts,
    and the importers left unchecked beneath them; the failure is located at
    the first break. One wave of a large change thus shows its whole
-   frontier, not one theory at a time. *)
+   frontier, not one theory at a time. Theories broken in the same way, for
+   the same reason and with the same message, are named together. *)
 let breaks broken blocked =
-  let line (name, diagnostic, reason) =
-    Printf.sprintf "%s %s: %s" reason (Theory_name.to_string name) (Research_diagnostic.text diagnostic) in
+  let same (_, (first : Diagnostic.t), reason) (_, (other : Diagnostic.t), reason') =
+    reason = reason' && first.code = other.code && String.equal first.message other.message in
+  let line ((name, diagnostic, reason), repeats) =
+    match repeats with
+    | [] -> Printf.sprintf "%s %s: %s" reason (Theory_name.to_string name) (Research_diagnostic.text diagnostic)
+    | _ ->
+        Printf.sprintf "%s %s, and %d other theories with the same message (%s): %s" reason (Theory_name.to_string name)
+          (List.length repeats) (String.concat ", " (List.map (fun (other, _, _) -> Theory_name.to_string other) repeats))
+          (Research_diagnostic.text diagnostic) in
   let first = match broken with (_, diagnostic, _) :: _ -> diagnostic | [] -> invalid_arg "breaks: nothing broken" in
-  let listed = match broken with
+  let listed = match group same broken with
     | [single] -> line single
-    | _ -> Printf.sprintf "the edit breaks %d theories:\n%s" (List.length broken)
-             (String.concat "\n" (List.map (fun broken -> "- " ^ line broken) broken)) in
+    | groups -> Printf.sprintf "the edit breaks %d theories:\n%s" (List.length broken)
+                  (String.concat "\n" (List.map (fun group -> "- " ^ line group) groups)) in
   let unchecked = match blocked with
     | [] -> ""
     | _ -> Printf.sprintf "\n%d importing %s blocked beneath a broken one, so not checked: %s" (List.length blocked)
@@ -49,29 +74,45 @@ let breaks broken blocked =
 (* Every failure of the edited files, asked for in place of the first: each
    theory that failed of itself is checked past each failed command
    (Theory_document.survey), and one blocked beneath a failed import is
-   named with the import's failure. *)
+   named with the import's failure. A failure that a theory has at several
+   commands with one message is told once, with its count and the other
+   places, and the theories blocked beneath one failed import are named
+   together beside the import's one diagnostic, so that a large failure is
+   not the same text many times over. *)
 let errors surveyed blocked =
-  let entry name status needs diagnostic =
-    obj ["theory", str (Theory_name.to_string name); "status", str status; "needs", strings needs;
-         "diagnostic", Research_diagnostic.render diagnostic] in
-  let entries = List.concat_map (fun (name, failures) ->
+  let failures = List.concat_map (fun (name, failures) ->
       List.map (fun (failure : Theory_document.failure) ->
-          entry name (if failure.dependencies = [] then "failed" else "unavailable")
-            (List.map fst failure.dependencies) failure.diagnostic) failures) surveyed
-    @ List.map (fun (name, diagnostic) -> entry name "blocked" [] diagnostic) blocked in
-  let lines = List.concat_map (fun (name, failures) ->
-      List.map (fun (failure : Theory_document.failure) ->
-          Printf.sprintf "- %s: %s" (Theory_name.to_string name) (Research_diagnostic.text failure.diagnostic)) failures) surveyed
-    @ List.map (fun (name, diagnostic) ->
-        Printf.sprintf "- %s, blocked beneath a failed import: %s" (Theory_name.to_string name) (Research_diagnostic.text diagnostic))
-      blocked in
-  let failed = List.fold_left (fun count (_, failures) -> count + List.length (List.filter (fun (failure : Theory_document.failure) ->
-      failure.dependencies = []) failures)) 0 surveyed in
-  let unavailable = List.fold_left (fun count (_, failures) -> count + List.length failures) 0 surveyed - failed in
-  let first = match surveyed, blocked with
-    | (_, (failure : Theory_document.failure) :: _) :: _, _ -> failure.diagnostic
-    | _, (_, diagnostic) :: _ -> diagnostic
-    | _ -> invalid_arg "errors: nothing failed" in
+          name, (if failure.dependencies = [] then "failed" else "unavailable"), List.map fst failure.dependencies,
+          failure.diagnostic) failures) surveyed in
+  let same (name, status, needs, (first : Diagnostic.t)) (name', status', needs', (other : Diagnostic.t)) =
+    Theory_name.components name = Theory_name.components name' && status = status' && needs = needs'
+    && first.code = other.code && String.equal first.message other.message in
+  let count repeats = if repeats = [] then [] else ["count", J.integer (1 + List.length repeats)] in
+  let entry name status needs diagnostic extra =
+    obj (["theory", str (Theory_name.to_string name); "status", str status; "needs", strings needs;
+          "diagnostic", Research_diagnostic.render diagnostic] @ extra) in
+  let failing = group same failures in
+  let sharing = group (fun (_, first) (_, other) -> Research_diagnostic.render first = Research_diagnostic.render other) blocked in
+  let entries = List.map (fun ((name, status, needs, diagnostic), repeats) ->
+      let others = List.filter_map (fun (_, _, _, (other : Diagnostic.t)) ->
+          Research_diagnostic.location other.primary) repeats in
+      entry name status needs diagnostic (count repeats @ (if others = [] then [] else ["alsoAt", J.Array others]))) failing
+    @ List.map (fun ((name, diagnostic), repeats) ->
+        entry name "blocked" [] diagnostic
+          (count repeats @ (if repeats = [] then [] else ["alsoTheories", strings (List.map (fun (other, _) -> Theory_name.to_string other) repeats)])))
+      sharing in
+  let lines = List.map (fun ((name, _, _, diagnostic), repeats) ->
+      Printf.sprintf "- %s: %s%s" (Theory_name.to_string name) (Research_diagnostic.text diagnostic)
+        (if repeats = [] then ""
+         else Printf.sprintf " (and %d more with the same message: %s)" (List.length repeats)
+             (places (List.map (fun (_, _, _, diagnostic) -> diagnostic) repeats)))) failing
+    @ List.map (fun ((name, diagnostic), repeats) ->
+        Printf.sprintf "- %s, blocked beneath a failed import: %s"
+          (String.concat ", " (List.map Theory_name.to_string (name :: List.map fst repeats))) (Research_diagnostic.text diagnostic))
+      sharing in
+  let failed = List.length (List.filter (fun (_, status, _, _) -> status = "failed") failures) in
+  let unavailable = List.length failures - failed in
+  if failures = [] && blocked = [] then invalid_arg "errors: nothing failed";
   let counted count one many = Printf.sprintf "%d %s" count (if count = 1 then one else many) in
   let parts = List.filter_map Fun.id [
       (if failed = 0 then None else Some (counted failed "failing command" "failing commands"));
@@ -80,7 +121,7 @@ let errors surveyed blocked =
                     "commands not checked since they need what failed"));
       (if blocked = [] then None
        else Some (counted (List.length blocked) "file blocked beneath a failed import" "files blocked beneath a failed import"))] in
-  Tool_failure.Failed (Tool_failure.make Commit_errors ~diagnostic:(Research_diagnostic.render first) ~errors:entries
+  Tool_failure.Failed (Tool_failure.make Commit_errors ~errors:entries
     (Printf.sprintf "the edited files have %s:\n%s" (String.concat ", " parts) (String.concat "\n" lines)))
 
 (* Every edited theory that failed of itself, checked past each failure
@@ -133,20 +174,27 @@ let survey (environment : Environment.t) failed =
    import, so the edit that writes them is refused here rather than by a
    later documentation build. *)
 let documentation_failure warnings =
-  let first = match warnings with (_, warning) :: _ -> warning | [] -> invalid_arg "documentation_failure: no warning" in
-  let entries = List.map (fun (name, warning) ->
-      obj ["theory", str (Theory_name.to_string name); "status", str "documentation"; "needs", strings [];
-           "diagnostic", Research_diagnostic.render warning]) warnings in
-  let lines = List.map (fun (name, warning) ->
-      Printf.sprintf "- %s: %s" (Theory_name.to_string name) (Research_diagnostic.text warning)) warnings in
-  Tool_failure.Failed (Tool_failure.make Commit_documentation ~diagnostic:(Research_diagnostic.render first) ~errors:entries
+  if warnings = [] then invalid_arg "documentation_failure: no warning";
+  let same (_, (first : Diagnostic.t)) (_, (other : Diagnostic.t)) =
+    first.code = other.code && String.equal first.message other.message in
+  let grouped = group same warnings in
+  let entries = List.map (fun ((name, warning), repeats) ->
+      obj (["theory", str (Theory_name.to_string name); "status", str "documentation"; "needs", strings [];
+            "diagnostic", Research_diagnostic.render warning]
+           @ (if repeats = [] then []
+              else ["count", J.integer (1 + List.length repeats);
+                    "alsoTheories", strings (List.map (fun (other, _) -> Theory_name.to_string other) repeats)]))) grouped in
+  let lines = List.map (fun ((name, warning), repeats) ->
+      Printf.sprintf "- %s: %s" (String.concat ", " (List.map Theory_name.to_string (name :: List.map fst repeats)))
+        (Research_diagnostic.text warning)) grouped in
+  Tool_failure.Failed (Tool_failure.make Commit_documentation ~errors:entries
     (Printf.sprintf "the edited files' documentation has %d %s:\n%s" (List.length warnings)
        (if List.length warnings = 1 then "warning" else "warnings") (String.concat "\n" lines)))
 
 (* The warnings the check of an edited file reported in its new text. *)
 let file_warnings (proposed : Source.t) = function
   | Ok (entry : Theory_loader.entry) ->
-      (match entry.checked with
+      (match Theory_loader.checked entry with
        | Some checked ->
            checked.warnings @ List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
            |> List.filter (fun (warning : Diagnostic.t) ->
@@ -160,9 +208,11 @@ let documentation_warnings name proposed outcome =
 
 (* The documentation warnings of a checked theory's own text. *)
 let own_documentation_warnings name = function
-  | Ok ({checked = Some checked; _} : Theory_loader.entry) as outcome ->
-      List.map snd (documentation_warnings name checked.document.source outcome)
-  | Ok _ | Error _ -> []
+  | Ok entry as outcome ->
+      (match Theory_loader.checked entry with
+       | Some checked -> List.map snd (documentation_warnings name checked.document.source outcome)
+       | None -> [])
+  | Error _ -> []
 
 (* The documentation warnings an edit gives an importer that it did not have
    before: its text is unchanged, so a warning it had stands at the same
@@ -199,7 +249,7 @@ let partial_documentation (checked : Theory_document.checked) warnings =
    ({!Diagnostic.presentation}): advice that never refuses it. *)
 let hints (proposed : Source.t) = function
   | Ok (entry : Theory_loader.entry) ->
-      (match entry.checked with
+      (match Theory_loader.checked entry with
        | Some checked ->
            List.concat_map (fun (result : Theory_document.result) -> result.warnings) checked.results
            |> List.filter (fun (hint : Diagnostic.t) ->
@@ -228,6 +278,37 @@ let style_advice ~original (proposed : Source.t) =
           let range = Source.range proposed start (start + String.length (Source.line proposed (line - 1))) in
           Some (Diagnostic.information ~code:Diagnostic.Style_advice ~phase:Diagnostic.Parsing range message)) (keyed text)
 
+(* The hints about the text that lie wholly on lines the edit carried over
+   unchanged. Performance hints are about the check, not a line, and style
+   advice is already only what the edit introduces, so neither is among
+   them. *)
+let preexisting_hints ~original (proposed : Source.t) hints =
+  let changed = Research_commit.changed_lines original (Source.text proposed) in
+  let changed_line line = line >= 0 && line < Array.length changed && changed.(line) in
+  (* A hint's last line holds its last character: the line its end lies
+     on, or the one before when it ends at a line's first column. Its end
+     is a character boundary, as the byte before it need not be. *)
+  let on_changed_line (hint : Diagnostic.t) =
+    let {Source.source; start; stop} = hint.primary in
+    let first = (Source.position source start).line and finish = Source.position source stop in
+    let last = if stop > start && finish.character = 0 then finish.line - 1 else finish.line in
+    let rec any line = line <= last && (changed_line line || any (line + 1)) in
+    any first in
+  List.filter (fun (hint : Diagnostic.t) ->
+      match Diagnostic.presentation hint.code with
+      | (Diagnostic.Advice | Unnecessary) when hint.code <> Diagnostic.Style_advice -> not (on_changed_line hint)
+      | Advice | Unnecessary | Performance | Plain -> false) hints
+
+(* A receipt stage's result, [compute ()]. A range it cannot place in the
+   edited file's text is the checker's defect, not the edit's; it is
+   reported with the stage and the file, never as a bare exception from
+   deep within it. *)
+let receipt_stage ~stage (proposed : Source.t) compute =
+  try compute () with Invalid_argument reason ->
+    refuse Internal_exception (Printf.sprintf
+      "the %s of the edit to %s could not be placed in its checked text: %s. This is a defect of the checker, not of \
+       the edit; please report it with the request that showed it." stage (Workspace.display (Source.uri proposed)) reason)
+
 (* How slowly the edited file checked, from the timings its check measured:
    the receipt's summary and the hints that say what to do. A check that
    measured nothing, because its commands were not run here, says nothing;
@@ -236,7 +317,7 @@ let style_advice ~original (proposed : Source.t) =
 let slow_advice name (proposed : Source.t) outcome =
   let limits = Slow_proof.limits () in
   let report = match outcome with
-    | Ok (entry : Theory_loader.entry) -> Option.map (Slow_proof.of_checked ~limits) entry.checked
+    | Ok (entry : Theory_loader.entry) -> Option.map (Slow_proof.of_checked ~limits) (Theory_loader.checked entry)
     | Error (_, prefix) -> Option.map (Slow_proof.of_prefix ~limits) prefix in
   match report with
   | Some report when report.declarations <> [] || Option.is_some report.theory ->
@@ -244,23 +325,120 @@ let slow_advice name (proposed : Source.t) outcome =
       Slow_proof.diagnostics ~limits proposed report
   | Some _ | None -> [], []
 
+(* The structural defects, listed one to a line after their summary. At
+   most [shown] are listed; the rest are counted. *)
+let structure_failure ?(shown = 60) summary defects =
+  let listed = List.filteri (fun index _ -> index < shown) defects in
+  let more = List.length defects - List.length listed in
+  refuse Commit_structure (Printf.sprintf "%s:\n%s%s" summary
+    (String.concat "\n" (List.map (fun defect -> "- " ^ defect) listed))
+    (if more > 0 then Printf.sprintf "\n- and %d more" more else ""))
+
+(* The changes a batch makes to the headers of a library's theories: each
+   edited or moved theory's new header, and [None] for each one removed. *)
+let header_changes ~removed parsed =
+  List.filter_map (fun (name, header) -> Result.to_option header |> Option.map (fun header -> name, Some header)) parsed
+  @ List.map (fun name -> name, None) removed
+
+let library_name libraries name =
+  Option.bind (Theory_name.of_string_opt name) (fun name ->
+      Option.map (fun (manifest : Library.manifest) -> manifest.name) (Library.owner libraries name))
+
 (* In a library, the edit keeps every directory's owner complete where it
-   acts, which is found from headers alone, before any theory is checked. A
-   proposal that does not parse is refused by its check instead. *)
-let check_structure ~root ~touched ~removed parsed =
-  if Library_wiring.is_library root then (
+   acts, which is found from headers alone, before any theory is checked.
+   With libraries, each theory is judged in the library that owns it once
+   the batch's manifests apply, and a theory moved from another library
+   leaves its old directories judged in that library. A proposal that does
+   not parse is refused by its check instead. *)
+let check_structure ?libraries ~workspace ~touched ~removed parsed =
+  if Library_wiring.is_library workspace then (
     let parsed = List.map (fun (name, header) -> Theory_name.to_string name, header) parsed in
     if List.for_all (fun (_, header) -> Result.is_ok header) parsed then (
-      let changes = List.filter_map (fun (name, header) -> Result.to_option header |> Option.map (fun header -> name, Some header)) parsed
-        @ List.map (fun name -> name, None) removed in
-      match Library_wiring.audit_change ~before:(Library_wiring.disk root) ~after:(Library_wiring.disk ~changes root) touched with
-      | [] -> ()
-      | defects ->
-          refuse Commit_structure (Printf.sprintf
-            "the edit breaks the library's structure: each directory's owner publicly imports exactly its other \
-             theories and its subdirectories' owners, in order, and the theories it changes keep the library's \
-             placement and naming conventions:\n%s"
-            (String.concat "\n" (List.map (fun defect -> "- " ^ defect) defects)))))
+      let changes = header_changes ~removed parsed in
+      let before = Library_wiring.disk workspace in
+      let defects = match libraries with
+        | None -> Library_wiring.audit_change ~before ~after:(Library_wiring.disk ~changes workspace) touched
+        | Some (current, proposed) ->
+            let concerned name library = library_name current name = Some library || library_name proposed name = Some library in
+            let libraries = List.sort_uniq String.compare
+                (List.concat_map (fun name -> Option.to_list (library_name current name) @ Option.to_list (library_name proposed name))
+                   touched) in
+            List.concat_map (fun library ->
+                Library_wiring.audit_change ~before ~after:(Library_wiring.view ~library ~changes proposed)
+                  (List.filter (fun name -> concerned name library) touched)) libraries
+            |> List.sort_uniq String.compare in
+      if defects <> [] then
+        structure_failure
+          "the edit breaks the library's structure: each directory's owner publicly imports exactly its other \
+           theories and its subdirectories' owners, in order, and the theories it changes keep the library's \
+           placement and naming conventions" defects))
+
+(* A batch that changes the libraries, by their manifests or by moving
+   theories between them, leaves them consistent: every theory lies beneath
+   the root of the library that owns it, every import is one its library
+   admits, and every library a manifest creates or changes passes the whole
+   audit of its structure. Found from headers and the import index alone. *)
+let check_libraries ~current ~proposed ~index ~changed ~relocated ~removed ~headers =
+  let key = Theory_name.to_string in
+  let set names = let table = Hashtbl.create (List.length names) in List.iter (fun name -> Hashtbl.replace table (key name) ()) names; table in
+  let owner libraries name = Option.map (fun (manifest : Library.manifest) -> manifest.name) (Library.owner libraries name) in
+  let relocated_set = set relocated and removed_set = set removed in
+  let defects = ref [] in
+  let defect message = defects := message :: !defects in
+  List.iter (fun (name, root) ->
+      match owner current name, owner proposed name with
+      | before, after when before = after || Hashtbl.mem relocated_set (key name) || Hashtbl.mem removed_set (key name) -> ()
+      | _, Some after ->
+          defect (Printf.sprintf "%s: the library %s owns it once the batch's manifests apply, but its file stays \
+                                  beneath %s; move it to the root of %s in the same batch, with moveFrom alone"
+                    (key name) after root after)
+      | _, None ->
+          defect (Printf.sprintf "%s: no library owns it once the batch's manifests apply, but its file stays beneath %s"
+                    (key name) root)) (Research_dependants.located index);
+  let header_imports = Hashtbl.create (List.length headers) in
+  List.iter (fun (name, header) -> match header with
+      | Ok (document : Theory_syntax.t) ->
+          Hashtbl.replace header_imports (key name)
+            (List.map (fun (import : Theory_syntax.import) -> key import.path) document.imports)
+      | Error _ -> ()) headers;
+  let imports name = match Hashtbl.find_opt header_imports (key name) with
+    | Some imports -> imports
+    | None -> Research_dependants.imported index name in
+  let admitted importer imported = match Library.admits proposed ~importer imported with
+    | Ok () -> ()
+    | Error message -> defect (key importer ^ ": " ^ message) in
+  let prelude = Namespace.prelude in
+  let has_prelude = Option.is_some (owner proposed prelude) in
+  (* What each theory whose library or imports change may import. *)
+  let subjects = relocated @ List.map fst headers
+    @ List.filter_map (fun (name, _) -> match owner proposed name with
+        | Some library when List.mem library changed -> Some name
+        | Some _ | None -> None) (Research_dependants.located index) in
+  let checked = Hashtbl.create (List.length subjects) in
+  List.iter (fun name ->
+      if not (Hashtbl.mem checked (key name) || Hashtbl.mem removed_set (key name)) then (
+        Hashtbl.replace checked (key name) ();
+        if has_prelude && not (Namespace.in_prelude name) then admitted name prelude;
+        List.iter (fun imported -> Option.iter (admitted name) (Theory_name.of_string_opt imported)) (imports name))) subjects;
+  (* What the unchanged theories that import a moved one may import of it. *)
+  List.iter (fun importer ->
+      if not (Hashtbl.mem checked (key importer) || Hashtbl.mem removed_set (key importer)) then
+        List.iter (fun imported ->
+            if Hashtbl.mem relocated_set imported then Option.iter (admitted importer) (Theory_name.of_string_opt imported))
+          (imports importer)) (Research_dependants.importers index relocated);
+  (* A library a manifest creates or changes is audited whole. *)
+  let changes = header_changes ~removed:(List.map key removed)
+      (List.map (fun (name, header) -> key name, header) headers) in
+  List.iter (fun library ->
+      List.iter (fun error -> defect (library ^ ": " ^ error)) (Library_wiring.audit_library ~library ~changes proposed).errors)
+    changed;
+  match List.sort_uniq String.compare !defects with
+  | [] -> ()
+  | defects ->
+      structure_failure
+        "the batch leaves the libraries inconsistent: every theory lies beneath the root of the library owning it, \
+         imports only what its library admits, and every library a manifest creates or changes keeps its whole \
+         structure" defects
 
 (* The style findings of a text, each with the trimmed text of its line,
    except a failure to parse, which the text's check reports. *)
@@ -300,8 +478,8 @@ let introduced_style ~before ~after =
    text has and its original lacks refuses the batch, with the replacements
    that correct those the source determines ({!Style.fix}) when applied
    after the edit. Findings the file already had never refuse it. *)
-let check_style ~root proposals =
-  if Library_wiring.is_library root then (
+let check_style ~workspace proposals =
+  if Library_wiring.is_library workspace then (
     let found = List.filter_map (fun (name, (before, existed, after, _, relocation)) ->
         let original = match relocation with
           | Some (_, source) -> Source.text source

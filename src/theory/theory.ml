@@ -221,6 +221,12 @@ type stored = {
       them: a template whose values are these very cells is this fact,
       without deriving either. *)
   derivation : derivation option;
+  conclusions : string option list option;
+  (** For each theorem of the content, in order, the symbol under which a
+      conclusion index files it ({!conclusion_index}), where an image
+      recorded them: an index files a fact read from an image by these
+      without deriving its theorems, which the kernel admits only when the
+      fact is first read. [None] where they were not recorded. *)
 }
 
 (* Whether two lists of values are the very same cells, and so the same
@@ -275,6 +281,27 @@ type frame = {
   (** A locale context restores its outer environment; a namespace keeps it. *)
   frame_lexical : bundle_item list;
 }
+
+(** What a theory of the ancestry declares itself, by the symbols with which
+    a hint looks up the theories that no import makes visible, each table
+    built from the theory's own declarations when a hint first asks for its
+    kind ({!hidden_symbols}): its constants and types by basename, each in
+    the order of its journal and once; its facts by the last component of
+    their names, in the order of their names; the words of its notations'
+    literals, each notation in the order of its journal and once; the type
+    constructors for which it registers a container interface; and the
+    classes, types and constants it documents. *)
+type symbols = {
+  symbol_constants : Ident.t list Names.t option;
+  symbol_types : Ident.t list Names.t option;
+  symbol_facts : string list Names.t option;
+  symbol_notation_words : Ident.t list Names.t option;
+  symbol_containers : unit Names.t option;
+  symbol_documented : Documentation.entity list Names.t option;
+}
+
+let no_symbols = {symbol_constants = None; symbol_types = None; symbol_facts = None; symbol_notation_words = None;
+                  symbol_containers = None; symbol_documented = None}
 
 type t = {
   name : Theory_name.t;
@@ -350,16 +377,42 @@ type t = {
 }
 
 (** A theory of the ancestry as an importer keeps it: what it declares
-    itself ({!own}), which every importer shares, its interpretations and
-    its own ancestry. The theory itself, with the environment and tables its
-    imports joined, is not kept, so that a theory its loader has released
-    is not kept alive by every theory that imported it. *)
+    itself, as the readers of a hidden theory read it ({!ancestral_view}),
+    which every importer shares, its interpretations and its own ancestry.
+    The theory itself, with the environment and tables its imports joined,
+    is not kept, so that a theory its loader has released is not kept alive
+    by every theory that imported it; nor is what only an import join reads
+    of its own declarations, such as its locales' facts, which an importer
+    that sees them holds through its imports. *)
 and ancestor = {
   ancestor_key : string;  (** The theory's name, spelt once. *)
+  ancestor_id : int;  (** The name interned ({!Ancestry_map.intern}). *)
   ancestor_declared : t;
+  ancestor_contribution : t Weak.t;
+  (** The theory's own declarations as it exports them ({!own}), held
+      weakly: an importer to which they are visible holds them, so a
+      contribution that has gone is visible to no live theory. *)
   ancestor_interpretations : interpretation list;
   (** The theory's interpretations, its ancestry's included. *)
   ancestor_parents : ancestor list;
+  mutable ancestor_closure : ancestry option;
+  (** Every ancestor this one reaches, itself included ({!closure}), once
+      asked for. Domains that compute it at once compute the same contents,
+      and either may stand. *)
+  mutable ancestor_symbols : symbols;
+  (** The theory's own declarations by symbol, each kind once asked for
+      ({!hidden_symbols}). Domains that build a kind at once build the same
+      table, and either may stand. *)
+}
+
+(** The ancestors an ancestry reaches, by name, with one check of each
+    where it reaches several ({!Ancestry_map.S.union}), and the names, in
+    increasing order, of the theories it reaches through two checks that
+    differ ({!one_check}): none, except in a load that holds two checks of
+    one theory. *)
+and ancestry = {
+  reaches : ancestor Ancestry_map.t;
+  conflicts : string list;
 }
 
 (** A proof method that is a script of others. The script is read in the
@@ -403,6 +456,60 @@ type declaration =
 let name theory = theory.name
 
 let signature theory = theory.state.syntax.signature
+
+(* Every check of a theory allocates its kernel symbols afresh, so two checks
+   of one theory, as when its source or an import changed between them,
+   declare distinct constants, types and classes under the same names, and
+   nothing either declares can be joined with the other's. A theory reached
+   twice must therefore be one check of it, or a view of one sharing its
+   signature. *)
+let one_check (known : t) (declared : t) =
+  known == declared || signature known == signature declared
+  || Kernel.Signature.same_declarations (signature known) (signature declared)
+
+(* Every live check of each theory, by its interned name: the theory as
+   each ancestor of it declares it ({!ancestor}), held weakly, since an
+   ancestor holds its own strongly and a check that no live ancestor holds
+   is in no ancestry. The names of which two live checks are not one check
+   are kept apart, as [differing]: only an ancestry that reaches one of them
+   can hold two checks of a theory that differ. In a load that checks each
+   theory once there are none. *)
+module Checks = struct
+  let lock = Mutex.create ()
+
+  let live : (int, t Weak.t list) Hashtbl.t = Hashtbl.create 1024
+
+  let differing : (int, unit) Hashtbl.t = Hashtbl.create 8
+
+  let alive name = List.filter (fun check -> Weak.check check 0) (Option.value ~default:[] (Hashtbl.find_opt live name))
+
+  (* Whether every two checks of a name agree: [one_check] is an
+     equivalence, so each agrees with the first. *)
+  let agree checks =
+    match List.filter_map (fun check -> Weak.get check 0) checks with
+    | [] -> true
+    | first :: rest -> List.for_all (one_check first) rest
+
+  let register name (declared : t) =
+    Mutex.protect lock (fun () ->
+        let checks = alive name in
+        let held = Weak.create 1 in
+        Weak.set held 0 (Some declared);
+        let checks = held :: checks in
+        Hashtbl.replace live name checks;
+        if not (agree checks) then Hashtbl.replace differing name ())
+
+  (* Whether some ancestry may hold two checks of a theory that differ:
+     whether a name still has two live checks that are not one. *)
+  let any_differ () =
+    Mutex.protect lock (fun () ->
+        Hashtbl.length differing > 0 && (
+          Hashtbl.filter_map_inplace (fun name () ->
+              let checks = alive name in
+              Hashtbl.replace live name checks;
+              if agree checks then None else Some ()) differing;
+          Hashtbl.length differing > 0))
+end
 
 let record_entity theory entity =
   let count, entities = theory.journal in
@@ -481,7 +588,10 @@ let overlay theory =
 
 (* The syntax of each recent theory, kept per domain and found by the
    identity of everything it is computed from: the persistent state and
-   bundles, the definition views, the locales and the open locale. Every
+   bundles, the definition views, the open locale, and the specification of
+   each locale owning a view outside it. The locales themselves are not the
+   key: each locale fact a theory declares replaces them with new templates,
+   which leave the syntax as it was. Every
    elaboration, display and propagation step asks for it, and computing it
    adds every definition view to the term abbreviations again, handing each
    asker a fresh table that no identity cache could then recognise. Each
@@ -489,12 +599,21 @@ let overlay theory =
    syntax never outlives the theory it was computed for: collection
    releases a dropped theory without clearing the domain's caches. *)
 let syntaxes : (Environment.snapshot, definition_view Names.t,
-                bundle_item list * locale_entry Names.t * string option * Syntax_context.t) Ephemeron.K2.t list ref
+                bundle_item list * (string * Locale.t) list * string option * Syntax_context.t) Ephemeron.K2.t list ref
     Domain.DLS.key =
   Domain.DLS.new_key (fun () -> ref [])
 
+(* The syntax, with the specifications of the locales it read, once each. *)
 let compute_syntax theory =
   let state = overlay theory in
+  let read = ref [] in
+  let specification owner =
+    match List.assoc_opt owner !read with
+    | Some specification -> specification
+    | None ->
+        let specification = (Names.find owner theory.locales).specification in
+        read := (owner, specification) :: !read;
+        specification in
   let aliases = Names.fold (fun name view aliases ->
       match view.owner with
       | Some owner when theory.target <> Some owner &&
@@ -502,32 +621,39 @@ let compute_syntax theory =
       | _ ->
           let value = match view.owner with
             | Some owner when theory.target <> Some owner ->
-                Syntax.make_abstractions (Locale.parameters (Names.find owner theory.locales).specification, view.value)
+                Syntax.make_abstractions (Locale.parameters (specification owner), view.value)
             | _ -> view.value in
           Term_alias.add (signature theory) (Ident.of_string name) value aliases)
       theory.definitions state.syntax.aliases in
-  {state.syntax with aliases}
+  {state.syntax with aliases}, !read
 
 let syntax theory =
   if Names.is_empty theory.definitions && theory.lexical = [] then theory.state.syntax else
   let cache = Domain.DLS.get syntaxes in
   match List.find_map (fun entry -> match Ephemeron.K2.query entry theory.state theory.definitions with
-      | Some (lexical, locales, target, syntax) when lexical == theory.lexical && locales == theory.locales
-                                                    && Option.equal String.equal target theory.target -> Some syntax
+      | Some (lexical, read, target, syntax) when lexical == theory.lexical
+                                                 && Option.equal String.equal target theory.target
+                                                 && List.for_all (fun (owner, specification) ->
+                                                     match Names.find_opt owner theory.locales with
+                                                     | Some entry -> entry.specification == specification
+                                                     | None -> false) read -> Some syntax
       | _ -> None) !cache with
   | Some syntax -> syntax
   | None ->
-      let syntax = Work_budget.uncharged (fun () -> compute_syntax theory) in
-      let entry = Ephemeron.K2.make theory.state theory.definitions (theory.lexical, theory.locales, theory.target, syntax) in
+      let syntax, read = Work_budget.uncharged (fun () -> compute_syntax theory) in
+      let entry = Ephemeron.K2.make theory.state theory.definitions (theory.lexical, read, theory.target, syntax) in
       cache := entry :: List.filteri (fun index _ -> index < 7) !cache;
       syntax
+
+(* The elements a vacuous quantifier needs, among the classes in scope, as
+   a syntax resolves their dictionaries. *)
+let elements syntax = fun ~scope ty -> Dictionary.element syntax ~scope ty
 
 (** The simplifier finds the elements a vacuous quantifier needs among the
     classes in scope, as the theory's syntax resolves their dictionaries. *)
 let environment theory =
   let state = overlay theory and syntax = syntax theory in
-  Environment.refine state ~aliases:syntax.aliases
-    ~simplifier:(Simp.with_elements state.simplifier (fun ~scope ty -> Dictionary.element syntax ~scope ty))
+  Environment.refine state ~aliases:syntax.aliases ~simplifier:(Simp.with_elements state.simplifier (elements syntax))
 
 let forget_caches theories =
   ignore (List.fold_left (fun previous theory ->
@@ -680,11 +806,21 @@ let map_origins relocate =
     | None ->
         let declared = map ancestor.ancestor_declared and parents = map_list_shared map_ancestor ancestor.ancestor_parents in
         let interpretations = map_list_shared interpretation ancestor.ancestor_interpretations in
+        (* A live contribution is mapped as every importer's copy of it is,
+           so that it stays visible exactly where it was. *)
+        let contribution = Weak.get ancestor.ancestor_contribution 0 in
+        let relocated_contribution = Option.map map contribution in
         let current =
           if declared == ancestor.ancestor_declared && parents == ancestor.ancestor_parents
-             && interpretations == ancestor.ancestor_interpretations then ancestor
-          else {ancestor with ancestor_declared = declared; ancestor_parents = parents;
-                              ancestor_interpretations = interpretations} in
+             && interpretations == ancestor.ancestor_interpretations
+             && Option.equal ( == ) contribution relocated_contribution then ancestor
+          else
+            let ancestor_contribution = Weak.create 1 in
+            Weak.set ancestor_contribution 0 relocated_contribution;
+            (if declared != ancestor.ancestor_declared then Checks.register ancestor.ancestor_id declared;
+             {ancestor with ancestor_declared = declared; ancestor_parents = parents;
+                            ancestor_interpretations = interpretations; ancestor_contribution;
+                            ancestor_closure = None; ancestor_symbols = no_symbols}) in
         Ancestors.add relocated_ancestors ancestor current;
         current
   and interpretation interpretation =
@@ -752,7 +888,7 @@ let publish_raw ?origin ?written theory name ~cells values =
         Refusal.refuse ("fact " ^ canonical ^ " is not closed")) theorems;
   { theory with facts = Names.add canonical {stored_name = name; stored_origins = Option.to_list origin; stored_written = written;
                                               content = Deferred.ready {content_theorems = theorems; content_values = values}; cells;
-                                              derivation = None}
+                                              derivation = None; conclusions = None}
                         theory.facts }
 
 (* The content of a fact whose values are not yet derived. What publication
@@ -780,14 +916,14 @@ let deferred_content ?origin signature name values =
             if context <> [] || hypotheses <> [] || Kernel.free_variables conclusion <> [] then
               Refusal.refuse ("fact " ^ canonical ^ " is not closed")) theorems;
         {content_theorems = theorems; content_values = values}
-      with Refusal.Refused message -> Refusal.refuse (located message))
+      with Refusal.Refused {origin; reason = message} -> Refusal.refuse_as origin (located message))
 
 let publish_deferred ?origin ?written ?derivation theory name values =
   let canonical = Ident.to_string name in
   fresh_fact theory canonical;
   let content = deferred_content ?origin (signature theory) name values in
   { theory with facts = Names.add canonical {stored_name = name; stored_origins = Option.to_list origin; stored_written = written; content;
-                                              cells = values; derivation}
+                                              cells = values; derivation; conclusions = None}
                         theory.facts }
 
 let locale_names theory = List.map (fun (name, _) -> Ident.of_string name) (Names.bindings theory.locales)
@@ -1566,6 +1702,19 @@ let by_ancestry key theory compute =
       Domain.DLS.set key (Some (Ephemeron.K2.make theory.ancestors theory.imported found));
       found
 
+(* The names an ancestry walk has visited, by their interned identifiers
+   ({!field-ancestor_id}). *)
+let unmarked () = ref (Bytes.make 256 '\000')
+
+(* Whether the ancestor's name was unvisited, marking it visited. *)
+let mark marks ancestor =
+  let id = ancestor.ancestor_id in
+  if id >= Bytes.length !marks then (
+    let grown = Bytes.make (max (id + 1) (2 * Bytes.length !marks)) '\000' in
+    Bytes.blit !marks 0 grown 0 (Bytes.length !marks);
+    marks := grown);
+  Bytes.get !marks id = '\000' && (Bytes.set !marks id '\001'; true)
+
 (* The interpretations of the loaded ancestry, each prefix once, whether or
    not an import makes it visible here. *)
 let ancestry_interpretations = Domain.DLS.new_key (fun () -> None)
@@ -1578,11 +1727,9 @@ let ancestry_interpretations = Domain.DLS.new_key (fun () -> None)
    visible. *)
 let parent_edges theory =
   let ancestral = by_ancestry ancestry_interpretations theory (fun () ->
-      let prefixes = Hashtbl.create 256 and visited = Hashtbl.create 256 in
+      let prefixes = Hashtbl.create 256 and visited = unmarked () in
       let rec visit found ancestor =
-        let key = Theory_name.to_string ancestor.ancestor_declared.name in
-        if Hashtbl.mem visited key then found else begin
-          Hashtbl.add visited key ();
+        if not (mark visited ancestor) then found else begin
           let found = List.fold_left (fun found (edge : interpretation) ->
               let prefix = Ident.to_string edge.prefix in
               if Hashtbl.mem prefixes prefix then found
@@ -1644,18 +1791,32 @@ let compute_inherited_aliases theory owner entry =
             edges in
         Hashtbl.replace parents locale found;
         found in
+  (* Whether [label], a name of [locale], is spelt as its declaration is: it
+     begins with the prefix of a parent edge only the ancestry has, the
+     namespace of the locale that declares the fact, and goes on with no
+     prefix of an edge into that locale, which would spell an instance of the
+     fact reached through it.  A spelling that keeps the prefix of an edge
+     that an import makes visible first names the instance along it. *)
+  let keeps_declared locale label =
+    List.exists (fun (prefix, source, _, lent) ->
+        let qualified = prefix ^ "." in
+        lent && String.starts_with ~prefix:qualified label
+        && (let rest = String.sub label (String.length qualified) (String.length label - String.length qualified) in
+            not (List.exists (fun (inner, _, _, _) -> String.starts_with ~prefix:(inner ^ ".") rest) (parents source))))
+      (parents locale) in
   (* Each name [label] of [locale] has apart from itself, with the number
      of parent prefixes it drops and whether it follows an edge only the
      ancestry has: what remains once the prefix of an unlabelled parent is
      dropped, however many of the parent's own prefixes are dropped in turn
-     or kept. *)
+     or kept.  A spelling as the declaration of the fact is spelt follows an
+     edge only the ancestry has as well. *)
   let rec spellings locale label =
     List.concat_map (fun (prefix, source, inherited, lent) ->
         let qualified = prefix ^ "." in
         if not (String.starts_with ~prefix:qualified label) then [] else
         let rest = String.sub label (String.length qualified) (String.length label - String.length qualified) in
         let deeper = spellings source rest in
-        (if inherited then (rest, 1, lent) :: List.map (fun (name, dropped, lent') -> name, dropped + 1, lent || lent') deeper
+        (if inherited then (rest, 1, lent || keeps_declared source rest) :: List.map (fun (name, dropped, lent') -> name, dropped + 1, lent || lent') deeper
          else [])
         @ List.map (fun (name, dropped, lent') -> qualified ^ name, dropped, lent || lent') deeper) (parents locale) in
   let facts = Names.bindings entry.templates in
@@ -1812,6 +1973,79 @@ let locale_labels theory = match theory.target with
       List.sort_uniq String.compare
         (List.map fst (Locale.assumptions entry.specification) @ List.map fst (Names.bindings entry.templates)
          @ List.map fst (label_aliases theory))
+
+(* The open locale's own copy of a fact one of its ancestor locales declares:
+   the label that reaches, along the chain of parent edges it spells, the
+   locale [S] that declares the fact [S.rest] under the rest of its name.
+   Several prefixes of the fact's name may be locales, and several chains may
+   lead to one; the walk stops at the first label the locale holds, and at a
+   bounded number of edges, as it serves only a diagnostic. With the label,
+   the locale that declares the fact. *)
+let locale_copy_label theory owner entry generic =
+  let edges = lazy (parent_edges theory) in
+  let parents = Hashtbl.create 8 in
+  let parents locale = match Hashtbl.find_opt parents locale with
+    | Some found -> found
+    | None ->
+        let found = List.filter_map (fun ((interpretation : interpretation), _) ->
+            if interpretation.target <> Some locale then None
+            else Option.map (fun prefix -> Ident.to_string prefix ^ ".", interpretation.source)
+                (try Some (relative locale interpretation.prefix) with Refusal.Refused _ -> None))
+            (Lazy.force edges) in
+        Hashtbl.replace parents locale found;
+        found in
+  let held label =
+    Names.mem label entry.templates || List.mem_assoc label (Locale.assumptions entry.specification) in
+  let components = Ident.components generic in
+  let split count =
+    String.concat "." (List.filteri (fun index _ -> index < count) components),
+    String.concat "." (List.filteri (fun index _ -> index >= count) components) in
+  let declaring = List.filter_map (fun count ->
+      let locale, rest = split count in
+      if Names.mem locale theory.locales && not (String.equal locale owner) then Some (locale, rest) else None)
+      (List.init (max 0 (List.length components - 1)) succ) in
+  let budget = ref 1000 in
+  let rec walk chain locale target rest =
+    List.find_map (fun (prefix, source) ->
+        decr budget;
+        if !budget < 0 then None
+        else if String.equal source target then
+          (if held (chain ^ prefix ^ rest) then Some (chain ^ prefix ^ rest, target) else None)
+        else walk (chain ^ prefix) source target rest) (parents locale) in
+  List.find_map (fun (target, rest) -> walk "" owner target rest) declaring
+
+(* The open locale's copy of a fact an ancestor locale declares
+   ({!locale_copy_label}): its shortest spelling, by the fewest components
+   and then the fewest characters, among its label and the names the locale
+   lends it by ({!label_aliases}), with the locale that declares the fact. *)
+let locale_copy theory (fact : fact) = match theory.target with
+  | None -> None
+  | Some owner ->
+      let generic = Ident.to_string fact.name in
+      if String.starts_with ~prefix:(owner ^ ".") generic then None else
+      let entry = Names.find owner theory.locales in
+      Option.map (fun (label, declaring) ->
+          let spellings = List.filter_map (fun (alias, aliased) ->
+              if String.equal aliased label then Some alias else None) (label_aliases theory) in
+          let size spelling = List.length (String.split_on_char '.' spelling), String.length spelling in
+          let shortest = List.fold_left (fun best spelling ->
+              if compare (size spelling) (size best) < 0 then spelling else best) label spellings in
+          Ident.of_string shortest, declaring)
+        (locale_copy_label theory owner entry fact.name)
+
+(* A diagnostic's work, charged to no proof's budget, and with no copy
+   named where the theory cannot say. *)
+let copy_note theory written (fact : fact) =
+  match Work_budget.uncharged (fun () -> locale_copy theory fact) with
+  | exception Refusal.Refused _ -> None
+  | copy ->
+      Option.map (fun (spelling, declaring) ->
+          Printf.sprintf "%s names %s of the locale %s, whose assumptions stay premises for the citation to discharge; \
+                          the open locale's own copy, whose assumptions its context discharges, is cited as %s"
+            (Ident.to_string written)
+            (if Ident.equal fact.name written then "the generic fact" else "the generic fact " ^ Ident.to_string fact.name)
+            declaring (Ident.to_string spelling),
+          spelling) copy
 
 (* Each template has a local form which is kept once it is forced. *)
 let local_values_with_aliases theory read_aliases = match theory.target with
@@ -1975,33 +2209,38 @@ let interpret_parent ?origin ~inherited theory ~prefix ~source ~arguments ~goal 
       1, target, registration) in
   propagate_registrations theory registrations
 
+let interpret ?origin theory = interpret_parent ?origin ~inherited:false theory
+
 (** What a theory declares itself: everything it has beyond the theory its
     imports were joined into. Classes stay whole, as the environment's do. A
     locale the theory's own interpretations, definition views or bundles
     name comes too, with only the templates and registrations the theory gave
-    it, so that what is exported is closed. *)
-
-let interpret ?origin theory = interpret_parent ?origin ~inherited:false theory
-
+    it, so that what is exported is closed. The theory's tables were built
+    from the joined ones by adding to them, so each difference passes over
+    what the two still share physically, and costs what the theory added
+    rather than a lookup for every entry its imports brought. *)
 let own theory =
   match theory.joined with
   | None -> theory
   | Some joined ->
-      let absent known = Names.filter (fun name _ -> not (Names.mem name known)) in
-      let entities known = Entities.filter (fun entity _ -> not (Entities.mem entity known)) in
+      let absent known table = Names.difference table known in
+      let entities known table = Entities.difference table known in
+      let joined_prefixes = Hashtbl.create 64 in
+      List.iter (fun (old : interpretation) -> Hashtbl.replace joined_prefixes old.prefix ()) joined.interpretations;
       let interpretations = List.filter (fun (interpretation : interpretation) ->
-          not (List.exists (fun (old : interpretation) -> old.prefix = interpretation.prefix) joined.interpretations))
-          theory.interpretations in
+          not (Hashtbl.mem joined_prefixes interpretation.prefix)) theory.interpretations in
       let definitions = absent joined.definitions theory.definitions in
       let bundles = absent joined.bundles theory.bundles in
-      let locales = Names.filter_map (fun name entry ->
-          match Names.find_opt name joined.locales with
-          | None -> Some entry
-          | Some old ->
+      (* A locale whose entry is physically the joined one gained nothing. *)
+      let locales = Names.fold_changes (fun name entry old locales ->
+          match entry, old with
+          | None, _ -> locales
+          | Some entry, None -> Names.add name entry locales
+          | Some entry, Some old ->
               let templates = absent old.templates entry.templates in
               let registrations = Registrations.difference entry.registrations old.registrations in
-              if Names.is_empty templates && Registrations.elements registrations = [] then None
-              else Some {entry with templates; registrations}) theory.locales in
+              if Names.is_empty templates && Registrations.elements registrations = [] then locales
+              else Names.add name {entry with templates; registrations} locales) theory.locales joined.locales Names.empty in
       let named = List.concat_map (fun (interpretation : interpretation) ->
           interpretation.source :: Option.to_list interpretation.target) interpretations
         @ List.filter_map (fun (_, view) -> view.owner) (Names.bindings definitions)
@@ -2021,6 +2260,30 @@ let own theory =
                    documentation = entities joined.documentation theory.documentation;
                    keywords = entities joined.keywords theory.keywords;
                    joined = None; imported = []; exported = Atomic.make None; ancestors = []}
+
+(* A theory's own declarations as its importers keep them in their ancestry,
+   for the readers of the theories no import makes visible ({!hidden}):
+   support reads their facts and rules, the diagnostics their facts,
+   journal, notation and container interfaces, a display their syntax,
+   environment and documentation. A locale keeps its specification, which
+   the syntax of a definition view it owns reads; its facts and
+   registrations, the proof methods, bundles, instance reductions,
+   registrations crossed and command keywords are read only by an import
+   join, which takes them from the contribution itself. On a library whose
+   locales carry many facts these are most of what the ancestry would
+   otherwise hold. *)
+let ancestral_view (own : t) =
+  let locale entry =
+    if Names.is_empty entry.templates && Registrations.elements entry.registrations = [] then entry
+    else {entry with templates = Names.empty; registrations = Registrations.empty} in
+  {own with locales = Names.map_shared locale own.locales; macros = Names.empty; bundles = Names.empty;
+            instance_reductions = Names.empty; global_registrations = Registrations.empty; crossed = Crossed.empty;
+            keywords = Entities.empty; exported = Atomic.make None}
+
+let weakly (theory : t) =
+  let pointer = Weak.create 1 in
+  Weak.set pointer 0 (Some theory);
+  pointer
 
 (** What importing a theory brings: its own declarations, then, along its
     public imports, what each of those exports, transitively. Its private
@@ -2106,30 +2369,122 @@ let gather left right =
 
 (* Contributions are joined in canonical theory order. *)
 let by_name (theories : t list) =
-  List.stable_sort (fun a b -> String.compare (Theory_name.to_string a.name) (Theory_name.to_string b.name)) theories
+  List.stable_sort (fun a b -> Theory_name.compare_spelling a.name b.name) theories
 
-(* Every check of a theory allocates its kernel symbols afresh, so two checks
-   of one theory, as when its source or an import changed between them,
-   declare distinct constants, types and classes under the same names, and
-   nothing either declares can be joined with the other's. A theory reached
-   twice must therefore be one check of it, or a view of one sharing its
-   signature: [checked] refuses any other. The theories the ancestors
-   reach, themselves included, by name. *)
-let reached_by ?(checked = false) ancestors =
-  let reached = Hashtbl.create 256 in
+module Visited = Hashtbl.Make (struct
+  type t = ancestor
+  let equal = ( == )
+  let hash ancestor = ancestor.ancestor_id
+end)
+
+(* The theories the ancestors reach, themselves included, by name, each
+   with the first check of it a walk through them meets; [conflict] is
+   told the name of each later check that is not the same ({!one_check}).
+   The closures below replaced this walk, which checks them where
+   validating. *)
+let reached_by ?conflict ancestors =
+  let reached = Hashtbl.create 256 and visited = Visited.create 256 in
+  (* An ancestor reached along many paths is visited once: the lookups and
+     checks a revisit would repeat found nothing the first time, so an
+     ancestry costs a lookup for each theory rather than for each edge. *)
   let rec visit ancestor =
+    if not (Visited.mem visited ancestor) then (Visited.add visited ancestor (); first_visit ancestor)
+  and first_visit ancestor =
     let key = ancestor.ancestor_key and declared = ancestor.ancestor_declared in
     match Hashtbl.find_opt reached key with
     | Some known when known == declared -> ()
     | Some known ->
-        if checked && signature known != signature declared
-           && not (Kernel.Signature.same_declarations (signature known) (signature declared)) then
-          Refusal.refuse ("theory " ^ key ^ " is reached through two separate checks of it, whose declarations are \
-                     distinct: join only theories loaded together, from the current sources");
+        Option.iter (fun conflict -> if not (one_check known declared) then conflict key) conflict;
         List.iter visit ancestor.ancestor_parents
     | None -> Hashtbl.add reached key declared; List.iter visit ancestor.ancestor_parents in
   List.iter visit ancestors;
   reached
+
+module Closures = Ancestry_map.Make (struct type t = ancestor end)
+
+(* Names in increasing order, each once. *)
+let rec add_conflict name = function
+  | [] -> [name]
+  | first :: rest as names ->
+      let order = String.compare name first in
+      if order = 0 then names else if order < 0 then name :: names else first :: add_conflict name rest
+
+let merge_conflicts left right = List.fold_left (fun names name -> add_conflict name names) left right
+
+(* A union of closures that records the theories whose two checks it
+   meets, where they differ, beside those already recorded. *)
+let meeting conflicts known declared =
+  let key = known.ancestor_key in
+  if not (List.mem key !conflicts || one_check known.ancestor_declared declared.ancestor_declared) then
+    conflicts := add_conflict key !conflicts
+
+module Joined = Ephemeron.K1.Make (struct
+  type t = ancestor list
+  let equal = ( == )
+  let hash = function [] -> 0 | first :: rest -> Hashtbl.hash (first.ancestor_id, List.length rest)
+end)
+
+(* Each list of ancestors joined, by the list itself: an import joins the
+   ancestors that become its theory's, which that theory's own ancestor
+   joins again as its parents, as its hints do. *)
+let joined = Joined.create 256
+
+let joined_lock = Mutex.create ()
+
+(* The ancestors that a list of them reaches ({!ancestry}), joined from
+   their closures, which each ancestor computes when first asked: by a
+   hint, or by an import while some theory has two live checks that differ
+   ({!Checks}). Two checks of one theory are compared only where two
+   closures meet, each closure keeping one, but [one_check] is an
+   equivalence, so the checks of a theory all agree exactly when every pair
+   compared does, and the theories recorded as conflicts are exactly those
+   the walk of {!reached_by} meets a check of that differs from the first
+   it met. Which of two differing checks a closure keeps is never read.
+   Ancestors with
+   one check of a theory reach the same names: only a relocation
+   ({!map_origins}) makes two ancestors of one check, and it maps their
+   parents name for name. So the names reached are those the walk
+   reaches, which never visits the parents of a second ancestor of the
+   check it has met. *)
+let rec join_ancestry ancestors =
+  match Mutex.protect joined_lock (fun () -> Joined.find_opt joined ancestors) with
+  | Some found -> found
+  | None ->
+      let conflicts = ref [] in
+      (* The ancestor interned last first, whose closure is likely the
+         largest, so that the others mostly meet what it holds. *)
+      let latest = List.sort (fun left right -> Int.compare right.ancestor_id left.ancestor_id) ancestors in
+      let reaches = List.fold_left (fun reaches ancestor ->
+          let closure = closure ancestor in
+          conflicts := merge_conflicts !conflicts closure.conflicts;
+          Closures.union (meeting conflicts) reaches closure.reaches) Closures.empty latest in
+      let found = {reaches; conflicts = !conflicts} in
+      Mutex.protect joined_lock (fun () -> Joined.replace joined ancestors found);
+      found
+
+and closure ancestor =
+  match ancestor.ancestor_closure with
+  | Some found -> found
+  | None ->
+      let parents = join_ancestry ancestor.ancestor_parents in
+      let conflicts = ref parents.conflicts in
+      let reaches = Closures.union (meeting conflicts) (Closures.singleton ancestor.ancestor_id ancestor)
+          parents.reaches in
+      let found = {reaches; conflicts = !conflicts} in
+      ancestor.ancestor_closure <- Some found;
+      found
+
+(* With GRADED_VALIDATE_ANCESTRY set, every use of the closures also walks
+   the ancestry as before them and fails on any difference. *)
+let validating = Option.is_some (Sys.getenv_opt "GRADED_VALIDATE_ANCESTRY")
+
+let validate_reached what reached (ancestry : ancestry) =
+  let differ detail = Internal_error.violated ("the ancestry closure of " ^ what ^ " differs from its walk: " ^ detail) in
+  if Hashtbl.length reached <> Closures.cardinal ancestry.reaches then
+    differ (Printf.sprintf "the walk reaches %d theories, the closure %d" (Hashtbl.length reached)
+              (Closures.cardinal ancestry.reaches));
+  Hashtbl.iter (fun key _ ->
+      if not (Closures.mem (Ancestry_map.intern key) ancestry.reaches) then differ ("the closure lacks " ^ key)) reached
 
 let exports_gathered theory =
   match cached_exports theory (Atomic.get theory.exported) with
@@ -2153,8 +2508,12 @@ let exports_gathered theory =
       (* Loader workers on several domains may compute these at once; every
          importer must join the same values, so the first to publish wins. *)
       let ancestor_key = Theory_name.to_string theory.name and declared = List.hd exports in
-      let ancestor = {ancestor_key; ancestor_declared = declared; ancestor_interpretations = theory.interpretations;
-                      ancestor_parents = theory.ancestors} in
+      let ancestor_id = Ancestry_map.intern ancestor_key and ancestor_declared = ancestral_view declared in
+      Checks.register ancestor_id ancestor_declared;
+      let ancestor = {ancestor_key; ancestor_id; ancestor_declared;
+                      ancestor_contribution = weakly declared; ancestor_interpretations = theory.interpretations;
+                      ancestor_parents = theory.ancestors; ancestor_closure = None;
+                      ancestor_symbols = no_symbols} in
       let computed = exports, gathered, ancestor in
       let prepared = Some (Ephemeron.K1.make theory computed) in
       let rec publish () =
@@ -2168,42 +2527,316 @@ let exports theory = let exports, _, _ = exports_gathered theory in exports
 
 let ancestor theory = let _, _, ancestor = exports_gathered theory in ancestor
 
+(* What {!import} and {!join} read of a theory they import: its name and
+   scope, its exports with their join and its ancestor ({!exports_gathered}),
+   its interpretations and those of its ancestry, and the specifications of
+   its locales, which an edge of the ancestry may join. Its exports are
+   computed here, from the whole theory, and kept for the view, so that it
+   never computes them again from what it no longer holds. Every field is
+   written out, so that a field added to [t] is decided here rather than
+   keeping the whole theory alive unnoticed. *)
+let for_importers theory =
+  let computed = exports_gathered theory in
+  let exports, _, _ = computed in
+  let own = List.hd exports in
+  let locale entry =
+    if Names.is_empty entry.templates && Registrations.elements entry.registrations = [] then entry
+    else {entry with templates = Names.empty; registrations = Registrations.empty} in
+  let view = {
+    name = theory.name; state = own.state; scope = theory.scope; parents = theory.parents; lexical = theory.lexical;
+    target = theory.target; locales = Names.map_shared locale theory.locales; definitions = Names.empty;
+    interpretations = theory.interpretations; ancestral = theory.ancestral; global_registrations = Registrations.empty;
+    crossed = Crossed.empty; facts = Names.empty; bundles = Names.empty; macros = Names.empty; classes = own.classes;
+    quotients = own.quotients; instance_reductions = Names.empty; datatype = theory.datatype; codata = theory.codata;
+    nesting = theory.nesting; type_class = theory.type_class; tuple = theory.tuple; journal = theory.journal;
+    documentation = Entities.empty; keywords = Entities.empty; joined = None; imported = [];
+    exported = Atomic.make None; ancestors = theory.ancestors; workspace = theory.workspace; local_demand = None} in
+  Atomic.set view.exported (Some (Ephemeron.K1.make view computed));
+  view
+
 (* The names this theory holds beyond what its imports export: what it
    declares and what it transports, in the order of the theory's maps. *)
 let newly_held theory =
-  let own = (ancestor theory).ancestor_declared in
+  let own = List.hd (exports theory) in
   let names kind map = Names.fold (fun key _ found -> {Documentation.kind; name = Ident.of_string key} :: found) map [] in
   names Documentation.Fact own.facts @ names Documentation.Constant own.definitions @ names Documentation.Bundle own.bundles
+
+(* Whether an import makes an ancestor's own declarations visible: the
+   visible contributions by name, each name's compared physically. *)
+let visibility theory =
+  let visible = Hashtbl.create 256 in
+  List.iter (fun (contribution : t) -> Hashtbl.add visible (Theory_name.to_string contribution.name) contribution)
+    (List.concat_map snd theory.imported);
+  fun {ancestor_key = key; ancestor_contribution; _} ->
+    match Weak.get ancestor_contribution 0 with
+    | Some contribution -> List.memq contribution (Hashtbl.find_all visible key)
+    | None -> false
 
 (** The theories of the loaded ancestry whose own declarations no import
     makes visible here, nearest first, each with those declarations. *)
 let compute_hidden theory =
-  (* The visible contributions by name, each name's compared physically. *)
-  let visible = Hashtbl.create 256 in
-  List.iter (fun (contribution : t) -> Hashtbl.add visible (Theory_name.to_string contribution.name) contribution)
-    (List.concat_map snd theory.imported);
-  let seen = Hashtbl.create 64 in
+  let shown = visibility theory in
   (* Breadth first, nearest first: each ancestor's own ancestors wait behind
-     every theory already waiting. *)
-  let pending = Queue.create () in
-  List.iter (fun ancestor -> Queue.add ancestor pending) theory.ancestors;
+     every theory already waiting. A name waits once, as the first ancestor
+     to reach it, which is the one taken first had every arrival waited.
+     Names are told apart by their interned identifiers. *)
+  let seen = unmarked () and pending = Queue.create () in
+  let enqueue ancestor = if mark seen ancestor then Queue.add ancestor pending in
+  List.iter enqueue theory.ancestors;
   let rec walk found =
     match Queue.take_opt pending with
     | None -> List.rev found
-    | Some {ancestor_key = key; ancestor_declared = declared; ancestor_parents; _} ->
-        if Hashtbl.mem seen key then walk found
-        else (
-          Hashtbl.add seen key ();
-          let found = if List.memq declared (Hashtbl.find_all visible key) then found
-            else (declared.name, declared) :: found in
-          List.iter (fun ancestor -> Queue.add ancestor pending) ancestor_parents;
-          walk found) in
+    | Some ({ancestor_declared = declared; ancestor_parents; _} as ancestor) ->
+        let found = if shown ancestor then found else (declared.name, declared) :: found in
+        List.iter enqueue ancestor_parents;
+        walk found in
   walk []
 
-(* The last ancestry's hidden theories. *)
+(* The last ancestry's hidden theories, nearest first: what a diagnostic
+   names, a likely source of what the text needs first. *)
 let hidden_ancestry = Domain.DLS.new_key (fun () -> None)
 
 let hidden theory = by_ancestry hidden_ancestry theory (fun () -> compute_hidden theory)
+
+(* The same theories in the order of their names, read off the ancestry's
+   closure ({!join_ancestry}) rather than walking it: what support, the
+   algebra laws and the other readers that automation consults read, so
+   that what they find depends on which theories are hidden and not on
+   how the imports reach them. An accepted ancestry holds one check of each
+   theory, and the closure keeps one ancestor of it. *)
+let hidden_by_name_key = Domain.DLS.new_key (fun () -> None)
+
+let hidden_by_name theory =
+  by_ancestry hidden_by_name_key theory (fun () ->
+      let shown = visibility theory in
+      let found = Closures.fold (fun _ ancestor found ->
+          if shown ancestor then found else (ancestor.ancestor_key, ancestor.ancestor_declared) :: found)
+          (join_ancestry theory.ancestors).reaches [] in
+      let found = List.map (fun (_, (declared : t)) -> declared.name, declared)
+          (List.sort (fun (left, _) (right, _) -> String.compare left right) found) in
+      if validating then (
+        let names hidden = List.map (fun (name, _) -> Theory_name.to_string name) hidden in
+        if names found <> List.sort String.compare (names (hidden theory)) then
+          Internal_error.violated ("the hidden theories of " ^ Theory_name.to_string theory.name
+                                   ^ " read off its ancestry's closure differ from those its walk finds"));
+      found)
+
+(* The hidden theories by name, each with its place in {!hidden}, nearest
+   first, and the theory as that walk reaches it: what a diagnostic naming
+   several theories orders them by. Computed once for each ancestry, and
+   only where a diagnostic asks. *)
+let nearest_key = Domain.DLS.new_key (fun () -> None)
+
+let nearest theory =
+  by_ancestry nearest_key theory (fun () ->
+      let rank = Hashtbl.create 64 in
+      List.iteri (fun index (name, declared) -> Hashtbl.replace rank (Theory_name.to_string name) (index, declared))
+        (hidden theory);
+      rank)
+
+let distance theory owner =
+  Option.fold ~none:max_int ~some:fst (Hashtbl.find_opt (nearest theory) (Theory_name.to_string owner))
+
+(* What a diagnostic lists, found in the order of {!hidden_by_name}, with
+   the theories its entries name nearest first, each theory's entries in
+   the order found, and the first entry of each key: what the same reading
+   of {!hidden} finds. Only a list naming two theories asks for their
+   distances. *)
+let nearest_first theory ~owner ~key found =
+  match found with
+  | [] | [_] -> found
+  | first :: rest when List.for_all (fun entry -> Theory_name.equal (owner entry) (owner first)) rest -> found
+  | _ ->
+      let rank entry = distance theory (owner entry) in
+      let seen = Hashtbl.create 16 in
+      List.stable_sort (fun left right -> Int.compare (rank left) (rank right)) found
+      |> List.filter (fun entry -> not (Hashtbl.mem seen (key entry)) && (Hashtbl.add seen (key entry) (); true))
+
+(* The visibility test of the last ancestry asked about ({!visibility}). *)
+let shown_key = Domain.DLS.new_key (fun () -> None)
+
+let shown_here theory = by_ancestry shown_key theory (fun () -> visibility theory)
+
+(* A kind of {!symbols}: where an ancestor keeps its table, how the table
+   is built from the theory's own declarations, with the symbols it holds,
+   and whether it holds one. *)
+type 'table symbol_kind = {
+  index : int;
+  get : symbols -> 'table option;
+  set : symbols -> 'table -> symbols;
+  build : t -> 'table * string list;
+  holds : 'table -> string -> bool;
+}
+
+(* For each kind and symbol, the interned names of the theories of this
+   process whose own declarations an ancestor's table holds it under: each
+   ancestor's symbols are added when its table is built. A name stays
+   after every check of it has gone, or after a later check of it no longer
+   declares the symbol: a reader takes each name only to look up the
+   ancestor an ancestry reaches of it, whose own table decides. *)
+module Symbol_owners = struct
+  let lock = Mutex.create ()
+
+  let tables : (string, int list) Hashtbl.t array = Array.init 6 (fun _ -> Hashtbl.create 1024)
+
+  let add index id symbols =
+    let table = tables.(index) in
+    Mutex.protect lock (fun () ->
+        List.iter (fun symbol ->
+            let known = Option.value ~default:[] (Hashtbl.find_opt table symbol) in
+            if not (List.mem id known) then Hashtbl.replace table symbol (id :: known)) symbols)
+
+  let find index symbol = Mutex.protect lock (fun () -> Option.value ~default:[] (Hashtbl.find_opt tables.(index) symbol))
+end
+
+(* The ancestor's table of a kind, built and its symbols added to
+   {!Symbol_owners} when first asked for. *)
+let symbols_of kind ancestor =
+  match kind.get ancestor.ancestor_symbols with
+  | Some table -> table
+  | None ->
+      let table, symbols = Work_budget.uncharged (fun () -> kind.build ancestor.ancestor_declared) in
+      Symbol_owners.add kind.index ancestor.ancestor_id symbols;
+      ancestor.ancestor_symbols <- kind.set ancestor.ancestor_symbols table;
+      table
+
+(* Values in the order first added, each once. *)
+let add_once equal key value table =
+  let known = Option.value ~default:[] (Names.find_opt key table) in
+  if List.exists (equal value) known then table else Names.add key (known @ [value]) table
+
+let same_name left right = Ident.to_string left = Ident.to_string right
+
+let table_symbols table = List.map fst (Names.bindings table)
+
+(* The entities of a kind the theory's journal records, by basename, in the
+   order declared, each once. *)
+let journal_by_basename select (declared : t) =
+  let table = List.fold_left (fun table (entity : Documentation.entity) ->
+      if select entity then add_once same_name (Ident.basename entity.name) entity.name table else table)
+      Names.empty (List.rev (snd declared.journal)) in
+  table, table_symbols table
+
+(* A fact's name after its last dot: what every name that a written name
+   reaches by {!hidden_facts}' suffix rule ends with. *)
+let last_component key = match String.rindex_opt key '.' with
+  | Some dot -> String.sub key (dot + 1) (String.length key - dot - 1)
+  | None -> key
+
+(* The words a notation's literals are spelt with. *)
+let notation_word spelling = spelling <> "" && String.for_all (fun c ->
+    c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) spelling
+
+(* The type constructors of the container interfaces registered in an
+   environment, each once. *)
+let container_heads (environment : Environment.snapshot) =
+  let entries = Container_interface_registry.entries environment.container_interfaces in
+  List.sort_uniq String.compare (List.map (fun (entry : Container_interface_registry.entry) ->
+      fst (Syntax.destruct_type entry.value_type)) entries)
+
+let constant_symbols = {
+  index = 0; get = (fun symbols -> symbols.symbol_constants);
+  set = (fun symbols table -> {symbols with symbol_constants = Some table});
+  build = journal_by_basename (fun entity ->
+      entity.kind = Constant && not (Generated_name.is_internal (Ident.to_string entity.name)));
+  holds = (fun table symbol -> Names.mem symbol table)}
+
+let type_symbols = {
+  index = 1; get = (fun symbols -> symbols.symbol_types);
+  set = (fun symbols table -> {symbols with symbol_types = Some table});
+  build = journal_by_basename (fun entity -> entity.kind = Type);
+  holds = (fun table symbol -> Names.mem symbol table)}
+
+let fact_symbols = {
+  index = 2; get = (fun symbols -> symbols.symbol_facts);
+  set = (fun symbols table -> {symbols with symbol_facts = Some table});
+  build = (fun declared ->
+      let table = List.fold_right (fun (key, _) table ->
+          let symbol = last_component key in
+          Names.add symbol (key :: Option.value ~default:[] (Names.find_opt symbol table)) table)
+          (Names.bindings declared.facts) Names.empty in
+      table, table_symbols table);
+  holds = (fun table symbol -> Names.mem symbol table)}
+
+let notation_word_symbols = {
+  index = 3; get = (fun symbols -> symbols.symbol_notation_words);
+  set = (fun symbols table -> {symbols with symbol_notation_words = Some table});
+  build = (fun declared ->
+      let notation = (syntax declared).notation in
+      let table = List.fold_left (fun table (entity : Documentation.entity) ->
+          if entity.kind <> Notation then table else
+          match Notation.find notation (Ident.to_string entity.name) with
+          | Some mixfix ->
+              List.fold_left (List.fold_left (fun table spelling ->
+                  if notation_word spelling then add_once same_name spelling entity.name table else table))
+                table (List.filter_map Mixfix.literal_spellings mixfix.pattern)
+          | None -> table)
+          Names.empty (List.rev (snd declared.journal)) in
+      table, table_symbols table);
+  holds = (fun table symbol -> Names.mem symbol table)}
+
+let container_symbols = {
+  index = 4; get = (fun symbols -> symbols.symbol_containers);
+  set = (fun symbols table -> {symbols with symbol_containers = Some table});
+  build = (fun declared ->
+      let heads = container_heads (environment declared) in
+      List.fold_left (fun table head -> Names.add head () table) Names.empty heads, heads);
+  holds = (fun table symbol -> Names.mem symbol table)}
+
+(* Only a class, a type or a constant is global, documented by a theory
+   that no import makes visible ({!hidden_documentation}). *)
+let documented_symbols = {
+  index = 5; get = (fun symbols -> symbols.symbol_documented);
+  set = (fun symbols table -> {symbols with symbol_documented = Some table});
+  build = (fun declared ->
+      let table = Entities.fold (fun (entity : Documentation.entity) _ table ->
+          match entity.kind with
+          | Class | Type | Constant ->
+              let key = Ident.to_string entity.name in
+              Names.add key (entity :: Option.value ~default:[] (Names.find_opt key table)) table
+          | Theory | Fact | Notation | Bundle | Locale | Interpretation | Module | Method | Mapping | Derivation
+          | Registration | Reflection | Rule_set -> table)
+          declared.documentation Names.empty in
+      table, table_symbols table);
+  holds = (fun table symbol -> Names.mem symbol table)}
+
+let registered_keys = Array.init 6 (fun _ -> Domain.DLS.new_key (fun () -> None))
+
+(* The hidden theories whose own declarations hold a symbol of a kind, in
+   the order of their names, as ancestors with their tables: the theories
+   of {!hidden_by_name} whose table holds it, found by the symbol rather
+   than by reading every hidden theory. Each hidden ancestor's table is
+   built once in a process, the first time an ancestry holding it asks for
+   the kind, and each ancestry checks that once. *)
+let hidden_symbols kind theory symbol =
+  let reaches = (join_ancestry theory.ancestors).reaches and shown = shown_here theory in
+  by_ancestry registered_keys.(kind.index) theory (fun () ->
+      Closures.fold (fun _ ancestor () ->
+          if Option.is_none (kind.get ancestor.ancestor_symbols) && not (shown ancestor) then
+            ignore (symbols_of kind ancestor)) reaches ());
+  let found = List.filter_map (fun id -> match Closures.find_opt id reaches with
+      | Some ancestor when not (shown ancestor) ->
+          let table = symbols_of kind ancestor in
+          if kind.holds table symbol then Some (ancestor, table) else None
+      | Some _ | None -> None) (Symbol_owners.find kind.index symbol)
+    |> List.sort (fun (left, _) (right, _) -> String.compare left.ancestor_key right.ancestor_key) in
+  if validating then (
+    let walked = Closures.fold (fun _ ancestor found ->
+        if not (shown ancestor) && kind.holds (symbols_of kind ancestor) symbol then ancestor :: found else found)
+        reaches [] in
+    let keys found = List.sort String.compare (List.map (fun ancestor -> ancestor.ancestor_key) found) in
+    if keys walked <> keys (List.map fst found) then
+      Internal_error.violated ("the hidden theories of " ^ Theory_name.to_string theory.name ^ " holding " ^ symbol
+                               ^ " found by symbol differ from those reading every hidden theory finds"));
+  found
+
+(* What each hidden theory of a lookup's answer contributes, the theories
+   nearest first where it names two: as {!hidden} would order them. *)
+let nearest_owners theory found =
+  match found with
+  | [] | [_] -> found
+  | _ -> List.stable_sort (fun ((left : ancestor), _) ((right : ancestor), _) ->
+      Int.compare (distance theory left.ancestor_declared.name) (distance theory right.ancestor_declared.name)) found
 
 (* The hidden theories' rules and instances joined, and the theories
    themselves, whose facts are derived one at a time as a search reaches
@@ -2224,7 +2857,7 @@ let hidden_support_key = Domain.DLS.new_key (fun () -> None)
 
 let hidden_support theory =
   by_ancestry hidden_support_key theory (fun () ->
-      let declared = List.map snd (hidden theory) in
+      let declared = List.map snd (hidden_by_name theory) in
       let hidden_rules = match declared with
         | [] -> None
         | _ ->
@@ -2234,6 +2867,43 @@ let hidden_support theory =
             with Context_merge.Conflict _ -> None in
       {hidden_rules; hidden_declared = declared})
 
+(* Each registry of the last state asked about joined with the hidden
+   theories', or [None] where they conflict, kept with that registry: a
+   theory's successive states share most of their registries, and each join
+   is the same for the same two registries. A registry joined with the same
+   hidden theories' as the one before it is joined from that join by
+   [rejoin] where one is given ({!Simp.rejoin}). The hidden registry keys
+   an ephemeron, so that the cache keeps it alive for no one; it holds the
+   last state's registry, until the domain asks about another or idles. *)
+let support_simplifier = Domain.DLS.new_key (fun () -> None)
+let support_reasoner = Domain.DLS.new_key (fun () -> None)
+let support_classes = Domain.DLS.new_key (fun () -> None)
+
+let joined_with_hidden key ?rejoin merge own hidden =
+  let previous = Option.bind (Domain.DLS.get key) (fun entry -> Ephemeron.K1.query entry hidden) in
+  match previous with
+  | Some (before, joined) when before == own -> joined
+  | Some _ | None ->
+      let joined =
+        try match previous, rejoin with
+          | Some (before, Some joined), Some rejoin -> Some (rejoin ~before ~joined own hidden)
+          | (Some _ | None), _ -> Some (merge [own; hidden])
+        with Context_merge.Conflict _ -> None in
+      Domain.DLS.set key (Some (Ephemeron.K1.make hidden (own, joined)));
+      joined
+
+(* With GRADED_VALIDATE_ANCESTRY set, a join of a registry with the hidden
+   theories' that support reuses must be the one a fresh join makes. *)
+let validate_join theory what disagreement merge own hidden joined =
+  let fresh = try Some (merge [own; hidden]) with Context_merge.Conflict _ -> None in
+  let differ detail = Internal_error.violated ("the support " ^ what ^ " of " ^ Theory_name.to_string theory.name
+                                               ^ " differs from a fresh join of its hidden theories': " ^ detail) in
+  match fresh, joined with
+  | None, None -> ()
+  | Some _, None -> differ "only the fresh join has no conflict"
+  | None, Some _ -> differ "only the fresh join conflicts"
+  | Some fresh, Some joined -> Option.iter differ (disagreement fresh joined)
+
 let support_environment theory =
   let environment = environment theory in
   match (hidden_support theory).hidden_rules with
@@ -2242,42 +2912,192 @@ let support_environment theory =
       (* What the theory itself holds conflicts with no hidden theory, which
          its imports joined without conflict; a conflict here is one the
          theory resolved, and its own rules stand. *)
-      try
-        Environment.refine environment ~classes:(Class_registry.merge [environment.syntax.classes; classes])
-          ~simplifier:(Simp.merge [environment.simplifier; simplifier])
-          ~reasoner:(Rules.merge [environment.reasoner; reasoner])
-      with Context_merge.Conflict _ -> environment
+      let joined = joined_with_hidden support_reasoner ~rejoin:Rules.rejoin
+          Rules.merge environment.reasoner reasoner in
+      if validating then validate_join theory "rule set" Rules.disagreement Rules.merge environment.reasoner reasoner joined;
+      match joined with
+      | None -> environment
+      | Some reasoner ->
+          (* The environment's simpset is the state's given the elements
+             of the syntax ({!environment}), a new record at every call:
+             the join is of the state's, which the same state shares, and
+             the elements are given to the join after, as a join takes the
+             elements of the first simpset that has some. *)
+          let state = (overlay theory).simplifier and elements = elements (syntax theory) in
+          let joined = joined_with_hidden support_simplifier ~rejoin:Simp.rejoin
+              Simp.merge state simplifier in
+          let joined = Option.map (fun joined -> Simp.with_elements joined elements) joined in
+          if validating then
+            validate_join theory "simpset" Simp.disagreement Simp.merge (Simp.with_elements state elements) simplifier joined;
+          match joined with
+          | None -> environment
+          | Some simplifier ->
+              match joined_with_hidden support_classes (fun registries -> Class_registry.merge registries)
+                      environment.syntax.classes classes with
+              | None -> environment
+              | Some classes -> Environment.refine environment ~classes ~simplifier ~reasoner
 
-(* The theorems of the hidden theories' facts, nearest theory first and
-   each theory's facts by name, each fact's derived only as the sequence
-   reaches it: deriving every
-   transported fact of the ancestry is the costliest part of a search, which
-   stops at the first theorem that serves it. The order is the theories',
-   never what earlier searches happened to derive, so a search finds the
-   same theorem whatever ran before it. A hidden fact whose theorems cannot
-   be derived adds none. *)
+(* The theorems of [facts], in their order, each fact's derived only as the
+   sequence reaches it: deriving every transported fact is the costliest
+   part of a search, which stops at the first theorem that serves it. The
+   order is the facts', never what earlier searches happened to derive, so a
+   search finds the same theorem whatever ran before it. A fact whose
+   theorems cannot be derived adds none. *)
+let derived_theorems facts =
+  Seq.flat_map (fun (_, stored) ->
+      match fact_of_stored stored with
+      | fact -> List.to_seq fact.theorems
+      | exception Refusal.Refused _ -> Seq.empty) (List.to_seq (Names.bindings facts))
+
+(* The theorems of the hidden theories' facts, the theories and each
+   theory's facts by name ({!derived_theorems}). *)
 let hidden_theorems theory =
-  Seq.flat_map (fun (theory : t) ->
-      Seq.flat_map (fun (_, stored) ->
-          match fact_of_stored stored with
-          | fact -> List.to_seq fact.theorems
-          | exception Refusal.Refused _ -> Seq.empty) (List.to_seq (Names.bindings theory.facts)))
+  Seq.flat_map (fun (theory : t) -> derived_theorems theory.facts)
     (List.to_seq (hidden_support theory).hidden_declared)
 
+(* The theory's own facts come first, by name, as {!facts} lists them, and
+   are derived as the hidden theories' are: a case split that the support's
+   rules decide reads none of them, and one that searches them derives only
+   those it reaches. *)
 let support theory =
-  support_environment theory,
-  Seq.append (Seq.flat_map (fun (fact : fact) -> List.to_seq fact.theorems) (List.to_seq (facts theory)))
-    (hidden_theorems theory)
+  support_environment theory, Seq.append (derived_theorems theory.facts) (hidden_theorems theory)
+
+(* The term a theorem's conclusion applies beneath its quantifiers and
+   premises: [d] of [∀x. p x ⇒ d u]. *)
+let concluded_head theorem =
+  let _, body = Syntax.strip_forall (Kernel.conclusion theorem) in
+  match snd (Syntax.strip_implications body) with
+  | Kernel.Application (head, _, _) -> Some head
+  | Kernel.Variable _ | Constant _ | Abstraction _ -> None
+
+(* What a conclusion index files a head under: the name of the constant
+   leading it, or the empty string for a head a variable or an abstraction
+   leads. Two heads that are the same term up to bound names lead with the
+   same constant. *)
+let head_symbol head = match fst (Syntax.strip_applications head) with
+  | Kernel.Constant ({name; _}, _) -> name
+  | Kernel.Variable _ | Application _ | Abstraction _ -> ""
+
+(* The symbol a conclusion index files each theorem under, in order: that
+   of its {!concluded_head}, if it has one. *)
+let conclusion_symbols theorems =
+  List.map (fun theorem -> Option.map head_symbol (concluded_head theorem)) theorems
+
+(* The symbols an image records for a fact it records by its transport, so
+   that a conclusion index files the fact without deriving it: those of
+   its theorems, derived here as the reader would derive them, or none for
+   a fact whose theorems cannot be derived, which an index files nowhere. *)
+let transported_conclusions (stored : stored) =
+  match Deferred.force stored.content with
+  | content -> conclusion_symbols content.content_theorems
+  | exception Refusal.Refused _ -> []
+
+(* The content of a fact an image recorded with these conclusion symbols,
+   refused when it is derived if its theorems do not have them: an index
+   filed the fact by them before it was derived. *)
+let recorded_conclusions name conclusions content =
+  Deferred.make (fun () ->
+      let derived = Deferred.force content in
+      if conclusion_symbols derived.content_theorems <> conclusions then
+        Refusal.refuse ("fact " ^ Ident.to_string name ^ " was recorded with conclusions its theorems do not have");
+      derived)
+
+(* The theorems of these facts that conclude an application, by the head's
+   symbol, each symbol's in the order of the facts and of each fact's
+   theorems, each as its head and theorem when asked for, or [None] for a
+   fact whose theorems cannot be derived, which adds none. A fact whose
+   conclusions an image recorded is filed by them and derived only when a
+   reader asks for one of its theorems; any other is derived here. *)
+let conclusion_index (facts : stored list) =
+  let add symbol entry index = Names.add symbol (entry :: Option.value ~default:[] (Names.find_opt symbol index)) index in
+  let theorems stored = match fact_of_stored stored with
+    | fact -> Some fact.theorems
+    | exception Refusal.Refused _ -> None in
+  List.fold_left (fun index (stored : stored) ->
+      match stored.conclusions with
+      | Some conclusions ->
+          let entry position () =
+            Option.bind (theorems stored) (fun theorems ->
+                let theorem = List.nth theorems position in
+                Option.map (fun head -> head, theorem) (concluded_head theorem)) in
+          List.fold_left (fun index (position, symbol) -> match symbol with
+              | Some symbol -> add symbol (entry position) index
+              | None -> index)
+            index (List.rev (List.mapi (fun position symbol -> position, symbol) conclusions))
+      | None ->
+          List.fold_left (fun index theorem -> match concluded_head theorem with
+              | Some head -> let concluded = Some (head, theorem) in add (head_symbol head) (fun () -> concluded) index
+              | None -> index)
+            index (List.rev (Option.value ~default:[] (theorems stored))))
+    Names.empty (List.rev facts)
+
+(* The index of the facts the last theory asked about holds, the visible
+   facts {!support} reads first, by the identity of their table: a search
+   repeated in one state reads them once. It is built uncharged, as a hidden
+   theory's is ({!hidden_conclusion_index}), and a fact whose theorems cannot
+   be derived adds none. *)
+let own_conclusions = Domain.DLS.new_key (fun () -> None)
+
+let own_conclusion_index theory =
+  match Option.bind (Domain.DLS.get own_conclusions) (fun entry -> Ephemeron.K1.query entry theory.facts) with
+  | Some index -> index
+  | None ->
+      let index = Work_budget.uncharged (fun () -> conclusion_index (List.map snd (Names.bindings theory.facts))) in
+      Domain.DLS.set own_conclusions (Some (Ephemeron.K1.make theory.facts index));
+      index
+
+(* Each hidden theory's index, by the identity of its table of facts, which
+   every importer of the theory shares. A theory's facts are derived when a
+   search first reaches them, as {!hidden_theorems} derives them, and a fact
+   whose theorems cannot be derived adds none. The index is determined by
+   the theory's declarations, so it is built uncharged: whether a search
+   fits its budget does not depend on whether an earlier one built it. *)
+module Conclusion_tables = Ephemeron.K1.Make (struct
+  type t = stored Names.t
+  let equal = ( == )
+  let hash = Names.hash
+end)
+
+let conclusion_tables = Conclusion_tables.create 256
+
+let conclusion_lock = Mutex.create ()
+
+let hidden_conclusion_index (declared : t) =
+  match Mutex.protect conclusion_lock (fun () -> Conclusion_tables.find_opt conclusion_tables declared.facts) with
+  | Some index -> index
+  | None ->
+      let index = Work_budget.uncharged (fun () -> conclusion_index (List.map snd (Names.bindings declared.facts))) in
+      Mutex.protect conclusion_lock (fun () -> Conclusion_tables.replace conclusion_tables declared.facts index);
+      index
+
+(* The theory's own facts are indexed when a search first reads the
+   sequence, as a hidden theory's are when it first reaches that theory: a
+   case split that the support's rules decide derives none of them. *)
+let support_concluding theory =
+  let hidden = (hidden_support theory).hidden_declared in
+  let own = lazy (own_conclusion_index theory) in
+  let environment = support_environment theory in
+  let concluding head index () =
+    (List.to_seq (Option.value ~default:[] (Names.find_opt (head_symbol head) (Lazy.force index)))
+     |> Seq.filter_map (fun entry -> match entry () with
+         | Some (concluded, theorem) when Kernel.alpha_equal concluded head -> Some theorem
+         | Some _ | None -> None)) () in
+  environment, fun head ->
+    Seq.append (concluding head own)
+      (Seq.flat_map (fun declared -> concluding head (lazy (hidden_conclusion_index declared))) (List.to_seq hidden))
 
 let hidden_facts theory name =
   let name = Ident.to_string name in
-  let suffix = "." ^ name in
+  let suffix = "." ^ name and symbol = last_component name in
   let matches key = key = name
     || (String.length key > String.length suffix
         && String.sub key (String.length key - String.length suffix) (String.length suffix) = suffix) in
-  List.concat_map (fun (owner, declared) ->
-      Names.bindings declared.facts |> List.filter_map (fun (key, _) ->
-          if matches key then Some (Ident.of_string key, owner) else None)) (hidden theory)
+  List.filter_map (fun (ancestor, table) ->
+      match List.filter matches (Option.value ~default:[] (Names.find_opt symbol table)) with
+      | [] -> None
+      | keys -> Some (ancestor, keys)) (hidden_symbols fact_symbols theory symbol)
+  |> nearest_owners theory
+  |> List.concat_map (fun (ancestor, keys) -> List.map (fun key -> Ident.of_string key, ancestor.ancestor_declared.name) keys)
 
 let hidden_note theory name =
   match hidden_facts theory name with
@@ -2288,26 +3108,13 @@ let hidden_note theory name =
       "; " ^ String.concat ", " shown
       ^ ", which is not imported here: import it directly, or a theory that re-exports it publicly"
 
-(* The constants the hidden theories declare, by basename, gathered once
-   for each loaded ancestry as {!support}'s rules are. What a theory
-   declares is read from its journal, which records every constant the
-   signature gained under it. A constant a package generated only to build
-   a declaration, such as [bool.internal.graph], belongs to no interface,
-   so no text means it, and it is left out. *)
-let hidden_constant_table = Domain.DLS.new_key (fun () -> None)
-
+(* The constants the hidden theories declare, by basename
+   ({!constant_symbols}): what a theory declares is read from its journal,
+   which records every constant the signature gained under it. A constant a
+   package generated only to build a declaration, such as
+   [bool.internal.graph], belongs to no interface, so no text means it, and
+   it is left out. *)
 let hidden_constants theory written =
-  let table = by_ancestry hidden_constant_table theory @@ fun () ->
-        let table = Hashtbl.create 1024 in
-        List.iter (fun (owner, (declared : t)) ->
-            List.iter (fun (entity : Documentation.entity) ->
-                if entity.kind = Constant && not (Generated_name.is_internal (Ident.to_string entity.name)) then
-                  let basename = Ident.basename entity.name in
-                  let known = Option.value ~default:[] (Hashtbl.find_opt table basename) in
-                  if not (List.exists (fun (name, _) -> Ident.to_string name = Ident.to_string entity.name) known) then
-                    Hashtbl.replace table basename (known @ [entity.name, owner]))
-              (List.rev (snd declared.journal))) (hidden theory);
-        table in
   match Ident.of_string_opt written with
   | None -> []
   | Some name ->
@@ -2326,7 +3133,18 @@ let hidden_constants theory written =
         match relative (Theory_name.components owner) path with
         | Some within -> suffix_of path && List.length within <= List.length spelt
         | None -> path = spelt in
-      List.filter means (Option.value ~default:[] (Hashtbl.find_opt table (Ident.basename name)))
+      (* Two theories declaring one constant, which no signature joins,
+         keep the nearest's; otherwise only those meant are ordered. *)
+      let key (constant, _) = Ident.to_string constant in
+      let basename = Ident.basename name in
+      let entries = List.concat_map (fun (ancestor, table) ->
+          List.map (fun constant -> constant, ancestor.ancestor_declared.name)
+            (Option.value ~default:[] (Names.find_opt basename table)))
+          (hidden_symbols constant_symbols theory basename) in
+      let distinct = List.sort_uniq String.compare (List.map key entries) in
+      let entries = if List.compare_lengths distinct entries = 0 then entries
+        else nearest_first theory ~owner:snd ~key entries in
+      nearest_first theory ~owner:snd ~key (List.filter means entries)
 
 let hidden_constants_note theory terms =
   let found = ref [] in
@@ -2349,7 +3167,7 @@ let hidden_constants_note theory terms =
    ({!Environment.with_supporting_interfaces}). *)
 let supporting_interfaces theory =
   List.concat_map (fun (_, (declared : t)) ->
-      Container_interface_registry.entries declared.state.container_interfaces) (hidden theory)
+      Container_interface_registry.entries declared.state.container_interfaces) (hidden_by_name theory)
 
 (* A definition run here refusing a recursive call passed to a nested
    datatype's map or universal predicate that no visible container interface
@@ -2375,32 +3193,15 @@ let run theory f =
               ^ ", which is not imported here: import it directly"))
 
 (* The notations the hidden theories declare, by the spellings of their
-   word literals, gathered once for each loaded ancestry as the constants
-   are: a word such as [notb], which only a notation reads, is a variable
-   where the theory declaring the notation is not imported. *)
-let hidden_notation_table = Domain.DLS.new_key (fun () -> None)
-
+   word literals ({!notation_word_symbols}): a word such as [notb], which
+   only a notation reads, is a variable where the theory declaring the
+   notation is not imported. *)
 let hidden_notations theory written =
-  let table = by_ancestry hidden_notation_table theory @@ fun () ->
-        let table = Hashtbl.create 256 in
-        let word spelling = spelling <> "" && String.for_all (fun c ->
-            c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) spelling in
-        List.iter (fun (owner, (declared : t)) ->
-            let notation = (syntax declared).notation in
-            List.iter (fun (entity : Documentation.entity) ->
-                if entity.kind = Notation then
-                  match Notation.find notation (Ident.to_string entity.name) with
-                  | Some mixfix ->
-                      List.iter (List.iter (fun spelling ->
-                          if word spelling then
-                            let known = Option.value ~default:[] (Hashtbl.find_opt table spelling) in
-                            if not (List.exists (fun (name, _) -> Ident.to_string name = Ident.to_string entity.name) known) then
-                              Hashtbl.replace table spelling (known @ [entity.name, owner])))
-                        (List.filter_map Mixfix.literal_spellings mixfix.pattern)
-                  | None -> ())
-              (List.rev (snd declared.journal))) (hidden theory);
-        table in
-  Option.value ~default:[] (Hashtbl.find_opt table written)
+  nearest_first theory ~owner:snd ~key:(fun (notation, _) -> Ident.to_string notation)
+    (List.concat_map (fun (ancestor, table) ->
+         List.map (fun notation -> notation, ancestor.ancestor_declared.name)
+           (Option.value ~default:[] (Names.find_opt written table)))
+        (hidden_symbols notation_word_symbols theory written))
 
 (* Compare the source-visible type, after automatic dictionary arguments,
    with the completed variable type. Renaming keeps a constant's polymorphic
@@ -2536,11 +3337,16 @@ let reached theory =
       Ephemeron.K1.query entry theory.ancestors) with
     | Some loaded -> loaded
     | None ->
-        let loaded = Work_budget.uncharged (fun () -> reached_by theory.ancestors) in
+        let loaded = Work_budget.uncharged (fun () ->
+            let ancestry = join_ancestry theory.ancestors in
+            if validating then validate_reached (Theory_name.to_string theory.name) (reached_by theory.ancestors) ancestry;
+            ancestry.reaches) in
         Domain.DLS.set reached_ancestry (Some (Ephemeron.K1.make theory.ancestors loaded));
         loaded in
   let name = Theory_name.to_string theory.name in
-  fun owner -> let owner = Theory_name.to_string owner in owner = name || Hashtbl.mem loaded owner
+  fun owner ->
+    let owner = Theory_name.to_string owner in
+    owner = name || Option.fold ~none:false ~some:(fun key -> Closures.mem key loaded) (Ancestry_map.interned owner)
 
 (* The constants a theory of the workspace that this theory's ancestry does
    not contain declares under the written name, with their theories: the
@@ -2566,22 +3372,15 @@ let workspace_types theory written =
   let reached = reached theory in
   List.filter (fun (_, owner) -> not (reached owner)) (theory.workspace.types theory.name written)
 
-(* The type constructors of the container interfaces registered in an
-   environment, each once. *)
-let container_heads (environment : Environment.snapshot) =
-  let entries = Container_interface_registry.entries environment.container_interfaces in
-  List.sort_uniq String.compare (List.map (fun (entry : Container_interface_registry.entry) ->
-      fst (Syntax.destruct_type entry.value_type)) entries)
-
-let registered_containers theory = container_heads (environment (ancestor theory).ancestor_declared)
+let registered_containers theory = container_heads (environment (List.hd (exports theory)))
 
 (* The theories that register a container interface for the type
    constructor [name] themselves and that no import makes visible here: those
    of the loaded ancestry, nearest first, else those of the workspace
    outside it. *)
 let container_providers theory name =
-  match List.filter_map (fun (owner, declared) ->
-      if List.mem name (container_heads (environment declared)) then Some owner else None) (hidden theory) with
+  match List.map (fun ((ancestor : ancestor), _) -> ancestor.ancestor_declared.name)
+          (nearest_owners theory (hidden_symbols container_symbols theory name)) with
   | _ :: _ as owners -> owners
   | [] ->
       let reached = reached theory in
@@ -2595,12 +3394,10 @@ let container_providers theory name =
 let hidden_type_hint theory written =
   let latin = String.length written >= 2 && written.[0] >= 'a' && written.[0] <= 'z' in
   if not latin then None else
-  let types (declared : t) = List.filter_map (fun (entity : Documentation.entity) ->
-      if entity.kind = Type && Ident.basename entity.name = written then Some entity.name else None)
-      (snd declared.journal) in
   let quoted = Syntax_error.quoted written in
-  match List.concat_map (fun (owner, declared) -> List.map (fun name -> (name, owner)) (types declared)) (hidden theory) with
-  | (_, owner) :: _ ->
+  match nearest_owners theory (hidden_symbols type_symbols theory written) with
+  | ((ancestor : ancestor), _) :: _ ->
+      let owner = ancestor.ancestor_declared.name in
       Some (quoted ^ " is bound as a type variable here; " ^ Theory_name.to_string owner ^ " declares a type " ^ quoted
             ^ ": import it to use the type")
   | [] ->
@@ -2767,12 +3564,38 @@ let locale_name_hint theory written =
   | None -> None
   | exception (Refusal.Refused _ | Invalid_argument _) -> None
 
+(* A field selector is an ordinary constant, so a name in scope that spells
+   one is read as that function wherever no binder gives the name to a
+   variable, and its use at the type of a variable then fails for a reason
+   that does not mention the clash. *)
+let field_selector_hint theory resolved written =
+  let selected (datatype, _) =
+    match Datatype_registry.field_names (syntax theory).datatypes datatype with
+    | None -> None
+    | Some fields ->
+        List.find_map (fun (_, selector) -> match selector with
+            | Kernel.Constant ({Kernel.name; _}, _) when name = Ident.to_string resolved -> Some datatype
+            | Kernel.Constant _ | Variable _ | Application _ | Abstraction _ -> None) fields.Datatype_registry.selectors in
+  match List.find_map selected (Datatype_registry.datatypes (syntax theory).datatypes) with
+  | Some datatype ->
+      Some (Printf.sprintf "%s is the field selector %s of %s, a function in scope, and not a variable: \
+                            declare a variable of that name with %s, or rename it"
+              (Syntax_error.quoted written) (Syntax_error.quoted (Ident.to_string resolved))
+              (Syntax_error.quoted (Ident.to_string datatype)) (Syntax_error.quoted ("fixes " ^ written ^ " : …")))
+  | None -> None
+
 let hidden_constant_note ?(locales = true) theory text =
   let signature = signature theory and aliases = (syntax theory).aliases in
   let exists key = Term_alias.mem key aliases
     || Option.is_some (Kernel.constant_type_opt signature key) in
-  let resolves word = try Option.is_some (Namespace.resolve theory.scope ~exists (Ident.of_string word))
-    with Refusal.Refused _ | Invalid_argument _ -> true in
+  (* What a word names here. A word that is no name, or a spelling the scope
+     refuses, is an error of its own, reported elsewhere: it is no hidden
+     constant and no selector either. Any other exception is a defect, and
+     propagates. *)
+  let resolution word =
+    match Namespace.resolve theory.scope ~exists (Ident.of_string word) with
+    | resolved -> Ok resolved
+    | exception Refusal.Refused _ -> Error () in
   let letter c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
   let part c = letter c || (c >= '0' && c <= '9') || c = '\'' || c = '.' in
   let limit = String.length text in
@@ -2787,10 +3610,14 @@ let hidden_constant_note ?(locales = true) theory text =
       words !stop (if List.mem word found then found else word :: found)
     else words (index + 1) found in
   let hints = List.filter_map (fun word ->
-      if List.mem word Keywords.reserved || resolves word then None
-      else match if locales then locale_name_hint theory word else None with
-        | Some hint -> Some hint
-        | None -> hidden_constant_hint theory word)
+      if List.mem word Keywords.reserved then None
+      else match resolution word with
+        | Error () -> None
+        | Ok (Some constant) -> field_selector_hint theory constant word
+        | Ok None ->
+            match if locales then locale_name_hint theory word else None with
+            | Some hint -> Some hint
+            | None -> hidden_constant_hint theory word)
       (words 0 []) in
   match List.filteri (fun index _ -> index < 3) hints with
   | [] -> ""
@@ -2825,7 +3652,7 @@ let equation_lookup find =
         theorems
 
 let constant_equations theory =
-  let declared key = List.find_map (fun (_, (owner : t)) -> Names.find_opt key owner.facts) (hidden theory) in
+  let declared key = List.find_map (fun (_, (owner : t)) -> Names.find_opt key owner.facts) (hidden_by_name theory) in
   let own = equation_lookup (fun key -> match Names.find_opt key theory.facts with
     | Some _ as visible -> visible
     | None -> declared key) in
@@ -2878,6 +3705,16 @@ let fact_simplifier theory =
 
 let ancestry_environment = support_environment
 
+(* The hidden theories' algebra laws, the theories by name, each theory's
+   in its own order, for the last ancestry asked about. A theory's
+   environment has the laws of its state with its bundles active
+   ({!overlay}), which is all of the environment they need. *)
+let hidden_laws_key = Domain.DLS.new_key (fun () -> None)
+
+let hidden_laws theory =
+  by_ancestry hidden_laws_key theory (fun () ->
+      List.concat_map (fun (_, declared) -> (overlay declared).algebra) (hidden_by_name theory))
+
 (* The ancestry's classes, rules, simpset and algebra laws, joined once for
    each state of a theory, as {!support} joins the hidden theories once for
    each ancestry: every method invocation of a proof asks for them again. *)
@@ -2889,8 +3726,7 @@ let ancestry_algebra theory =
   | _ ->
       let joined = Work_budget.uncharged (fun () ->
           let ancestry = ancestry_environment theory in
-          let laws = (environment theory).algebra
-                     @ List.concat_map (fun (_, declared) -> (environment declared).algebra) (hidden theory) in
+          let laws = (environment theory).algebra @ hidden_laws theory in
           ancestry.syntax.classes, ancestry.reasoner, ancestry.simplifier, laws) in
       Domain.DLS.set joined_ancestry (Some (Ephemeron.K2.make theory.state theory.ancestors (theory.imported, joined)));
       joined
@@ -4335,13 +5171,54 @@ let same_interpretation (left : interpretation) (right : interpretation) =
   && List.equal Kernel.term_equal left.generalised right.generalised
   && Locale.equivalent_interpretations left.morphism right.morphism
 
-(* A theory reached twice is one check of it ({!reached_by}). *)
-let one_check_each base theories =
-  ignore (reached_by ~checked:true (base.ancestors @ List.map ancestor theories))
+(* A theory reached twice is one check of it ({!one_check}). Where no
+   theory has two live checks that differ, no ancestry holds two, and
+   nothing is refused; otherwise the closures decide, and an ancestry
+   reaching several theories through two checks that differ is refused
+   naming the least of them, whatever the order of the imports. *)
+let one_check_each base ancestors =
+  let differ = Checks.any_differ () in
+  if validating then (
+    let ancestry = join_ancestry ancestors and walked = ref [] in
+    let what = "an import of " ^ Theory_name.to_string base.name in
+    validate_reached what (reached_by ~conflict:(fun key -> walked := add_conflict key !walked) ancestors) ancestry;
+    if !walked <> ancestry.conflicts then
+      Internal_error.violated ("the ancestry closure of " ^ what ^ " differs from its walk in the theories reached \
+                                through two checks that differ");
+    if !walked <> [] && not differ then
+      Internal_error.violated ("the walk of " ^ what ^ " meets two checks of a theory that differ, which the live \
+                                checks say agree"));
+  if differ then
+    match (join_ancestry ancestors).conflicts with
+    | [] -> ()
+    | least :: _ ->
+        Refusal.refuse ("theory " ^ least ^ " is reached through two separate checks of it, whose declarations are \
+                         distinct: join only theories loaded together, from the current sources")
 
-let import ?control ?workspace ~name base theories =
+(* What an import join takes of the theories it imports before it joins
+   their facts and registrations or transports anything: the theories in
+   canonical order, the ancestry, what each exports, the distinct
+   contributions, the snapshots joined whole, the classes and quotients, the
+   interpretations and the sublocale edges of the ancestry. [join] joins the
+   snapshots: those joined whole, then the base's and the contributions'. *)
+type import_frame = {
+  frame_theories : t list;
+  frame_ancestors : ancestor list;
+  frame_imported : (string * t list) list;
+  frame_imports : t list;
+  frame_state : Environment.snapshot;
+  frame_classes : Type_class.t Names.t;
+  frame_quotients : Quotient.t Names.t;
+  frame_interpretations : interpretation list;
+  frame_ancestral : interpretation list;
+}
+
+let frame_imports ~join base theories =
   let theories = by_name theories in
-  one_check_each base theories;
+  let ancestors = List.fold_left (fun ancestors theory ->
+      let ancestor = ancestor theory in
+      if List.memq ancestor ancestors then ancestors else ancestor :: ancestors) base.ancestors theories in
+  one_check_each base ancestors;
   (* Everything joined below is what each import exports. The kernel signature
      alone comes whole from each, through the snapshots, since the theorems
      joined mention constants of theories that are not visible here. *)
@@ -4355,18 +5232,13 @@ let import ?control ?workspace ~name base theories =
           let known = Option.value ~default:[] (Hashtbl.find_opt named key) in
           if List.memq contribution known then imports
           else (Hashtbl.replace named key (contribution :: known); contribution :: imports)) imports exports) [] imported
-    |> List.rev |> List.stable_sort (fun a b -> String.compare (Theory_name.to_string a.name) (Theory_name.to_string b.name)) in
+    |> List.rev |> List.stable_sort (fun a b -> Theory_name.compare_spelling a.name b.name) in
   (* What an import exports first is its own declarations, whose signature,
      datatypes, codata, views, type defaults, type aliases and code are its
      whole state's: they contain those of every contribution it re-exports,
      which it imported, so they alone are joined whole. *)
   let whole = base.state :: List.map (fun (_, exports) -> (List.hd exports).state) imported in
-  let state = Environment.merge ~whole (base.state :: List.map (fun theory -> theory.state) imports) in
-  (* What the imports export, each import's gathered once ({!gathered}),
-     joined in canonical order over the base's. *)
-  let gathered = List.fold_left (fun gathered theory -> let _, exported, _ = exports_gathered theory in gather gathered exported)
-      (gathered_of base) theories in
-  let facts = gathered.gathered_facts in
+  let state = join whole (base.state :: List.map (fun theory -> theory.state) imports) in
   (* Classes and quotients stay whole in each contribution ({!own}), so the
      direct imports' contain all the others'. A conflict is refused as
      joining every contribution refuses it. *)
@@ -4382,9 +5254,6 @@ let import ?control ?workspace ~name base theories =
           if same_quotient left right then Some left
           else Refusal.refuse ("conflicting imported quotient " ^ name)) quotients theory.quotients)
       base.quotients) in
-  let instance_reductions = gathered.gathered_instance_reductions and locales = gathered.gathered_locales
-  and bundles = gathered.gathered_bundles and macros = gathered.gathered_macros
-  and definitions = gathered.gathered_definitions in
   (* Each prefix once, the first joined; the base's are distinct already. *)
   let prefixes = Hashtbl.create 64 in
   List.iter (fun (interpretation : interpretation) ->
@@ -4410,32 +5279,58 @@ let import ?control ?workspace ~name base theories =
      a cycle, along which propagation would never end. *)
   Option.iter (fun cycle -> Refusal.refuse ("imported sublocale interpretations form a cycle: " ^ describe_cycle cycle))
     (find_cycle (interpretations @ ancestral));
-  (* The locales those edges join, which the contributions need not name, as
-     an imported theory has them but without its facts and registrations:
-     what crosses them here is what meets them for the first time. *)
-  let locales = List.fold_left (fun locales (edge : interpretation) ->
+  {frame_theories = theories; frame_ancestors = ancestors; frame_imported = imported; frame_imports = imports;
+   frame_state = state; frame_classes = classes; frame_quotients = quotients; frame_interpretations = interpretations;
+   frame_ancestral = ancestral}
+
+(* The locales the sublocale edges of the ancestry join, which the
+   contributions need not name, added to [locales] as an imported theory has
+   them but without its facts and registrations: what crosses them here is
+   what meets them for the first time. *)
+let edge_locales base frame locales =
+  List.fold_left (fun locales (edge : interpretation) ->
       List.fold_left (fun locales owner ->
           if Names.mem owner locales then locales else
-          match List.find_map (fun (theory : t) -> Names.find_opt owner theory.locales) (base :: theories) with
+          match List.find_map (fun (theory : t) -> Names.find_opt owner theory.locales) (base :: frame.frame_theories) with
           | Some entry -> Names.add owner {entry with templates = Names.empty; registrations = Registrations.empty} locales
           | None -> Internal_error.violated ("an imported sublocale edge joins the undeclared locale " ^ owner))
-        locales (edge.source :: Option.to_list edge.target)) locales ancestral in
-  let registrations = gathered.gathered_registrations and documentation = gathered.gathered_documentation
-  and crossed = gathered.gathered_crossed in
-  let theory = { name; state; facts; bundles; macros; classes; quotients; instance_reductions; locales; definitions; interpretations; ancestral; global_registrations = registrations; crossed; target = None;
+        locales (edge.source :: Option.to_list edge.target)) locales frame.frame_ancestral
+
+(* The theory the frame's theories join into, with [state] and the tables
+   given, before anything is transported. *)
+let framed ?workspace ~name base frame ~state ~facts ~locales ~bundles ~macros ~instance_reductions ~definitions
+    ~registrations ~documentation ~keywords ~crossed =
+  { name; state; facts; bundles; macros; classes = frame.frame_classes; quotients = frame.frame_quotients;
+    instance_reductions; locales; definitions; interpretations = frame.frame_interpretations;
+    ancestral = frame.frame_ancestral; global_registrations = registrations; crossed; target = None;
     datatype = base.datatype; codata = base.codata; type_class = base.type_class; tuple = base.tuple; lexical = [];
     (* The theory starts with its own resolution of nested arguments. *)
     nesting = Option.map (fun {fresh; _} -> {fresh; resolution = fresh ()}) base.nesting;
-    scope = Namespace.enter (Theory_name.to_ident name) (Namespace.inherit_exports (List.map (fun theory -> theory.scope) (base :: theories)) Namespace.empty)
+    scope = Namespace.enter (Theory_name.to_ident name)
+        (Namespace.inherit_exports (List.map (fun theory -> theory.scope) (base :: frame.frame_theories)) Namespace.empty)
             |> Namespace.pervade name; parents = []; journal = (0, []); documentation;
-    keywords = gathered.gathered_keywords;
-    joined = None; exported = Atomic.make None;
-    ancestors = List.fold_left (fun ancestors theory ->
-        let ancestor = ancestor theory in
-        if List.memq ancestor ancestors then ancestors else ancestor :: ancestors) base.ancestors theories;
+    keywords; joined = None; exported = Atomic.make None;
+    ancestors = frame.frame_ancestors;
     imported = List.fold_left (fun imported (name, exports) -> (name, exports) :: List.remove_assoc name imported)
-        base.imported imported;
-    workspace = Option.value workspace ~default:base.workspace; local_demand = None } in
+        base.imported frame.frame_imported;
+    workspace = Option.value workspace ~default:base.workspace; local_demand = None }
+
+let import ?control ?workspace ~name base theories =
+  let frame = frame_imports ~join:(fun whole snapshots -> Environment.merge ~whole snapshots) base theories in
+  let theories = frame.frame_theories and imports = frame.frame_imports and state = frame.frame_state in
+  (* What the imports export, each import's gathered once ({!gathered}),
+     joined in canonical order over the base's. *)
+  let gathered = List.fold_left (fun gathered theory -> let _, exported, _ = exports_gathered theory in gather gathered exported)
+      (gathered_of base) theories in
+  let facts = gathered.gathered_facts in
+  let ancestral = frame.frame_ancestral in
+  let locales = edge_locales base frame gathered.gathered_locales in
+  let bundles = gathered.gathered_bundles and definitions = gathered.gathered_definitions
+  and crossed = gathered.gathered_crossed in
+  let theory = framed ?workspace ~name base frame ~state ~facts ~locales ~bundles ~macros:gathered.gathered_macros
+      ~instance_reductions:gathered.gathered_instance_reductions ~definitions
+      ~registrations:gathered.gathered_registrations ~documentation:gathered.gathered_documentation
+      ~keywords:gathered.gathered_keywords ~crossed in
   (* A declaration crossed an interpretation already if some joined theory had
      both; that theory published the result, and joined it here. Only the
      pairs that meet for the first time are transported. *)
@@ -4526,6 +5421,76 @@ let import ?control ?workspace ~name base theories =
   let theory = {theory with journal = (0, [])} in
   {theory with joined = Some theory}
 
+(* The snapshot with what {!Environment.difference} keeps whole and no
+   registrations, once for each snapshot a load holds. *)
+module Skeletons = Ephemeron.K1.Make (struct
+  type t = Environment.snapshot
+  let equal = ( == )
+  let hash (snapshot : t) = Kernel.Signature.declarations snapshot.syntax.signature
+end)
+
+let skeletons = Skeletons.create 256
+let skeletons_lock = Mutex.create ()
+
+let skeleton state =
+  match Mutex.protect skeletons_lock (fun () -> Skeletons.find_opt skeletons state) with
+  | Some skeleton -> skeleton
+  | None ->
+      let skeleton = Environment.difference state state in
+      Mutex.protect skeletons_lock (fun () -> Skeletons.replace skeletons state skeleton);
+      skeleton
+
+let export_join ?workspace ~name base theories =
+  (* The snapshots are joined as {!import} joins them, without their
+     registrations: what the simplifier and the reasoner keep whole of
+     class dictionaries is joined over every contribution, in order. *)
+  let join whole snapshots = Environment.merge ~whole:(List.map skeleton whole) (List.map skeleton snapshots) in
+  let frame = frame_imports ~join base theories in
+  let strip entry =
+    if Names.is_empty entry.templates && Registrations.elements entry.registrations = [] then entry
+    else {entry with templates = Names.empty; registrations = Registrations.empty} in
+  (* Each locale as the first contribution that declares it has it, in the
+     order {!gather} meets them: the base's, then each theory's exports. *)
+  let add locales (contribution : t) =
+    Names.union (fun name left right ->
+        if left == right || Locale.equivalent left.specification right.specification then Some left
+        else Refusal.refuse ("conflicting imported locale " ^ name)) locales (Names.map_shared strip contribution.locales) in
+  let locales = List.fold_left (fun locales theory -> List.fold_left add locales (by_name (exports theory)))
+      (Names.map_shared strip base.locales) frame.frame_theories in
+  let view = framed ?workspace ~name base frame ~state:frame.frame_state ~facts:Names.empty
+      ~locales:(edge_locales base frame locales) ~bundles:Names.empty ~macros:Names.empty
+      ~instance_reductions:Names.empty ~definitions:Names.empty ~registrations:Registrations.empty
+      ~documentation:Entities.empty ~keywords:Entities.empty ~crossed:Crossed.empty in
+  {view with joined = Some view}
+
+let view_alike (made : t) (view : t) =
+  let keys table = List.map fst (Names.bindings table) in
+  let edges = List.equal (fun (a : interpretation) (b : interpretation) ->
+      Ident.equal a.prefix b.prefix && String.equal a.source b.source && a.target = b.target) in
+  let checks = [
+    "what stays whole", Option.is_none (Environment.whole_difference made.state view.state);
+    "registrations", Environment.same_registrations made.state view.state;
+    "classes", List.equal String.equal (keys made.classes) (keys view.classes);
+    "quotients", List.equal String.equal (keys made.quotients) (keys view.quotients);
+    "interpretations", edges made.interpretations view.interpretations;
+    "sublocale edges", edges made.ancestral view.ancestral;
+    "locales", List.equal (fun (key, a) (key', b) ->
+        String.equal key key' && Locale.equivalent a.specification b.specification
+        && Names.is_empty a.templates && Names.is_empty b.templates)
+        (Names.bindings made.locales) (Names.bindings view.locales);
+    "imports", List.equal (fun (name, exports) (name', exports') ->
+        String.equal name name'
+        && List.equal (fun (a : t) (b : t) -> Theory_name.to_string a.name = Theory_name.to_string b.name) exports exports')
+        made.imported view.imported;
+    "ancestors", List.equal (fun a b -> String.equal a.ancestor_key b.ancestor_key) made.ancestors view.ancestors;
+    "facts", Names.is_empty made.facts && Names.is_empty view.facts;
+  ] in
+  match List.find_opt (fun (_, alike) -> not alike) checks with
+  | None -> Ok ()
+  | Some ("what stays whole", _) ->
+      Error ("what stays whole: " ^ Option.get (Environment.whole_difference made.state view.state))
+  | Some (what, _) -> Error what
+
 let join ?control theory imports =
   if Option.is_some theory.target || List.exists (fun frame -> Option.is_some frame.saved) theory.parents then
     Refusal.refuse "imports cannot be joined inside an open locale context; close it first";
@@ -4543,18 +5508,18 @@ let join ?control theory imports =
 
 module C = Image_codec
 
-(* The entries of [final] that [joined] does not have, physically. *)
+(* The entries of [final] that [joined] does not have, physically, in key
+   order. [final] was built from [joined], so what the two share is passed
+   over rather than looked up. *)
 let changed_names what joined final =
-  Names.iter (fun key _ -> if not (Names.mem key final) then C.unsupported (what ^ " withdrawn")) joined;
-  Names.fold (fun key value changed -> match Names.find_opt key joined with
-      | Some old when old == value -> changed
-      | _ -> (key, value) :: changed) final [] |> List.rev
+  Names.fold_changes (fun key value _ changed -> match value with
+      | Some value -> (key, value) :: changed
+      | None -> C.unsupported (what ^ " withdrawn")) final joined [] |> List.rev
 
 let changed_entities what joined final =
-  Entities.iter (fun key _ -> if not (Entities.mem key final) then C.unsupported (what ^ " withdrawn")) joined;
-  Entities.fold (fun key value changed -> match Entities.find_opt key joined with
-      | Some old when old == value -> changed
-      | _ -> (key, value) :: changed) final [] |> List.rev
+  Entities.fold_changes (fun key value _ changed -> match value with
+      | Some value -> (key, value) :: changed
+      | None -> C.unsupported (what ^ " withdrawn")) final joined [] |> List.rev
 
 let image_hash_value (value : Fact_value.t) = Kernel.term_hash (Kernel.conclusion value.theorem)
 
@@ -4641,16 +5606,25 @@ let rec write_image writer theory =
       C.string writer key; C.ident writer stored.stored_name;
       C.list C.range writer stored.stored_origins; C.option C.range writer stored.stored_written;
       (* A derived fact is recorded by its derivation, whether or not it has
-         been derived, so that the image is the same either way. *)
+         been derived, so that the image is the same either way. An image,
+         not an interface digest, records a fact recorded by its transport
+         with the symbols its theorems conclude, derived here, so that a
+         search of the theorems concluding a term, such as a case split's
+         for a decision, derives none of the reader's transported facts but
+         those it files under the term. *)
       match stored.derivation, recorded_transport theory stored with
       | Some (Distinctness datatype), _ ->
           C.int writer 1; C.ident writer datatype; C.int writer (List.length stored.cells)
       | _, Some (prefix, short) ->
-          C.int writer 2; C.ident writer prefix; C.ident writer short; C.int writer (List.length stored.cells)
+          C.int writer 2; C.ident writer prefix; C.ident writer short; C.int writer (List.length stored.cells);
+          (* What the transport concludes is a function of what the
+             interface digest records of it, which derives nothing. *)
+          if C.encoding writer then C.list (C.option C.string) writer (transported_conclusions stored)
       | (Some (Transport _) | None), None ->
           C.int writer 0;
           let content = Deferred.force stored.content in
           C.list C.thm writer content.content_theorems;
+          C.list (C.option C.string) writer (conclusion_symbols content.content_theorems);
           C.list (C.shared values Registry_codec.fact_value) writer content.content_values;
           C.list (C.shared cells (fun writer cell -> Registry_codec.fact_value writer (Deferred.force cell))) writer stored.cells)
     writer (changed_names "a fact" joined.facts theory.facts);
@@ -4786,12 +5760,25 @@ let rec read_delta reader ~signature (joined : t) =
            let stored_written = C.read_option C.read_range reader in
            match C.read_int reader with
            | 0 ->
-               let content_theorems = C.read_list C.read_thm reader in
-               let content_values = C.read_list (C.read_shared values Registry_codec.read_fact_value) reader in
+               (* The kernel admits its theorems when the fact is first
+                  read, not here: most facts an import brings are never
+                  read. Theorems shared with what is read here are
+                  admitted once, as the reader admits each. *)
+               let theorems = C.read_list C.read_thm_deferred reader in
+               let conclusions = C.read_list (C.read_option C.read_string) reader in
+               if List.compare_lengths conclusions theorems <> 0 then C.malformed "fact conclusions";
+               let values = C.read_list (C.read_shared values (fun reader ->
+                   Deferred.make (Registry_codec.read_fact_value_deferred reader))) reader in
                let cells = C.read_list (C.read_shared cells (fun reader ->
-                   Deferred.ready (Registry_codec.read_fact_value reader))) reader in
-               key, {stored_name; stored_origins; stored_written; content = Deferred.ready {content_theorems; content_values};
-                     cells; derivation = None}
+                   Deferred.make (Registry_codec.read_fact_value_deferred reader))) reader in
+               let content = Deferred.make (fun () ->
+                   let content_theorems = List.map (fun theorem -> theorem ()) theorems in
+                   if conclusion_symbols content_theorems <> conclusions then
+                     Refusal.refuse ("fact " ^ Ident.to_string stored_name
+                                     ^ " was recorded with conclusions its theorems do not have");
+                   {content_theorems; content_values = List.map Deferred.force values}) in
+               key, {stored_name; stored_origins; stored_written; content; cells; derivation = None;
+                     conclusions = Some conclusions}
            | 1 ->
                let datatype = C.read_ident reader in
                let derivation = Distinctness datatype in
@@ -4800,7 +5787,7 @@ let rec read_delta reader ~signature (joined : t) =
                  | derive -> derive
                  | exception Refusal.Refused _ -> C.malformed "derived fact" in
                let cells = derived_cells stored_name ~count derive in
-               key, {stored_name; stored_origins; stored_written; cells; derivation = Some derivation;
+               key, {stored_name; stored_origins; stored_written; cells; derivation = Some derivation; conclusions = None;
                      content = deferred_content ?origin:(List.nth_opt stored_origins 0) signature stored_name cells}
            | 2 ->
                let awaited_prefix = C.read_ident reader in
@@ -4811,9 +5798,11 @@ let rec read_delta reader ~signature (joined : t) =
                let cells = List.init count (fun index ->
                    awaiting awaited_slot (fun transported -> transported.restored_values.(index))) in
                Hashtbl.replace awaited key {awaited_prefix; awaited_short; awaited_cells = cells; awaited_slot};
+               let conclusions = C.read_list (C.read_option C.read_string) reader in
                (* Its derivation is recorded once what it names is read. *)
-               key, {stored_name; stored_origins; stored_written; cells; derivation = None;
-                     content = deferred_content ?origin:(List.nth_opt stored_origins 0) signature stored_name cells}
+               key, {stored_name; stored_origins; stored_written; cells; derivation = None; conclusions = Some conclusions;
+                     content = recorded_conclusions stored_name conclusions
+                         (deferred_content ?origin:(List.nth_opt stored_origins 0) signature stored_name cells)}
            | _ -> C.malformed "fact")
           reader) in
   let definitions = List.fold_left (fun definitions (key, view) -> Names.add key view definitions) joined.definitions
@@ -4909,10 +5898,13 @@ let rec read_delta reader ~signature (joined : t) =
      interpretation and the source's templates are read, found as its writer
      found them; a template it is lies in the interpretation's target. *)
   let facts = Hashtbl.fold (fun key transported facts ->
-      let through = match List.find_opt (fun (interpretation : interpretation) ->
-          Ident.equal interpretation.prefix transported.awaited_prefix) (interpretations @ joined.ancestral) with
+      let named (interpretation : interpretation) = Ident.equal interpretation.prefix transported.awaited_prefix in
+      let through = match List.find_opt named interpretations with
         | Some through -> through
-        | None -> C.malformed "a transported fact's interpretation" in
+        | None ->
+            match List.find_opt named joined.ancestral with
+            | Some through -> through
+            | None -> C.malformed "a transported fact's interpretation" in
       let short = transported.awaited_short in
       let templates = match Option.bind (Names.find_opt through.source locales) (fun entry ->
           Names.find_opt (Ident.to_string short) entry.templates) with
@@ -4950,6 +5942,84 @@ let rec read_delta reader ~signature (joined : t) =
                keywords; exported = Atomic.make None}
 
 let read_image reader joined = read_delta reader ~signature:(C.signature reader) joined
+
+let export_view joined =
+  let strip entry = {entry with templates = Names.empty; registrations = Registrations.empty} in
+  let view = {joined with state = Environment.difference joined.state joined.state; facts = Names.empty;
+                          locales = Names.map_shared strip joined.locales; definitions = Names.empty;
+                          bundles = Names.empty; macros = Names.empty; instance_reductions = Names.empty;
+                          global_registrations = Registrations.empty; crossed = Crossed.empty;
+                          documentation = Entities.empty; keywords = Entities.empty; exported = Atomic.make None} in
+  {view with joined = Some view}
+
+(* Whether two theories hold alike tables, or else the first that differs:
+   [methods] says whether their proof methods are alike. *)
+let alike ~methods mine read =
+  let keys table = List.map fst (Names.bindings table) in
+  let entity_keys table = List.map fst (Entities.bindings table) in
+  let same_thm a b = Syntax.compare_thm a b = 0 in
+  let registrations table = List.map snd (Registrations.elements table) in
+  let checks = [
+    "proof methods", methods mine.macros read.macros;
+    "registrations", Environment.same_registrations mine.state read.state;
+    "facts", List.equal (fun (key, (a : stored)) (key', (b : stored)) ->
+        String.equal key key' && Ident.equal a.stored_name b.stored_name
+        && List.compare_lengths a.cells b.cells = 0
+        && (match a.derivation, b.derivation with
+            | Some (Distinctness x), Some (Distinctness y) -> Ident.equal x y
+            | Some (Distinctness _), _ | _, Some (Distinctness _) -> false
+            | (Some (Transport _) | None), (Some (Transport _) | None) -> true))
+        (Names.bindings mine.facts) (Names.bindings read.facts);
+    "definitions", List.equal (fun (key, a) (key', b) ->
+        String.equal key key' && a.owner = b.owner && Kernel.alpha_equal a.value b.value)
+        (Names.bindings mine.definitions) (Names.bindings read.definitions);
+    "attribute registrations", List.equal same_thm (registrations mine.global_registrations)
+      (registrations read.global_registrations);
+    "bundles", List.equal String.equal (keys mine.bundles) (keys read.bundles);
+    "instance reductions", List.equal String.equal (keys mine.instance_reductions) (keys read.instance_reductions);
+    "classes", List.equal String.equal (keys mine.classes) (keys read.classes);
+    "quotients", List.equal String.equal (keys mine.quotients) (keys read.quotients);
+    "interpretations", List.equal (fun (a : interpretation) (b : interpretation) ->
+        Ident.equal a.prefix b.prefix && String.equal a.source b.source && a.target = b.target)
+        mine.interpretations read.interpretations;
+    "crossed registrations", Crossed.cardinal mine.crossed = Crossed.cardinal read.crossed;
+    "locales", List.equal (fun (key, a) (key', b) ->
+        String.equal key key' && List.equal String.equal (keys a.templates) (keys b.templates)
+        && List.equal same_thm (registrations a.registrations) (registrations b.registrations))
+        (Names.bindings mine.locales) (Names.bindings read.locales);
+    "documentation", List.equal ( = ) (entity_keys mine.documentation) (entity_keys read.documentation);
+    "keywords", List.equal ( = ) (entity_keys mine.keywords) (entity_keys read.keywords);
+  ] in
+  match List.find_opt (fun (_, alike) -> not alike) checks with
+  | None -> Ok ()
+  | Some (what, _) -> Error what
+
+let exported_alike theory ~view rebuilt =
+  (* The theory's own declarations as its importers take them, once. *)
+  alike ~methods:(fun mine read -> Names.is_empty mine && Names.is_empty read)
+    (List.hd (exports theory)) (own {rebuilt with joined = Some view})
+
+let join_alike (made : t) (real : t) =
+  let keys table = List.map fst (Names.bindings table) in
+  let edges = List.equal (fun (a : interpretation) (b : interpretation) ->
+      Ident.equal a.prefix b.prefix && String.equal a.source b.source && a.target = b.target) in
+  match Environment.whole_difference made.state real.state with
+  | Some what -> Error ("what stays whole: " ^ what)
+  | None ->
+      match alike ~methods:(fun mine read -> List.equal String.equal (keys mine) (keys read)) made real with
+      | Error _ as differing -> differing
+      | Ok () ->
+          let checks = [
+            "sublocale edges", edges made.ancestral real.ancestral;
+            "imports", List.equal (fun (name, exports) (name', exports') ->
+                String.equal name name'
+                && List.equal (fun (a : t) (b : t) -> Theory_name.to_string a.name = Theory_name.to_string b.name)
+                  exports exports') made.imported real.imported;
+            "ancestors", List.equal (fun a b -> String.equal a.ancestor_key b.ancestor_key) made.ancestors real.ancestors;
+          ] in
+          match List.find_opt (fun (_, alike) -> not alike) checks with
+          | None -> Ok ()
+          | Some (what, _) -> Error what
 
 type bundle_scope = Global_bundle | Locale_bundle of Ident.t | Proof_bundle
 type bundle_info = {
@@ -5015,6 +6085,23 @@ let rec documentation_in documents interpretations (entity : Documentation.entit
 
 let documentation theory = documentation_in theory.documentation (propagation_edges theory)
 
+let hidden_documentation theory (entity : Documentation.entity) =
+  match entity.kind with
+  | Class | Type | Constant ->
+      let key = Ident.to_string entity.name in
+      let documents (_, table) = List.exists (fun other -> Documentation.compare_entity other entity = 0)
+          (Option.value ~default:[] (Names.find_opt key table)) in
+      (match nearest_owners theory (List.filter documents (hidden_symbols documented_symbols theory key)) with
+       | [] -> None
+       | ((ancestor : ancestor), _) :: _ ->
+           (* As the walk reaches the theory: another view of the same check
+              may place the documentation elsewhere. *)
+           let declared = Option.fold ~none:ancestor.ancestor_declared ~some:snd
+               (Hashtbl.find_opt (nearest theory) ancestor.ancestor_key) in
+           documentation declared entity)
+  | Theory | Fact | Notation | Bundle | Locale | Interpretation | Module | Method | Mapping | Derivation
+  | Registration | Reflection | Rule_set -> None
+
 module Presentation = struct
   type theory = t
 
@@ -5041,6 +6128,10 @@ module Presentation = struct
     let facts = Names.filter (fun name _ -> keep (Ident.of_string name)) view.facts in
     if facts == view.facts then view else {view with facts}
 
+  let with_facts_of view other =
+    let facts = Names.union (fun _ kept _ -> Some kept) view.facts other.facts in
+    if facts == view.facts then view else {view with facts}
+
   let name view = view.name
   let signature view = view.signature
   let syntax view = view.syntax
@@ -5056,23 +6147,14 @@ end
 let transported theory (entity : Documentation.entity) =
   entity.kind = Fact && Option.is_some (reserving theory entity.name)
 
-(* The constant names of the last signature, and the notation names in the
-   last scope, that documentation references were resolved against: every
-   reference of a theory's documentation asks for them again. *)
-let resolution_constants = Domain.DLS.new_key (fun () -> None)
+(* The notation names in the last scopes that documentation references were
+   resolved against: every reference of a theory's documentation asks for
+   them again. *)
 let resolution_notations = Domain.DLS.new_key (fun () -> [])
 
 let resolve_entities theory kind name =
   let signature = signature theory in
   let syntax = syntax theory in
-  let constants = lazy (match Option.bind (Domain.DLS.get resolution_constants) (fun entry ->
-      Ephemeron.K1.query entry signature) with
-      | Some table -> table
-      | None ->
-          let table = Hashtbl.create 1024 in
-          Kernel.fold_constants (fun name _ () -> Hashtbl.replace table name ()) signature ();
-          Domain.DLS.set resolution_constants (Some (Ephemeron.K1.make signature table));
-          table) in
   (* Each command's references are resolved in the scope it left. *)
   let notations = lazy (
     let known = Domain.DLS.get resolution_notations in
@@ -5087,7 +6169,7 @@ let resolve_entities theory kind name =
         names) in
   let documented kind key = Entities.mem {kind; name = Ident.of_string key} theory.documentation in
   let exists (kind : Documentation.kind) key = match kind with
-    | Constant -> Hashtbl.mem (Lazy.force constants) key || Term_alias.mem key syntax.aliases
+    | Constant -> Option.is_some (Kernel.constant_symbol_opt signature key) || Term_alias.mem key syntax.aliases
     | Type -> Type_alias.mem key syntax.type_aliases || Option.is_some (Kernel.type_arity_opt signature key)
     | Class -> Names.mem key theory.classes
     | Fact -> Names.mem key theory.facts
@@ -5110,9 +6192,13 @@ let resolve_entities theory kind name =
   let found_in theory = List.filter_map (fun (kind : Documentation.kind) ->
       let exists key = try exists kind key with Refusal.Refused _ -> false in
       (* A fact is found as a proof finds it, through the declaration its
-         first component names, as [eq.reflects] is. *)
+         first component names, as [eq.reflects] is. A name that is no fact
+         is passed over without the diagnostic {!fact} would build, which
+         walks every hidden theory's facts. *)
       if kind = Documentation.Fact then
-        (try Some {Documentation.kind; name = (fact theory name).name} with Refusal.Refused _ -> None)
+        (match resolve_fact theory name with
+         | Some (fact : fact) -> Some {Documentation.kind; name = fact.name}
+         | None | (exception Refusal.Refused _) -> None)
       else
         match (try Namespace.resolve theory.scope ~exists name with Refusal.Refused _ -> None) with
         | Some name -> Some {Documentation.kind; name}
@@ -5130,13 +6216,19 @@ let resolve_entities theory kind name =
 let () = Domain_cache.register (fun () ->
     Kernel.forget_caches ();
     Domain.DLS.set syntaxes (ref []);
-    Domain.DLS.set resolution_constants None;
     Domain.DLS.set reached_ancestry None;
     Domain.DLS.set imported_entity_table None;
     Domain.DLS.set resolution_notations [];
     Domain.DLS.set inherited_alias_cache (None);
     Domain.DLS.set hidden_support_key (None);
     Domain.DLS.set joined_ancestry (None);
+    Domain.DLS.set hidden_laws_key None;
+    Domain.DLS.set support_simplifier None;
+    Domain.DLS.set support_reasoner None;
+    Domain.DLS.set support_classes None;
     Domain.DLS.set hidden_ancestry None;
-    Domain.DLS.set hidden_constant_table (None);
-    Domain.DLS.set hidden_notation_table (None))
+    Domain.DLS.set hidden_by_name_key None;
+    Domain.DLS.set own_conclusions None;
+    Domain.DLS.set nearest_key None;
+    Domain.DLS.set shown_key None;
+    Array.iter (fun key -> Domain.DLS.set key None) registered_keys)

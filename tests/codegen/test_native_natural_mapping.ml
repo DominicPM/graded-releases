@@ -61,7 +61,7 @@ let load text =
   let result = Theory_loader.load !loader ~read (Theory_name.of_string "NaturalMappingExample") in
   (match result with Ok (current, _) -> loader := current | Error _ -> ());
   result
-let chosen = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
+let loaded_entry = function Ok (_, entry) -> entry | Error diagnostic -> failwith (Diagnostic.to_string diagnostic)
 let entries theory = List.filter_map P.project (Target_mapping_registry.entries (Theory.environment theory).target_mappings)
 let refused expected text = match load text with
   | Ok _ -> false
@@ -74,7 +74,7 @@ let refused expected text = match load text with
 let name term = fst (Syntax.destruct_constant term)
 let () =
   run "the natural presentation registers its checked laws" (fun () ->
-      let checked = chosen (load (header ^ boolean ^ tuple ^ natural)) in
+      let checked = loaded_entry (load (header ^ boolean ^ tuple ^ natural)) in
       let entry = match entries checked.theory with
         | [entry] -> entry | _ -> failwith "one natural package is declared" in
       check "canonical package name" (Ident.to_string entry.name = "NaturalMappingExample.natural");
@@ -100,7 +100,7 @@ let () =
       check "the package revalidates in its signature"
         (try P.validate (Theory.signature checked.theory) entry; true with Refusal.Refused _ -> false));
   run "a presentation binds only the laws it lists" (fun () ->
-      let checked = chosen (load (header ^ "native_mapping natural : ℕ where\n  arbitrary_precision\n"
+      let checked = loaded_entry (load (header ^ "native_mapping natural : ℕ where\n  arbitrary_precision\n"
           ^ "  addition natural_addition\n  target rust arbitrary_precision\n")) in
       check "a single addition law needs no other presentation" (match entries checked.theory with
         | [entry] -> List.length entry.laws = 1 && entry.truth = None && entry.pair = None

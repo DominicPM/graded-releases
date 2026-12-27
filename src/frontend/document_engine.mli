@@ -79,7 +79,9 @@ val run : ?jobs:int -> ?control:Search_control.t -> ?backend:Theory_document.bac
     outcomes; unexpected implementation exceptions propagate. Every read
     dependency is recorded, including dependencies discovered during checking.
     [on_progress] and [on_activity] observe the load as {!Theory_loader.load}
-    describes. The load has [demand] (default: awaited from the start), as
+    describes. The load forks proofs onto the places its theories leave idle
+    ({!Theory_loader.load}'s [fork_proofs]), and so its progress reports the
+    lemmas running ahead; its outcome is that of an ordered check. The load has [demand] (default: awaited from the start), as
     a speculative check of a document out of view has none until the
     editor shows it. *)
 

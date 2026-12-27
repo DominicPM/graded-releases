@@ -55,9 +55,9 @@ let () =
 
   run "replacement growth is refused before constructing an oversized source" (fun () ->
       let oversized = String.make (8 * 1024 * 1024 + 1) 'x' in
-      let code = match Research_commit.apply_replacements "a" ["a", oversized] with
-        | _ -> Tool_failure.Code.Diagnostic "accepted" | exception Tool_failure.Failed failure -> failure.code in
-      check_eq "the source bound has a stable diagnostic" ~show:Tool_failure.Code.to_string Commit_source_limit code);
+      check "the source bound has its own refusal"
+        (match Research_commit.apply_replacements "a" ["a", oversized] with
+         | _ -> false | exception Research_commit.Refused Replacement_too_large -> true));
 
   run "the replacements between two texts make the second from the first" (fun () ->
       let random = Random.State.make [|7|] in
@@ -82,6 +82,93 @@ let () =
       check_eq "a repeated line is replaced where it changed, with context" ~show:(fun r ->
           String.concat "|" (List.map (fun (old, next) -> old ^ "->" ^ next) r))
         [("x\nb", "x\nB")] (Research_commit.replacements "b\nx\nb" "b\nx\nB"));
+  run "the changed lines of a text are those a shortest line comparison inserts" (fun () ->
+      let random = Random.State.make [|11|] in
+      let words = [|"a"; "b"; "lemma"; ""; "  by simp"|] in
+      let lines count = Array.init count (fun _ -> words.(Random.State.int random (Array.length words))) in
+      let common before after =
+        let n = Array.length before and m = Array.length after in
+        let table = Array.make_matrix (n + 1) (m + 1) 0 in
+        for x = n - 1 downto 0 do
+          for y = m - 1 downto 0 do
+            table.(x).(y) <- if before.(x) = after.(y) then table.(x + 1).(y + 1) + 1
+              else max table.(x + 1).(y) table.(x).(y + 1)
+          done
+        done;
+        table.(0).(0) in
+      let rec subsequence kept before = match kept, before with
+        | [], _ -> true
+        | _, [] -> false
+        | line :: kept', other :: before' -> subsequence (if line = other then kept' else kept) before' in
+      for _ = 1 to 300 do
+        let before = lines (1 + Random.State.int random 20) and after = lines (1 + Random.State.int random 20) in
+        let changed = Research_commit.changed_lines (String.concat "\n" (Array.to_list before))
+            (String.concat "\n" (Array.to_list after)) in
+        let kept = List.filteri (fun index _ -> not changed.(index)) (Array.to_list after) in
+        check "the unchanged lines appear in the first text in order" (subsequence kept (Array.to_list before));
+        check_eq "and are as many as can be" ~show:string_of_int (common before after) (List.length kept)
+      done;
+      check "a rewritten line is changed and its neighbours are not"
+        (Research_commit.changed_lines "a\nb\nc\n" "a\nB\nc\n" = [|false; true; false; false|]);
+      check "a line next to a removed one is unchanged"
+        (Research_commit.changed_lines "a\nb\nc" "a\nc" = [|false; false|]);
+      let distinct prefix = List.init 1500 (fun index -> prefix ^ string_of_int index) in
+      let before = String.concat "\n" ("first" :: distinct "old " @ ["last"])
+      and after = String.concat "\n" ("first" :: distinct "new " @ ["last"]) in
+      let changed = Research_commit.changed_lines before after in
+      check "past the bound on differences, every line between the common first and last is changed"
+        (not changed.(0) && not changed.(1501) && Array.for_all Fun.id (Array.sub changed 1 1500));
+      check_eq "and the replacements still make the second text" ~show:Fun.id after
+        (Research_commit.apply_replacements before (Research_commit.replacements before after)));
+  run "a theory reached through a link is indexed under the name the loader reads it by" (fun () ->
+      let root, workspace = workspace () in
+      let write relative text =
+        let path = Filename.concat root relative in
+        ignore (Workspace.create_parents workspace path);
+        Out_channel.with_open_bin path (fun output -> output_string output text) in
+      write "Real/Base.grd" "theory Base where\n";
+      write "Users/OfReal.grd" "theory OfReal where import Real.Base\n";
+      write "Users/OfFile.grd" "theory OfFile where import Linked.Base\n";
+      write "Users/OfDirectory.grd" "theory OfDirectory where import Mirror.Base\n";
+      Unix.mkdir (Filename.concat root "Linked") 0o755;
+      Unix.symlink "../Real/Base.grd" (Filename.concat root "Linked/Base.grd");
+      Unix.symlink "Real" (Filename.concat root "Mirror");
+      (* A link back to the root must not make the walk endless. *)
+      Unix.symlink ".." (Filename.concat root "Real/Loop");
+      let names = List.map Graded.Theory_name.of_string in
+      check "the loader reads both link-named theories"
+        (List.for_all (fun name -> Result.is_ok (Workspace.read workspace name)) (names ["Linked.Base"; "Mirror.Base"]));
+      let index = Research_dependants.index (Research_dependants.create ()) ~roots:[root, fun _ -> true] in
+      let show = String.concat "," in
+      let strings = List.map Graded.Theory_name.to_string in
+      check_eq "an edit to the file rechecks its other names and every importer of any of them" ~show
+        ["Linked.Base"; "Mirror.Base"; "Users.OfDirectory"; "Users.OfFile"; "Users.OfReal"]
+        (strings (Research_dependants.closure index (names ["Real.Base"])));
+      check_eq "and so does an edit naming it through a link" ~show
+        ["Mirror.Base"; "Real.Base"; "Users.OfDirectory"; "Users.OfFile"; "Users.OfReal"]
+        (strings (Research_dependants.closure index (names ["Linked.Base"])));
+      check_eq "its direct importers include those of its other names" ~show
+        ["Users.OfDirectory"; "Users.OfFile"; "Users.OfReal"]
+        (strings (Research_dependants.importers index (names ["Real.Base"]))));
+  run "a settled directory's cached listing still finds entries added to it" (fun () ->
+      let root, workspace = workspace () in
+      let write relative text =
+        let path = Filename.concat root relative in
+        ignore (Workspace.create_parents workspace path);
+        Out_channel.with_open_bin path (fun output -> output_string output text) in
+      write "Deep/Down/First.grd" "theory First where import Base\n";
+      let cache = Research_dependants.create () in
+      let importers () = List.map Graded.Theory_name.to_string
+          (Research_dependants.importers (Research_dependants.index cache ~roots:[root, fun _ -> true]) [Graded.Theory_name.of_string "Base"]) in
+      ignore (importers ());
+      (* Past the settling time, the listings are kept and reused. *)
+      Unix.sleepf 2.2;
+      check_eq "a settled scan finds the first importer" ~show:(String.concat ",") ["Deep.Down.First"] (importers ());
+      write "Deep/Down/Second.grd" "theory Second where import Base\n";
+      check_eq "an entry added to a cached directory is found" ~show:(String.concat ",")
+        ["Deep.Down.First"; "Deep.Down.Second"] (importers ());
+      Sys.remove (Filename.concat root "Deep/Down/First.grd");
+      check_eq "and a removed one is left out" ~show:(String.concat ",") ["Deep.Down.Second"] (importers ()));
   run "cached importer metadata follows changed and removed files" (fun () ->
       let root, _ = workspace () in
       let path = Filename.concat root "Importer.grd" in
@@ -90,7 +177,7 @@ let () =
       let cache = Research_dependants.create () in
       let named names = List.map Graded.Theory_name.to_string names in
       let imports () =
-        Research_dependants.importers (Research_dependants.index cache ~root) [Graded.Theory_name.of_string "Base"] |> named in
+        Research_dependants.importers (Research_dependants.index cache ~roots:[root, fun _ -> true]) [Graded.Theory_name.of_string "Base"] |> named in
       check_eq "initial reverse import is indexed" ~show:(String.concat ",") ["Importer"] (imports ());
       let stamp = Unix.stat path in
       write "theory Importer where import Else\n";
@@ -112,10 +199,10 @@ let () =
           Research_commit.with_application workspace ~key:"k" ~token:"first" (fun () -> failwith "refused"));
       Research_commit.with_application workspace ~key:"k" ~token:"second" (fun () ->
           Research_commit.record workspace ~key:"k" ~token:"second" ~status:"applied" []);
-      check_eq "the bound key, with another token, is a key conflict" ~show:Tool_failure.Code.to_string Commit_key_conflict
+      check "the bound key, with another token, is a key conflict"
         (match Research_commit.with_application workspace ~key:"k" ~token:"first" ignore with
-         | () -> Tool_failure.Code.Diagnostic "accepted"
-         | exception Tool_failure.Failed failure -> failure.code);
+         | () -> false
+         | exception Research_commit.Refused Key_conflict -> true);
       Research_commit.with_application workspace ~key:"k" ~token:"second" ignore;
       check "the bound token is recorded" (match Research_commit.recorded workspace ~key:"k" with
           | Some ("second", "applied", []) -> true | _ -> false));
@@ -127,12 +214,12 @@ let () =
       check "an unchanged source is verified" (Research_commit.no_new_ml (source before) (source before) = Research_commit.Verified);
       let refused = match Research_commit.no_new_ml (source before) (source after) with
         | _ -> false
-        | exception Tool_failure.Failed failure -> failure.code = Commit_embedded_ml in
+        | exception Research_commit.Refused New_embedded_ml -> true in
       check "a second identical embedded command is refused" refused;
       let moved = "theory Example where\nnamespace Other where\n" ^ ml ^ "end\n" in
       let refused = match Research_commit.no_new_ml (source before) (source moved) with
         | _ -> false
-        | exception Tool_failure.Failed failure -> failure.code = Commit_embedded_ml in
+        | exception Research_commit.Refused New_embedded_ml -> true in
       check "moving an embedded command into a different scope is refused" refused;
       let expanded = "theory Example where\nnamespace Other where\nlemma kept: shows ⊤ by truth\n" ^ ml ^ "end\n" in
       check "added ordinary commands are verified" (Research_commit.no_new_ml (source moved) (source expanded) = Research_commit.Verified));
@@ -144,9 +231,7 @@ let () =
       check "an unparsed changed tail cannot conceal embedded code"
         (Research_commit.no_new_ml (source before) (source after) = Research_commit.Unverified);
       check "its refusal is the embedded OCaml one"
-        (match Research_commit.unverified_failure () with
-         | _ -> false
-         | exception Tool_failure.Failed failure -> failure.code = Commit_embedded_ml));
+        ((Research_edits.commit_failure Unverified_embedded_ml).code = Commit_embedded_ml));
   run "a failed destination directory sync can be retried" (fun () ->
       let root, workspace = workspace () in
       let directory = Filename.concat root "Destination" in
@@ -155,7 +240,7 @@ let () =
       let staged = Research_commit.stage workspace ~uri:(Workspace.uri_of_path path) ~existed:false "theory Destination.New where\n" in
       let installed = ref false in
       let failed =
-        match Research_commit.install workspace staged ~before:None ~after_install:(fun () ->
+        match Research_commit.install staged ~before:None ~after_install:(fun () ->
             installed := true; Unix.chmod directory 0o300) with
         | () -> false
         | exception Unix.Unix_error _ -> true in
@@ -170,26 +255,40 @@ let () =
       Out_channel.with_open_bin target (fun channel -> output_string channel "theory Target where\n");
       Unix.symlink "Target.grd" link;
       let staged = Research_commit.stage workspace ~uri:(Workspace.uri_of_path link) ~existed:true "theory Target where\n/// new\n" in
-      Research_commit.install workspace staged ~before:(Some "theory Target where\n") ~after_install:ignore;
+      Research_commit.install staged ~before:(Some "theory Target where\n") ~after_install:ignore;
       check "the target holds the new text and the link is still a link"
         ((Unix.lstat link).st_kind = Unix.S_LNK
          && In_channel.with_open_bin target In_channel.input_all = "theory Target where\n/// new\n"));
+  run "a new file is never installed over an entry that appeared at its destination" (fun () ->
+      let root, workspace = workspace () in
+      let path = Filename.concat root "Fresh.grd" in
+      let uri = Workspace.uri_of_path path in
+      let staged = Research_commit.stage workspace ~uri ~existed:false "theory Fresh where\n" in
+      (* A dangling link holds no theory, so the check before installing
+         passes, but it occupies the name as a racing save would. *)
+      Unix.symlink "Elsewhere.grd" path;
+      let refused = match Research_commit.install staged ~before:None ~after_install:ignore with
+        | () -> false
+        | exception Research_commit.Refused Destination_changed -> true in
+      Research_commit.discard staged;
+      check "the entry that appeared is kept and the installation refused"
+        (refused && (Unix.lstat path).st_kind = Unix.S_LNK && Unix.readlink path = "Elsewhere.grd"));
   run "an indeterminate intent does not read its destinations" (fun () ->
       let root, workspace = workspace () in
       let path = Filename.concat root "Pending.grd" in
       let uri = Workspace.uri_of_path path in
       Research_commit.record workspace ~key:"pending" ~token:"t" ~status:"in_progress" [uri, Some "intended"];
       Unix.mkfifo path 0o600;
-      check "replay does not open a destination that became a FIFO"
+      check "replay does not open a destination that became a FIFO, whose outcome is unknown"
         (match Research_commit.recorded workspace ~key:"pending" with
-         | Some ("t", "in_progress", [_]) -> true | _ -> false));
+         | Some ("t", "in_progress", [file]) -> J.member "status" file = J.String "unknown" | _ -> false));
   run "import indexing polls while reading a theory" (fun () ->
       let root, _ = workspace () in
       let path = Filename.concat root "Large.grd" in
       Out_channel.with_open_bin path (fun channel -> output_string channel (String.make 100_000 ' '));
       let calls = ref 0 in
       let poll () = incr calls; if !calls = 4 then raise Graded.Search_control.Cancelled in
-      let cancelled = match Research_dependants.index ~poll (Research_dependants.create ()) ~root with
+      let cancelled = match Research_dependants.index ~poll (Research_dependants.create ()) ~roots:[root, fun _ -> true] with
         | _ -> false
         | exception Graded.Search_control.Cancelled -> true in
       check "cancellation propagates from a bounded read" (cancelled && !calls = 4));
@@ -216,7 +315,7 @@ let () =
       run label (fun () ->
           let root, _ = workspace () in
           let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-              ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+              ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
           let path = Filename.concat root "Root.grd" in
           let before = "theory Root where\n" and after = "theory Root where\nimport Foundation\n" in
           Out_channel.with_open_bin path (fun channel -> output_string channel before);
@@ -256,7 +355,7 @@ let () =
   run "an implicit prelude appearing refuses a batch on its recheck before any destination changes" (fun () ->
       let root, _ = workspace () in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-          ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let files = List.map (fun name ->
           let path = Filename.concat root (name ^ ".grd") in
           let before = "theory " ^ name ^ " where\n" in
@@ -286,7 +385,7 @@ let () =
       let root, _ = workspace () in
       let base = Graded.Foundation.create (Graded.Bootstrap.create ()) in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-          ~build:"test" ~root base in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) base in
       let source = Filename.concat root "Old.grd" in
       let source_text = "theory Old where\nlemma fact: shows ⊤ by (truth)\n" in
       Out_channel.with_open_bin source (fun channel -> output_string channel source_text);
@@ -331,7 +430,7 @@ let () =
         incr calls;
         if !calls = 2 then failwith "injected source removal refusal" in
       let environment = Research_environment.create ~jobs:1 ~before_install
-          ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let source = Filename.concat root "Old.grd" in
       let source_text = "theory Old where\nlemma fact: shows ⊤ by (truth)\n" in
       let destination = Filename.concat root "New.grd" in
@@ -367,7 +466,7 @@ let () =
         if !calls = 1 then failwith "injected source directory sync failure" in
       let base = Graded.Foundation.create (Graded.Bootstrap.create ()) in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~after_remove
-          ~build:"test" ~root base in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) base in
       let source = Filename.concat root "Old.grd" in
       let source_text = "theory Old where\nlemma fact: shows ⊤ by (truth)\n" in
       let destination = Filename.concat root "New.grd" in
@@ -421,7 +520,7 @@ let () =
       let after_remove _ =
         if !first then (first := false; raise (Sys_error "injected batch source directory sync failure")) in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~after_remove
-          ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let source = Filename.concat root "Old.grd" in
       let source_text = "theory Old where\nlemma fact: shows ⊤ by (truth)\n" in
       let destination = Filename.concat root "New.grd" in
@@ -463,13 +562,47 @@ let () =
         (J.field "status" J.as_string retry);
       check_eq "the sync-only retry changes no additional URI" ~show:(String.concat ",") []
         (J.field "replaced" (J.elements J.as_string) retry));
+  run "a destination that appears while a batch installs refuses that member" (fun () ->
+      let root, _ = workspace () in
+      let first = Filename.concat root "First.grd" and second = Filename.concat root "Second.grd" in
+      let intruder = "theory Second where\n" in
+      (* A writer that takes no commit lock creates the second destination
+         after the checks under the lock, just before it is installed. *)
+      let before_install uri =
+        if uri = Workspace.uri_of_path second then
+          Out_channel.with_open_bin second (fun channel -> output_string channel intruder) in
+      let environment = Research_environment.create ~jobs:1 ~before_install
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let proposal path name = {
+        Research_edits.uri = Workspace.uri_of_path path; version = None; base_digest = None; move_from = None;
+        content = Research_edits.Text (Printf.sprintf "theory %s where\nlemma fact: shows ⊤ by (truth)\n" name);
+      } in
+      let edits, _ = Research_edits.prepare ~publication:Research_edits.Batch_member environment ~dependants:true
+          [proposal first "First"; proposal second "Second"] in
+      let children = List.mapi (fun index edit -> Printf.sprintf "member%d" index, edit) edits in
+      let failure = match Research_apply.apply_batch environment ~token:"batch-raced" ~key:"batch-raced" children with
+        | _ -> failwith "a batch with a refused member does not succeed"
+        | exception Tool_failure.Failed failure -> failure in
+      check_eq "the batch fails with the member's refusal, not a fault" ~show:Tool_failure.Code.to_string
+        Commit_refused failure.code;
+      check "the refusal may be retried" failure.retryable;
+      check "the refusal names the changed destination"
+        (contains failure.error (Workspace.uri_of_path second ^ ": "
+                                 ^ Research_commit.describe Research_commit.Destination_changed));
+      check_eq "the members' receipts say which was applied and which refused" ~show:(String.concat ",")
+        ["applied"; "refused"] (List.map (J.field "status" J.as_string) failure.errors);
+      check_eq "the intruding file is kept" ~show:Fun.id intruder (In_channel.with_open_bin second In_channel.input_all);
+      check "the applied member is recorded"
+        (match Research_commit.recorded environment.workspace ~key:"batch-raced" with
+         | Some ("batch-raced", "partial_or_refused", [_]) -> true
+         | _ -> false));
   (* A move given as replacements rewrites its digest-checked source, as a
      text move would install the rewritten text, and is refused exactly as
      ordinary replacements and moves are. *)
   let replacement_move () =
     let root, _ = workspace () in
     let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-        ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+        ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
     let source = Filename.concat root "Old.grd" and destination = Filename.concat root "New.grd" in
     let source_text = "theory Old where\nlemma fact: shows ⊤ by (truth)\nlemma other: shows ⊤ by (truth)\n" in
     Out_channel.with_open_bin source (fun channel -> output_string channel source_text);
@@ -516,12 +649,143 @@ let () =
       refuses_argument "the empty move is refused"
         "a move with replacements needs at least one, since the moved theory's header must name its destination"
         (fun () -> Research_edits.prepare environment ~dependants:true [proposal (Research_edits.Replacements [])]));
+  (* Theories written at relative paths in a fresh root, and a move of one to
+     another path, renaming its theory accordingly. *)
+  let relocation files =
+    let root, workspace = workspace () in
+    let environment = Research_environment.create ~jobs:1 ~before_install:ignore
+        ~build:"test" ~workspace (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+    let theory file = String.concat "." (String.split_on_char '/' (Filename.remove_extension file)) in
+    let text file = "theory " ^ theory file ^ " where\nlemma fact: shows ⊤ by (truth)\n" in
+    List.iter (fun file ->
+        let path = Filename.concat root file in
+        ignore (Workspace.create_parents workspace path);
+        Out_channel.with_open_bin path (fun channel -> output_string channel (text file))) files;
+    let move source destination =
+      {Research_edits.uri = Workspace.uri_of_path (Filename.concat root destination); version = None;
+       base_digest = None;
+       move_from = Some {Research_edits.uri = Workspace.uri_of_path (Filename.concat root source);
+                         base_digest = Workspace.digest (text source)};
+       content = Research_edits.Replacements ["theory " ^ theory source, "theory " ^ theory destination]} in
+    let prepare moves = fst (Research_edits.prepare ~publication:Research_edits.Batch_member environment
+                               ~dependants:true moves) in
+    let exists file = Sys.file_exists (Filename.concat root file) in
+    (* The directories a receipt names as removed, relative to the root. *)
+    let removed receipt = List.map (fun uri ->
+        let path = Workspace.path_of_uri uri in
+        String.sub path (String.length root + 1) (String.length path - String.length root - 1))
+        (J.field "removedDirectories" (J.elements J.as_string) receipt) in
+    environment, root, move, prepare, exists, removed in
+  run "a move that empties a two-level directory removes both levels" (fun () ->
+      let environment, _, move, prepare, exists, removed = relocation ["Outer/Inner/Old.grd"; "Kept.grd"] in
+      let edit = match prepare [move "Outer/Inner/Old.grd" "New.grd"] with
+        | [edit] -> edit | _ -> failwith "expected one prepared move" in
+      let receipt = Research_apply.apply environment ~token:"empty" ~key:"empty" edit in
+      check "the destination is installed" (exists "New.grd");
+      check "both emptied levels are gone" (not (exists "Outer"));
+      check_eq "the receipt names them, innermost first" ~show:(String.concat ",") ["Outer/Inner"; "Outer"]
+        (removed receipt));
+  run "a move that leaves a sibling file removes no directory" (fun () ->
+      let environment, _, move, prepare, exists, removed =
+        relocation ["Outer/Inner/Old.grd"; "Outer/Inner/Sibling.grd"] in
+      let edit = match prepare [move "Outer/Inner/Old.grd" "New.grd"] with
+        | [edit] -> edit | _ -> failwith "expected one prepared move" in
+      let receipt = Research_apply.apply environment ~token:"sibling" ~key:"sibling" edit in
+      check "the source is removed" (not (exists "Outer/Inner/Old.grd"));
+      check "the sibling's directory remains" (exists "Outer/Inner/Sibling.grd");
+      check_eq "the receipt names no directory" ~show:(String.concat ",") [] (removed receipt));
+  run "a directory holding only a dotfile is not empty" (fun () ->
+      let environment, root, move, prepare, exists, removed = relocation ["Outer/Inner/Old.grd"] in
+      Out_channel.with_open_bin (Filename.concat root "Outer/.hidden") (fun channel -> output_string channel "kept");
+      let edit = match prepare [move "Outer/Inner/Old.grd" "New.grd"] with
+        | [edit] -> edit | _ -> failwith "expected one prepared move" in
+      let receipt = Research_apply.apply environment ~token:"dotfile" ~key:"dotfile" edit in
+      check "the emptied inner directory is gone" (not (exists "Outer/Inner"));
+      check "the directory holding the dotfile remains" (exists "Outer/.hidden");
+      check_eq "the receipt names only the inner directory" ~show:(String.concat ",") ["Outer/Inner"]
+        (removed receipt));
+  run "a batch moving files into a subdirectory of their old directory keeps it" (fun () ->
+      let environment, _, move, prepare, exists, removed =
+        relocation ["Outer/First.grd"; "Outer/Second.grd"; "Gone/Third.grd"] in
+      let edits = prepare [move "Outer/First.grd" "Outer/Inner/First.grd";
+                           move "Outer/Second.grd" "Outer/Inner/Deeper/Second.grd";
+                           move "Gone/Third.grd" "Outer/Inner/Third.grd"] in
+      let receipt = Research_apply.apply_batch environment ~token:"inside" ~key:"inside"
+          (List.mapi (fun index edit -> string_of_int index, edit) edits) in
+      check_eq "the batch is applied" ~show:Fun.id "applied" (J.field "status" J.as_string receipt);
+      check "every destination is installed"
+        (List.for_all exists ["Outer/Inner/First.grd"; "Outer/Inner/Deeper/Second.grd"; "Outer/Inner/Third.grd"]);
+      check "the sources are removed" (not (List.exists exists ["Outer/First.grd"; "Outer/Second.grd"]));
+      check_eq "only the directory the batch no longer writes into is removed" ~show:(String.concat ",") ["Gone"]
+        (removed receipt));
+  run "a batch emptying a directory in two walks removes it once both are done" (fun () ->
+      let environment, _, move, prepare, exists, removed =
+        relocation ["Outer/First/Old.grd"; "Outer/Second/Old.grd"] in
+      let edits = prepare [move "Outer/First/Old.grd" "First.grd"; move "Outer/Second/Old.grd" "Second.grd"] in
+      let receipt = Research_apply.apply_batch environment ~token:"walks" ~key:"walks"
+          (List.mapi (fun index edit -> string_of_int index, edit) edits) in
+      check_eq "the batch is applied" ~show:Fun.id "applied" (J.field "status" J.as_string receipt);
+      check "the shared directory is gone" (not (exists "Outer"));
+      check_eq "each directory is named once" ~show:(String.concat ",") ["Outer/First"; "Outer/Second"; "Outer"]
+        (removed receipt));
+  run "removing emptied directories keeps every library's root and every library only read" (fun () ->
+      let root = temporary_directory "graded-commit-libraries-" in
+      let directory relative =
+        let path = Filename.concat root relative in
+        ignore (Workspace.create_parents (Workspace.create root) (Filename.concat path "_"));
+        path in
+      let written = directory "Written" and read = directory "Read" in
+      let workspace = Workspace.with_libraries ~writable:["written"] (Workspace.create root) ~current:"main"
+          ~roots:["main", Workspace.create root; "written", Workspace.create written; "read", Workspace.create read]
+          ~owner:(fun _ -> None) in
+      let walk relative = Workspace.remove_empty_parents workspace (Filename.concat root relative) in
+      ignore (directory "Written/Sub/Deeper");
+      check_eq "a written library's emptied directories are removed, and the walk stops at its root"
+        ~show:(String.concat ",")
+        [Filename.concat written "Sub/Deeper"; Filename.concat written "Sub"; "stop " ^ written]
+        (let removed, stop = walk "Written/Sub/Deeper/Old.grd" in removed @ ["stop " ^ stop]);
+      check "the written library's empty root remains" (Sys.is_directory written);
+      check_eq "the empty root of a library only read, nested beneath the root, is never removed"
+        ~show:(String.concat ",") [] (fst (walk "Read/Old.grd"));
+      check "the read library's root remains" (Sys.is_directory read);
+      ignore (directory "Read/Sub");
+      check_eq "an empty directory in a library only read is never removed" ~show:(String.concat ",") []
+        (fst (walk "Read/Sub/Old.grd"));
+      check "the read library's directory remains" (Sys.is_directory (Filename.concat read "Sub"));
+      ignore (directory "Own/Sub");
+      check_eq "the current library's emptied directories are removed up to its root" ~show:(String.concat ",")
+        [Filename.concat root "Own/Sub"; Filename.concat root "Own"] (fst (walk "Own/Sub/Old.grd")));
+  run "removing emptied directories never reaches the root or above it" (fun () ->
+      let outer = temporary_directory "graded-commit-outer-" in
+      let root = Filename.concat outer "Root" in
+      Unix.mkdir root 0o755;
+      let workspace = Workspace.create root in
+      let file = Filename.concat root "Old.grd" in
+      check_eq "a file directly beneath the root removes nothing" ~show:(fun (removed, stop) ->
+          String.concat "," removed ^ " stopping at " ^ stop) ([], root)
+        (Workspace.remove_empty_parents workspace file);
+      check "the empty root remains" (Sys.is_directory root);
+      Unix.mkdir (Filename.concat root "Inner") 0o755;
+      let removed, stop = Workspace.remove_empty_parents workspace (Filename.concat root "Inner/Old.grd") in
+      check_eq "an emptied directory beneath the root is removed, and the walk stops at the root"
+        ~show:(String.concat ",") [Filename.concat root "Inner"; "stop " ^ root] (removed @ ["stop " ^ stop]);
+      check "the root's empty parent remains" (Sys.is_directory outer);
+      let beside = Filename.concat outer "Beside" in
+      Unix.mkdir beside 0o755;
+      check_eq "a directory outside the root is never removed" ~show:(String.concat ",") []
+        (fst (Workspace.remove_empty_parents workspace (Filename.concat beside "Old.grd")));
+      check "the directory outside the root remains" (Sys.is_directory beside);
+      Unix.mkdir (Filename.concat outer "Target") 0o755;
+      Unix.symlink (Filename.concat outer "Target") (Filename.concat root "Link");
+      check_eq "a symbolic link to an empty directory is never followed" ~show:(String.concat ",") []
+        (fst (Workspace.remove_empty_parents workspace (Filename.concat root "Link/Old.grd")));
+      check "the link's target remains" (Sys.is_directory (Filename.concat outer "Target")));
   (* A deletion: a theory [Lower] and [Upper], which imports it, in a fresh
      root, with a third theory beside them. *)
   let deletion ?(after_remove = ignore) () =
     let root, _ = workspace () in
     let environment = Research_environment.create ~jobs:1 ~before_install:ignore ~after_remove
-        ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+        ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
     let write name text =
       let path = Filename.concat root (name ^ ".grd") in
       Out_channel.with_open_bin path (fun channel -> output_string channel text);
@@ -550,7 +814,7 @@ let () =
         write "A/A.grd" "theory A.A where\nimport A.Leaf public\n";
         write "A/Leaf.grd" "theory A.Leaf where\n";
         let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-            ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+            ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
         let edit (name, text) = {Research_edits.uri = Workspace.uri_of_path (Filename.concat root name); version = None;
                                  base_digest = None; move_from = None; content = Research_edits.Text text} in
         match Research_edits.prepare environment ~dependants:false (List.map edit files) with
@@ -578,7 +842,7 @@ let () =
         write "A/A.grd" "/// The owner.\ntheory A.A where\n\nimport A.Leaf public\n";
         write "A/Leaf.grd" leaf;
         let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-            ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+            ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
         fun text -> Research_edits.prepare environment ~dependants:false
             [{Research_edits.uri = Workspace.uri_of_path (Filename.concat root "A/Leaf.grd"); version = None;
               base_digest = None; move_from = None; content = Research_edits.Text text}] in
@@ -647,7 +911,7 @@ let () =
     write "Lang/Lang.grd" "/// The languages.\ntheory Lang.Lang where\nimport Lang.Expensive public\n";
     write "Lang/Expensive.grd" "/// Fails once loaded.\ntheory Lang.Expensive where\n/// Unprovable.\nlemma broken: shows ⊥ by (truth)\n";
     let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-        ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+        ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
     let edit (name, text) = {Research_edits.uri = Workspace.uri_of_path (Filename.concat root name); version = None;
                              base_digest = None; move_from = None; content = Research_edits.Text text} in
     environment, (fun files -> Research_edits.prepare environment ~dependants:true (List.map edit files)) in
@@ -696,7 +960,8 @@ let () =
       let file = Research_edits.decode_file
           (J.Object ["uri", J.String "file:///Lower.grd"; "delete", J.Object ["baseDigest", J.String "digest"]]) in
       check "the deletion carries its digest" (file.content = Research_edits.Delete "digest");
-      refuses_argument "a deletion with text is refused" "a file edit takes exactly one of text, textFile, replacements or delete"
+      refuses_argument "a deletion with text is refused"
+        "a file edit takes exactly one of text, textFile, replacements or delete, or moveFrom alone to move a theory unchanged to another library"
         (fun () -> Research_edits.decode_file
             (J.Object ["uri", J.String "file:///Lower.grd"; "text", J.String "";
                        "delete", J.Object ["baseDigest", J.String "digest"]])));
@@ -813,7 +1078,7 @@ let () =
   let siblings () =
     let root, _ = workspace () in
     let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-        ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+        ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
     let write name text =
       let path = Filename.concat root (name ^ ".grd") in
       Out_channel.with_open_bin path (fun channel -> output_string channel text);
@@ -887,7 +1152,7 @@ let () =
   run "a stale token whose recheck fails is refused with its diagnostic and stays stale" (fun () ->
       let root, _ = workspace () in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-          ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let write name text =
         let path = Filename.concat root (name ^ ".grd") in
         Out_channel.with_open_bin path (fun channel -> output_string channel text);
@@ -959,7 +1224,7 @@ let () =
   run "a batch whose recheck fails is refused before any destination changes" (fun () ->
       let root, _ = workspace () in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-          ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let write name text =
         let path = Filename.concat root (name ^ ".grd") in
         Out_channel.with_open_bin path (fun channel -> output_string channel text);
@@ -1070,7 +1335,7 @@ let () =
       let polls = ref 0 in
       let poll () = incr polls; if !polls = 10 then Sys.rename moving moved in
       let cache = Research_dependants.create () in
-      let importers = Research_dependants.importers (Research_dependants.index ~poll cache ~root)
+      let importers = Research_dependants.importers (Research_dependants.index ~poll cache ~roots:[root, fun _ -> true])
           [Graded.Theory_name.of_string "Base"] in
       check_eq "the scan starts again and finds the renamed theory" ~show:(String.concat ",") ["Moved"]
         (List.map Graded.Theory_name.to_string importers));
@@ -1080,13 +1345,13 @@ let () =
       let text = "theory Replaced where\nimport Base\n" ^ String.make 100_000 ' ' in
       let write () = Out_channel.with_open_bin staged (fun channel -> output_string channel text); Sys.rename staged path in
       write ();
-      let failure = match Research_dependants.index ~poll:write (Research_dependants.create ()) ~root with
+      let failure = match Research_dependants.index ~poll:write (Research_dependants.create ()) ~roots:[root, fun _ -> true] with
         | _ -> None
         | exception Tool_failure.Failed failure -> Some failure in
       check "the persistently replaced theory refuses the scan with commit.import_index, retryably"
         (match failure with Some {code = Commit_import_index; retryable = true; _} -> true | _ -> false);
       let cache = Research_dependants.create () in
-      let index = Research_dependants.index cache ~root in
+      let index = Research_dependants.index cache ~roots:[root, fun _ -> true] in
       Sys.remove path;
       let failure = match Research_dependants.find cache index [Graded.Theory_name.of_string "Base"] with
         | _ -> None
@@ -1095,7 +1360,7 @@ let () =
         (match failure with Some {code = Commit_import_index; retryable = true; _} -> true | _ -> false);
       check_eq "and a fresh scan leaves it out" ~show:(String.concat ",") []
         (List.map Graded.Theory_name.to_string
-           (Research_dependants.closure (Research_dependants.index cache ~root) [Graded.Theory_name.of_string "Base"])));
+           (Research_dependants.closure (Research_dependants.index cache ~roots:[root, fun _ -> true]) [Graded.Theory_name.of_string "Base"])));
   (* A move from [Old] to [New], and a batch editing [Left] and [Right],
      each importing [Lower], whose installation of the second file fails. *)
   let interrupted () =
@@ -1103,7 +1368,7 @@ let () =
     let calls = ref 0 in
     let before_install _ = incr calls; if !calls = 2 then raise (Sys_error "injected second installation failure") in
     let environment = Research_environment.create ~jobs:1 ~before_install
-        ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+        ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
     let write name text =
       let path = Filename.concat root (name ^ ".grd") in
       Out_channel.with_open_bin path (fun channel -> output_string channel text);
@@ -1163,7 +1428,7 @@ let () =
   run "a theory read only for a diagnostic's suggestion is not a dependency" (fun () ->
       let root, _ = workspace () in
       let environment = Research_environment.create ~jobs:1 ~before_install:ignore
-          ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let write name text =
         let path = Filename.concat root (name ^ ".grd") in
         Out_channel.with_open_bin path (fun channel -> output_string channel text);
@@ -1201,7 +1466,7 @@ let () =
            /// True.\nlemma between: shows ⊤ by (truth)\n/// Unprovable too.\nlemma second: shows ⊥ by (truth)\n" name in
       let left = failing "Left" and right = failing "Right" in
       let environment = Research_environment.create ~jobs:2 ~before_install:ignore
-          ~build:"test" ~root (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
       let edit path text = {Research_edits.uri = Workspace.uri_of_path path; version = None; base_digest = None;
                             move_from = None; content = Research_edits.Text text} in
       let progress = Research_progress.create () and lock = Mutex.create () in
@@ -1223,10 +1488,17 @@ let () =
           | _ -> failwith "the failing edits were prepared"
           | exception Tool_failure.Failed failure -> failure) in
       check_eq "the edits are refused with every error" ~show:Tool_failure.Code.to_string Commit_errors refusal.code;
+      (* Each theory's two failures say the same, so each is told once with
+         its count and the place of the other. *)
       check "each theory's second failure, hidden by its first, is found"
         (contains refusal.error "Left" && contains refusal.error "Right"
          && List.length (List.filter (fun line -> String.starts_with ~prefix:"- " line)
-                           (String.split_on_char '\n' refusal.error)) = 4);
+                           (String.split_on_char '\n' refusal.error)) = 2
+         && contains refusal.error "(and 1 more with the same message: ");
+      check_eq "each is counted twice, with the other place" ~show:(String.concat "; ") ["2, 1"; "2, 1"]
+        (List.map (fun entry ->
+             Printf.sprintf "%d, %d" (J.as_integer (J.member "count" entry))
+               (List.length (J.elements Fun.id (J.member "alsoAt" entry)))) refusal.errors);
       check_eq "both failed theories are surveyed" ~show:(String.concat ", ") ["Left"; "Right"]
         (List.sort_uniq String.compare !surveying);
       let field name json = J.member_opt name json in
@@ -1244,4 +1516,198 @@ let () =
          && !during <> []);
       check "once every survey has ended, nothing is under way"
         (J.member "theories" (Research_progress.json progress) = J.Array []));
+  (* An edit that breaks many importers in one way says it once. *)
+  run "importers broken with one message are named together" (fun () ->
+      let root, _ = workspace () in
+      let write name text =
+        let path = Filename.concat root (name ^ ".grd") in
+        Out_channel.with_open_bin path (fun channel -> output_string channel text);
+        path in
+      let environment = Research_environment.create ~jobs:2 ~before_install:ignore
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let library = write "Lib" "theory Lib where\ndef beacon : prop \u{2192} prop where beacon p = p\n" in
+      let user name = Printf.sprintf "theory %s where\nimport Lib\nlemma used: shows Lib.beacon \u{22A4} = Lib.beacon \u{22A4} by auto\n" name in
+      let users = List.map (fun name -> name, write name (user name)) ["First"; "Second"; "Third"] in
+      ignore (Research_environment.load_imports environment
+                (List.map (fun (name, _) -> Graded.Theory_name.of_string name) users));
+      let failure = match Research_edits.prepare environment ~dependants:true
+                            [{Research_edits.uri = Workspace.uri_of_path library; version = None; base_digest = None;
+                              move_from = None; content = Research_edits.Text "theory Lib where\n"}] with
+        | _ -> failwith "the breaking edit was prepared"
+        | exception Tool_failure.Failed failure -> failure in
+      check_eq "the edit is refused for breaking its importers" ~show:Tool_failure.Code.to_string Commit_breaks failure.code;
+      check ("the three importers are one line: " ^ failure.error)
+        (contains failure.error "and 2 other theories with the same message ("
+         && List.length (List.filter (fun line -> String.starts_with ~prefix:"- " line)
+                           (String.split_on_char '\n' failure.error)) <= 1));
+  (* The theories beneath one failed import are each refused with the
+     import's failure, which is the same text for each. *)
+  run "files blocked beneath one failed import share its failure" (fun () ->
+      let root, _ = workspace () in
+      let write name text =
+        let path = Filename.concat root (name ^ ".grd") in
+        Out_channel.with_open_bin path (fun channel -> output_string channel text);
+        path in
+      let environment = Research_environment.create ~jobs:2 ~before_install:ignore
+          ~build:"test" ~workspace:(Graded_editor.Workspace.create root) (Graded.Foundation.create (Graded.Bootstrap.create ())) in
+      let edit path text = {Research_edits.uri = Workspace.uri_of_path path; version = None; base_digest = None;
+                            move_from = None; content = Research_edits.Text text} in
+      let broken = write "Broken" "/// Fails.\ntheory Broken where\n" in
+      let above name = write name (Printf.sprintf "/// Imports.\ntheory %s where\nimport Broken\n" name) in
+      let first = above "First" and second = above "Second" in
+      let refusal = match Research_edits.prepare ~every_error:true environment ~dependants:false
+                            [edit broken "/// Fails.\ntheory Broken where\n/// Unprovable.\nlemma bad: shows ⊥ by (truth)\n";
+                             edit first "/// Imports.\ntheory First where\nimport Broken\n";
+                             edit second "/// Imports.\ntheory Second where\nimport Broken\n"] with
+        | _ -> failwith "the failing edits were prepared"
+        | exception Tool_failure.Failed failure -> failure in
+      check_eq "the edits are refused with every error" ~show:Tool_failure.Code.to_string Commit_errors refusal.code;
+      check "the failure tells each diagnostic once, in errors, not again beside them" (refusal.diagnostic = None);
+      let blocked = List.filter (fun entry -> J.member "status" entry = J.String "blocked") refusal.errors in
+      check_eq "the two blocked files are one entry" ~show:string_of_int 1 (List.length blocked);
+      (match blocked with
+       | [entry] ->
+           check_eq "counted twice" ~show:string_of_int 2 (J.as_integer (J.member "count" entry));
+           check_eq "the files are named together"
+             ~show:(String.concat ", ") ["First"; "Second"]
+             (List.sort String.compare
+                (J.as_string (J.member "theory" entry) :: List.map J.as_string (J.elements Fun.id (J.member "alsoTheories" entry))))
+       | _ -> ());
+      check "the text names both beside one failure"
+        (contains refusal.error "- First, Second, blocked beneath a failed import:"
+         || contains refusal.error "- Second, First, blocked beneath a failed import:"));
+  run "a library's session reads the theories of its requirements and changes only its own" (fun () ->
+      let shelf = temporary_directory "graded-libraries-" in
+      let library directory manifest theories =
+        let root = Filename.concat shelf directory in
+        Unix.mkdir root 0o700;
+        Out_channel.with_open_bin (Filename.concat root Library.manifest_file) (fun channel -> output_string channel manifest);
+        List.iter (fun (theory, text) ->
+            let path = Filename.concat root (Workspace.file (Graded.Theory_name.of_string theory)) in
+            ignore (Workspace.create_parents (Workspace.create root) path);
+            Out_channel.with_open_bin path (fun channel -> output_string channel text)) theories;
+        root in
+      let core = library "core" {|{"name": "core", "namespaces": ["Sets"]}|} ["Sets.Basic", "theory Sets.Basic where\n"] in
+      let sail = library "sail" {|{"name": "sail", "requires": ["core"], "namespaces": ["Language.Sail"]}|}
+          ["Language.Sail.Basic", "theory Language.Sail.Basic where\nimport Sets.Basic\n"] in
+      let model = library "model" {|{"name": "model", "requires": ["sail"], "namespaces": ["Model"]}|}
+          ["Model.Model", "theory Model.Model where\nimport Model.Spec public\n"; "Model.Spec", "theory Model.Spec where\n"] in
+      let libraries = match Library.resolve ~search:[shelf] model with Ok libraries -> libraries | Error message -> failwith message in
+      let workspace = Library.workspace libraries in
+      let base = Graded.Foundation.create (Graded.Bootstrap.create ()) in
+      let authority = Graded.Theory_loader.authority ~source_exists:(Workspace.readable workspace)
+          ~admit:(Library.admits libraries) base in
+      let environment = Research_environment.create ~jobs:1 ~authority ~before_install:ignore ~build:"test" ~workspace base in
+      let spec = Filename.concat model "Model/Spec.grd" in
+      let prepare path text = Research_edits.prepare environment ~dependants:false
+          [{uri = Workspace.uri_of_path path; version = None; base_digest = None; move_from = None; content = Research_edits.Text text}] in
+      let refusal outcome = match outcome () with
+        | _ -> failwith "the edit was prepared"
+        | exception Tool_failure.Failed failure -> failure in
+      (match prepare spec "theory Model.Spec where\n\nimport Language.Sail.Basic\n" with
+       | [edit], _ -> check "a theory importing a requirement's theory, read from its root, checks" edit.verdict.complete
+       | _ -> failwith "expected one prepared edit");
+      (match prepare spec "theory Model.Spec where\n\nimport Sets.Basic\n" with
+       | _ -> check "an import from a library not required is refused" false
+       | exception Graded.Diagnostic.Rejected diagnostic ->
+           check_eq "an import from a library not required is refused at the import" ~show:Fun.id "import.boundary"
+             (Graded.Diagnostic.code_name diagnostic.code);
+           check ("the refusal says which requirement to add: " ^ diagnostic.message)
+             (contains diagnostic.message "add \"core\" to the requirements"));
+      let foreign = refusal (fun () -> prepare (Filename.concat sail "Language/Sail/Basic.grd") "theory Language.Sail.Basic where\n") in
+      check_eq "an edit in a requirement's root is refused" ~show:Tool_failure.Code.to_string Commit_read_only foreign.code;
+      check ("the refusal names the library and its root: " ^ foreign.error)
+        (contains foreign.error "belongs to the library sail" && contains foreign.error sail);
+      let unexported = refusal (fun () -> prepare (Filename.concat model "Model/Extra.grd") "theory Model.Extra where\n") in
+      check_eq "the library's own directories keep complete owners" ~show:Tool_failure.Code.to_string Commit_structure
+        unexported.code;
+      check ("the refusal names the owner's missing export: " ^ unexported.error)
+        (contains unexported.error "Model.Model: missing public import Model.Extra");
+      let created = refusal (fun () -> prepare (Filename.concat core "Sets/Extra.grd") "theory Sets.Extra where\n") in
+      check_eq "a new theory in a requirement's namespace is refused" ~show:Tool_failure.Code.to_string Commit_read_only created.code;
+      check "the requirements' files are unchanged"
+        (In_channel.with_open_bin (Filename.concat sail "Language/Sail/Basic.grd") In_channel.input_all
+         = "theory Language.Sail.Basic where\nimport Sets.Basic\n" && not (Sys.file_exists (Filename.concat core "Sets/Extra.grd"))));
+  run "a batch moves theories unchanged into a library it creates, checked whole" (fun () ->
+      let shelf = temporary_directory "graded-move-" in
+      let math = Filename.concat shelf "math" and sail = Filename.concat shelf "sail" in
+      let write path text =
+        ignore (Workspace.create_parents (Workspace.create shelf) path);
+        Out_channel.with_open_bin path (fun channel -> output_string channel text) in
+      let theory root name = Filename.concat root (Workspace.file (Graded.Theory_name.of_string name)) in
+      Unix.mkdir math 0o700;
+      write (Filename.concat math Library.manifest_file) {|{"name": "math", "namespaces": ["Language", "Prelude"]}|};
+      let umbrella = "theory Language.Language where\n\nimport Language.Other public\nimport Language.Sail.Sail public\n" in
+      List.iter (fun (name, text) -> write (theory math name) text)
+        ["Prelude.Prelude", "theory Prelude.Prelude where\n";
+         "Language.Language", umbrella;
+         "Language.Other", "theory Language.Other where\n";
+         "Language.Sail.Sail", "theory Language.Sail.Sail where\n\nimport Language.Sail.Basic public\n";
+         "Language.Sail.Basic", "theory Language.Sail.Basic where\n\nimport Language.Other\n"];
+      let session writable =
+        let libraries = match Library.span ~search:[shelf] ~writable math with
+          | Ok libraries -> libraries | Error message -> failwith message in
+        let workspace = Library.workspace libraries in
+        let base = Graded.Foundation.create (Graded.Bootstrap.create ()) in
+        let authority = Graded.Theory_loader.authority ~source_exists:(Workspace.readable workspace)
+            ~admit:(Library.admits libraries) base in
+        libraries, Research_environment.create ~jobs:1 ~authority ~before_install:ignore ~libraries ~build:"test" ~workspace base in
+      let digest path = Workspace.digest (In_channel.with_open_bin path In_channel.input_all) in
+      let file ?move_from path content =
+        {Research_edits.uri = Workspace.uri_of_path path; version = None; base_digest = None; move_from; content} in
+      let manifest text = file (Filename.concat sail Library.manifest_file) (Research_edits.Text text) in
+      let relocate name = file (theory sail name) Research_edits.Relocate
+          ~move_from:{Research_edits.uri = Workspace.uri_of_path (theory math name); base_digest = digest (theory math name)} in
+      let sail_manifest = {|{"name": "sail", "requires": ["math"], "namespaces": ["Language.Sail"]}|} in
+      let unwired = file (theory math "Language.Language") (Research_edits.Text "theory Language.Language where\n\nimport Language.Other public\n") in
+      let refused environment files = match Research_edits.prepare ~publication:Research_edits.Batch_member environment ~dependants:true files with
+        | _ -> failwith "the batch was prepared"
+        | exception Tool_failure.Failed failure -> failure in
+      let _, closed = session [] in
+      let unnamed = refused closed [manifest sail_manifest; relocate "Language.Sail.Basic"; relocate "Language.Sail.Sail"; unwired] in
+      check ("a library the session does not name writable is not created: " ^ unnamed.error)
+        (unnamed.code = Commit_structure && contains unnamed.error "sail");
+      let libraries, environment = session ["sail"] in
+      let partial = refused environment [manifest sail_manifest; relocate "Language.Sail.Basic"; unwired] in
+      check_eq "a batch leaving a theory beneath the root of a library that no longer owns it is refused"
+        ~show:Tool_failure.Code.to_string Commit_structure partial.code;
+      check ("the refusal names the theory left behind: " ^ partial.error)
+        (contains partial.error "Language.Sail.Sail: the library sail owns it");
+      let unmanifested = refused environment [relocate "Language.Sail.Basic"; relocate "Language.Sail.Sail"; unwired] in
+      check ("a move without the manifest that gives the theory another library is refused: " ^ unmanifested.error)
+        (contains unmanifested.error "outside the root of this library");
+      let built_on = refused environment [manifest sail_manifest; relocate "Language.Sail.Basic"; relocate "Language.Sail.Sail";
+                                          file (theory math "Language.Other") (Research_edits.Text "theory Language.Other where\n\nimport Language.Sail.Basic\n");
+                                          unwired] in
+      check ("an import the libraries no longer admit is refused: " ^ built_on.error)
+        (built_on.code = Commit_structure && contains built_on.error "which is built on math");
+      let moved = Workspace.digest (In_channel.with_open_bin (theory math "Language.Sail.Basic") In_channel.input_all) in
+      let edits, _ = match Research_edits.prepare ~publication:Research_edits.Batch_member environment ~dependants:true
+                             [manifest sail_manifest; relocate "Language.Sail.Basic"; relocate "Language.Sail.Sail"; unwired] with
+        | prepared -> prepared
+        | exception Tool_failure.Failed failure -> failwith ("the move was refused: " ^ failure.error) in
+      check_eq "each member is of its kind" ~show:(String.concat ", ")
+        ["manifest"; "relocation"; "relocation"; "theory"]
+        (List.map (fun (edit : Research_edits.edit) -> match edit.kind with
+             | Manifest -> "manifest" | Relocation -> "relocation" | Theory_file -> "theory") edits);
+      check "every member is appliable" (List.for_all (fun (edit : Research_edits.edit) -> edit.verdict.complete) edits);
+      let receipt = Research_apply.apply_batch environment ~token:"move" ~key:"move"
+          (List.mapi (fun index edit -> string_of_int index, edit) edits) in
+      check "the manifest is written" (Sys.file_exists (Filename.concat sail Library.manifest_file));
+      check_eq "the directory the moves emptied in the old library is removed" ~show:(String.concat ",")
+        [Workspace.uri_of_path (Filename.concat math "Language/Sail")]
+        (J.field "removedDirectories" (J.elements J.as_string) receipt);
+      check "the old library keeps its other theories' directory"
+        (Sys.file_exists (theory math "Language.Other"));
+      check "the moved theories leave the old root"
+        (not (Sys.file_exists (theory math "Language.Sail.Basic")) && not (Sys.file_exists (theory math "Language.Sail.Sail")));
+      check_eq "a moved theory keeps its text" ~show:Fun.id moved (digest (theory sail "Language.Sail.Basic"));
+      check_eq "the session's libraries are those the batch made" ~show:(Option.value ~default:"none") (Some "sail")
+        (Option.map (fun (manifest : Library.manifest) -> manifest.name)
+           (Library.owner libraries (Graded.Theory_name.of_string "Language.Sail.Basic")));
+      check "the session reads a moved theory from its new root"
+        (Workspace.path (Library.workspace libraries) (Graded.Theory_name.of_string "Language.Sail.Basic")
+         = Ok (theory sail "Language.Sail.Basic"));
+      check "the moved library passes the whole audit"
+        ((Library_wiring.audit ~search:[shelf] sail).errors = []));
   finish ()

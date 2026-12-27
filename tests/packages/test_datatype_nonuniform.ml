@@ -111,6 +111,12 @@ by (cases q) auto
         "types declared together cannot be nonuniform";
       refused "a field storing the parameter outside a container" "data weird α = Stop | Weird (α → bool) (weird (α × α))"
         "has a field of type α → bool, which must store α in a certified container");
+  run "a constructor recursive at larger arguments, declared first, does not lead the inhabitance search astray" (fun () ->
+      let spec = group "reversed_seq" [ constructor "Reversed_cons" [ Field alpha; at [ pair alpha ] ];
+                                        constructor "Reversed_nil" [] ] in
+      let group, charged = work (fun () -> Package.define_group environment spec) in
+      check "the base case is found, without a premise" (Syntax.is_exists (conclusion (List.hd group.inhabited)));
+      check "the declaration's work stays bounded" (charged < 20_000_000));
   run "a sequence of pairs of pairs" (fun () ->
       let seq = List.hd (Package.define_types environment seq_spec) in
       same_statement "cases" "∀d. d = Nil ∨ (∃x1 x2. d = Cons x1 x2)" seq.cases;

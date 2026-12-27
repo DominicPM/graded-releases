@@ -69,7 +69,10 @@ let () =
       fails_reporting "the role is named" "less = lift must have type α → α → bool"
         (fun () -> success (checked ~less:"lift" laws)));
   run "smt links a condition decided by drop to the condition by the vocabulary's law" (fun () ->
-      ignore (success (chosen "(at grade C) ")));
+      let theory = (success (chosen "(at grade C) ")).Theory_document.theory in
+      let theorem = List.hd (Option.get (Theory.resolve_fact theory (Ident.of_string "chosen"))).theorems in
+      check "the choice is proved at the grade its lemma states, within C"
+        (World.leq (Kernel.grade theorem) World.classical && Kernel.hypotheses theorem = []));
   run "the law of drop is not asserted where the goal's grade does not admit it" (fun () ->
       fails_reporting "the engine finds a model" "smt: the engine found a model of the assertions"
         (fun () -> success (chosen "")));

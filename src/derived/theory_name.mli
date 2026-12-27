@@ -33,3 +33,6 @@ val equal : t -> t -> bool
 
 val compare : t -> t -> int
 (** As {!Ident.compare}. *)
+
+val compare_spelling : t -> t -> int
+(** As {!Ident.compare_spelling}: by the names as {!to_string} writes them. *)

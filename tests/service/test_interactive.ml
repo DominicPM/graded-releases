@@ -544,9 +544,9 @@ qed
         (match cancelled with reply :: _ -> member "error" reply | [] -> Null);
       let hurried = fst (check_text ~search_work:0 text) in
       let partial = search hurried "zzzz_nothing" in
-      check_eq "an exhausted work limit reports an incomplete, truncated search" ~show:encode
-        (Array [Bool false; Bool true; Bool true])
-        (Array [member "complete" partial; member "truncated" partial;
+      check_eq "an exhausted work limit reports an incomplete search" ~show:encode
+        (Array [Bool false; Bool true])
+        (Array [member "complete" partial;
                 Bool (String.starts_with ~prefix:"Every fact was searched by name, but the search reached its work limit"
                         (as_string (member "message" partial)))]);
       check_eq "a name match is found however little work remains for statements" ~show:encode
@@ -562,9 +562,9 @@ qed
       check_eq "an unlimited search is complete" ~show:encode (Bool true) (member "complete" full);
       let beyond = Proof_tools.search_context warm Queries.Plain ~theory:base ~abbreviations:[]
           ~fixed:[] ~goal:None ~local:[] {Proof_tools.default_query with offset = max_int; limit = 20} in
-      check_eq "a page beyond the integer boundary is empty and not truncated" ~show:encode
-        (Array [Array []; Bool false; Bool true])
-        (Array [member "items" beyond; member "truncated" beyond; member "complete" beyond]);
+      check_eq "a page beyond the integer boundary is empty and complete" ~show:encode
+        (Array [Array []; Bool true])
+        (Array [member "items" beyond; member "complete" beyond]);
       check "the out-of-range page has no next offset" (member_opt "nextOffset" beyond = None);
       let cold = direct ~work:300 (Proof_tools.renderings ()) "zero" in
       check_eq "a limited search stops before the last statement" ~show:encode (Bool false) (member "complete" cold);

@@ -291,7 +291,7 @@ by (compute (opaque (λn : ℕ. n + 1)))|});
       check "a genuinely stronger computation equation is refused"
         (match Computation.compute_conversion environment (goal World.intuitionistic) [stronger] input with
          | _ -> false
-         | exception Refusal.Refused message -> contains message "stronger grade");
+         | exception Refusal.Refused {reason = message; _} -> contains message "stronger grade");
       let proof = Computation.compute_conversion environment (goal World.classical) [stronger] input in
       check "the equation is used within its actual grade"
         (Kernel.grade proof = World.classical && Kernel.hypotheses proof = []
@@ -386,7 +386,9 @@ lemma bounded:
 by (compute (limit 2000))
 |} in
       match Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Bounded" text with
-      | _ -> ()
+      | entry ->
+          check "the comparisons are proved, closed and at grade I"
+            (List.exists closed_constructive (Theory.fact entry.theory (Ident.of_string "Bounded.bounded")).theorems)
       | exception Failure message -> check ("the comparisons are decided: " ^ message) false);
   run "a value built at a class is the value written at its instance" (fun () ->
       (* [zeros] builds its [0] at a linear ordered field; at ℚ that zero is
@@ -410,6 +412,8 @@ lemma zero_list:
 by compute
 |} in
       match Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "Zeros" text with
-      | _ -> ()
+      | entry ->
+          check "the list equation is proved, closed and at grade I"
+            (List.exists closed_constructive (Theory.fact entry.theory (Ident.of_string "Zeros.zero_list")).theorems)
       | exception Failure message -> check ("the generic zero is the zero of ℚ: " ^ message) false);
   finish ()

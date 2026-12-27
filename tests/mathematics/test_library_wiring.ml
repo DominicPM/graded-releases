@@ -11,6 +11,18 @@ let base = [document "Prelude.Prelude" ""; document "Standard" "import A.A publi
             document "A.A" "import A.Leaf public"; document "A.Leaf" ""]
 
 let () =
+  run "a manifest's namespaces own exactly the library's theories" (fun () ->
+      let directory = temporary_directory "graded-library-namespaces" in
+      let write name text = Out_channel.with_open_text (Filename.concat directory name) (fun out -> output_string out text) in
+      List.iter (fun name -> Unix.mkdir (Filename.concat directory name) 0o700) ["A"; "B"];
+      write Graded_editor.Library.manifest_file {|{"name": "sample", "namespaces": ["A", "Gone"]}|};
+      write "A/Leaf.grd" "theory A.Leaf where\n";
+      write "B/Other.grd" "theory B.Other where\n";
+      let errors = (Library_wiring.audit directory).errors in
+      let has fragment = List.exists (fun error -> contains error fragment) errors in
+      check "an unowned theory" (has "B.Other: no namespace of library.json owns it");
+      check "an empty namespace" (has "the namespace Gone owns no theory");
+      check "an owned theory" (not (has "A.Leaf: no namespace")));
   run "library scans include published theories and exclude private workspace state" (fun () ->
       let directory = temporary_directory "graded-library-scan" in
       let directories = ["Algebra"; ".graded"; ".graded/research"; "Algebra/.private"] in
@@ -78,11 +90,13 @@ let () =
         Out_channel.with_open_text path (fun out -> output_string out ("theory " ^ name ^ " where\n" ^ body)) in
       List.iter (fun (name, body) -> write name body)
         ["Prelude.Prelude", ""; "Standard", "import A.A public\n"; "A.A", "import A.Leaf public\n"; "A.Leaf", ""];
+      let workspace = Graded_editor.Workspace.create root in
       check "a library is a root that supplies the prelude"
-        (Library_wiring.is_library root && not (Library_wiring.is_library (Filename.concat root "A")));
+        (Library_wiring.is_library workspace
+         && not (Library_wiring.is_library (Graded_editor.Workspace.create (Filename.concat root "A"))));
       let header name body = name, Some (snd (document name body)) in
       let audit changes names =
-        Library_wiring.audit_change ~before:(Library_wiring.disk root) ~after:(Library_wiring.disk ~changes root) names in
+        Library_wiring.audit_change ~before:(Library_wiring.disk workspace) ~after:(Library_wiring.disk ~changes workspace) names in
       let lemma = "/// A fact.\nlemma fact: shows ⊤ by truth\n" in
       check_eq "an edit that keeps the structure is clean" ~show:(String.concat "; ") []
         (audit [header "A.Leaf" lemma] ["A.Leaf"]);
@@ -111,7 +125,7 @@ let () =
         (let changes = [header "A.B.Deep" ""; header "A.B.B" "import A.B.Deep public\n";
                         header "A.A" "import A.B.B public\nimport A.Leaf public\n"]
          and names = ["A.B.Deep"; "A.B.B"; "A.A"] in
-         (List.filter (String.starts_with ~prefix:"A.B:") (Library_wiring.conventions (Library_wiring.disk ~changes root) names),
+         (List.filter (String.starts_with ~prefix:"A.B:") (Library_wiring.conventions (Library_wiring.disk ~changes workspace) names),
           audit changes names));
       check_eq "an ordinary theory importing a directory's owner" ~show:(String.concat "; ")
         ["A.Leaf: imports the directory owner A.A rather than the theories that own what it uses"]
@@ -136,10 +150,94 @@ let () =
              ["A.LeafLaws"; "A.A"] in
          Sys.remove (Filename.concat root "A/LeafSemantics.grd"); write "A.A" "import A.Leaf public\n"; found);
       check "the conventions an unchanged theory breaks are reported for it"
-        (List.mem "A.Leaf: mul_comm abbreviates multiply as mul" (Library_wiring.conventions (Library_wiring.disk root) ["A.Leaf"]));
+        (List.mem "A.Leaf: mul_comm abbreviates multiply as mul" (Library_wiring.conventions (Library_wiring.disk workspace) ["A.Leaf"]));
       write "A.Leaf" "";
       (* A defect where the change does not act is not its own. *)
       write "Standard" "";
       check_eq "an edit inside a directory leaves an incomplete root alone" ~show:(String.concat "; ") []
         (audit [header "A.Leaf" lemma] ["A.Leaf"]));
+  run "each library is audited at and below its namespaces, across its requirements" (fun () ->
+      (* core supplies the prelude; model owns a subtree nested in core's
+         Language; logic owns Language.Model, whose owner re-exports model's
+         subtree. *)
+      let shelf = temporary_directory "graded-library-shelf" in
+      let write library name body =
+        let root = Filename.concat shelf library in
+        let path = Filename.concat root (String.concat "/" (String.split_on_char '.' name) ^ ".grd") in
+        ignore (List.fold_left (fun directory part ->
+            let directory = Filename.concat directory part in
+            (try Unix.mkdir directory 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()); directory)
+            shelf (library :: List.rev (List.tl (List.rev (String.split_on_char '.' name)))));
+        Out_channel.with_open_text path (fun out -> output_string out ("theory " ^ name ^ " where\n" ^ body)) in
+      let manifest library text =
+        Out_channel.with_open_text (Filename.concat (Filename.concat shelf library) Graded_editor.Library.manifest_file)
+          (fun out -> output_string out text) in
+      List.iter (fun (name, body) -> write "core" name body)
+        ["Prelude.Prelude", ""; "Standard", "import Language.Language public\n";
+         "Language.Language", "import Language.Basic public\n"; "Language.Basic", ""];
+      List.iter (fun (name, body) -> write "model" name body)
+        ["Language.Model.Spec.Spec", "import Language.Model.Spec.Basic public\n";
+         "Language.Model.Spec.Basic", "import Language.Basic\n"];
+      List.iter (fun (name, body) -> write "logic" name body)
+        ["Language.Model.Model", "import Language.Model.Proof.Proof public\nimport Language.Model.Spec.Spec public\n";
+         "Language.Model.Proof.Proof", "import Language.Model.Proof.Rules public\n";
+         "Language.Model.Proof.Rules", "import Language.Model.Spec.Basic\n"];
+      manifest "core" {|{"name": "core", "namespaces": ["Language", "Prelude", "Standard"]}|};
+      manifest "model" {|{"name": "model", "requires": ["core"], "namespaces": ["Language.Model.Spec"]}|};
+      manifest "logic" {|{"name": "logic", "requires": ["core", "model"], "namespaces": ["Language.Model"]}|};
+      let errors library = (Library_wiring.audit ~search:[shelf] (Filename.concat shelf library)).errors in
+      List.iter (fun library ->
+          check_eq ("the library " ^ library ^ " is wired") ~show:(String.concat "; ") [] (errors library))
+        ["core"; "model"; "logic"];
+      check_eq "the logic's namespace is reached from its owner" ~show:string_of_int 3
+        (Library_wiring.audit ~search:[shelf] (Filename.concat shelf "logic")).reachable;
+      let owners library = match Graded_editor.Library.resolve ~search:[shelf] (Filename.concat shelf library) with
+        | Ok resolved -> Library_wiring.owners resolved
+        | Error message -> failwith message in
+      check_eq "a library governing its root is reached from its owner" ~show:(String.concat ", ")
+        ["Standard"] (owners "core");
+      check_eq "another from its namespaces' owners" ~show:(String.concat ", ")
+        ["Language.Model.Spec.Spec"] (owners "model");
+      check_eq "and only from those of its own" ~show:(String.concat ", ") ["Language.Model.Model"] (owners "logic");
+      write "logic" "Language.Model.Model" "import Language.Model.Proof.Proof public\n";
+      check_eq "a namespace's owner re-exports the subtree a requirement owns" ~show:(String.concat "; ")
+        ["Language.Model.Model: missing public import Language.Model.Spec.Spec"] (errors "logic");
+      write "logic" "Language.Model.Model" "import Language.Model.Proof.Proof public\nimport Language.Model.Spec.Spec public\n";
+      write "model" "Language.Model.Spec.Basic" "import Language.Model.Proof.Rules\n";
+      check_eq "a library does not see the libraries built on it" ~show:(String.concat "; ")
+        ["Language.Model.Spec.Basic: unknown import Language.Model.Proof.Rules"] (errors "model");
+      write "model" "Language.Model.Spec.Basic" "import Language.Basic\n";
+      write "logic" "Language.Model.Proof.Rules" "import Language.Basic\nimport Language.Model.Spec.Basic\n";
+      manifest "logic" {|{"name": "logic", "requires": ["model"], "namespaces": ["Language.Model"]}|};
+      check_eq "a library imports only from the libraries it requires, the prelude's included" ~show:(String.concat "; ")
+        ["Language.Model.Proof.Rules: the theory Language.Model.Proof.Rules of the library logic cannot import \
+          Language.Basic of the library core, which logic does not require; add \"core\" to the requirements in its library.json";
+         "library root: the implicit prelude cannot be imported: the theory Language.Model.Model of the library logic \
+          cannot import Prelude.Prelude of the library core, which logic does not require; add \"core\" to the \
+          requirements in its library.json"]
+        (errors "logic");
+      manifest "logic" {|{"name": "logic", "requires": ["core", "model"], "namespaces": ["Language.Model"]}|};
+      write "logic" "Language.Model.Proof.Rules" "import Language.Model.Spec.Basic\n";
+      write "logic" "Language.Model.Proof.Stray" "";
+      write "logic" "Language.Model.Spec.Extra" "";
+      check_eq "an unexported theory, and one of another library's namespace" ~show:(String.concat "; ")
+        ["Language.Model.Proof.Proof: missing public import Language.Model.Proof.Stray";
+         "Language.Model.Proof.Stray: unreachable from the owners of the library's namespaces, Language.Model.Model";
+         "Language.Model.Spec.Extra: the library model owns it, beneath its own root"]
+        (errors "logic");
+      Sys.remove (Filename.concat shelf "logic/Language/Model/Spec/Extra.grd");
+      Sys.remove (Filename.concat shelf "logic/Language/Model/Proof/Stray.grd");
+      let workspace = match Graded_editor.Library.resolve ~search:[shelf] (Filename.concat shelf "logic") with
+        | Ok libraries -> Graded_editor.Library.workspace libraries
+        | Error message -> failwith message in
+      check "a resolved library is a library without the prelude" (Library_wiring.is_library workspace);
+      let header name body = name, Some (snd (document name body)) in
+      let audit changes names =
+        Library_wiring.audit_change ~before:(Library_wiring.disk workspace) ~after:(Library_wiring.disk ~changes workspace) names in
+      check_eq "a change to a namespace's owner keeps the required subtree" ~show:(String.concat "; ")
+        ["Language.Model.Model: missing public import Language.Model.Spec.Spec"]
+        (audit [header "Language.Model.Model" "import Language.Model.Proof.Proof public\n"] ["Language.Model.Model"]);
+      check_eq "a new theory its owner does not export" ~show:(String.concat "; ")
+        ["Language.Model.Proof.Proof: missing public import Language.Model.Proof.New"]
+        (audit [header "Language.Model.Proof.New" ""] ["Language.Model.Proof.New"]));
   finish ()

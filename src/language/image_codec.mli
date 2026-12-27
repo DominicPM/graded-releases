@@ -4,8 +4,9 @@
     {!Kernel.Image}, so that each kernel object is recorded once, however it
     was shared, and read back as one shared value: a theorem up to
     {!Kernel.Image.recorded_alike}, a term up to {!Kernel.term_equal} and a
-    type up to its structure. Ranges store offsets within a particular
-    source. Readers check every reference and refuse
+    type up to its structure. Ranges of the theory's own source store
+    offsets in it, and those of an import positions relative to a command
+    of it ({!range}). Readers check every reference and refuse
     malformed input with {!Malformed}; rebuilding a kernel object fails as
     {!Kernel.Image} does when its declarations have changed. *)
 
@@ -28,9 +29,26 @@ val malformed : string -> 'a
 
 type writer
 
-val writer : source:Source.t -> ?imported:(Source.t -> Theory_name.t option) -> unit -> writer
+val writer : source:Source.t -> ?imported:(Source.t -> (Theory_name.t * Command_anchors.t) option) -> unit -> writer
 (** A writer for the theory whose source this is. [imported] resolves
-    snapshots from the checked import closure to their theory names. *)
+    snapshots from the checked import closure to their theory names and
+    their commands' anchors. *)
+
+val digest_writer :
+  anchors:Command_anchors.t -> source:Source.t -> ?imported:(Source.t -> (Theory_name.t * Command_anchors.t) option) ->
+  unit -> writer
+(** A writer whose stream is digested ({!digest}) rather than read back: an
+    interface digest. Each range of the theory's own source is recorded by
+    the anchor of its start among [anchors], as a writer records a range of
+    an import ({!range}), so that neither an edit moving the command as a
+    whole nor one inside its body changes a range over the whole command. A
+    value given to {!shared} again is recorded in full again, not by
+    reference. *)
+
+val encoding : writer -> bool
+(** Whether the writer records bytes to be read back ({!writer}), not a
+    digest ({!digest_writer}). A digest may leave out what is a function of
+    what it records. *)
 
 val int : writer -> int -> unit
 (** A nonnegative integer. *)
@@ -44,8 +62,10 @@ val option : (writer -> 'a -> unit) -> writer -> 'a option -> unit
 val pair : (writer -> 'a -> unit) -> (writer -> 'b -> unit) -> writer -> 'a * 'b -> unit
 
 val range : writer -> Source.range -> unit
-(** A range of the writer's source, of an imported source by theory name, or of
-    any other source, whose text is recorded once for each snapshot
+(** A range of the writer's source; of an imported source by theory name and
+    by the anchor of the command its start lies in ({!Command_anchors}), so
+    that it is found again in that theory's source as it is when read, for
+    as long as the command is there; or of any other source, whose text is recorded once for each snapshot
     ({!Source.identity}): synthetic sources that share a URI keep their own
     texts. *)
 
@@ -67,6 +87,16 @@ val contents : writer -> origin:Kernel.signature -> Kernel.signature -> string
 (** The payload, then the kernel image of every recorded kernel object and
     of the declarations the signature makes beyond [origin]. *)
 
+val digest : writer -> origin:Kernel.signature -> Kernel.signature -> string
+(** The BLAKE2b-256 digest of what a {!digest_writer} wrote, with the
+    recorded theorems, terms and types as the kernel encodes them
+    ({!Kernel.Image.encode}), together with every declaration the
+    signature makes beyond [origin]: each type and term once for each
+    structure, and each declaration by its name and fingerprint. Neither
+    stamps nor physical sharing enter it: equal digests mean equal streams
+    over declarations of the same meaning, short of a collision of
+    BLAKE2. *)
+
 (** {1 Reading} *)
 
 type reader
@@ -76,18 +106,23 @@ val integer : string -> int ref -> int
     {!Malformed} for one that is truncated or too large for a nonnegative
     [int]. *)
 
-val kernel : string -> Kernel.Image.t * string
+type kernel
+(** A decoded kernel image with the bytes it was decoded from. *)
+
+val kernel : string -> kernel * string
 (** Split bytes {!contents} wrote into their kernel image and payload.
     Raises {!Malformed} where they are not such bytes. *)
 
+val decoded : kernel -> Kernel.Image.t
+
 val reader :
-  authority:Kernel.Image.authority -> source:Source.t -> ?imported_uri:(string -> Source.t option) ->
-  ?imported_theory:(Theory_name.t -> Source.t option) -> Kernel.Image.t -> Kernel.signature array -> string -> reader
+  authority:Kernel.Image.authority -> source:Source.t ->
+  ?imported_theory:(Theory_name.t -> (Source.t * Command_anchors.t) option) -> kernel -> Kernel.signature array -> string -> reader
 (** A reader of the payload whose kernel objects are rebuilt in the last of
     the signatures, the stages of making the image's declarations
     ({!Kernel.Image.stages}). Imported ranges use the checked source named
-    by [imported_theory]. Older records use [imported_uri] for exact URI
-    lookup. The reader refuses an imported range with no matching source. *)
+    by [imported_theory], at its command with the anchor's key. The reader
+    refuses an imported range with no matching source or command. *)
 
 val read_int : reader -> int
 val read_signed : reader -> int
@@ -99,6 +134,15 @@ val read_option : (reader -> 'a) -> reader -> 'a option
 val read_pair : (reader -> 'a) -> (reader -> 'b) -> reader -> 'a * 'b
 val read_range : reader -> Source.range
 val read_thm : reader -> Kernel.thm
+
+val read_thm_deferred : reader -> unit -> Kernel.thm
+(** Read a theorem's reference now and admit the theorem when the result is
+    first applied, as {!read_thm} would have, in the same signature and
+    shared with every other reference to it, safely for any domain. What
+    the reader keeps for that holds the image's kernel bytes, and its
+    decoded image only while something else does, decoding the bytes again
+    if need be. A refusal is raised then. *)
+
 val read_term : reader -> Kernel.term
 val read_type : reader -> Kernel.simple_type
 

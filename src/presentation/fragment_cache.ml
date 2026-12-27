@@ -189,7 +189,7 @@ let key cache ~name ~source ~registry ~imports =
          string buffer (Source.uri source); string buffer (digest (Source.text source));
          list (fun buffer (set : Tag_registry.set) ->
              string buffer set.name; string buffer set.list; string buffer set.title;
-             string buffer (match set.key_kind with Wikidata -> "wikidata" | Catalogue -> "catalogue" | Ordinal -> "ordinal");
+             string buffer (match set.key_kind with Wikidata -> "wikidata" | Catalogue -> "catalogue" | Ordinal -> "ordinal" | Keyless -> "none");
              string buffer set.link) buffer registry;
          list (pair string string) buffer
            (List.sort compare (List.map (fun (import, key) -> Theory_name.to_string import, key) imports)));

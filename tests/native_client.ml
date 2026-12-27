@@ -18,15 +18,21 @@ let output description program arguments =
 
 let execute description program arguments = ignore (output description program arguments)
 
+(* A client's run is an assertion: the client's own assertions check what
+   the generated code computed, and it exits successfully only when they all
+   hold. Its output, which says which one failed, is reported with it. *)
+let run_client description executable =
+  let result = Graded_host.Process_run.run ~limit ~description ~program:executable ~arguments:[] () in
+  let held = result.status = Unix.WEXITED 0 in
+  Check.check (if held then description ^ ": the client's assertions hold"
+               else Printf.sprintf "%s: the client's assertions hold, but it failed with\n%s" description result.output)
+    held;
+  if held then Some result.output else None
+
 (* Run [build] in a fresh private directory holding the candidate's
    artifacts, and remove the directory afterwards. *)
 let in_directory prefix (candidate : Native.candidate) build =
-  let directory = Filename.temp_file prefix "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  let rec remove path = match (Unix.lstat path).Unix.st_kind with
-    | Unix.S_DIR -> Sys.readdir path |> Array.iter (fun name -> remove (Filename.concat path name)); Unix.rmdir path
-    | _ -> Sys.remove path in
-  Fun.protect ~finally:(fun () -> remove directory) (fun () ->
+  Scratch.within prefix (fun directory ->
     List.iter (fun (artifact : Native.artifact) ->
         write (Filename.concat directory artifact.path) artifact.contents) candidate.artifacts;
     build directory)
@@ -51,7 +57,7 @@ let rust ?(external_client = false) ~client candidate =
         end in
       let executable = Filename.concat directory "client" in
       execute (Native_compiler.rust ()) (["--edition=2024"; path; "-o"; executable] @ arguments);
-      execute executable [])
+      ignore (run_client "native Rust client" executable))
 
 let ocaml ?(support = []) ~client candidate =
   in_directory "graded-native-ocaml-" candidate (fun directory ->
@@ -75,7 +81,7 @@ let ocaml ?(support = []) ~client candidate =
       write path ("open " ^ String.capitalize_ascii unit_name ^ "\n" ^ client);
       let executable = Filename.concat directory "client" in
       execute compiler (["-I"; directory; "-o"; executable] @ dependencies @ [cmo; path]);
-      execute executable [])
+      ignore (run_client "native OCaml client" executable))
 
 let formatted sources =
   let artifacts = List.map (fun (path, contents) -> {Native.path; contents; role = Source}) sources in
@@ -83,13 +89,23 @@ let formatted sources =
       execute "ocamlformat" (Native_compiler.ocamlformat ())
         (["--enable-outside-detected-project"; "--profile=default"; "--inplace"]
          @ List.map (fun (path, _) -> Filename.concat directory path) sources);
-      match List.filter_map (fun (path, contents) ->
+      let changed = List.filter_map (fun (path, contents) ->
           let laid_out = In_channel.with_open_bin (Filename.concat directory path) In_channel.input_all in
-          if laid_out = contents then None else Some (path, laid_out)) sources with
-      | [] -> ()
-      | (first, laid_out) :: _ as changed ->
-          failwith (Printf.sprintf "ocamlformat lays out %s differently; %s as\n%s"
-                      (String.concat ", " (List.map fst changed)) first laid_out))
+          if laid_out = contents then None else Some (path, laid_out)) sources in
+      Check.check (match changed with
+          | [] -> "ocamlformat lays out every unit as it is written"
+          | (first, laid_out) :: _ ->
+              Printf.sprintf "ocamlformat lays out %s differently; %s as\n%s"
+                (String.concat ", " (List.map fst changed)) first laid_out)
+        (changed = []))
+
+let rust_formatted text =
+  in_directory "graded-rustfmt-" {artifacts = [{Native.path = "lib.rs"; contents = text; role = Source}];
+                                  notices = []; assumptions = []; clones = []} (fun directory ->
+      let path = Filename.concat directory "lib.rs" in
+      execute "rustfmt" (Native_compiler.rustfmt ()) ["--edition"; "2024"; path];
+      let laid_out = In_channel.with_open_bin path In_channel.input_all in
+      Check.check_eq "rustfmt lays out the Rust as it is written" ~show:Fun.id laid_out text)
 
 (* The shared exact-arithmetic runtime: the crate that [tests/rust_runtime]
    builds once, and the module compiled per client from its source. *)
@@ -116,7 +132,7 @@ let exact_rust ?(preamble = "") ~client candidate =
         ["--edition=2021"; "-C"; "debug-assertions=on"; "-C"; "overflow-checks=on";
          "--extern"; "graded_rational=" ^ Filename.concat runtime "libgraded_rational.rlib";
          "-L"; "dependency=" ^ runtime; path; "-o"; executable];
-      execute executable [])
+      ignore (run_client "exact-arithmetic Rust client" executable))
 
 let runtime_module name =
   let runtime = Filename.concat (repository (Unix.realpath ".")) "runtimes/ocaml" in
@@ -149,4 +165,4 @@ let exact_ocaml ?(support = []) ?(observe = ignore) ~client candidate =
       execute compiler (["-I"; zarith; "-I"; directory; Filename.concat zarith "zarith.cmxa"; local "solver_control.cmx";
                          local "graded_rational.cmx"]
                         @ dependencies @ [local (unit_name ^ ".cmx"); local "client.ml"; "-o"; local "client"]);
-      observe (output "exact-arithmetic OCaml client" (local "client") []))
+      Option.iter observe (run_client "exact-arithmetic OCaml client" (local "client")))

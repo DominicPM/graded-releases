@@ -318,14 +318,16 @@ let theory_text ?wrap_finite_widths ~doc name imports body =
   translation_notice ?wrap_finite_widths () ^ "\n" ^ doc ^ "theory " ^ !theory_prefix ^ "." ^ name ^ " where\n"
   ^ String.concat "" (List.map (fun part -> "\n" ^ part ^ "\n") (List.filter (( <> ) "") [imports; body]))
 
-(* Written beside the destination and renamed over it, so that an
-   interrupted translation leaves each theory whole or untouched. *)
-let write path text =
-  let temporary = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
-  Fun.protect ~finally:(fun () -> try Sys.remove temporary with Sys_error _ -> ()) (fun () ->
-    let channel = open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] 0o644 temporary in
-    Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text);
-    Sys.rename temporary path)
+(* Every output of a translation is staged, and replaces or removes its
+   predecessor only when the translation completes, so that a refused or
+   interrupted translation leaves the earlier output whole and consistent. *)
+let staged = Staged_output.create ()
+
+let () = at_exit (fun () -> Staged_output.abandon staged)
+
+let write path text = Staged_output.write staged path text
+
+let remove_generated_file path = Staged_output.remove staged path
 
 (* Keep the include path as tracked by Sail. Two links to the same file
    can resolve that file's relative includes in different directories. *)
@@ -637,8 +639,7 @@ let plan_names model interface =
       @ List.filter_map (fun sail ->
           if List.mem sail registered then row "register" Naming.register sail else row "term" Naming.definition sail)
           (List.sort_uniq compare !terms) in
-    Out_channel.with_open_bin !plan_file (fun out ->
-      List.iter (fun line -> output_string out (line ^ "\n")) (List.sort compare rows))
+    write !plan_file (String.concat "" (List.map (fun line -> line ^ "\n") (List.sort compare rows)))
   end
 
 let show model =
@@ -770,10 +771,6 @@ let state_output_paths () =
       List.map shard_file_path subjects)
     else [] in
   List.sort_uniq String.compare (possible @ existing) |> List.map (Filename.concat "State")
-
-let remove_generated_file path =
-  match Unix.unlink path with
-  | () | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
 
 let write_state_fragments fragments =
   let directory = state_directory () in
@@ -1583,7 +1580,7 @@ let graded_target _ (state : Interactive.State.istate) =
             | Terms.Refused reason -> "refused: " ^ reason) instances in
     let bounded_path = Filename.concat !output_directory "bounded.tsv" in
     if bounded_lines <> [] then write bounded_path (String.concat "\n" bounded_lines ^ "\n")
-    else (try Unix.unlink bounded_path with Unix.Unix_error (Unix.ENOENT, _, _) -> ());
+    else remove_generated_file bounded_path;
     if !require_complete then begin
       let rejected_roots = List.filter (fun name ->
         match Hashtbl.find_opt results_by_name name with
@@ -1603,6 +1600,9 @@ let graded_target _ (state : Interactive.State.istate) =
         + List.length interface.Machine.unsupported_events
         + List.length interface.Machine.unsupported_memory_outcomes in
       if rejected > 0 then begin
+        (* Only the coverage reports are staged so far, and they explain
+           the refusal. *)
+        Staged_output.commit staged;
         prerr_endline "sail_to_graded: incomplete translation; no theories written (see coverage reports and diagnostics)";
         exit 2
       end
@@ -1709,8 +1709,7 @@ let graded_target _ (state : Interactive.State.istate) =
             (theory_text ~doc:(Documentation.docstring ("The source register initialization of " ^ !model_subject ^ "."))
                "Initialization" (used @ imports @ legacy_state @ [!theory_prefix ^ ".Types"]) body)
       | _ when !register_initializers ->
-          let path = Filename.concat !output_directory "Initialization.grd" in
-          (try Unix.unlink path with Unix.Unix_error (Unix.ENOENT, _, _) -> ())
+          remove_generated_file (Filename.concat !output_directory "Initialization.grd")
       | _ -> () in
     (match shards with
     | None ->
@@ -1853,7 +1852,7 @@ let graded_target _ (state : Interactive.State.istate) =
         make_directory (Filename.dirname path);
         write path text in
       let existing = existing_shard_files functions_directory in
-      (try Unix.unlink (Filename.concat !output_directory "Functions.grd") with Unix.Unix_error (Unix.ENOENT, _, _) -> ());
+      remove_generated_file (Filename.concat !output_directory "Functions.grd");
       let written = List.filter_map (fun shard ->
         let own = List.filter (fun (node, _, _) -> shard_of node = Some shard) outside in
         if own = [] then None
@@ -1879,7 +1878,7 @@ let graded_target _ (state : Interactive.State.istate) =
       let written_files = List.map shard_file_path (written @ List.map fst bundles) in
       List.iter (fun file ->
         if not (List.mem file written_files) then
-          Unix.unlink (Filename.concat functions_directory file)) existing;
+          remove_generated_file (Filename.concat functions_directory file)) existing;
       List.iter (fun (name, children) ->
         let description =
           if name = "Functions" then "The functions of " ^ !model_subject ^ ", by subject."
@@ -1904,15 +1903,15 @@ let graded_target _ (state : Interactive.State.istate) =
     write (Filename.concat !output_directory "names.tsv") (name_table !type_names registers constant_results results);
     let measure_path = Filename.concat !output_directory "measure_provenance.txt" in
     if !measure_notice <> "" then write measure_path !measure_notice
-    else if Sys.file_exists measure_path then Sys.remove measure_path;
+    else remove_generated_file measure_path;
     let profile_path = Filename.concat !output_directory "profile_provenance.txt" in
     if !profile_notice <> "" then write profile_path !profile_notice
-    else if Sys.file_exists profile_path then Sys.remove profile_path;
+    else remove_generated_file profile_path;
     (* A slice can be partial: the requested root may be present in Sail but
        refused by translation. Preserve that outcome separately from names.tsv,
        which deliberately lists only emitted declarations. *)
     let selection_path = Filename.concat !output_directory "selection.tsv" in
-    if roots = [] then (try Unix.unlink selection_path with Unix.Unix_error (Unix.ENOENT, _, _) -> ())
+    if roots = [] then remove_generated_file selection_path
     else begin
       let clean text = String.map (function '\t' | '\n' | '\r' -> ' ' | char -> char) text in
       let bitfield_owner name = List.find_map (fun (owner, fields) ->
@@ -1938,7 +1937,8 @@ let graded_target _ (state : Interactive.State.istate) =
       (List.length registers) (count (function DEF_register _ -> true | _ -> false))
       (List.length constants) (count (function DEF_let _ -> true | _ -> false))
       (List.length (List.filter (fun (_, result) -> Result.is_ok result) results)) (List.length fundefs))
-  end
+  end;
+  Staged_output.commit staged
 
 let () =
   ignore

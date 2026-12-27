@@ -34,12 +34,34 @@ let holds theory (entity : Documentation.entity) =
    declaring an interpretation; one holding a copy that no import holds. A
    theory in the prelude namespace is kept for the declarations the
    bootstrap supplies. *)
-let displays scopes index name theory ~imports =
+let displays index name ~newly_held ~unindexed =
   Namespace.in_prelude name
-  || (let entries = Atomic.get scopes.entries in
-      not (List.exists (fun import -> Names.mem (Theory_name.to_string import) entries) imports))
+  || unindexed
   || List.exists (fun (entity : Documentation.entity) -> entity.kind = Interpretation) (Entity_index.declarations index name)
-  || List.exists (fun entity -> Option.is_some (Entity_index.interpretation index entity)) (Theory.newly_held theory)
+  || List.exists (fun entity -> Option.is_some (Entity_index.interpretation index entity)) newly_held
+
+(* The facts a kept scope prints cards from: all of a prelude theory's, the
+   bootstrap's; otherwise the copies an interpretation transported that the
+   theory may be the home of: every copy it holds where it imports no
+   indexed theory, and elsewhere those of an interpretation it declares and
+   those it holds although no import does. A copy held through an indexed
+   import is first held, and displayed, beneath: keeping it in every scope
+   above would keep each copy of the ancestry, with what derives it, as
+   often as kept scopes hold it. *)
+let printed index name view ~newly_held ~unindexed =
+  if Namespace.in_prelude name then view
+  else begin
+    let key = Theory_name.to_string name and held = Hashtbl.create 64 in
+    List.iter (fun (entity : Documentation.entity) ->
+        if entity.kind = Fact then Hashtbl.replace held (Ident.to_string entity.name) ()) newly_held;
+    View.only_facts (fun fact ->
+        let entity = {Documentation.kind = Fact; name = fact} in
+        Option.is_some (Entity_index.interpretation index entity)
+        && (unindexed || Hashtbl.mem held (Ident.to_string fact)
+            || match Entity_index.command index entity with
+               | Some (declaring, _) -> Theory_name.to_string declaring = key
+               | None -> false)) view
+  end
 
 let rec update cell replace =
   let found = Atomic.get cell in
@@ -50,12 +72,11 @@ let rec update cell replace =
 let add scopes index name theory ~imports =
   let key = Theory_name.to_string name in
   if not (Names.mem key (Atomic.get scopes.entries)) then begin
-    let view = View.of_theory theory in
-    (* A card is printed from the facts an interpretation transported, and
-       from those of a prelude theory, the bootstrap's. *)
-    let printed () = if Namespace.in_prelude name then view
-      else View.only_facts (fun fact -> Option.is_some (Entity_index.interpretation index {Documentation.kind = Fact; name = fact})) view in
-    let entry = lazy {view = (if displays scopes index name theory ~imports then Some (printed ()) else None);
+    let view = View.of_theory theory and newly_held = Theory.newly_held theory in
+    let unindexed = let entries = Atomic.get scopes.entries in
+      not (List.exists (fun import -> Names.mem (Theory_name.to_string import) entries) imports) in
+    let entry = lazy {view = (if displays index name ~newly_held ~unindexed
+                              then Some (printed index name view ~newly_held ~unindexed) else None);
                       imports = List.map Theory_name.to_string imports} in
     let rec publish () =
       let found = Atomic.get scopes.entries in

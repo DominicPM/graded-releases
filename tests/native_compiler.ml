@@ -36,3 +36,7 @@ let zarith = let directory = lazy (required ~needed_for:"the exact-arithmetic OC
 let ocamlformat = let tool = lazy (ignore (required ~needed_for:"the layout of generated OCaml" "ocamlformat" ["--version"]);
                                    "ocamlformat") in
   fun () -> Lazy.force tool
+
+let rustfmt = let tool = lazy (ignore (required ~needed_for:"the layout of generated Rust" "rustfmt" ["--version"]);
+                               "rustfmt") in
+  fun () -> Lazy.force tool

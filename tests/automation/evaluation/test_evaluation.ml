@@ -151,6 +151,26 @@ declare twice.def [algebra]
 lemma symbolic:
   shows twice n = n + n
 by evaluate|});
+  run "a registered definition stuck on an unregistered one names the one that blocks it" (fun () ->
+      (* [outer] unfolds, and its right side applies [inner], which is a
+         definition no law computes: the refusal is for [inner]. Registered
+         too, it computes. *)
+      let definitions = {|def inner : ℕ → ℕ where
+  inner n = n + n
+def outer : ℕ → ℕ where
+  outer n = inner n + 1
+declare outer.def [algebra]
+|} in
+      refuses "the blocking definition is named"
+        ~message:"evaluate: nothing here evaluates; inner is a definition, which evaluation leaves opaque unless its \
+                  equation is registered as an algebra law, as `declare inner.def [algebra]` registers it"
+        (definitions ^ {|lemma stuck:
+  shows outer 4 = 9
+by evaluate|});
+      proves "registered as well, it computes" (definitions ^ {|declare inner.def [algebra]
+lemma computed:
+  shows outer 4 = 9
+by evaluate|}));
   run "registered computation equations retain their proof boundary" (fun () ->
       (* [hidden] is characterised only together with excluded middle, so
          every law about it is genuinely classical. *)
@@ -443,8 +463,7 @@ by evaluate|} in
       match check_bits ~steps:30 {|lemma wide:
   shows (0x123456789ABCDEF0 AND 0x0FEDCBA987654321 : ℕ) = 0x224422882244220
 by evaluate|} with
-      | Error (diagnostic : Diagnostic.t) -> check ("the budget: " ^ diagnostic.message) false
-      | Ok _ -> ());
+      | outcome -> check_ok "the bitwise conjunction of two 64-bit numerals evaluates within 30 steps" outcome);
   run "expanding registered equations is charged to the budget" (fun () ->
       match check_bits ~steps:200 {|def constant : ℕ → ℕ where
   constant n = 0
@@ -574,7 +593,7 @@ by evaluate|}));
          literal procedures decide, writing [[0 ..< 0]] as [Nil] before
          [sum_zero] can rewrite the sum over it: the visible rules then say
          nothing of [sum Nil f]. *)
-      ignore (Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "HiddenTests" {|theory HiddenTests where
+      let entry = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "HiddenTests" {|theory HiddenTests where
 import Algebra.BigOperators.Interval as Interval
 open import Algebra.InnerProduct as InnerProduct
 open import Algebra.Monoid
@@ -588,5 +607,7 @@ lemma two_coordinates:
       and u v : α × α
     shows InnerProduct.dot 2 (coordinates u) (coordinates v) = fst u ⋅ fst v + snd u ⋅ snd v
 by (simp add: InnerProduct.dot.def Interval.sum_suc coordinates.def)
-|}));
+|} in
+      check "the sum over two coordinates is proved, closed and at grade I"
+        (List.exists closed_constructive (Theory.fact entry.theory (Ident.of_string "HiddenTests.two_coordinates")).theorems));
   finish ()

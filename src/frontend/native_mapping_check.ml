@@ -139,7 +139,7 @@ let datatype ?control ?(world = World.intuitionistic) theory ~name ~source_type 
         List.map (fun statement ->
             Search_control.step control;
             try Tactics.prove ~bound statement (Simp.full_simp_tactic simplifier [])
-            with Refusal.Refused message -> Refusal.refuse ("native mapping: the Boolean reflection law is not proved: " ^ message))
+            with Refusal.Refused {origin; reason = message} -> Refusal.refuse_as origin ("native mapping: the Boolean reflection law is not proved: " ^ message))
           (Native_datatype_package.reflection_laws ~falsity ~truth ~reflection)
     | Option _ | List _ | Tuple _ -> [] in
   let operations = List.map (fun (operation, written, source) ->
@@ -376,7 +376,7 @@ let instantiate ?control ?(world = World.intuitionistic) theory family source_ty
       | Ok dictionary -> Ok (dictionary :: found)
       | Error reason -> Error (Dictionary reason)) classes (Ok []) in
   let* instance_width = try Ok (Native_mapping_registry.instance_width family ~source_type ~dictionaries)
-    with Refusal.Refused message -> Error (Evidence message) in
+    with Refusal.Refused {reason = message; _} -> Error (Evidence message) in
   (* The width is evaluated by the declaring theory's simplifier and only
      trusted once the kernel has proved it equal to that numeral. *)
   let simplifier = Simp.with_control (Simp.with_bound (Theory.environment theory).simplifier (world)) control in
@@ -387,7 +387,7 @@ let instantiate ?control ?(world = World.intuitionistic) theory family source_ty
     | Some width -> Error (Width (Printf.sprintf "the width %d lies outside 1 to 4096" width))
     | None -> Error (Width "the width does not evaluate to a closed numeral") in
   let* width_equality = try Ok (width_equality ~control ~world theory instance_width width)
-    with Refusal.Refused message -> Error (Width message) in
+    with Refusal.Refused {reason = message; _} -> Error (Width message) in
   let* () = match List.find_opt (fun (request : Native_mapping_registry.request) ->
       List.for_all (fun bits -> bits < width) request.containers) (Native_mapping_registry.family_requests family) with
     | Some request -> Error (Storage (Printf.sprintf "the logical width %d exceeds every container requested for backend %s"
@@ -397,4 +397,4 @@ let instantiate ?control ?(world = World.intuitionistic) theory family source_ty
     let entry = Native_mapping_registry.instantiate ~control signature family ~source_type ~dictionaries ~width ~width_equality in
     Native_mapping_registry.admit ~control ~bound:(world) signature entry;
     Ok entry
-  with Refusal.Refused message -> Error (Evidence message)
+  with Refusal.Refused {reason = message; _} -> Error (Evidence message)

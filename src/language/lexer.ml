@@ -154,15 +154,17 @@ let unseen_name code =
 (* Whether what replaces a character that does not show as itself is a
    space, for one that looks like a space, or nothing. *)
 let spacing code =
-  code = 0x00A0 || (code >= 0x2000 && code <= 0x200A) || code = 0x202F || code = 0x205F || code = 0x3000
+  code = 0x0B || code = 0x0C || code = 0x00A0 || (code >= 0x2000 && code <= 0x200A) || code = 0x202F || code = 0x205F || code = 0x3000
 
 (** A character that cannot be seen, or looks like a space, starting at
     [index]: its length, how a message describes it, and what to write
     instead. Text that only looks right would otherwise lex as an unknown
-    symbol and fail far from its cause. Every such character is ASCII's
-    controls or outside ASCII, and only those outside it reach here. *)
+    symbol and fail far from its cause. Every such character is one of
+    ASCII's controls or outside ASCII; tab, line feed and carriage return,
+    the controls that are layout, never reach here. *)
 let invisible text index =
-  if Char.code text.[index] < 0x80 then None
+  let byte = Char.code text.[index] in
+  if byte < 0x80 then if unseen byte then Some (1, unseen_name byte, if spacing byte then " " else "") else None
   else
     let decoded = String.get_utf_8_uchar text index in
     let code = Uchar.to_int (Uchar.utf_decode_uchar decoded) in
@@ -323,6 +325,12 @@ let read ~headings ~embedded_ml ~documentation ~symbols ~limit ~max_nesting ~can
    | None -> ());
   let fail code first last message =
     raise (Error (Diagnostic.error ~code ~phase:Diagnostic.Lexing (range first last) message)) in
+  (* A literal the input ends inside is reported at its opening quote, with
+     where the input ends, rather than across the whole rest of the input. *)
+  let unterminated first literal =
+    raise (Error {(Diagnostic.error ~code:Diagnostic.Lex_unterminated ~phase:Diagnostic.Lexing (range first (first + 1))
+                     ("unterminated " ^ literal ^ " literal"))
+                  with related = [{range = range stop stop; message = "the input ends here"}]}) in
   let starts index literal =
     tick ();
     let length = String.length literal in
@@ -395,7 +403,7 @@ let read ~headings ~embedded_ml ~documentation ~symbols ~limit ~max_nesting ~can
     if text.[index] = '\\' then (
       let invalid last = fail Diagnostic.Lex_escape index last
           (Printf.sprintf "invalid %s escape; the escapes are \\\\, \\\", \\', \\n, \\t and \\u{…}" literal) in
-      if index + 1 >= stop then fail Diagnostic.Lex_unterminated first stop ("unterminated " ^ literal ^ " literal");
+      if index + 1 >= stop then unterminated first literal;
       match text.[index + 1] with
       | '\\' | '"' | '\'' as c -> Uchar.of_char c, index + 2
       | 'n' -> Uchar.of_char '\n', index + 2
@@ -512,7 +520,7 @@ let read ~headings ~embedded_ml ~documentation ~symbols ~limit ~max_nesting ~can
         let last = ref (first + 1) in
         while !last >= stop || text.[!last] <> '"' do
           tick ();
-          if !last >= stop then fail Diagnostic.Lex_unterminated first stop "unterminated string literal";
+          if !last >= stop then unterminated first "string";
           let character, next = scalar ~literal:"string" first !last in
           Buffer.add_utf_8_uchar decoded character;
           last := next
@@ -520,7 +528,7 @@ let read ~headings ~embedded_ml ~documentation ~symbols ~limit ~max_nesting ~can
         emit first (!last + 1) (String (Buffer.contents decoded));
         cursor := !last + 1
     | '\'' ->
-        if first + 1 >= stop then fail Diagnostic.Lex_unterminated first stop "unterminated character literal";
+        if first + 1 >= stop then unterminated first "character";
         if text.[first + 1] = '\'' then
           fail Diagnostic.Lex_character first (first + 2) "a character literal holds one character; write '\\'' for an apostrophe";
         let character, next = scalar ~literal:"character" first (first + 1) in

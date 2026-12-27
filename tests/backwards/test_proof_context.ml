@@ -11,7 +11,7 @@ let root () = Proof_context.create signature (Tactics.mk_goal ~bound:World.intui
 let rejects name expected action =
   match action () with
   | _ -> check (name ^ " (accepted)") false
-  | exception Refusal.Refused actual -> check_eq name ~show:Fun.id expected actual
+  | exception Refusal.Refused {reason = actual; _} -> check_eq name ~show:Fun.id expected actual
   | exception Proof_facts.Rejected diagnostic -> check_eq name ~show:Fun.id expected diagnostic.message
 let one c name = List.hd (Option.get (Proof_context.find c name))
 let export inner outer th = Proof_context.export ~control:(control ()) inner outer th
@@ -295,7 +295,7 @@ let () =
       let bad = "bad", Conversion.assumption foreign in
       let reject goal =
         match Proof_state.start ~validation:cache signature goal with
-        | exception Refusal.Refused message -> String.equal message "proof: goal refers to declarations outside its signature"
+        | exception Refusal.Refused {reason = message; _} -> String.equal message "proof: goal refers to declarations outside its signature"
         | _ -> false in
       check "an invalid prefix of a cached tail is checked" (reject {goal with asl = bad :: tail});
       check "invalid lists never become cached" (reject {goal with asl = bad :: tail});
@@ -315,7 +315,7 @@ let () =
          | exception Work_budget.Exhausted -> true | _ -> false);
       check "partially populated caches do not admit an invalid prefix"
         (match Proof_state.start ~validation:interrupted signature {goal with asl = bad :: safe} with
-         | exception Refusal.Refused message -> String.equal message "proof: goal refers to declarations outside its signature"
+         | exception Refusal.Refused {reason = message; _} -> String.equal message "proof: goal refers to declarations outside its signature"
          | _ -> false);
       let workers = List.init 4 (fun _ -> Domain.spawn (fun () ->
           for _ = 1 to 20 do ignore (Proof_state.start ~validation:cache signature {goal with asl = safe}) done)) in
@@ -765,6 +765,35 @@ let () =
       check "the chosen case is first and the others retain their order"
         (Proof_state.cases focused = Some last :: List.filteri (fun i _ -> i <> count - 1) original));
 
+  run "refinements rearrange the theorems of the obligations they rearrange" (fun () ->
+      (* A ∧ (B ∧ C) with three different closed conclusions: a theorem
+         handed back to the wrong obligation would rebuild another
+         conjunction, which finishing refuses. *)
+      let tA = Logic.truth in
+      let tB = Logic.conj tA tA in
+      let tC = Logic.conj tB tA in
+      let goal_of th = Tactics.mk_goal ~bound:World.intuitionistic (Kernel.conclusion th) in
+      let goal = goal_of (Logic.conj tA (Logic.conj tB tC)) in
+      let split goal = match Tactics.conj_tac goal with
+        | refinement -> refinement
+        | exception Refusal.Refused _ -> Tactics.all_tac goal in
+      let state = Proof_state.start signature goal |> Proof_state.apply Tactics.conj_tac |> Proof_state.apply_all split
+                  |> Proof_state.name_goals (List.map Proof_case.ordinary ["a"; "b"; "c"]) in
+      let conclusions state = List.map (fun goal -> goal.Tactics.w) (Proof_state.goals state) in
+      let focused = Proof_state.focus "c" state in
+      check "focusing the last case brings it first"
+        (List.equal Kernel.alpha_equal (conclusions focused) (List.map Kernel.conclusion [tC; tA; tB]));
+      let presume goal = [goal; goal_of tB],
+                         (function [main; _] -> main | _ -> Internal_error.violated "a presumption's two theorems") in
+      let deferred = focused |> Proof_state.apply (Tactics.accept_tac tC) |> Proof_state.defer presume in
+      check "the presumption follows the obligation of its own case"
+        (List.equal Kernel.alpha_equal (conclusions deferred) (List.map Kernel.conclusion [tA; tB; tB])
+         && Proof_state.deferred deferred = [1]);
+      let finished = List.fold_left (fun state th -> Proof_state.apply (Tactics.accept_tac th) state) deferred [tA; tB; tB] in
+      check "the proof finishes with the original conjunction"
+        (match Proof_state.finish finished with
+         | Ok theorem -> Kernel.alpha_equal (Kernel.conclusion theorem) goal.Tactics.w
+         | Error _ -> false));
   run "proof states reject malformed case metadata and exhausted refinements" (fun () ->
       let goal = Tactics.mk_goal ~bound:World.intuitionistic (Syntax.make_conjunction (Syntax.truth_term, Syntax.truth_term)) in
       let state = Proof_state.apply Tactics.conj_tac (Proof_state.start signature goal) in

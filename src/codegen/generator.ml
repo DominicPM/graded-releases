@@ -19,7 +19,7 @@ module type S = sig
     (Native.command list, Problem.t list) result
   val runtime_directories : sdk:string -> string list
   val lower : ?control:Graded.Search_control.t -> ?on_event:(Functional_native.event -> unit) -> settings -> Functional_native.input -> (program, Problem.t list) result
-  val serialize : ?control:Graded.Search_control.t -> settings ->
+  val serialize : ?control:Graded.Search_control.t -> ?on_event:(Functional_native.event -> unit) -> settings ->
     linker:Doc_ir.linker -> program -> (Native.candidate, Problem.t list) result
   val mapping_support : control:Graded.Search_control.t -> settings ->
     Mapping_entry.t -> (unit, Problem.t list) result

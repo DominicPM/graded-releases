@@ -2,10 +2,7 @@
 open Graded
 open Graded_codegen
 open Check
-let chosen = function Ok value -> value | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
-let contains text part =
-  let rec search i = i + String.length part <= String.length text &&
-    (String.sub text i (String.length part) = part || search (i + 1)) in search 0
+open Codegen_check
 
 (* [name] holds when [text] contains each of [declarations], each a whole
    declaration as generated; a failure prints them and the text, so that its
@@ -86,13 +83,8 @@ let generate reversed =
       ~policy:Rust_functional.policy ~default_file:Rust_functional.default_file
       ~datatype_name:Rust_functional.datatype_name ~constructor_name:Rust_functional.constructor_name theory target source) in
   chosen (Rust_functional.serialize Rust_backend.defaults ~linker:(fun _ -> None) (chosen (Rust_functional.lower Rust_backend.defaults input)))
-let rec remove path = match (Unix.lstat path).st_kind with
-  | Unix.S_DIR -> Array.iter (fun name -> remove (Filename.concat path name)) (Sys.readdir path); Unix.rmdir path
-  | _ -> Unix.unlink path
 let run_native candidate reversed =
-  let directory = Filename.temp_file "graded-typed-booleans-" "" in
-  Sys.remove directory; Unix.mkdir directory 0o700;
-  Fun.protect ~finally:(fun () -> remove directory) (fun () ->
+  Scratch.within "graded-typed-booleans-" (fun directory ->
       let text = String.concat "\n" (List.filter_map (fun (artifact : Native.artifact) ->
           if artifact.role = Source then Some artifact.contents else None) candidate.Native.artifacts) in
       (* This effectful compiler-client probe tests branch scheduling only. It
@@ -208,9 +200,7 @@ modules = ['logic']
             (contains text "pub const ALWAYS:" && contains text "pub mod logic" && contains text "/// A documented native Boolean value.");
           check "constant aliases use value references" (contains text "pub const RETAINED:" && not (contains text "ALWAYS()"));
           begin
-            let directory = Filename.temp_file "graded-boolean-constant-" "" in
-            Sys.remove directory; Unix.mkdir directory 0o700;
-            Fun.protect ~finally:(fun () -> remove directory) (fun () ->
+            Scratch.within "graded-boolean-constant-" (fun directory ->
                 let file = Filename.concat directory "client.rs" and executable = Filename.concat directory "client" in
                 let client = text ^ Printf.sprintf {|
 const SAVED: bool = logic::ALWAYS;
@@ -369,9 +359,7 @@ file='foreign.rs'
         (match G.lower settings dependent with Error problems -> List.exists (fun problem ->
             problem.Problem.code = Problem.FunctionalConstant && Option.is_some problem.primary) problems | Ok _ -> false);
       begin
-        let directory = Filename.temp_file "graded-represented-boolean-" "" in
-        Sys.remove directory; Unix.mkdir directory 0o700;
-        Fun.protect ~finally:(fun () -> remove directory) (fun () ->
+        Scratch.within "graded-represented-boolean-" (fun directory ->
             let file = Filename.concat directory "client.rs" and executable = Filename.concat directory "client" in
             let client = text ^ {|
 pub struct Wrapped(pub bool);

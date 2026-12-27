@@ -85,19 +85,20 @@ module Make (E : Element) = struct
     let hash = digest
   end)
 
-  (* Local to the domain, so never accessed concurrently. *)
-  let nodes = Domain.DLS.new_key (fun () -> Nodes.create 4096)
+  (* Local to the domain, so never accessed concurrently. An operation
+     reads it once and passes it to every node it builds. *)
+  let domain_nodes = Domain.DLS.new_key (fun () -> Nodes.create 4096)
 
-  let leaf hash elements =
+  let leaf nodes hash elements =
     let digest = mix (mix 1 hash) (List.length elements) in
-    Nodes.merge (Domain.DLS.get nodes) (Leaf { digest; hash; elements })
+    Nodes.merge nodes (Leaf { digest; hash; elements })
 
-  let branch prefix bit zero one =
+  let branch nodes prefix bit zero one =
     match zero, one with
     | Empty, t | t, Empty -> t
     | (Leaf _ | Branch _), _ ->
         let digest = mix (mix (mix prefix bit) (digest zero)) (digest one) in
-        Nodes.merge (Domain.DLS.get nodes) (Branch { digest; prefix; bit; zero; one })
+        Nodes.merge nodes (Branch { digest; prefix; bit; zero; one })
 
   let empty = Empty
 
@@ -107,7 +108,9 @@ module Make (E : Element) = struct
      the sign bit set would break: only a hash's non-negative bits key. *)
   let key element = E.hash element land max_int
 
-  let singleton element = leaf (key element) [ element ]
+  let singleton_in nodes element = leaf nodes (key element) [ element ]
+
+  let singleton element = singleton_in (Domain.DLS.get domain_nodes) element
 
   let zero_bit k m = k land m = 0
 
@@ -118,9 +121,9 @@ module Make (E : Element) = struct
   let branching_bit p0 p1 = let x = p0 lxor p1 in x land (-x)
 
   (** Two trees whose prefixes disagree, under a new branch. *)
-  let join p0 t0 p1 t1 =
+  let join nodes p0 t0 p1 t1 =
     let m = branching_bit p0 p1 in
-    if zero_bit p0 m then branch (mask p0 m) m t0 t1 else branch (mask p0 m) m t1 t0
+    if zero_bit p0 m then branch nodes (mask p0 m) m t0 t1 else branch nodes (mask p0 m) m t1 t0
 
   (** Merge sorted element lists of one hash, checking each pair of
       distinct elements from the two that the merge compares; those are
@@ -153,10 +156,10 @@ module Make (E : Element) = struct
     | (Empty | Leaf _ | Branch _), _ -> false
 
   (** A branch rebuilt with new children, or the original where they are unchanged. *)
-  let rebuild node prefix bit zero one =
+  let rebuild nodes node prefix bit zero one =
     match node with
     | Branch b when b.zero == zero && b.one == one -> node
-    | Empty | Leaf _ | Branch _ -> branch prefix bit zero one
+    | Empty | Leaf _ | Branch _ -> branch nodes prefix bit zero one
 
   (** [insert_leaf ~left l t] is the union of the leaf [l] and the tree [t],
       which is [l] or [t] itself where that contains the other.  Where the
@@ -165,7 +168,7 @@ module Make (E : Element) = struct
       is never [l], so a leaf there with the elements of [l] is kept, and
       the branch with it, as it must be where [t] contains [l] without
       sharing its leaf. *)
-  let rec insert_leaf ~left l t =
+  let rec insert_leaf nodes ~left l t =
     match l with
     | Leaf { digest; hash; elements } -> (
         match t with
@@ -178,45 +181,52 @@ module Make (E : Element) = struct
             if contains_l && contains_t then (if left then l else t)
             else if contains_l then t
             else if contains_t then l
-            else leaf hash merged
-        | Leaf m -> join hash l m.hash t
+            else leaf nodes hash merged
+        | Leaf m -> join nodes hash l m.hash t
         | Branch b ->
             if match_prefix hash b.prefix b.bit then
-              if zero_bit hash b.bit then rebuild t b.prefix b.bit (insert_leaf ~left:false l b.zero) b.one
-              else rebuild t b.prefix b.bit b.zero (insert_leaf ~left:false l b.one)
-            else join hash l b.prefix t)
+              if zero_bit hash b.bit then rebuild nodes t b.prefix b.bit (insert_leaf nodes ~left:false l b.zero) b.one
+              else rebuild nodes t b.prefix b.bit b.zero (insert_leaf nodes ~left:false l b.one)
+            else join nodes hash l b.prefix t)
     | Empty | Branch _ -> invalid_arg "Hashed_set.insert_leaf"
 
-  let rec union s t =
+  let rec union_in nodes s t =
     if s == t then s
     else
       match s, t with
       | Empty, t | t, Empty -> t
-      | Leaf _, _ -> insert_leaf ~left:true s t
-      | _, Leaf _ -> insert_leaf ~left:false t s
+      | Leaf _, _ -> insert_leaf nodes ~left:true s t
+      | _, Leaf _ -> insert_leaf nodes ~left:false t s
       | Branch b, Branch c ->
           (* Equal trees built apart, in two domains, are not shared; their
              union is the first, as it is of equal trees that are. *)
           if b.digest = c.digest && equal s t then s
           else if b.bit = c.bit && b.prefix = c.prefix then
-            let zero = union b.zero c.zero and one = union b.one c.one in
+            let zero = union_in nodes b.zero c.zero and one = union_in nodes b.one c.one in
             (* A half is the second's where the union of the halves is the
                second half, or is the first half and equal to the second, as
                halves built apart are without being shared. *)
             let second half first other = half == other || (half == first && equal first other) in
             if not (zero == b.zero && one == b.one) && second zero b.zero c.zero && second one b.one c.one then t
-            else rebuild s b.prefix b.bit zero one
+            else rebuild nodes s b.prefix b.bit zero one
           else if b.bit < c.bit && match_prefix c.prefix b.prefix b.bit then
-            if zero_bit c.prefix b.bit then rebuild s b.prefix b.bit (union b.zero t) b.one
-            else rebuild s b.prefix b.bit b.zero (union b.one t)
+            if zero_bit c.prefix b.bit then rebuild nodes s b.prefix b.bit (union_in nodes b.zero t) b.one
+            else rebuild nodes s b.prefix b.bit b.zero (union_in nodes b.one t)
           else if b.bit > c.bit && match_prefix b.prefix c.prefix c.bit then
             (* The union is never [s], which lies in one half of [t], so a
                half of [t] with the elements of [s] is kept, and [t] with it. *)
-            if zero_bit b.prefix c.bit then rebuild t c.prefix c.bit (union c.zero s) c.one
-            else rebuild t c.prefix c.bit c.zero (union c.one s)
-          else join b.prefix s c.prefix t
+            if zero_bit b.prefix c.bit then rebuild nodes t c.prefix c.bit (union_in nodes c.zero s) c.one
+            else rebuild nodes t c.prefix c.bit c.zero (union_in nodes c.one s)
+          else join nodes b.prefix s c.prefix t
 
-  let add element t = union t (singleton element)
+  let union s t =
+    match s, t with
+    | Empty, t | t, Empty -> t
+    | (Leaf _ | Branch _), _ -> if s == t then s else union_in (Domain.DLS.get domain_nodes) s t
+
+  let add element t =
+    let nodes = Domain.DLS.get domain_nodes in
+    union_in nodes t (singleton_in nodes element)
 
   let rec find_leaf hash t =
     match t with
@@ -232,7 +242,7 @@ module Make (E : Element) = struct
     | None -> false
 
   let remove element t =
-    let hash = key element in
+    let hash = key element and nodes = Domain.DLS.get domain_nodes in
     let rec remove t =
       match t with
       | Empty -> t
@@ -242,11 +252,11 @@ module Make (E : Element) = struct
             match List.filter (fun other -> E.compare element other <> 0) l.elements with
             | [] -> Empty
             | kept when List.compare_lengths kept l.elements = 0 -> t
-            | kept -> leaf hash kept)
+            | kept -> leaf nodes hash kept)
       | Branch b ->
           if not (match_prefix hash b.prefix b.bit) then t
-          else if zero_bit hash b.bit then rebuild t b.prefix b.bit (remove b.zero) b.one
-          else rebuild t b.prefix b.bit b.zero (remove b.one) in
+          else if zero_bit hash b.bit then rebuild nodes t b.prefix b.bit (remove b.zero) b.one
+          else rebuild nodes t b.prefix b.bit b.zero (remove b.one) in
     remove t
 
   let rec subset s t =
@@ -283,7 +293,9 @@ module Make (E : Element) = struct
 
   let elements t = List.sort E.compare (all t [])
 
-  let of_list elements = List.fold_left (fun t element -> add element t) Empty elements
+  let of_list elements =
+    let nodes = Domain.DLS.get domain_nodes in
+    List.fold_left (fun t element -> union_in nodes t (singleton_in nodes element)) Empty elements
 
   (** The elements of [s] missing from [t], prepended to [acc].  The shapes
       are those of {!union}: a branch of one tree either has the same prefix

@@ -180,6 +180,10 @@ let identity n a b =
   let th_a, p = Ring.normalise n a and th_b, q = Ring.normalise n b in
   if p = q then Some (transitivity th_a (sym th_b)) else None
 
+(* [⊢ a = b] when the two normalise to one polynomial once the goal's
+   equational assumptions are used as rewrites, as [ring] uses them. *)
+let identity_by_assumptions c n a b = Ring.identity_by_assumptions c.env c.goal n a b
+
 let ring_identity c n a b = match identity n a b with
   | Some th -> th
   | None -> Replay_fault.fault ~source:"field" "internal inference failed: %s and %s are not one polynomial" (c.env.show a) (c.env.show b)
@@ -191,19 +195,19 @@ let multiplicity i (m : int list) = List.length (List.filter (( = ) i) m)
 let cleared c n ones denominators (x, (p : Ring.polynomial)) =
   let inverses = List.map fst denominators in
   let summand (t : Ring.mterm) =
-    let whole = Plain (Ring.render n [ t ]) in
+    let whole = Plain (Ring.render n (Ring.polynomial [ t ])) in
     let marks = List.concat (List.mapi (fun j (i, m) -> repeat (m - multiplicity i t.m) (Mark j)) denominators) in
     List.fold_left (fun term mark -> Product (term, mark)) whole marks in
-  let marked = match List.map summand p with
-    | [] -> Plain (Ring.render n [])
+  let marked = match List.map summand (p :> Ring.mterm list) with
+    | [] -> Plain (Ring.render n Ring.zero)
     | first :: rest -> List.fold_left (fun sum t -> Sum (sum, t)) first rest in
   let with_ones, with_products, equation = unmarked c ones marked in
   let numerator = List.map (fun (t : Ring.mterm) ->
       let rest = { t with m = List.filter (fun i -> not (List.mem i inverses)) t.m } in
-      product c (Ring.render n [ rest ] :: List.concat_map (fun (i, m) ->
-          repeat (m - multiplicity i t.m) (Ring.atom_term n i |> destruct_application |> snd)) denominators)) p in
+      product c (Ring.render n (Ring.polynomial [ rest ]) :: List.concat_map (fun (i, m) ->
+          repeat (m - multiplicity i t.m) (Ring.atom_term n i |> destruct_application |> snd)) denominators)) (p :> Ring.mterm list) in
   let numerator = match numerator with
-    | [] -> Ring.render n []
+    | [] -> Ring.render n Ring.zero
     | first :: rest -> List.fold_left (Ring.plus n) first rest in
   let scale = product c (List.concat_map (fun (i, m) -> repeat m (Ring.atom_term n i)) denominators) in
   let to_ones = ring_identity c n x with_ones in
@@ -252,13 +256,13 @@ let cited c n f =
           try
             let written = prepared c n g in
             let _, pg = Ring.normalise n (right_side (conclusion written)) in
-            let negative = List.map (fun (t : Ring.mterm) -> { t with c = Big_integer.neg t.c }) pf in
-            let cofactor = match pf, pg with
+            let negative = Ring.polynomial (List.map (fun (t : Ring.mterm) -> { t with c = Big_integer.neg t.c }) (pf :> Ring.mterm list)) in
+            let cofactor = match (pf :> Ring.mterm list), (pg :> Ring.mterm list) with
               | _ when pg = pf -> Some c.one
-              | _ when pg = negative -> Some (Ring.render n [ { c = Big_integer.neg Big_integer.one; m = [] } ])
+              | _ when pg = negative -> Some (Ring.render n (Ring.polynomial [ { c = Big_integer.neg Big_integer.one; m = [] } ]))
               | [ { c = one; m = [ atom ] } ], [ ({ m; _ } as monomial) ] when Big_integer.is_one one && List.mem atom m ->
                   let rec remove = function [] -> [] | i :: rest -> if i = atom then rest else i :: remove rest in
-                  Some (Ring.render n [ { monomial with m = remove m } ])
+                  Some (Ring.render n (Ring.polynomial [ { monomial with m = remove m } ]))
               | _ -> None in
             Option.bind cofactor (fun h ->
                 Option.map (fun equation -> from_multiple c fact g (transitivity written equation) h f)
@@ -274,12 +278,12 @@ let closed_nonzero c f =
 
 (* The atoms of a polynomial that are inverses of a denominator, with the
    largest multiplicity each has in a monomial. *)
-let denominators c n polynomials =
-  let atoms = List.sort_uniq Int.compare (List.concat_map (fun p -> List.concat_map (fun (t : Ring.mterm) -> t.m) p) polynomials) in
+let denominators c n (polynomials : Ring.polynomial list) =
+  let atoms = List.sort_uniq Int.compare (List.concat_map (fun (p : Ring.polynomial) -> List.concat_map (fun (t : Ring.mterm) -> t.m) (p :> Ring.mterm list)) polynomials) in
   List.filter_map (fun i ->
       match as_application (Ring.atom_term n i) with
       | Some (f, _) when alpha_equal f c.invert ->
-          let m = List.fold_left (fun m p -> List.fold_left (fun m (t : Ring.mterm) -> max m (multiplicity i t.m)) m p) 0 polynomials in
+          let m = List.fold_left (fun m (p : Ring.polynomial) -> List.fold_left (fun m (t : Ring.mterm) -> max m (multiplicity i t.m)) m (p :> Ring.mterm list)) 0 polynomials in
           Some (i, m)
       | Some _ -> None
       | None -> None) atoms
@@ -295,7 +299,7 @@ let rec equate c ~depth l r =
   let denominators = denominators c n [ pl; pr ] in
   let core =
     if pl = pr || denominators = [] then
-      match identity n l' r' with
+      match identity_by_assumptions c n l' r' with
       | Some th -> th
       | None ->
           let difference = Ring.difference_of pl pr in
@@ -317,7 +321,7 @@ let rec equate c ~depth l r =
           (c.env.show (Ring.render n (Ring.difference_of ql qr))) in
       (* Numerators with inverses of their own, from a denominator that has
          one, are equated as the sides were. *)
-      let numerators = match identity n p_l p_r with
+      let numerators = match identity_by_assumptions c n p_l p_r with
         | Some th -> th
         | None when depth < maximum_depth ->
             (try equate c ~depth:(depth + 1) p_l p_r with Sides_differ _ -> differ ())
@@ -326,13 +330,14 @@ let rec equate c ~depth l r =
   transitivity th_l (transitivity core (sym th_r))
 
 let prove (env : environment) (goal : Tactics.goal) =
+  Mechanism_usage.(note_engine Field_normaliser);
   let ty = match as_equation goal.w with
     | Some (l, _) when not (type_equal (type_of l) prop_type) -> type_of l
     | _ -> fail "the goal is not an equation between field elements" in
   let c = carrier env goal ty in
   (match Ring.normaliser env goal ty with
    | _ -> ()
-   | exception Refusal.Refused message -> fail "%s%s" message (Ring.lacking env goal ty));
+   | exception Refusal.Refused {reason = message; _} -> fail "%s%s" message (Ring.lacking env goal ty));
   let c = { c with distributing = Lazy.from_val (Rewrite.pure_rewrite_conversion ~control:env.control (distributing c)) } in
   let canonical = Rewrite.ground_dictionaries_conversion env.dictionaries in
   let w_th = canonical goal.w in

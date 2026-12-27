@@ -318,7 +318,7 @@ let read_definitions session ?lexed ?scope ?(fixed = []) ?(termination = false) 
       st.defining <- List.map (fun (written, id, signature) ->
           let canonical = Ident.to_string id in
           ([Ident.to_string written; canonical; Ident.basename id], canonical, signature, context)) headers;
-      let rec clauses acc =
+      let read_clause () =
         (* Clause variables have independent inference environments; the
            function signature is shared by all clauses and recursive calls.
            The context is not a clause variable: every clause takes the
@@ -331,8 +331,44 @@ let read_definitions session ?lexed ?scope ?(fixed = []) ?(termination = false) 
         st.bound <- st.frees @ inherited;
         expect st (Sym "=");
         let rhs = parse_term session st ~expected:(pretype_of lhs) ~rest:(clauses_rest session st) () in
-        let equation = pcomb session (pcomb session (pconst session ~range:(cursor st) "=") lhs) rhs in
-        let acc = (equation, left) :: acc in
+        pcomb session (pcomb session (pconst session ~range:(cursor st) "=") lhs) rhs, left in
+      (* A function is called at the type of its header. When a clause fails
+         to elaborate, it is read again with each recursive reference at an
+         instance of the function's type of its own, to find out whether
+         the failure is a call at another instance, polymorphic recursion,
+         which no definition principle justifies: one function is defined
+         at one type, so the family of instances a call needs cannot be
+         specified. The function on the left of the equation is the one
+         being defined, at the type of its header; a call on the right
+         that cannot be at that type is named. Any other failure is the
+         first reading's. *)
+      let clause () =
+        let start = st.consumed in
+        let generic = List.exists (fun (_, _, ty, dictionaries) ->
+            dictionaries = [] && user_tyvars session ty [] <> []) st.defining in
+        try read_clause () with Rejected failure when generic ->
+          st.consumed <- start;
+          st.recursive_calls <- Some [];
+          let probed = Fun.protect ~finally:(fun () -> st.recursive_calls <- None) (fun () ->
+              match read_clause () with
+              | _, left -> Some (left, Option.value st.recursive_calls ~default:[])
+              | exception Rejected _ -> None) in
+          let declared_at (_, declared, instance, _) = unifies session instance declared in
+          let polymorphic = match probed with
+            | None -> None
+            | Some (left, calls) ->
+                let defined, called = List.partition (fun (_, _, _, (range : Source.range)) ->
+                    left.start <= range.start && range.stop <= left.stop) (List.rev calls) in
+                if List.for_all declared_at defined then List.find_opt (fun call -> not (declared_at call)) called else None in
+          match polymorphic with
+          | Some (canonical, declared, instance, range) ->
+              let show ty = show_pretype session (resolve session ty) in
+              raise (Rejected (Diagnostic.error ~code:Diagnostic.Elaboration_type ~phase:Diagnostic.Elaboration range
+                (Printf.sprintf "polymorphic recursion is not supported: %s is declared at %s but called here at %s; a recursive call is at the type of the header"
+                   (Ident.basename (Ident.of_string canonical)) (show declared) (show instance))))
+          | None -> raise (Rejected failure) in
+      let rec clauses acc =
+        let acc = clause () :: acc in
         if another_alternative st "“|” between function clauses" then clauses acc else List.rev acc in
       let clauses, sides = List.split (clauses []) in
       let used = List.fold_left (fun acc pt -> preterm_tyvars session pt acc)
@@ -753,7 +789,7 @@ let read_pattern_alias session ?lexed ?scope text =
              clauses = [ { arguments = [ pattern ]; guard = None; body = result } ];
              context = [];
            }
-       with Refusal.Refused message -> refused range message);
+       with Refusal.Refused {reason = message; _} -> refused range message);
       {
         Pattern_alias.name = id;
         parameters = List.map (fun n -> (n, List.assoc n variables)) parameters;

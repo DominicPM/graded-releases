@@ -1,6 +1,6 @@
 [@@@warning "+4"]
 
-module Names = Map.Make (String)
+module Names = Shared_map.Make (String)
 
 type entry = {
   name : Ident.t;

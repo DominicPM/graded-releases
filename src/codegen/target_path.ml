@@ -110,10 +110,64 @@ let ocaml scope {namespace; segments} =
 
 let render scope path = match scope.language with Rust -> rust scope path | Ocaml -> ocaml scope path
 
+(* The pieces rustfmt's version sort compares a name by: each underscore,
+   each run of digits, as a number, and each run of other characters. *)
+type piece = Underscore | Digits of string | Text of string
+
+let pieces name =
+  let length = String.length name in
+  let digit index = index < length && name.[index] >= '0' && name.[index] <= '9' in
+  let rec run start index continues = if index < length && continues index then run start (index + 1) continues else index in
+  let rec go index found =
+    if index >= length then List.rev found
+    else if name.[index] = '_' then go (index + 1) (Underscore :: found)
+    else if digit index then
+      let stop = run index index digit in
+      go stop (Digits (String.sub name index (stop - index)) :: found)
+    else
+      let stop = run index index (fun index -> name.[index] <> '_' && not (digit index)) in
+      go stop (Text (String.sub name index (stop - index)) :: found) in
+  go 0 []
+
+(* rustfmt's version sort (style edition 2024): an underscore before any
+   other piece, a number before text, numbers by value, text byte by byte,
+   and a name before its extensions; names equal piece by piece, such as
+   [a01] and [a1], by their spelling. *)
+let version_compare left right =
+  let number digits =
+    let rec first index = if index < String.length digits - 1 && digits.[index] = '0' then first (index + 1) else index in
+    let start = first 0 in
+    String.sub digits start (String.length digits - start) in
+  let rec go = function
+    | [], [] -> String.compare left right
+    | [], _ :: _ -> -1
+    | _ :: _, [] -> 1
+    | piece :: rest, other :: others ->
+        let order = match piece, other with
+          | Underscore, Underscore -> 0
+          | Underscore, (Digits _ | Text _) -> -1
+          | (Digits _ | Text _), Underscore -> 1
+          | Digits _, Text _ -> -1
+          | Text _, Digits _ -> 1
+          | Text a, Text b -> String.compare a b
+          | Digits a, Digits b ->
+              let a = number a and b = number b in
+              compare (String.length a, a) (String.length b, b) in
+        if order <> 0 then order else go (rest, others) in
+  go (pieces left, pieces right)
+
 (* rustfmt orders [use] declarations segment by segment, a path before its
-   extensions, with the crate's own paths first. *)
+   extensions, with the crate's own paths first, and each segment by its
+   version sort. *)
 let imports scope =
-  let key segments = List.map (fun segment -> (segment <> "crate", segment)) segments in
+  let rec compare_paths left right = match left, right with
+    | [], [] -> 0
+    | [], _ :: _ -> -1
+    | _ :: _, [] -> 1
+    | segment :: rest, other :: others ->
+        let order = compare (segment <> "crate") (other <> "crate") in
+        let order = if order <> 0 then order else version_compare segment other in
+        if order <> 0 then order else compare_paths rest others in
   Imports.bindings !(scope.imports) |> List.map snd
-  |> List.sort_uniq (fun left right -> compare (key left) (key right))
+  |> List.sort_uniq compare_paths
   |> List.map (fun segments -> "use " ^ String.concat "::" segments ^ ";")

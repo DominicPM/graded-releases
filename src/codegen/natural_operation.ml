@@ -167,7 +167,7 @@ let create ?control ?(world = World.intuitionistic) ?(contexts = []) theory mapp
           List.filter_map (fun value ->
               let spelled = Natural_numeral.numeral numerals value in
               let computed = try Constructor_distinctness.successor_form ~laws spelled
-                with Refusal.Refused reason -> refuse ("the natural literal does not compute to its successor form: " ^ reason) in
+                with Refusal.Refused {reason; _} -> refuse ("the natural literal does not compute to its successor form: " ^ reason) in
               (* The digits are those of the computed form, not of the request. *)
               let digits = match successors control (right_side (conclusion computed)) with
                 | Some number -> string_of_int number
@@ -194,7 +194,7 @@ let create ?control ?(world = World.intuitionistic) ?(contexts = []) theory mapp
       | _ -> None in
     Ok {binary = List.filter_map Fun.id [addition; subtraction; multiplication; equality; comparison; division]; numeral;
         predecessor; literals}
-  with Refused message | Refusal.Refused message -> Error [Problem.make ?primary:package.origin Problem.NaturalLaw message]
+  with Refused message | Refusal.Refused {reason = message; _} -> Error [Problem.make ?primary:package.origin Problem.NaturalLaw message]
      | Problems problems -> Error problems
 
 let predecessor catalogue = match catalogue.predecessor with

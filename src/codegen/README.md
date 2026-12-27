@@ -283,7 +283,8 @@ runtime is a Cargo crate that the SDK does not build; the Dune rule in
 
 ```sh
 opam exec -- dune build --root . @tests/native_inputs
-graded_cli export generate --root src/mathematics \
+graded_cli export generate --root src/libraries/machine-learning \
+  --library-path src/mathematics \
   --profile src/codegen/examples/naive_bayes.toml --output generated \
   --external-contract --validate --include _build/default/tests/rust_runtime
 graded_cli export generate --root src/mathematics \
@@ -1635,7 +1636,12 @@ can move its `FnOnce` value. A recursive function that forwards a callback
 unchanged to its own calls receives it by shared reference, as in
 `fn map<T, U, F: Fn(T) -> U>(f: &F, list: List<T>)`, and passes that reference
 on, so it is never instantiated at a new callback type; callers pass `&f`, a
-borrowed closure or a borrowed function item. Placed first-order functions can
+borrowed closure or a borrowed function item. A self call may pass an erased
+predicate where the function receives its own, which it forwards. A recursive
+function whose self call passes another function, as `tabulate f` calls itself
+on `f ∘ Suc`, would be instantiated at a new closure type at each depth;
+it receives that parameter as a shared `Rc<dyn Fn(…)>` value instead, of one
+type at every depth, which its callers construct. Placed first-order functions can
 supply ordinary function items; their required `Clone` bounds propagate to the
 caller.
 A partially applied named helper can also supply a synchronous callback when
@@ -1809,7 +1815,9 @@ include million-element lists and a tree a million levels deep.
 
 The regression fails when an outcome changes. An unchanged failure can
 therefore survive a passing run. Review differences before setting
-`GRADED_UPDATE_EXPECTED=1` to update the baseline. The suite needs
+`GRADED_UPDATE_EXPECTED=1` to update the baseline; a lost check or a newly
+refused root must also be accepted, as the
+[contributor guide](../../docs/contributing.md#testing) explains. The suite needs
 `ocamlfind`, Zarith, `ocamlformat`, Cargo, Clippy and `rustfmt`. Cargo
 needs network access for dependencies missing from its cache.
 
@@ -1837,7 +1845,11 @@ remains through a value held otherwise than by a link, such as an element of a
 native list inside a recursive datatype, and in the derived comparisons and
 `Debug` output. Cloning still copies every node, so a value that shares a
 subtree in the source, as `Node (t, t)` does, costs its whole size to clone.
-Every Rust manifest states both. Lists, naturals, options and tuples map to
+Every Rust manifest states both. A variant of a recursive enum more than 200
+bytes larger than the next, by an estimate of the sizes of its fields on a
+64-bit target, also holds its largest datatype fields in links until it is
+within that margin, as Clippy's `large_enum_variant` asks: a finger tree's
+`Deep` holds its digits by link. Lists, naturals, options and tuples map to
 native types and are unaffected.
 
 ### Backend design goals

@@ -135,7 +135,7 @@ let replay ~clock ~control ~clauses prepared certificate =
                   seconds = elapsed ()}
       else Refused {reason = "the replayed theorem is not falsity from the input assumptions"; seconds = elapsed ()}
   | exception Search_control.Cancelled -> Unfinished {seconds = elapsed ()}
-  | exception Refusal.Refused reason -> Refused {reason; seconds = elapsed ()}
+  | exception Refusal.Refused {reason; _} -> Refused {reason; seconds = elapsed ()}
   | exception Control_exception.Resource_limit {message; _} ->
       Refused {reason = "resource limit: " ^ message; seconds = elapsed ()}
 

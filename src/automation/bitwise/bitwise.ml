@@ -615,10 +615,12 @@ let normalise_sides (env : environment) (goal : Tactics.goal) =
         equality_modus_ponens (sym w_th) (tl >> sym tr))
 
 let prove env goal =
+  Mechanism_usage.(note_engine Boolean_ring);
   match normalise_sides env goal with
   | th -> Ok th
-  | exception Refusal.Refused message when String.starts_with ~prefix:"bitwise: " message -> Error message
-  | exception Refusal.Refused message -> Error ("bitwise: internal inference failed: " ^ message)
+  | exception Refusal.Refused {origin = Not_applicable | Grade_exceeded; reason} -> Error reason
+  | exception Refusal.Refused {origin = Kernel_condition; reason} ->
+      Refusal.refuse_as Fault ("bitwise: internal inference failed: " ^ reason)
 
 let bitwise_tactic env goal =
   Proof_trace.span Proof_trace.Engine "bitwise" ~detail:(fun () -> Trace_printing.summary goal.Tactics.w) @@ fun () ->

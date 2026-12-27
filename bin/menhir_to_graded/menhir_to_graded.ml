@@ -4,20 +4,13 @@ let usage =
   "menhir_to_graded --cmly FILE --token-table FILE --type-table FILE [--nonterminal-table FILE] --library FILE... \
    --output-directory DIR --theory-prefix PATH --source PHRASE"
 
-let write path text =
-  let rec make directory =
-    if not (Sys.file_exists directory) then (
-      make (Filename.dirname directory);
-      Sys.mkdir directory 0o755)
-  in
-  make (Filename.dirname path);
-  (* Written beside the destination and renamed over it, so that an
-     interrupted run leaves each theory whole or untouched. *)
-  let temporary = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
-  Fun.protect ~finally:(fun () -> try Sys.remove temporary with Sys_error _ -> ()) (fun () ->
-      let channel = open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] 0o644 temporary in
-      Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text);
-      Sys.rename temporary path)
+(* A directory and its parents, made where missing. One made meanwhile by
+   another process is as good; a file in the way is refused. *)
+let rec make_directory directory =
+  if not (Sys.file_exists directory) then (
+    make_directory (Filename.dirname directory);
+    try Sys.mkdir directory 0o755 with Sys_error _ when Sys.file_exists directory -> ());
+  if not (Sys.is_directory directory) then failwith (directory ^ " is not a directory")
 
 let () =
   let cmly = ref "" and token_table = ref "" and type_table = ref "" and libraries = ref [] in
@@ -38,7 +31,10 @@ let () =
   if List.exists (fun r -> !r = "") [ cmly; token_table; type_table; output; prefix; source ] || !libraries = [] then (
     prerr_endline usage;
     exit 2);
+  (* The theories replace their predecessors together, or not at all. *)
+  let staged = Staged_output.create () in
   try
+    Fun.protect ~finally:(fun () -> Staged_output.abandon staged) @@ fun () ->
     let model = Model.read !cmly in
     let terminals = Terminals.make model (Token_table.load !token_table) in
     let library = Library.load !libraries in
@@ -60,7 +56,11 @@ let () =
       ]
       @ Automaton_theory.theories library model terminals codes ~nonterminals provenance
     in
-    List.iter (fun (file, text) -> write (Filename.concat !output file) text) theories;
+    List.iter (fun (file, text) ->
+        let path = Filename.concat !output file in
+        make_directory (Filename.dirname path);
+        Staged_output.write staged path text) theories;
+    Staged_output.commit staged;
     Printf.printf "%d terminals; %d nonterminals; %d productions; %d states; %d theories of %d bytes\n"
       (List.length terminals) (Array.length model.nonterminals) (Array.length model.productions)
       (Array.length model.states) (List.length theories)

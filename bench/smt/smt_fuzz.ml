@@ -77,22 +77,20 @@ let check options case =
     | _ -> None in
   let run = Smt_solve.run ~steps:1_000_000_000 ~deadline:(Unix.gettimeofday () +. 30.) text in
   match run.answer, expected with
-  | "unsupported", _ ->
-      let reason = match List.assoc_opt "reason" run.fields with
-        | Some (Json.String reason) -> reason
-        | _ -> "" in
+  | Unsupported reason, _ ->
       report options case text ("the front end refused the script: " ^ reason); finish Disagree
-  | "invalid-model", _ ->
+  | Invalid_model, _ ->
       report options case text "the engine's model fails the check of the asserted formulas";
       finish Disagree
-  | "invalid-refutation", _ ->
-      report options case text "the engine's refutation fails the independent certificate checker";
+  | Invalid_refutation reason, _ ->
+      report options case text ("the engine's refutation fails the independent certificate checker: " ^ reason);
       finish Disagree
-  | ("sat" | "unsat" as answer), Some expected when answer <> expected ->
-      report options case text (Printf.sprintf "the engine answered %s, z3 %s" answer expected);
+  | (Sat _ | Unsat _), Some expected when Smt_solve.answer_text run.answer <> expected ->
+      report options case text (Printf.sprintf "the engine answered %s, z3 %s"
+                                  (Smt_solve.answer_text run.answer) expected);
       finish Disagree
-  | ("sat" | "unsat"), Some _ -> finish Agree
-  | _ -> finish Inconclusive
+  | (Sat _ | Unsat _), Some _ -> finish Agree
+  | (Sat _ | Unsat _ | Unknown _ | Timeout), _ -> finish Inconclusive
 
 let () =
   let rec parse options = function

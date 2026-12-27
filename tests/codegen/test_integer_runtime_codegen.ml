@@ -3,6 +3,7 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 
 let fixture = {|theory IntegerRuntimeProbe where
 open import Arithmetic.Integer.Absolute as IntegerAbsolute
@@ -74,14 +75,7 @@ fun compute_tower : ℕ → ℤ → ℤ where
      if compute_equal (f compute_zero) (f compute_one) then f else f)
 |}
 
-let chosen = function
-  | Ok value -> value
-  | Error problems -> failwith (String.concat "\n" (List.map Problem.text problems))
 
-let contains text part =
-  let rec find index = index + String.length part <= String.length text &&
-    (String.sub text index (String.length part) = part || find (index + 1)) in
-  find 0
 
 let roots = [
   "compute_zero"; "compute_one"; "compute_negate"; "compute_add";

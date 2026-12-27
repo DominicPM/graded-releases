@@ -21,6 +21,17 @@ function spoken(text) {
     .replace(/\$\([^)]*\)\s*/g, '');
 }
 
+/**
+ * Why a saved theory outside every folder of the workspace is not checked,
+ * and what would have it checked: a server checks the theories of one
+ * workspace folder.
+ */
+function outsideWorkspace(vscode) {
+  return vscode.workspace.workspaceFolders?.length
+    ? 'This theory is outside the workspace\'s folders, so no server checks it. Add its folder to the workspace to check it and inspect its proof state.'
+    : 'No folder is open, so no server checks this theory. Open the folder that holds it to check it and inspect its proof state.';
+}
+
 function createStatusBar({ vscode, sessions, progress, editor, isTheory, paused }) {
   const status = vscode.window.createStatusBarItem('graded.status', vscode.StatusBarAlignment.Left, 10);
   status.name = 'Graded';
@@ -55,6 +66,18 @@ function createStatusBar({ vscode, sessions, progress, editor, isTheory, paused 
       status.tooltip = 'Graded checks theories saved in a workspace folder. Save this one as a .grd file beneath the theory root, '
         + 'where its path names it: Demo/Example.grd is the theory Demo.Example.';
       status.command = 'workbench.action.files.save';
+      status.accessibilityInformation = { label: spoken(status.text) };
+      status.show();
+      return;
+    }
+    // Nor has a saved theory outside every workspace folder.
+    const shown = vscode.window.activeTextEditor;
+    if (isTheory(shown) && !vscode.workspace.getWorkspaceFolder(shown.document.uri)) {
+      const folders = Boolean(vscode.workspace.workspaceFolders?.length);
+      status.backgroundColor = undefined;
+      status.text = folders ? '$(info) Graded: outside the workspace' : '$(info) Graded: no folder open';
+      status.tooltip = outsideWorkspace(vscode);
+      status.command = folders ? 'workbench.action.addRootFolder' : 'vscode.openFolder';
       status.accessibilityInformation = { label: spoken(status.text) };
       status.show();
       return;
@@ -140,4 +163,4 @@ function createStatusBar({ vscode, sessions, progress, editor, isTheory, paused 
   };
 }
 
-module.exports = { createStatusBar };
+module.exports = { createStatusBar, outsideWorkspace };

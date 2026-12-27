@@ -19,7 +19,7 @@ let refuse code message = Tool_failure.fail code message
 let update (environment : Environment.t) change = Mutex.protect environment.state_lock change
 
 (* Whether an application has begun to change the edit's files. *)
-let started edit = edit.destination_installed || edit.removal <> Source_present
+let started edit = installed edit || edit.removal <> Source_present
 
 (* The verdicts the edits now rest on, read together, so that an application
    guards one verdict per edit even while another adopts a recheck's. *)
@@ -38,11 +38,37 @@ let verify_dependencies (environment : Environment.t) lists =
    checked: its destination is as prepared, and no editor holds unsaved work
    in the destination. The destination's current URI and version address
    it. *)
+(* The base of an edit whose files are not named as the session's theories
+   are: a library's manifest, or a theory moved to the root of a library the
+   batch creates, read by path. The destination must still be as prepared,
+   or already hold the new text; a move source must still hold its text, or
+   be gone once removed. *)
+let current_file_base (environment : Environment.t) (edit : edit) ~refusal =
+  if not (installed edit) then Option.iter (text_file_unchanged environment) edit.text_file;
+  let before = base edit in
+  let path = Workspace.path_of_uri (Source.uri before) in
+  Option.iter (fun (_, source) ->
+      let source_path = Workspace.path_of_uri (Source.uri source) in
+      match[@warning "-4"] edit.removal, Workspace.read_path source_path with
+      | Source_present, Ok actual when same_text source actual -> ()
+      | (Source_removed | Source_removal_synced), Error _ when not (Sys.file_exists source_path) -> ()
+      | _ -> refuse Commit_source_changed ("move source changed since preparation: " ^ Source.uri source)) edit.move_from;
+  match[@warning "-4"] Workspace.read_path path with
+  | Ok actual when edit.existed && not (installed edit) && same_text before actual -> actual
+  | Error _ when not edit.existed && not (Sys.file_exists path) -> before
+  | Ok actual when (installed edit || Option.is_some edit.move_from) && Source.text actual = edit.after ->
+      update environment (fun () -> if not (installed edit) then edit.destination <- Destination_installed);
+      before
+  | _ -> destination_changed refusal
+
 let current_base (environment : Environment.t) (edit : edit) ~refusal =
+  match edit.kind with
+  | Manifest | Relocation -> current_file_base environment edit ~refusal
+  | Theory_file ->
   let read, _ = Environment.disk_read environment in
   (* The text a textFile named is written as it was checked; a file that
      has changed since names other text, which was never checked. *)
-  if not edit.destination_installed then Option.iter (text_file_unchanged environment) edit.text_file;
+  if not (installed edit) then Option.iter (text_file_unchanged environment) edit.text_file;
   let before = base edit in
   let name = Workspace.name_of_uri environment.workspace (Source.uri before) in
   if not (edit.deletes && edit.removal <> Source_present) then writable environment name;
@@ -67,8 +93,8 @@ let current_base (environment : Environment.t) (edit : edit) ~refusal =
   | Error _ when edit.deletes && edit.removal <> Source_present
                  && not (Sys.file_exists (Workspace.path_of_uri (Source.uri before))) -> before
   | Error _ when not edit.existed && not (Sys.file_exists (Workspace.path_of_uri (Source.uri before))) -> before
-  | Ok actual when (edit.destination_installed || Option.is_some edit.move_from) && Source.text actual = edit.after ->
-      update environment (fun () -> edit.destination_installed <- true);
+  | Ok actual when (installed edit || Option.is_some edit.move_from) && Source.text actual = edit.after ->
+      update environment (fun () -> if not (installed edit) then edit.destination <- Destination_installed);
       before
   | _ -> destination_changed refusal
 
@@ -84,16 +110,17 @@ let install (environment : Environment.t) staged =
   let edit = staged.staged_edit in
   let before = base edit in
   environment.before_install (Source.uri before);
-  Research_commit.install environment.workspace staged.file ~before:(if edit.existed then Some (Source.text before) else None)
+  Research_commit.install staged.file ~before:(if edit.existed then Some (Source.text before) else None)
     ~after_install:(fun () ->
-      update environment (fun () -> edit.destination_installed <- true; edit.destination_sync <- Some staged.file);
+      update environment (fun () -> edit.destination <- Destination_unsynced staged.file);
       environment.after_install (Source.uri before));
-  update environment (fun () -> edit.destination_sync <- None)
+  update environment (fun () -> edit.destination <- Destination_installed)
 
-let sync_destination environment edit =
-  Option.iter (fun staged ->
+let sync_destination environment edit = match edit.destination with
+  | Destination_unsynced staged ->
       Research_commit.sync_install staged;
-      update environment (fun () -> edit.destination_sync <- None)) edit.destination_sync
+      update environment (fun () -> edit.destination <- Destination_installed)
+  | Destination_pending | Destination_installed -> ()
 
 (* The file the edit removes: a move's source, or the file it deletes. *)
 let removed_source (edit : edit) =
@@ -112,13 +139,15 @@ let removed_source (edit : edit) =
    so they can still race it. *)
 let guard_importers (environment : Environment.t) ~guard edits =
   let name source = Workspace.name_of_uri environment.workspace (Source.uri source) in
+  (* A manifest names no theory, and a relocation removes none. *)
+  let edits = List.filter (fun edit -> match edit.kind with Theory_file -> true | Manifest | Relocation -> false) edits in
   let removed = List.filter_map (fun edit ->
       if edit.removal = Source_present then Option.map name (removed_source edit) else None) edits in
   let touched = List.concat_map (fun edit ->
       Theory_name.to_string (name (base edit)) ::
       Option.fold ~none:[] ~some:(fun source -> [Theory_name.to_string (name source)]) (removed_source edit)) edits in
   if removed <> [] || Option.is_some guard then (
-    let index = Research_dependants.index ~poll environment.dependants ~root:(Unix.realpath environment.root) in
+    let index = Research_dependants.index ~poll environment.dependants ~roots:(Environment.index_roots environment) in
     Option.iter (fun guard ->
         if List.map Theory_name.to_string (Research_dependants.closure index guard.roots) <> guard.importers then
           refuse Commit_dependency_changed "the importing theory set changed since preparation")
@@ -244,12 +273,21 @@ let remove_source (environment : Environment.t) (edit : edit) = match removed_so
            []
        | Source_present ->
            environment.before_install (Source.uri source);
-           Research_commit.remove environment.workspace ~uri:(Source.uri source) ~before:(Source.text source)
+           Research_commit.remove ~uri:(Source.uri source) ~before:(Source.text source)
              ~after_remove:(fun () ->
                update environment (fun () -> edit.removal <- Source_removed);
                environment.after_remove (Source.uri source));
            update environment (fun () -> edit.removal <- Source_removal_synced);
            [Source.uri source])
+
+(* The directories that removing the edits' sources left empty, once every
+   file of the application is written and removed. A source already removed
+   by an earlier attempt is named again, so that a retry finishes the
+   cleanup. *)
+let remove_directories (environment : Environment.t) edits =
+  Research_commit.remove_empty_directories environment.workspace
+    ~uris:(List.filter_map (fun (edit : edit) ->
+        if edit.removal = Source_present then None else Option.map Source.uri (removed_source edit)) edits)
 
 let edit_uris (edit : edit) =
   (if edit.deletes && edit.removal <> Source_present then [] else [Source.uri (base edit)]) @
@@ -258,24 +296,55 @@ let edit_uris (edit : edit) =
    | None, _ | Some _, (Source_removed | Source_removal_synced) -> [])
 
 let recorded_files (edit : edit) =
-  (if edit.destination_installed then [Source.uri (base edit), Some edit.after] else []) @
+  (if installed edit then [Source.uri (base edit), Some edit.after] else []) @
   (if edit.removal <> Source_present then
      Option.fold ~none:[] ~some:(fun source -> [Source.uri source, None]) (removed_source edit)
    else [])
 
-let eventual_files (edit : edit) =
-  (if edit.deletes then [] else [Source.uri (base edit), Some edit.after]) @
-  Option.fold ~none:[] ~some:(fun source -> [Source.uri source, None]) (removed_source edit)
+(* Each file an application of the edit leaves as it intends, with its text
+   before and after, [None] for an absent file: a destination already
+   installed and a source already removed are at their intended state. *)
+let intended_files (edit : edit) =
+  let destination = base edit in
+  (if edit.deletes then []
+   else
+     let before = if installed edit then Some edit.after
+       else if edit.existed then Some (Source.text destination) else None in
+     [Source.uri destination, before, Some edit.after]) @
+  Option.fold ~none:[] ~some:(fun source ->
+      [Source.uri source, (if edit.removal = Source_present then Some (Source.text source) else None), None])
+    (removed_source edit)
 
 (* Failure to record is reported: a successful response promises a durable
    receipt. A retry with a live token attempts the record again. *)
 let record (environment : Environment.t) ~key ~token ~status files =
   Research_commit.record environment.workspace ~key ~token ~status files
 
+let record_intent (environment : Environment.t) ~key ~token edits =
+  Research_commit.record_intent environment.workspace ~key ~token (List.concat_map intended_files edits)
+
+(* A batch that changes the libraries writes its files into the libraries it
+   proposed, which the session takes while the batch is applied, holding the
+   commit lock and after its guards, so that a destination in the root of a
+   library it creates can be made. Whatever the application does, the
+   session's libraries are then read again from disk, which holds the
+   proposed ones once every file is written. *)
+let with_proposed_libraries (environment : Environment.t) edits action =
+  match environment.libraries, List.find_map (fun edit -> edit.libraries) edits with
+  | Some libraries, Some proposed ->
+      Fun.protect ~finally:(fun () ->
+          match Library.refresh libraries with
+          | Ok () -> ()
+          | Error message ->
+              Stderr_line.print ("graded_mcp: the libraries could not be read again after an application: " ^ message))
+        (fun () -> Library.adopt libraries proposed; action ())
+  | None, _ | _, None -> action ()
+
 (* Only a successful application is replayed under its key. A refusal records
    the last attempt, and applying again attempts the write anew. *)
-let apply (environment : Environment.t) ~token ~key edit =
-  Research_commit.validate_record ~key ~token (eventual_files edit);
+let apply ?hint_scope (environment : Environment.t) ~token ~key edit =
+  committing @@ fun () ->
+  Research_commit.validate_record ~key ~token (intended_files edit);
   applying [edit] @@ fun () ->
   let prechecked = precheck environment [edit] in
   Research_commit.with_application ~poll:(waiting ()) environment.workspace ~key ~token (fun () ->
@@ -284,36 +353,43 @@ let apply (environment : Environment.t) ~token ~key edit =
           refuse Commit_key_conflict "this token was already used with a different idempotency key"
       | Applied _ ->
           record environment ~key ~token ~status:"applied" (recorded_files edit);
-          status token edit
+          status ?hint_scope token edit
       | Prepared _ | Refused _ ->
           (* A resumed application guards only the files it still changes. *)
           let rechecked = hold environment prechecked [edit] in
+          with_proposed_libraries environment [edit] @@ fun () ->
           let base = current_base environment edit ~refusal:"destination changed since preparation; prepare a fresh edit" in
           editor_writable ~applying:true environment (edit_uris edit);
           update environment (fun () -> edit.state <- Prepared {base});
-          let staged = if edit.destination_installed || edit.deletes then None else Some (stage environment edit) in
-          (try
+          let staged = if installed edit || edit.deletes then None else Some (stage environment edit) in
+          let directories = try
              poll ();
-             record environment ~key ~token ~status:"in_progress" (eventual_files edit);
+             record_intent environment ~key ~token [edit];
              Option.iter (install environment) staged;
              sync_destination environment edit;
-             ignore (remove_source environment edit)
+             ignore (remove_source environment edit);
+             remove_directories environment [edit]
            with exn ->
              Option.iter discard_staged staged;
              if started edit then record environment ~key ~token ~status:"partial" (recorded_files edit)
              else Research_commit.clear_record environment.workspace ~key;
-             raise exn);
+             raise exn in
           update environment (fun () -> edit.state <- Applied {base; key});
           record environment ~key ~token ~status:"applied" (recorded_files edit);
           promote environment;
-          obj (J.as_object (status token edit) @ rechecked_fields rechecked))
+          obj (J.as_object (status ?hint_scope token edit) @ ["removedDirectories", strings directories]
+               @ rechecked_fields rechecked))
 
-let apply_batch (environment : Environment.t) ~token ~key children =
-  Research_commit.validate_record ~key ~token (List.concat_map (fun (_, edit) -> eventual_files edit) children);
+let apply_batch ?hint_scope (environment : Environment.t) ~token ~key children =
+  committing @@ fun () ->
+  Research_commit.validate_record ~key ~token (List.concat_map (fun (_, edit) -> intended_files edit) children);
   let edits = List.mapi (fun index (_, edit) -> edit, key ^ ":" ^ string_of_int index) children in
   (* Staging and installing a file write the file system, which can refuse
-     them; any other exception there is a fault, never a member's refusal. *)
+     them, and installing a destination or removing a move source refuses
+     one that changed meanwhile; any other exception there is a fault, never
+     a member's refusal. *)
   let describe = function
+    | Research_commit.Refused refusal -> Some (Research_commit.describe refusal)
     | Sys_error message -> Some message
     | Unix.Unix_error (error, operation, argument) ->
         Some ((if argument = "" then operation else argument ^ ": " ^ operation) ^ ": " ^ Unix.error_message error)
@@ -334,6 +410,7 @@ let apply_batch (environment : Environment.t) ~token ~key children =
       let pending = List.filter (fun (edit, _) -> not (applied edit)) edits in
       (* A resumed batch guards only the files it still changes. *)
       if pending <> [] then rechecked := hold environment prechecked (List.map fst edits);
+      with_proposed_libraries environment (List.map fst edits) @@ fun () ->
       let bases = List.map (fun (edit, _) ->
           current_base environment edit ~refusal:"batch destination changed; prepare a fresh batch") pending in
       editor_writable ~applying:true environment (List.concat_map (fun (edit, _) -> edit_uris edit) pending);
@@ -341,7 +418,7 @@ let apply_batch (environment : Environment.t) ~token ~key children =
       let rec stage_all staged = function
         | [] -> Ok (List.rev staged)
         | (edit, member_key) :: rest ->
-            match if edit.destination_installed || edit.deletes then None else Some (stage environment edit) with
+            match if installed edit || edit.deletes then None else Some (stage environment edit) with
             | entry -> stage_all ((edit, member_key, entry) :: staged) rest
             | exception exn ->
                 discard (List.rev staged);
@@ -351,8 +428,7 @@ let apply_batch (environment : Environment.t) ~token ~key children =
       | Ok staged ->
           (try poll () with exn -> discard staged; raise exn);
           (try if staged <> [] then (
-                 record environment ~key ~token ~status:"in_progress"
-                   (List.concat_map (fun (edit, _) -> eventual_files edit) edits))
+                 record_intent environment ~key ~token (List.map fst edits))
            with exn -> discard staged; raise exn);
           (* A refusal stops the batch at that file; any other exception is
              a fault, reported at the call's boundary once the files already
@@ -379,10 +455,18 @@ let apply_batch (environment : Environment.t) ~token ~key children =
                         List.rev_append replaced (changed ()), Some (exn, backtrace) in
           install_all [] staged
   end in
+  (* Directories are removed only after every write and removal of the
+     batch, so that one a member's destination occupies remains; a failure
+     there is reported as a fault once the receipt is recorded. *)
+  let directories, fault = match remove_directories environment (List.map fst edits) with
+    | directories -> directories, fault
+    | exception exn ->
+        let backtrace = Printexc.get_raw_backtrace () in
+        [], (match fault with Some _ -> fault | None -> Some (exn, backtrace)) in
   (* An in-flight application owns its captured edits even if the connection
      releases their handles meanwhile. Its receipt must still be recorded. *)
   let hint_limit = batch_hint_limit (List.length children) in
-  let receipt = batch_receipt token (List.map (fun (member, edit) -> edit, status ~hint_limit member edit) children) in
+  let receipt = batch_receipt token (List.map (fun (member, edit) -> edit, status ?hint_scope ~hint_limit member edit) children) in
   let files = List.concat_map (fun (edit, _) -> recorded_files edit) edits in
   if files <> [] then
     record environment ~key ~token ~status:(batch_status (List.map snd children)) files
@@ -395,7 +479,8 @@ let apply_batch (environment : Environment.t) ~token ~key children =
   match List.filter_map (fun (_, edit) -> match edit.state with
       | Refused {reason; _} -> Some (Source.uri (base edit) ^ ": " ^ reason)
       | Prepared _ | Applied _ -> None) children with
-  | [] -> obj (J.as_object receipt @ ["replaced", strings replaced] @ rechecked_fields !rechecked)
+  | [] -> obj (J.as_object receipt @ ["replaced", strings replaced; "removedDirectories", strings directories]
+               @ rechecked_fields !rechecked)
   | refusals ->
       let changed = match replaced with
         | [] -> "no file was changed"
@@ -406,19 +491,34 @@ let apply_batch (environment : Environment.t) ~token ~key children =
                          same idempotency key, which resumes the batch at the refused member"
            (String.concat "; " refusals) changed))))
 
+(* Holding the commit lock, an intent found is no application under way but
+   one interrupted before its end was recorded, as when the server ended
+   during it; the files show how far it went. *)
 let replay (environment : Environment.t) ~token ~key ~unknown =
-  match Research_commit.recorded environment.workspace ~key with
-  | Some (recorded, "in_progress", files) when recorded = token ->
-      (* The application began and its end was never recorded, as when the
-         server ended during it: some, all or none of its files may have been
-         replaced. That is no result to read as a success. *)
-      raise (Tool_failure.Failed (Tool_failure.make ~retryable:true ~errors:files Commit_indeterminate
-        "an earlier application of this token under this key was interrupted before its end was recorded, as when the \
-         server ended during it, so which of its files were replaced is unknown; read the files listed, prepare the \
-         intended edit again with graded_commit against their current content, which compares digests, and apply the \
-         new token under a new idempotency key"))
-  | Some (recorded, status, files) when recorded = token ->
-      obj ["token", str token; "status", str status; "replayed", J.Bool true; "replaced", J.Array [];
-           "edits", J.Array files]
-  | Some _ -> refuse Commit_key_conflict "this idempotency key was already used to apply another edit"
-  | None -> raise unknown
+  let workspace = environment.workspace in
+  committing @@ fun () ->
+  Research_commit.with_application ~poll:(waiting ()) workspace ~key ~token (fun () ->
+      let replayed status files =
+        obj ["token", str token; "status", str status; "replayed", J.Bool true; "replaced", J.Array [];
+             "edits", J.Array files] in
+      match Research_commit.recorded workspace ~key with
+      | Some (recorded, "in_progress", files) when recorded = token ->
+          let outcomes = List.map (J.field "status" J.as_string) files in
+          if List.mem "unknown" outcomes then
+            raise (Tool_failure.Failed (Tool_failure.make ~errors:files Commit_indeterminate
+              "an earlier application of this token under this key was interrupted before its end was recorded, as \
+               when the server ended during it, and the files marked unknown hold neither their text before it nor \
+               the text it intended; read them, prepare the intended edit again with graded_commit against their \
+               current content, which compares digests, and apply the new token under a new idempotency key"))
+          else if List.for_all (( = ) "not_applied") outcomes then (
+            (* It changed nothing, so its key is free, as after any attempt
+               that changes no file. *)
+            Research_commit.clear_record workspace ~key;
+            raise unknown)
+          else (
+            let status = if List.for_all (( = ) "applied") outcomes then "applied" else "partial" in
+            Research_commit.settle workspace ~key ~status;
+            replayed status files)
+      | Some (recorded, status, files) when recorded = token -> replayed status files
+      | Some _ -> refuse Commit_key_conflict "this idempotency key was already used to apply another edit"
+      | None -> raise unknown)

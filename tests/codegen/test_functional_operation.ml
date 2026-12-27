@@ -2,21 +2,12 @@
 open Graded
 open Graded_codegen
 open Check
+open Codegen_check
 open Kernel
 open Syntax
 module F = Functional_operation
 module U = Unsigned_addition_reference
 module R = Native_mapping_registry
-let () =
-  if not (Array.length Sys.argv = 2 && Sys.argv.(1) = "--bounded-child") then begin
-    let result = Graded_host.Process_run.run ~limit:(Graded_host.Process_run.processor 120.)
-        ~description:"functional source operation selection" ~program:Sys.executable_name
-        ~arguments:["--bounded-child"] () in
-    print_string result.output;
-    exit (match result.status with Unix.WEXITED code -> code | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 1)
-  end
-let chosen = function Ok value -> value | Error problems ->
-  failwith (String.concat "\n" (List.map Problem.text problems))
 let loaded = Library_fixture.load_text (Foundation.create (Bootstrap.create ())) "FunctionalOperation" {|theory FunctionalOperation where
 import Arithmetic.Natural.Addition
 open import Data.Word.Ring

@@ -213,7 +213,7 @@ let source ~poll filename commands =
             name index binding.value) in
   (* Each failure belongs to the command whose generation raised it. *)
   List.iteri (fun stage command ->
-      try generate stage command with Refusal.Refused message ->
+      try generate stage command with Refusal.Refused {reason = message; _} ->
         raise (Rejected (Diagnostic.error ~code:Diagnostic.Extension_compile ~phase:Diagnostic.Extension (origin command) message)))
     commands;
   Ml_source.generated builder "Graded_generated_worker.Extension.serve graded_generated_connection graded_generated_registry\nwith\n| Graded_generated_worker.Extension.Stopped -> ()\n| graded_generated_error -> Graded_generated_worker.Extension.initialiser_failed graded_generated_connection graded_generated_registry graded_generated_error)\n";
@@ -316,7 +316,7 @@ let compile ?cancelled ~deadline config commands =
         | _ -> Error (explain commands (Ml_source.diagnostic source ~fallback result.output))
       with
       | Rejected diagnostic -> Error diagnostic
-      | Refusal.Refused message | Invalid_argument message | Sys_error message | Process_run.Error message -> failure message
+      | Refusal.Refused {reason = message; _} | Invalid_argument message | Sys_error message | Process_run.Error message -> failure message
       | Unix.Unix_error (error, _, path) ->
           failure (Printf.sprintf "OCaml compilation failed%s: %s" (if path = "" then "" else " for " ^ path)
                      (String.uncapitalize_ascii (Unix.error_message error))))

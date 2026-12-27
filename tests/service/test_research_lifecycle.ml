@@ -81,7 +81,7 @@ let () =
       let root = temporary_directory "graded-lifecycle-soak-" and build = "lifecycle" in
       let base = Foundation.create (Bootstrap.create ()) in
       let authority = Theory_loader.authority base in
-      let service = Research_service.create ~jobs:2 ~capacity:4 ~authority ~build ~root base in
+      let service = Research_service.create ~jobs:2 ~capacity:4 ~authority ~build ~workspace:(Graded_editor.Workspace.create root) base in
       let rounds = 30 and created = Atomic.make 0 and finished = Atomic.make 0 in
       let sources = Weak.create (2 * (rounds + 1)) and entered = Atomic.make 0 in
       let pinned_signature = Weak.create 1 in
@@ -98,7 +98,7 @@ let () =
               check "documentation-only generations reuse the pinned nominal signature"
                 (shared = (generation <= 5));
               if generation <= 5 then check "the unchanged defining command is actually reused"
-                  ((Option.get entry.checked).reused = 1)) in
+                  ((Option.get (Theory_loader.checked entry)).reused = 1)) in
       let overlays generation =
         let document engine index name body =
           let source = Source.make ~uri:(Graded_editor.Workspace.uri_of_path (Filename.concat root (name ^ ".grd")))
@@ -108,7 +108,12 @@ let () =
           Document_engine.update engine ~name:(Theory_name.of_string name) source in
         (* The first five updates change only documentation: the canonical
            metadata shares the pinned signature. Later updates change the
-           definition itself, producing distinct disposable nominal owners. *)
+           definition itself, producing distinct disposable nominal owners.
+           Only a theory asked about its commands keeps their results, which
+           a later check reuses; one checked only as an import keeps what
+           importers read. So each documentation-only generation, the first
+           included, is asked about, as an editor's open document is, before
+           a context imports it. *)
         let body = if generation <= 5 then "⊤" else
             String.concat " ∧ " (List.init generation (fun _ -> "⊤")) in
         let engine = document (Document_engine.create base) 0 "LifecycleBase"
@@ -123,7 +128,7 @@ let () =
           while not ((Domain.DLS.get Research_environment.cancellation) ()) do Unix.sleepf 0.001 done;
           raise Search_control.Cancelled);
         result in
-      let factory () =
+      let factory _peer =
         let index = Atomic.fetch_and_add created 1 in
         let owned = Research_service.tools ~wrap service in
         {owned with finish = (fun () ->
@@ -137,6 +142,7 @@ let () =
           Research_socket.close server;
           Research_service.close service) (fun () ->
           overlays 0;
+          inspect_identity 0;
           let monitor = connect ~root ~build in
           pinned := Some monitor;
           let anchor = tool monitor "graded_context" (J.Object ["theory", J.String "LifecycleView"]) in
@@ -144,10 +150,10 @@ let () =
               (J.Object ["view", J.String "facts"; "handle", J.member "context" anchor;
                          "query", J.String "echoed"]) in
           let original = J.member "items" (inspect ()) in
-          inspect_identity 0;
           let samples = ref [] in
           for generation = 1 to rounds do
             overlays generation;
+            if generation <= 5 then inspect_identity generation;
             let client = connect ~root ~build in
             ignore (tool client "graded_context" (J.Object ["theory", J.String "LifecycleView"]));
             let previous = Atomic.get entered in
@@ -162,7 +168,7 @@ let () =
               (Atomic.get finished = generation);
             Research_service.set_documents service [];
             if generation mod 5 = 0 then (
-              inspect_identity generation;
+              if generation > 5 then inspect_identity generation;
               let receipt = tool monitor "graded_manage" (J.Object ["action", J.String "collect"]) in
               samples := J.as_integer (J.member "liveBytesAtLastGC" receipt) :: !samples;
               check "the independent active context survives collection and overlay churn"
@@ -196,7 +202,7 @@ let () =
       let base = Foundation.create (Bootstrap.create ()) in
       let authority = Theory_loader.authority base in
       let count = 6 and rounds = 12 in
-      let service = Research_service.create ~jobs:2 ~capacity:6 ~authority ~build ~root base in
+      let service = Research_service.create ~jobs:2 ~capacity:6 ~authority ~build ~workspace:(Graded_editor.Workspace.create root) base in
       let sources = Weak.create (count * (rounds + 1)) in
       let names = Array.init count (fun i -> "Continuous" ^ string_of_int i) in
       let entered = Array.init count (fun _ -> Atomic.make 0) and generation = Atomic.make 0 in
@@ -225,7 +231,7 @@ let () =
           while not ((Domain.DLS.get Research_environment.cancellation) ()) do Unix.sleepf 0.001 done;
           raise Search_control.Cancelled);
         result in
-      let factory () =
+      let factory _peer =
         let index = Atomic.fetch_and_add created 1 in
         let session = Research_service.tools ~wrap service in
         {session with finish = (fun () -> session.finish (); Atomic.incr finished;

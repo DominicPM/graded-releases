@@ -18,8 +18,10 @@ let binary = Syntax.make_function_type (alpha, Syntax.make_function_type (alpha,
 
 let () =
   run "a well-formed presentation is accepted" (fun () ->
-      Match_validate.validate syntax (spec (Syntax.make_function_type (alpha, alpha)) [clause [variable "x"] (name_term "x")]);
-      Match_validate.validate syntax (spec binary [clause [variable "x"; variable "y"] (name_term "y")]));
+      succeeds "one argument" (fun () ->
+          Match_validate.validate syntax (spec (Syntax.make_function_type (alpha, alpha)) [clause [variable "x"] (name_term "x")]));
+      succeeds "two arguments" (fun () ->
+          Match_validate.validate syntax (spec binary [clause [variable "x"; variable "y"] (name_term "y")])));
   run "a malformed presentation is refused for its shape" (fun () ->
       let refuses name expected specification =
         refused_with name expected (fun () -> Match_validate.validate syntax specification) in

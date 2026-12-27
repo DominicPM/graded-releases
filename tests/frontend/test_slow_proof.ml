@@ -32,11 +32,11 @@ let calls slowest count =
   {Proof_method.slowest; seconds = List.fold_left (fun total (call : Proof_method.timed_call) -> total +. call.seconds) 0. slowest;
    count}
 
-let command ?(calls = no_calls) ~at seconds =
-  {Slow_proof.kind = Other; range = line at; seconds; calls}
+let command ?(calls = no_calls) ?(methods = []) ~at seconds =
+  {Slow_proof.kind = Other; range = line at; seconds; calls; methods}
 
 let heading ~at title =
-  {Slow_proof.kind = Heading (Theory_syntax.Section, title); range = line at; seconds = 0.; calls = no_calls}
+  {Slow_proof.kind = Heading (Theory_syntax.Section, title); range = line at; seconds = 0.; calls = no_calls; methods = []}
 
 let declaration_at report at =
   List.find (fun (declaration : Slow_proof.declaration) -> declaration.line = at) report.Slow_proof.declarations
@@ -70,12 +70,15 @@ let () =
         ((Slow_proof.analyse limits [{(heading ~at:1 "Slow") with seconds = 90.}]).declarations = []));
   run "one closing call that takes nearly all the time is named, with the remedy" (fun () ->
       let auto = call ~at:7 ~name:"auto" 19. in
-      let report = Slow_proof.analyse limits [command ~at:5 ~calls:(calls [auto; call ~at:6 ~name:"simp" 0.5] 3) 20.; command ~at:50 1.] in
+      let report = Slow_proof.analyse limits [command ~at:5 ~calls:(calls [auto; call ~at:6 ~name:"simp" 0.5] 3)
+                                                ~methods:["auto"; "reasoner"; "simp"; "simplifier"] 20.; command ~at:50 1.] in
       let declaration = declaration_at report 5 in
       check "the advice is the closing call" (Slow_proof.advice_code declaration.advice = "closing_call");
       let message = Slow_proof.declaration_message report declaration in
       let mentions fragment = contains message fragment in
       check "it states the seconds" (mentions "took 20.0 s");
+      check "and what its proofs used, methods apart from engines"
+        (mentions "Its proofs called `auto`, `simp`, which entered the engines `reasoner`, `simplifier`.");
       check "and the share of the theory" (mentions "95%" && mentions "21.0 s");
       check "it names the method, its time, share and line" (mentions "19.0 s of it (95%) was one `auto` at line 7");
       check "it advises splitting the goal and citing facts, or helper lemmas"
@@ -158,7 +161,8 @@ let () =
       check "the theory's hint is at the first line"
         (match hints with first :: _ -> first.primary.start = 0 && first.severity = Diagnostic.Warning | [] -> false));
   run "a receipt's summary has one entry for each slow declaration and one for the theory" (fun () ->
-      let commands = [heading ~at:1 "Whole"; command ~at:5 ~calls:(calls [call ~at:8 ~name:"auto" ~steps:7 ~budget:100 40.] 1) 41.;
+      let commands = [heading ~at:1 "Whole"; command ~at:5 ~calls:(calls [call ~at:8 ~name:"auto" ~steps:7 ~budget:100 40.] 1)
+                                                ~methods:["auto"; "reasoner"] 41.;
                       command ~at:60 25.] in
       let theory = Theory_name.of_string "Slow" in
       let entries = Research_slow.entries ~theory ~uri:"file:///Slow.grd" limits (Slow_proof.analyse limits commands) in
@@ -176,6 +180,8 @@ let () =
         (J.field "method" J.as_string first = "auto" && J.field "methodLine" J.as_integer first = 8
          && J.field "steps" J.as_integer first = 7 && J.field "stepBudget" J.as_integer first = 100);
       check "a declaration with no method call has a null method" (J.member "method" second = J.Null);
+      check "each names the methods and engines its proofs used"
+        (List.map J.as_string (J.field "methods" J.as_array first) = ["auto"; "reasoner"] && J.field "methods" J.as_array second = []);
       check "the theory's entry advises a split and lists its sections"
         (J.field "advice" J.as_string last = "split_theory" && J.field "slowDeclarations" J.as_integer last = 2
          && (match J.field "sections" J.as_array last with
@@ -202,6 +208,8 @@ let () =
       let report = Slow_proof.of_checked ~limits:eager checked in
       check "judged against tiny limits, both lemmas are slow, with a split advised for the theory"
         (List.length report.declarations = 2 && Option.is_some report.theory);
+      check "each slow lemma carries the methods its proofs called"
+        ((declaration_at report 4).methods = ["intro"; "refl"] && (declaration_at report 6).methods = ["truth"]);
       check "the lemma proved by two calls names one of them, at its line"
         (match (declaration_at report 4).advice with
          | Closing_call {call; _} | Spread {slowest = call; _} ->

@@ -382,6 +382,106 @@ let () =
        | S.Refuted tree -> check "Pugh's example certificate" (verify problem r tree)
        | S.Satisfiable -> check "Pugh's example is refuted" false
        | S.Gave_up why -> check ("Pugh's example gave up: " ^ why) false));
+  run "a run of eliminations ends where normalising changes a constraint" (fun () ->
+      (* Elimination alone answered these satisfiable, though none has an
+         integer point. The counting rule dropped a constraint as implied by
+         others that normalising had divided, or had dropped in favour of a
+         stronger one with the same variable part, so that they were no longer
+         the combinations their histories named. *)
+      List.iteri (fun index (variables, bound, problem) ->
+          let label = Printf.sprintf "problem %d" index in
+          check (label ^ " has no point in its box") (not (has_solution problem variables bound));
+          let r = S.refute ~shortcuts:false ~step:ignore problem in
+          match r.outcome with
+          | S.Refuted tree -> check (label ^ ": certificate") (verify problem r tree)
+          | S.Satisfiable -> check (label ^ " is refuted") false
+          | S.Gave_up why -> check (label ^ " gave up: " ^ why) false)
+        [ 3, 4, [| form [ (0, -6); (1, 4); (2, -1) ] (-12);
+                     form [ (0, -2); (2, 6) ] 0;
+                     form [ (0, 1); (1, -2); (2, -3) ] (-6);
+                     form [ (2, -1) ] 4;
+                     form [ (2, 1) ] 4;
+                     form [ (1, -1) ] 4;
+                     form [ (1, 1) ] 4;
+                     form [ (0, -1) ] 4;
+                     form [ (0, 1) ] 4 |];
+         3, 4, [| form [ (1, 2); (2, -1) ] (-3);
+                     form [ (0, -1); (1, -3); (2, 1) ] 1;
+                     form [ (0, -2); (1, -2); (2, -3) ] 7;
+                     form [ (0, 4); (1, -4); (2, -5) ] (-10);
+                     form [ (2, -1) ] 4;
+                     form [ (2, 1) ] 4;
+                     form [ (1, -1) ] 4;
+                     form [ (1, 1) ] 4;
+                     form [ (0, -1) ] 4;
+                     form [ (0, 1) ] 4;
+                     form [ (0, -2); (1, -2) ] 14;
+                     form [ (0, -2); (1, -2); (2, -1) ] 15 |];
+         4, 3, [| form [ (0, 1); (1, -2); (2, 1); (3, -1) ] 1;
+                     form [ (0, -2); (1, 1); (2, 1); (3, -1) ] (-6);
+                     form [ (0, -2); (1, -1); (2, 1); (3, 2) ] 5;
+                     form [ (0, 2); (1, 2); (2, 1); (3, 2) ] (-6);
+                     form [ (3, -1) ] 3;
+                     form [ (3, 1) ] 3;
+                     form [ (2, -1) ] 3;
+                     form [ (2, 1) ] 3;
+                     form [ (1, -1) ] 3;
+                     form [ (1, 1) ] 3;
+                     form [ (0, -1) ] 3;
+                     form [ (0, 1) ] 3;
+                     form [ (0, 2); (2, 2) ] 9 |];
+         3, 4, [| form [ (0, -1); (1, -2); (2, 2) ] (-2);
+                     form [ (0, 1); (1, 2); (2, 2) ] 3;
+                     form [ (0, 1); (1, -1); (2, -2) ] (-2);
+                     form [ (0, -2); (1, 1) ] 3;
+                     form [ (2, -1) ] 4;
+                     form [ (2, 1) ] 4;
+                     form [ (1, -1) ] 4;
+                     form [ (1, 1) ] 4;
+                     form [ (0, -1) ] 4;
+                     form [ (0, 1) ] 4 |];
+         4, 3, [| form [ (1, -6); (2, 4); (3, 6) ] (-18);
+                     form [ (0, 3); (1, 1); (2, -2); (3, 2) ] (-17);
+                     form [ (1, -2); (2, -6); (3, -6) ] (-8);
+                     form [ (0, 4); (2, 4); (3, 1) ] 16;
+                     form [ (3, -1) ] 3;
+                     form [ (3, 1) ] 3;
+                     form [ (2, -1) ] 3;
+                     form [ (2, 1) ] 3;
+                     form [ (1, -1) ] 3;
+                     form [ (1, 1) ] 3;
+                     form [ (0, -1) ] 3;
+                     form [ (0, 1) ] 3;
+                     form [ (0, 4); (2, 5); (3, 1) ] 19 |];
+         4, 3, [| form [ (0, 1); (1, 1); (2, -2); (3, -3) ] (-5);
+                     form [ (0, 3); (1, 3); (2, -2) ] (-7);
+                     form [ (0, 2); (1, 2); (2, -2); (3, 2) ] (-9);
+                     form [ (0, -3); (1, -2); (2, -1); (3, 1) ] (-1);
+                     form [ (3, -1) ] 3;
+                     form [ (3, 1) ] 3;
+                     form [ (2, -1) ] 3;
+                     form [ (2, 1) ] 3;
+                     form [ (1, -1) ] 3;
+                     form [ (1, 1) ] 3;
+                     form [ (0, -1) ] 3;
+                     form [ (0, 1) ] 3;
+                     form [ (0, 2); (1, 2); (2, -4); (3, 2) ] (-3);
+                     form [ (0, -5); (1, -3); (2, -4); (3, -1) ] (-8) |];
+         4, 3, [| form [ (0, 1); (1, 1); (2, -2); (3, 3) ] 1;
+                     form [ (0, 1); (1, 4); (2, 1); (3, 1) ] (-9);
+                     form [ (0, 2); (1, -4); (2, -1) ] (-2);
+                     form [ (0, 1); (1, 3); (2, -3); (3, -4) ] 1;
+                     form [ (3, -1) ] 3;
+                     form [ (3, 1) ] 3;
+                     form [ (2, -1) ] 3;
+                     form [ (2, 1) ] 3;
+                     form [ (1, -1) ] 3;
+                     form [ (1, 1) ] 3;
+                     form [ (0, -1) ] 3;
+                     form [ (0, 1) ] 3;
+                     form [ (0, 1); (1, 1); (2, -2); (3, 2) ] 4;
+                     form [ (0, -1); (1, 2) ] 7;
+                     form [ (0, 1); (1, 3); (2, -1); (3, -4) ] 5 |] ]);
   run "random problems agree with enumeration" (fun () ->
       (* Each problem is decided twice: with the repair and the simplex, which
          answer most of them, and by elimination alone. *)
